@@ -251,7 +251,7 @@
 		if (a) return aggLabel(a);
 		return key === 'month' || key === 'quarter' ? tc('rb.group', key) : fieldLabel(key);
 	};
-	const sortOpts = $derived([{ value: '', label: t('rb.sort.default') }, ...(def ? outputKeys(def) : []).map((k) => ({ value: k, label: keyLabel(k) }))]);
+	const sortOpts = $derived([{ value: '', label: t('rb.sort.default') }, ...[...new Set(def ? outputKeys(def) : [])].map((k) => ({ value: k, label: keyLabel(k) }))]);
 	const chartColumn = $derived(out && def?.chart ? out.columns.findIndex((c) => c.key === def!.chart!.column) : -1);
 	const points = $derived(
 		out && chartColumn > 0
@@ -419,7 +419,7 @@
 									id="rb-chart-column"
 									label={t('rb.chart_column')}
 									value={def.chart.column}
-									options={def.aggregates.map((a) => ({ value: aggKey(a), label: aggLabel(a) }))}
+									options={[...new Set(def.aggregates.map(aggKey))].map((k) => ({ value: k, label: keyLabel(k) }))}
 									error={errs['chart.column']}
 									onchange={(v) => (def!.chart!.column = v)}
 								/>

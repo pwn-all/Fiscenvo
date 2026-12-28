@@ -44,7 +44,7 @@
 			.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
 	);
 	const KINDS = $derived(incoming ? ['invoice', 'payment', 'expense', 'facility'] : ['expense', 'claim', 'batch', 'payment', 'facility']);
-	const key = (c: BankSuggestion) => `${c.kind}:${c.id}:${c.payment_id ?? ''}`;
+	const key = (c: BankSuggestion) => `${c.kind}:${c.id}:${c.payment_id ?? ''}:${c.part ?? ''}`; // one facility offers several parts
 	/** A facility's movement posts the whole line itself (a loan's principal and interest): nothing is left over. */
 	const facility = $derived(Object.values(chosen).find((x) => x.c.kind === 'facility')?.c);
 	/** A loan instalment's interest as the bank's statement shows it; empty: the schedule's, for exactly its next instalment. */

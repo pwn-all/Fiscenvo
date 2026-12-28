@@ -58,7 +58,7 @@
 		return readPeriod(s ? async () => {
 			const path = `${url}/filings/ct/${s}`;
 			const [filing, classification] = await Promise.all([get<Filing>(path), get<Classification>(`${path}/classification`)]);
-			if (filing.period_start !== s || !sameCtVersion(filing, classification)) throw new Error(t('err.filing_changed'));
+			if (filing.period_start !== s || !sameCtVersion(filing, classification)) throw new ApiError(409, 'filing_changed', '');
 			return { url, filing, classification };
 		} : null);
 	}

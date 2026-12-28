@@ -330,7 +330,7 @@
 				<p class="muted small">{t('bank.no_suggestions')}</p>
 			{:else}
 				<ul class="list sugg">
-					{#each suggestions as s, i (s.kind + s.id + (s.employee_id ?? '') + (s.payment_id ?? '') + (s.links?.map((l) => l.payment_id).join() ?? ''))}
+					{#each suggestions as s, i (s.kind + s.id + (s.part ?? '') + (s.employee_id ?? '') + (s.payment_id ?? '') + (s.links?.map((l) => l.payment_id).join() ?? ''))}
 						<li class="row">
 							<Icon name={icon(s.kind)} size={18} />
 							<span class="grow stack tight">

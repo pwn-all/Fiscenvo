@@ -31,7 +31,8 @@
 	let errors = $state<Record<string, string>>({});
 	// The editor reads its initial value once; the page mounts this form after loading `existing`.
 	const template = untrack(() => (existing ? ({ ...existing.template, issue_date: existing.start_date } as unknown as Invoice) : null));
-	const int = (v: string) => (v.trim() ? Number(v) : undefined);
+	// A number field binds a number, or null once emptied.
+	const int = (v: string | number | null) => (String(v ?? '').trim() ? Number(v) : undefined);
 
 	async function save(input: InvoiceInput) {
 		errors = {};

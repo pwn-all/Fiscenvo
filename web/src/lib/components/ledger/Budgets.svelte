@@ -548,7 +548,7 @@
 	}
 	.bars {
 		display: grid;
-		grid-template-columns: repeat(12, 1fr);
+		grid-template-columns: repeat(12, minmax(0, 1fr));
 		gap: 4px;
 	}
 	.col {
@@ -593,6 +593,12 @@
 	.lbl {
 		color: var(--muted);
 		font-size: 0.75rem;
+	}
+	/* Twelve full month names (Arabic has no short ones) do not fit side by side on a phone. */
+	@media (max-width: 640px) {
+		.lbl {
+			writing-mode: vertical-rl;
+		}
 	}
 	.grid-wrap {
 		max-block-size: 60vh;

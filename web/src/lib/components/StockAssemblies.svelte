@@ -171,7 +171,7 @@
 			<dl class="facts small">
 				<dt>{t('items.date')}</dt><dd>{date(current.date)}</dd>
 				<dt>{t('stk.location')}</dt><dd>{where(current.location_id)}</dd>
-				{#if current.lots.length}<dt>{t('lot.lots')}</dt><dd class="mono" dir="ltr">{current.lots.map(lotText).join(', ')}</dd>{/if}
+				{#if current.lots?.length}<dt>{t('lot.lots')}</dt><dd class="mono" dir="ltr">{current.lots.map(lotText).join(', ')}</dd>{/if}
 				{#if current.created_by}<dt>{t('stk.created_by')}</dt><dd>{current.created_by}</dd>{/if}
 				{#if current.notes}<dt>{t('stk.notes')}</dt><dd>{current.notes}</dd>{/if}
 			</dl>

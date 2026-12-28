@@ -173,7 +173,9 @@ type CtVersion = Pick<Classification, 'period_start' | 'updated_at' | 'status'>;
 
 /** Two parallel reads can straddle another member's save. */
 export function sameCtVersion(a: CtVersion, b: CtVersion) {
-	return a.period_start === b.period_start && a.status === b.status && (a.updated_at ?? null) === (b.updated_at ?? null);
+	// A return names its version by `revision`, not by a time: only two times are compared.
+	const timed = a.updated_at !== undefined && b.updated_at !== undefined;
+	return a.period_start === b.period_start && a.status === b.status && (!timed || a.updated_at === b.updated_at);
 }
 
 /** A manual transaction list replaces the whole list for this version of one return. */

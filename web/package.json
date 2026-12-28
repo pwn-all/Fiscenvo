@@ -10,13 +10,17 @@
 		"preview": "vite preview",
 		"check": "svelte-kit sync && svelte-check --tsconfig ./tsconfig.json",
 		"test": "tsc --ignoreConfig --noCheck --outDir .svelte-kit/selfcheck --rootDir src/lib --module nodenext --moduleResolution nodenext --target es2022 --rewriteRelativeImportExtensions src/lib/selfcheck.test.ts && node --test .svelte-kit/selfcheck/selfcheck.test.js",
+		"test:browser": "node e2e/run.mjs",
+		"coverage:browser": "npm run build -- --sourcemap && node e2e/run.mjs --coverage",
 		"predev": "node scripts/ocr-assets.mjs",
 		"prebuild": "node scripts/ocr-assets.mjs"
 	},
 	"devDependencies": {
+		"@jridgewell/trace-mapping": "0.3.31",
 		"@sveltejs/adapter-static": "^4.0.1",
 		"@sveltejs/kit": "^3.5.3",
 		"@sveltejs/vite-plugin-svelte": "^7.3.3",
+		"playwright-core": "1.65.2",
 		"svelte": "^5.63.0",
 		"svelte-check": "^4.8.1",
 		"typescript": "^6.0.3",

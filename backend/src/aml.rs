@@ -75,13 +75,14 @@ async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
     })
 }
 
-/// The method a payment form uses, as the detector names it. A cheque counts as cash later.
+/// The method a payment form uses, as the detector names it: a word, or the payment means code of an invoice
+/// (UNCL4461). A cheque counts as cash later.
 pub fn money_method(m: &str) -> String {
     match m {
-        "cash" => "cash",
-        "cheque" | "check" => "cheque",
-        "card" => "card",
-        "bank_transfer" | "transfer" | "wire" => "wire",
+        "cash" | "10" => "cash",
+        "cheque" | "check" | "20" => "cheque",
+        "card" | "54" | "55" => "card",
+        "bank_transfer" | "transfer" | "wire" | "30" => "wire",
         "virtual_asset" => "virtual_asset",
         other => other,
     }
@@ -724,5 +725,11 @@ mod tests {
         assert!(counts("broker", false, "cash") && counts("broker", true, "virtual_asset"));
         assert!(!counts("broker", true, "wire"));
         assert!(!counts("none", true, "cash"));
+    }
+
+    #[test]
+    fn the_code_of_an_invoice_payment_is_its_method() {
+        let of = |code: &str| money_method(code);
+        assert_eq!([of("10"), of("20"), of("54"), of("30")], ["cash", "cheque", "card", "wire"]);
     }
 }

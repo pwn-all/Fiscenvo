@@ -3,6 +3,7 @@
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
 	import { onNavigate } from '$app/navigation';
+	import { page } from '$app/state';
 	import { applyLocale, t } from '#lib/i18n/index.svelte.ts';
 	import { startTheme } from '#lib/theme.svelte.ts';
 	import { app, loadResidency } from '#lib/state.svelte.ts';
@@ -21,10 +22,11 @@
 		if (!document.startViewTransition || matchMedia('(prefers-reduced-motion: reduce)').matches) return;
 		if (nav.from?.url.pathname === nav.to?.url.pathname) return; // query-only changes stay instant
 		return new Promise((resolve) => {
-			document.startViewTransition(async () => {
+			const change = document.startViewTransition(async () => {
 				resolve();
 				await nav.complete;
 			});
+			change.ready.catch(() => {}); // the next page came before this one was drawn
 		});
 	});
 
@@ -55,7 +57,8 @@
 
 <svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} />
 
-{#if !app.online}
+<!-- The till keeps selling and says so itself: the banner would cover its buttons. -->
+{#if !app.online && page.route.id !== '/c/[cid]/pos'}
 	<div class="offline no-print" role="status">
 		<Icon name="offline" size={18} />
 		{t('offline.banner')}

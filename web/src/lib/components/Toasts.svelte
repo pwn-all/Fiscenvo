@@ -60,7 +60,6 @@
 		color: var(--bg);
 		box-shadow: var(--shadow);
 		font-size: 0.92rem;
-		pointer-events: auto;
 		animation: in 0.2s ease-out;
 	}
 	.toast.err {

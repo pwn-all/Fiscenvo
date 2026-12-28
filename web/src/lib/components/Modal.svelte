@@ -105,6 +105,7 @@
 	}}
 	onsubmit={() => ((problems = null), (hidden = []))}
 	onclose={() => {
+		if (el.open) return; // opened again (the next question) before the browser told of the last close
 		open = false;
 		modals.open = modals.open.filter((d) => d !== el);
 		onclose?.();
