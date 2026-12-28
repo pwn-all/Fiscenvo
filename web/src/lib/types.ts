@@ -1339,7 +1339,9 @@ export type Filing = {
 	changed_since_approval: boolean;
 	/** VAT, live: input tax of purchases not verified as FTA Decision 13/2026 asks (check `input_tax_supplier_unverified`). */
 	unverified_input_tax?: string | null;
-	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: string; message?: string; figures_sha256?: string };
+	filing?: { reference?: string; filed_at?: string; paid_at?: string; via: string; message?: string; figures_sha256?: string; /** Whether the integrator it went through said the FTA has it; absent: taken as said. */ confirmed?: boolean };
+	/** Its filed marks corrected or taken back, oldest first: what each said, by whom and why. */
+	filing_changes?: { action: 'corrected' | 'taken_back'; reference: string | null; filed_at: string | null; reason: string; by: string; at: string }[];
 	/** A return submitted through a filing plugin: what the plugin reports, shown until an owner or admin confirms it. */
 	integrator_answer?: { status: 'filed' | 'rejected'; reference: string | null; message: string | null };
 	/** CT: errors of earlier Tax Periods corrected in this return (fields 9.5.1-9.5.4). */

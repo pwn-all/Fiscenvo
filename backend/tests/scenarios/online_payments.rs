@@ -385,7 +385,7 @@ async fn web_shop_paid_through_stripe() {
     let lines = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
     let fee = lines["items"].as_array().unwrap().iter().find(|l| l["description"] == "Stripe fee stripe_fee").unwrap();
     let reset = format!("{bank}/transactions/{}/reset", id(fee));
-    assert_eq!(kamal.post(&reset, json!({})).await["status"], "unmatched");
+    assert_eq!(kamal.post(&reset, json!({ "created_document": "keep" })).await["status"], "unmatched");
     assert_eq!(kamal.post(&co.p("payments/balance-sync"), json!({})).await["fees"], 0);
     let synced = kamal.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
     let rematched = synced["items"].as_array().unwrap().iter().find(|l| l["id"] == fee["id"]).unwrap();

@@ -975,7 +975,10 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));
     let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false, None).await?;
     copy.doc.replaces = Some(id);
-    invoices::save(st, ctx, &mut copy).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    invoices::save_in(&mut tx, ctx, &mut [&mut copy]).await?;
+    crate::projects::copy_links(&mut tx, ctx, id, copy.id).await?;
+    tx.commit().await?;
     if let Err(e) = reissued_as(st, ctx, id, Some(copy.id)).await {
         let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
         return Err(e);

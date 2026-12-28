@@ -398,7 +398,10 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     }
     // First: nobody is reminded of an invoice a match or a credit note cut off in the middle left open.
     let credit_notes = crate::invoices::settle_interrupted(st, ctx).await?;
-    let repaired = json!({ "bank": bank::repair(st, ctx).await?, "credit_notes": credit_notes });
+    let mut tx = ctx.begin(&st.db).await?;
+    let projects = projects::release_credited(&mut tx, ctx, None).await?;
+    tx.commit().await?;
+    let repaired = json!({ "bank": bank::repair(st, ctx).await?, "credit_notes": credit_notes, "projects": projects });
     Ok(json!({
         "repaired": repaired,
         // Payments recorded while the exchange rates did not answer get theirs before anything reads the books.

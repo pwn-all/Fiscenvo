@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::response::Response;
+use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
 use base64::Engine;
 use rust_decimal::Decimal;
@@ -4254,6 +4254,35 @@ struct FilingRecord {
     /// records written before it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     figures_sha256: Option<String>,
+    /// Whether the integrator it went through said the FTA has it, once a person marked it filed. Absent on a return the
+    /// integrator filed itself, and on records written before it: taken as said.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    confirmed: Option<bool>,
+}
+
+/// A filed mark corrected or taken back: what it said, who changed it and why.
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+struct MarkChange {
+    /// `corrected` or `taken_back`.
+    action: String,
+    reference: Option<String>,
+    filed_at: Option<String>,
+    reason: String,
+    by: String,
+    at: String,
+}
+
+impl MarkChange {
+    fn new(ctx: &CompanyCtx, action: &str, mark: &FilingRecord, reason: &str) -> Self {
+        Self {
+            action: action.into(),
+            reference: mark.reference.clone(),
+            filed_at: mark.filed_at.clone(),
+            reason: reason.trim().into(),
+            by: ctx.auth.name.clone(),
+            at: rfc3339(OffsetDateTime::now_utc()),
+        }
+    }
 }
 
 /// The approved figures as one hash: what was sent, and what was filed, are named by it next to the reference.
@@ -4274,6 +4303,9 @@ struct FilingData {
     ai_review: Option<Value>,
     approved: Option<Approved>,
     filing: Option<FilingRecord>,
+    /// Its filed marks corrected or taken back (`correct_filed`, `take_back`), oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    marks: Vec<MarkChange>,
     /// CT: a Qualifying Free Zone Person's class for a whole document (`qfzp::CLASSES`).
     qfzp_overrides: BTreeMap<Uuid, String>,
     /// CT: the transfer pricing type of a whole document (`transfer_pricing::TYPES`).
@@ -5367,7 +5399,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         // Deferred until verified (B177): what this return keeps out of box 9 and what it takes back in.
         "deferred_input_tax": shown["input_vat"]["deferred"].clone(),
         "released_input_tax": shown["input_vat"]["released"].clone(),
-        "filing": f.data.filing,
+        "filing": f.data.filing, "filing_changes": f.data.marks,
         "vat_accounts": vat_accounts,
         (f.kind.as_str()): shown,
     });
@@ -5399,7 +5431,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/filings/{kind}/{start}/approve", post(approve))
         .route("/api/companies/{cid}/filings/{kind}/{start}/reopen", post(reopen))
         .route("/api/companies/{cid}/filings/{kind}/{start}/submit", post(submit))
-        .route("/api/companies/{cid}/filings/{kind}/{start}/mark-filed", post(mark_filed))
+        .route("/api/companies/{cid}/filings/{kind}/{start}/mark-filed", post(mark_filed).put(correct_filed))
+        .route("/api/companies/{cid}/filings/{kind}/{start}/take-back", post(take_back))
         .route("/api/companies/{cid}/filings/{kind}/{start}/export", get(export))
         .route("/api/companies/{cid}/filings/vat/{start}/emaratax-template", post(emaratax_template))
         .route(
@@ -7345,7 +7378,7 @@ async fn reopen(
     if f.status == "filed" {
         return Err(AppError::conflict(
             "conflict",
-            "A filed return cannot be reopened; correct it in a later period or by voluntary disclosure",
+            "A filed return cannot be reopened: correct it in a later period or by voluntary disclosure, or take its filed mark back if it was never filed",
         ));
     }
     // A return still with an integrator may be reopened (an HTTP integrator reports no later rejection), but its
@@ -8007,6 +8040,10 @@ async fn mark_filed(
             "The approved figures are not those sent to the integrator: reopen the return and submit it again",
         ));
     }
+    let confirmed = match via.as_str() {
+        "manual" => None,
+        _ => Some(plugin_status(&st, &ctx, &f).await.is_some_and(|a| a["status"] == "filed")),
+    };
     f.data.filing = Some(FilingRecord {
         plugin_answer: None,
         reference: Some(req.reference.clone()),
@@ -8015,6 +8052,7 @@ async fn mark_filed(
         via,
         message: None,
         figures_sha256: approved,
+        confirmed,
     });
     f.status = "filed".into();
     let mut tx = begin_for(&st, &ctx, &f).await?;
@@ -8044,6 +8082,273 @@ async fn mark_filed(
         crate::return_file::archive_or_log(&st, &fresh, &kind, f.period).await;
     }
     Ok(Json(render(&st, &fresh, &f).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct CorrectFiledIn {
+    reference: String,
+    filed_at: String,
+    reason: String,
+    /// The `revision` shown.
+    revision: Option<String>,
+}
+
+fn not_marked() -> AppError {
+    AppError::conflict("not_filed", "This return is not marked as filed")
+}
+
+/// Corrects the FTA reference and the filing date of a filed return's mark, with a reason: the figures, the period and
+/// what was filed stay. The FTA account's assessment moves to the new day, and the tax archive gets the files again.
+async fn correct_filed(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, start)): Path<(Uuid, String, String)>,
+    Input(req): Input<CorrectFiledIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
+    let mut f = load(&st, &ctx, &kind, p).await?;
+    let Some(mark) = f.data.filing.clone().filter(|_| f.status == "filed") else { return Err(not_marked()) };
+    unchanged(&ctx, &f, &req.revision, None)?;
+    let mut e = Errors::default();
+    e.text("reference", req.reference.trim(), 1, 60);
+    e.text("reason", req.reason.trim(), 3, 500);
+    let filed_on = v::parse_date(&req.filed_at);
+    if filed_on.is_none() {
+        e.add("filed_at", "invalid_date");
+    }
+    e.finish()?;
+    let filed_on = filed_on.expect("validated");
+    check_filing_day(&st, &ctx, &f, filed_on).await?;
+    rd_claim_in_time(&f, filed_on)?;
+    let mut tx = ctx.begin_exclusive(&st.db).await?;
+    // A disclosure corrects a return the FTA has: it cannot have been filed after one.
+    let disclosed: Option<Date> = sqlx::query_scalar(
+        "SELECT min(submitted_on) FROM disclosures WHERE company_id = $1 AND kind = $2 AND period_start = $3",
+    )
+    .bind(ctx.id)
+    .bind(&kind)
+    .bind(f.period.start)
+    .fetch_one(&mut *tx)
+    .await?;
+    if disclosed.is_some_and(|d| filed_on > d) {
+        return Err(AppError::field("filed_at", "out_of_range"));
+    }
+    f.data.marks.push(MarkChange::new(&ctx, "corrected", &mark, &req.reason));
+    let changed = FilingRecord {
+        reference: Some(req.reference.trim().into()),
+        filed_at: Some(filed_on.to_string()),
+        ..mark.clone()
+    };
+    f.data.filing = Some(changed);
+    save_in(&mut tx, &ctx, &mut f).await?;
+    crate::tax_account::redate_return(&mut tx, &ctx, &kind, f.period.start, filed_on).await?;
+    let details =
+        json!({ "kind": kind, "period_start": start, "reference": mark.reference, "filed_at": mark.filed_at });
+    ctx.audit_tx(&mut tx, "filing.mark_corrected", details).await?;
+    tx.commit().await?;
+    if kind != "ct" {
+        crate::return_file::archive_or_log(&st, &ctx, &kind, f.period).await;
+    }
+    Ok(Json(render(&st, &ctx, &f).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TakeBackIn {
+    reason: String,
+    /// The `revision` shown.
+    revision: Option<String>,
+}
+
+/// Takes the filed mark of a return back, one that was marked by mistake: it is approved again, its period opens (for
+/// every member of a VAT group), its assessment leaves the FTA account and its files in the tax archive stay, marked.
+/// Refused while something rests on the return having been filed. Like filing, it holds the company rows and counts, so a
+/// request that read the return as filed is refused.
+async fn take_back(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, kind, start)): Path<(Uuid, String, String)>,
+    Input(req): Input<TakeBackIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Admin)?;
+    let p = resolve(&st, &ctx, &kind, &start).await?;
+    let mut f = load(&st, &ctx, &kind, p).await?;
+    let Some(mark) = f.data.filing.clone().filter(|_| f.status == "filed") else { return Err(not_marked()) };
+    unchanged(&ctx, &f, &req.revision, None)?;
+    let mut e = Errors::default();
+    e.text("reason", req.reason.trim(), 3, 500);
+    e.finish()?;
+    if mark.via != "manual" && mark.confirmed != Some(false) {
+        return Err(AppError::conflict(
+            "provider_confirmed",
+            "The integrator confirmed that the FTA has this return: correct it by a voluntary disclosure or in a later return",
+        ));
+    }
+    let p = f.period;
+    let group = match kind.as_str() {
+        "vat" => crate::vat_group::participants(&st, &ctx, p.start, p.end).await?,
+        _ => None,
+    };
+    let others: Vec<&CompanyCtx> = group.iter().flat_map(|(_, m)| m.iter()).filter(|c| c.id != ctx.id).collect();
+    let mut tx = ctx.begin_exclusive_with(&st.db, &others.iter().map(|c| c.id).collect::<Vec<_>>()).await?;
+    let ids: Vec<Uuid> = others.iter().map(|c| c.id).chain([ctx.id]).collect();
+    ensure_unrelied(&mut tx, &ctx, &f, &ids).await?;
+    // The days the group's return closed at each member (`begin_for`), the representative's marked.
+    let mut members: &[&CompanyCtx] = &[];
+    if kind == "vat" {
+        let mut closed: Vec<(Uuid, Period, bool)> = Vec::new();
+        for c in &others {
+            let member = group.as_ref().and_then(|(g, _)| g.member(c.id));
+            closed.push((c.id, member.and_then(|m| m.part(&p)).unwrap_or(p), false));
+        }
+        if group.is_some() {
+            closed.push((ctx.id, p, true));
+        }
+        let mut opened = 0;
+        for (company, days, representative) in closed {
+            opened += sqlx::query(
+                "DELETE FROM vat_group_periods WHERE company_id = $1 AND period_start = $2 AND period_end = $3 \
+                 AND representative = $4",
+            )
+            .bind(company)
+            .bind(days.start)
+            .bind(days.end)
+            .bind(representative)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        }
+        // Filed for a group whose registration is no longer the one it was filed with: the members' days stay closed.
+        let left: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = $1 AND representative AND period_start = $2)",
+        )
+        .bind(ctx.id)
+        .bind(p.start)
+        .fetch_one(&mut *tx)
+        .await?;
+        if left || (opened > 0 && opened != ids.len() as u64) {
+            return Err(AppError::conflict("vat_group_changed", "Review VAT group membership"));
+        }
+        if opened > 0 {
+            members = &others;
+        }
+    }
+    let hung = crate::tax_account::take_back_return(&mut tx, &ctx, &kind, p.start).await?;
+    if !hung.is_empty() {
+        let body = json!({
+            "error": "tax_account_entries",
+            "message": "Remove what the FTA account holds against this return first",
+            "entries": hung,
+        });
+        return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+    }
+    f.data.marks.push(MarkChange::new(&ctx, "taken_back", &mark, &req.reason));
+    f.data.filing = None;
+    f.status = "approved".into();
+    save_in(&mut tx, &ctx, &mut f).await?;
+    // It is no longer posted (`save_in`), nor does it say which days it closed.
+    crate::chain::record(&mut tx, ctx.id, "filings", &format!("{kind}:{}", p.start), None).await?;
+    sqlx::query(
+        "UPDATE filings SET reported_from = NULL, reported_until = NULL \
+         WHERE company_id = $1 AND kind = $2 AND period_start = $3",
+    )
+    .bind(ctx.id)
+    .bind(&kind)
+    .bind(p.start)
+    .execute(&mut *tx)
+    .await?;
+    if kind != "ct" {
+        crate::return_file::set_aside(&mut tx, &ctx, &kind, &p).await?;
+    }
+    for c in members {
+        let changed = sqlx::query(
+            "UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1 AND key_version = $2 AND filed_seq = $3",
+        )
+        .bind(c.id)
+        .bind(c.key_version)
+        .bind(c.filed_seq)
+        .execute(&mut *tx)
+        .await?;
+        if changed.rows_affected() != 1 {
+            return Err(AppError::conflict("company_changed", "Reload the group"));
+        }
+        let details = json!({ "representative": ctx.id, "period_start": start });
+        c.audit_tx(&mut tx, "vat_group.taken_back", details).await?;
+    }
+    sqlx::query("UPDATE companies SET filed_seq = filed_seq + 1 WHERE id = $1").bind(ctx.id).execute(&mut *tx).await?;
+    let details = json!({ "kind": kind, "period_start": start, "via": mark.via, "reference": mark.reference,
+                          "filed_at": mark.filed_at });
+    ctx.audit_tx(&mut tx, "filing.taken_back", details).await?;
+    tx.commit().await?;
+    let fresh = ctx.refreshed(&st.db).await?;
+    Ok(Json(render(&st, &fresh, &f).await?).into_response())
+}
+
+/// Refuses to take back the filed mark of `f` while something rests on it, for the companies its return covers (`ids`):
+/// closed books, a later return of the tax that is filed or on its way, a disclosure, or a later draft correcting it.
+async fn ensure_unrelied(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx, ids: &[Uuid]) -> AppResult<()> {
+    let (start, end) = (f.period.start, f.period.end);
+    let closed: bool =
+        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM companies WHERE id = ANY($1) AND books_closed_until >= $2)")
+            .bind(ids)
+            .bind(start)
+            .fetch_one(&mut *tx)
+            .await?;
+    if closed {
+        return Err(AppError::conflict(
+            "books_closed",
+            "The books are closed over this period: an owner reopens them first (Accounting → Close)",
+        ));
+    }
+    let later: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = ANY($1) AND kind = $2 AND period_start > $3 \
+                        AND status IN ('submitted', 'filed')) \
+         OR ($2 = 'vat' AND EXISTS (SELECT 1 FROM vat_group_periods WHERE company_id = ANY($1) AND period_start > $4))",
+    )
+    .bind(ids)
+    .bind(&f.kind)
+    .bind(start)
+    .bind(end)
+    .fetch_one(&mut *tx)
+    .await?;
+    // A Tax Group's later return took the company's losses and balances from this one.
+    let grouped = f.kind == "ct"
+        && crate::tax_group::memberships_on(&mut *tx, ctx, None)
+            .await?
+            .iter()
+            .any(|m| m.filed_intervals().iter().any(|(from, _)| *from > start));
+    if later || grouped {
+        return Err(AppError::conflict(
+            "later_return_filed",
+            "A later return of this tax is filed: correct this one by a voluntary disclosure or in a later return",
+        ));
+    }
+    let disclosed: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM disclosures WHERE company_id = $1 AND kind = $2 AND period_start = $3)",
+    )
+    .bind(ctx.id)
+    .bind(&f.kind)
+    .bind(start)
+    .fetch_one(&mut *tx)
+    .await?;
+    if disclosed {
+        return Err(AppError::conflict(
+            "return_disclosed",
+            "A return with a voluntary disclosure stays filed: delete the disclosure first if it was not submitted",
+        ));
+    }
+    let same = |p: &str| v::parse_date(p).is_some_and(|d| start <= d && d <= end);
+    for (_, data) in stored_returns(&mut *tx, ctx, &f.kind, (end, Date::MAX), false).await? {
+        if data.corrections.iter().any(|c| same(&c.period)) || data.ct_errors.iter().any(|c| same(&c.period)) {
+            return Err(AppError::conflict(
+                "corrected_later",
+                "A later return corrects this one: remove the correction there first",
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// The filed return's sealed files as its export writes them (JSON; for VAT also CSV and XLSX): `(name, bytes, mime)`.
@@ -8423,6 +8728,7 @@ async fn submit_approved(
         via: via.clone(),
         message: message.clone(),
         figures_sha256: figures.clone(),
+        confirmed: None,
     };
     let (status, mut filing) = match outcome {
         "filed" => (Some("filed"), record(v["reference"].as_str().map(str::to_string))),

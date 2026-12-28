@@ -547,7 +547,7 @@ async fn decide_locked(
     if let Some(invoice) = issue {
         let given = req.credit_override_reason.as_deref().map(str::trim).filter(|x| !x.is_empty());
         let reason = given.map(str::to_owned).or_else(|| r.doc.credit_override_reason.clone());
-        Box::pin(invoices::issue_loaded(st, ctx, invoice, None, reason.as_deref(), Some(&mut r), None)).await?;
+        Box::pin(invoices::issue_loaded(st, ctx, invoice, None, reason.as_deref(), Some(&mut r), None, None)).await?;
     } else {
         // An approved journal posts. Check that the books were not closed meanwhile.
         let mut tx = ctx.begin(&st.db).await?;

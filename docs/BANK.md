@@ -302,12 +302,37 @@ zero-rated service line for the amount received (credit transfer when the profil
 issue date and the bank date for the payment and any earlier supply (VAT Decree-Law Art. 25). For a foreign
 receipt, the invoice uses the Central Bank rate for the supply date (Art. 69). The match keeps the bank
 rate and posts any exchange difference to 7300. It queues the invoice for e-invoicing and matches the line to it. Concurrent requests for the same line return `409 already_reconciled`
-while the first runs. The line keeps its invoice ID through reset. Retrying with the same customer and description
+while the first runs. The line keeps its invoice ID through a reset that keeps the invoice ([What a line
+created](#what-a-line-created)). Retrying with the same customer and description
 on an unmatched line dates the saved draft on actual issue or matches the existing issued invoice unchanged. Check the original invoice if the
 details differ (`409 invoice_changed`). Deleting a draft left that way lets the line create a new one.
 
 The VAT return lists such lines that record no reason (booked before this
 guard) in the check `bank_income_zero_rated` (warning); all bank income stays in the `bank_income` check (info).
+
+## What a line created
+
+A line remembers the purchase (**Create expense**, a rule, a facility's charge) or the invoice (**Create invoice from this
+line**) it created. Claims, transfers and other documents are only matched: undoing the line frees them. Undoing a line
+that created its document asks whether the document goes too. `POST /transactions/:id/reset` without an answer changes
+nothing and returns
+
+```ts
+409 { error: "created_document", document: {
+  kind: "expense" | "invoice", id, label, date, amount, currency,
+  action: "delete" | "reverse" | "credit" } } // what `remove` does to it
+```
+
+Send `{ created_document: "remove" }` or `"keep"` (`422 created_document: invalid`). `remove` undoes the match and takes the
+document out of the books in one transaction: a purchase goes to the trash, or is reversed under corrections by adjusting
+entries only ([LEDGER.md](LEDGER.md#corrections-by-adjusting-entries)); an issued invoice gets a credit note of all of it
+(`409 approval_required` where the member's credit notes need approval). It is refused whole when the document cannot go: its
+date is in a closed or filed period, it has other payments, or a landed cost or a claim rests on it. API tokens need
+`full`. `keep` leaves the document in the books as paid from the account; the line then suggests it. No question is asked
+once the document left the books, nor for a line that cannot be undone (`409 period_locked`). Automation always keeps.
+
+A rule does not create a purchase again for a line whose purchase was removed; a facility's charge matched again creates a
+new one.
 
 ## Recorded receipts
 
@@ -627,7 +652,7 @@ All under `/api/companies/:cid/bank`.
 | GET | `/reconciliations?account_id`, `/reconciliations/:id?format` | – | statements / one (or its PDF, XLSX, CSV) |
 | POST | `/reconciliations/:id/reopen` | – | owner; `409 not_locked` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
-| POST | `/transactions/:id/reset` | – | line (undoes payments); `409 already_reconciled` \| `period_locked` \| `reconciliation_locked` \| `dispute_order` \| `in_batch` |
+| POST | `/transactions/:id/reset` | `{ created_document?: "remove" \| "keep" }` ([What a line created](#what-a-line-created)) | line (undoes payments); `409 created_document` \| `already_reconciled` \| `period_locked` \| `reconciliation_locked` \| `dispute_order` \| `in_batch` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
 | GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat?, dims? \| splits?: [{ account, percent? \| amount?, vat?, dims? }] \| supplier, supplier_id?, category, treatment, auto }` (`422 dims: invalid \| archived`, `splits.N.dims`) | rules (highest priority first) |

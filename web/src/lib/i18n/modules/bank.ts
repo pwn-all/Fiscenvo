@@ -191,6 +191,16 @@ export const en = {
 	'bank.income_vat.out_of_scope': 'Out of scope (not in the return), e.g. dividends',
 	'bank.income_vat_hint': 'A standard-rated supply needs a tax invoice: issue one and match this line to it.',
 	'v.not_a_statement': 'This is a PDF, an Excel workbook, a picture or another file, not a statement. Download the statement from your bank as CSV, MT940, CAMT.053, OFX or QIF.',
+	'bank.created_expense': 'This line created the purchase {label}, {amount}, {date}. Undo the line and take the purchase out of the books too?',
+	'bank.created_invoice': 'This line created the invoice {label}, {amount}, {date}. Undo the line and cancel the invoice with a credit note too?',
+	'bank.created_delete': 'Undo and delete the purchase',
+	'bank.created_reverse': 'Undo and reverse the purchase',
+	'bank.created_credit': 'Undo and issue a credit note',
+	'bank.created_keep': 'Undo, keep it in the books',
+	'bank.undone_kept': 'Reconciliation undone. {label} stays in the books.',
+	'bank.undone_delete': 'Reconciliation undone and the purchase {label} moved to the trash',
+	'bank.undone_reverse': 'Reconciliation undone and the purchase {label} reversed',
+	'bank.undone_credit': 'Reconciliation undone and the invoice {label} credited in full',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -381,4 +391,14 @@ export const ar: Record<keyof typeof en, string> = {
 	'bank.income_vat.out_of_scope': 'خارج النطاق (غير مدرجة في الإقرار)، على سبيل المثال: توزيعات الأرباح',
 	'bank.income_vat_hint': 'تتطلب التوريدات الخاضعة للمعدل القياسي فاتورة ضريبية: قم بإصدار فاتورة ضريبية وقم بمطابقة هذا البند معها.',
 	'v.not_a_statement': 'هذا ملف PDF أو مصنف Excel أو صورة أو ملف آخر، وليس كشف حساب. نزّل كشف الحساب من البنك بصيغة CSV أو MT940 أو CAMT.053 أو OFX أو QIF.',
+	'bank.created_expense': 'أنشأ هذا البند المشتريات {label}، {amount}، {date}. هل تريد التراجع عن البند وإخراج المشتريات من السجلات أيضًا؟',
+	'bank.created_invoice': 'أنشأ هذا البند الفاتورة {label}، {amount}، {date}. هل تريد التراجع عن البند وإلغاء الفاتورة بإشعار دائن أيضًا؟',
+	'bank.created_delete': 'تراجع واحذف المشتريات',
+	'bank.created_reverse': 'تراجع واعكس قيد المشتريات',
+	'bank.created_credit': 'تراجع وأصدر إشعارًا دائنًا',
+	'bank.created_keep': 'تراجع وأبقِه في السجلات',
+	'bank.undone_kept': 'تم التراجع عن المطابقة. يبقى {label} في السجلات.',
+	'bank.undone_delete': 'تم التراجع عن المطابقة ونُقلت المشتريات {label} إلى سلة المحذوفات',
+	'bank.undone_reverse': 'تم التراجع عن المطابقة وعُكس قيد المشتريات {label}',
+	'bank.undone_credit': 'تم التراجع عن المطابقة وصدر إشعار دائن بكامل الفاتورة {label}',
 };

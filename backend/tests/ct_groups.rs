@@ -1078,6 +1078,23 @@ async fn a_member_leaves_on_a_day_the_fta_set() {
     assert!(locked(&c, time::macros::date!(2026 - 08 - 15)).await.unwrap());
     assert!(!locked(&c, time::macros::date!(2026 - 08 - 16)).await.unwrap());
     assert_eq!(b.ok("GET", &format!("/api/companies/{c}/invoices/{after}"), None).await["status"], "issued");
+
+    // Marked by mistake: taken back, the group's return is approved as it was and the days open at every member.
+    let before = b.ok("GET", &q3, None).await;
+    let taken = b.ok("POST", &format!("{q3}/take-back"), Some(json!({ "reason": "Never filed on EmaraTax" }))).await;
+    assert_eq!((taken["status"].as_str(), &taken["vat"]["payable"]), (Some("approved"), &before["vat"]["payable"]));
+    for id in [&a, &c] {
+        assert!(!locked(id, time::macros::date!(2026 - 08 - 15)).await.unwrap(), "{id}");
+    }
+    let days: i64 = sqlx::query_scalar("SELECT count(*) FROM vat_group_periods WHERE company_id = ANY($1::uuid[])")
+        .bind([&a, &c].map(|x| x.parse::<uuid::Uuid>().unwrap()).to_vec())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(days, 0);
+    // Filed for good, it locks them again.
+    b.ok("POST", &format!("{q3}/mark-filed"), Some(json!({"reference":"VAT-G2","filed_at":"2026-10-21"}))).await;
+    assert!(locked(&c, time::macros::date!(2026 - 08 - 15)).await.unwrap());
 }
 
 #[tokio::test]

@@ -102,6 +102,23 @@
 		}
 	}
 
+	/** The document this line created, once undoing it asked whether that goes too (`409 created_document`). */
+	let created = $state<{ kind: 'expense' | 'invoice'; label: string | null; date: string; amount: string; currency: string; action: 'delete' | 'reverse' | 'credit' } | null>(null);
+	async function undo(answer?: 'remove' | 'keep') {
+		busy = true;
+		try {
+			const updated = await post<BankTx>(`${base}/reset`, answer && { created_document: answer });
+			const done = !created ? t('bank.undone') : t(answer === 'keep' ? 'bank.undone_kept' : `bank.undone_${created.action}`, { label: created.label ?? '' });
+			onchange(updated);
+			toast(done);
+		} catch (e) {
+			if (e instanceof ApiError && e.error === 'created_document') created = e.data.document as typeof created;
+			else toastError(e);
+		} finally {
+			busy = false;
+		}
+	}
+
 	const icon = (kind: BankLink['kind'] | 'payout' | 'batch' | 'transfer' | 'facility') =>
 		kind === 'invoice' || kind === 'payment'
 			? 'file'
@@ -302,9 +319,18 @@
 				<span class="muted">{t('bank.ignored_note')}</span>
 			{/if}
 			{#if tx.by}<span class="badge">{tc('bank.by', tx.by)}</span>{/if}
-			{#if canWrite()}
+			{#if canWrite() && created}
+				<div class="alert warn stack tight" role="alert">
+					<span>{t(`bank.created_${created.kind}`, { label: created.label ?? '', amount: money(created.amount, created.currency), date: date(created.date) })}</span>
+					<div class="row wrap">
+						<button class="btn sm danger" disabled={busy} onclick={() => undo('remove')} {@attach (el) => el.focus()}>{t(`bank.created_${created.action}`)}</button>
+						<button class="btn sm" disabled={busy} onclick={() => undo('keep')}>{t('bank.created_keep')}</button>
+						<button class="btn sm ghost" disabled={busy} onclick={() => (created = null)}>{t('common.cancel')}</button>
+					</div>
+				</div>
+			{:else if canWrite()}
 				<div class="row end">
-					<button class="btn sm" disabled={busy} onclick={() => act(() => post<BankTx>(`${base}/reset`), t('bank.undone'))}>
+					<button class="btn sm" disabled={busy} onclick={() => undo()}>
 						<Icon name="refresh" size={16} />{tx.status === 'ignored' ? t('bank.unignore') : t('bank.undo')}
 					</button>
 				</div>

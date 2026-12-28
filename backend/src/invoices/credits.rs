@@ -321,6 +321,15 @@ pub(crate) fn left(docs: &[Stored], customer: Uuid, category: &str) -> HashMap<U
         .collect()
 }
 
+/// Whether credit notes took back the whole consideration of invoice `id`, its debit notes aside.
+pub(crate) fn in_full(docs: &[Stored], id: Uuid) -> bool {
+    let Some(sale) = docs.iter().find(|s| s.id == id) else { return false };
+    docs.iter().any(|n| n.issued() && references(n).contains(&id))
+        && history(docs, sale.doc.input.customer_id, &debit_notes(docs))
+            .get(&id)
+            .is_some_and(|b| b.available.iter().all(|(k, left)| !matches!(k, Limit::Net(_)) || *left <= Decimal::ZERO))
+}
+
 /// One original margin line. Reducing the price leaves the purchase cost in place.
 /// Returning goods also removes the share of the cost belonging to the returned units.
 struct MarginLine<'a> {

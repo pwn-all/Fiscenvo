@@ -3109,7 +3109,7 @@ pub(crate) async fn issue_or_submit(st: &AppState, ctx: &CompanyCtx, id: Uuid, r
     if crate::approvals::gate_invoice(st, ctx, &draft, reason).await? {
         return Ok(draft);
     }
-    Box::pin(issue_loaded(st, ctx, draft, None, reason, None, seen)).await
+    Box::pin(issue_loaded(st, ctx, draft, None, reason, None, seen, None)).await
 }
 
 /// A draft's figures as issuing makes them, and the issued invoice it corrects: nothing frozen in it counts, a percentage
@@ -3200,11 +3200,13 @@ pub async fn issue_with(
     if approved.is_some_and(|v| v != rfc3339(draft.updated_at)) {
         return Err(changed());
     }
-    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, None, None)).await
+    Box::pin(issue_loaded(st, ctx, draft, number, credit_override_reason, None, None, None)).await
 }
 
 /// Issue the version the caller checked. The conditional update rejects an intervening edit. `seen`: the AED total the
-/// approval rules let through (an `approval` keeps its own).
+/// approval rules let through (an `approval` keeps its own). `within`: the transaction that wrote the draft and what
+/// changes with it, committed here ([`credit_whole`]).
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn issue_loaded(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3213,6 +3215,7 @@ pub(crate) async fn issue_loaded(
     credit_override_reason: Option<&str>,
     approval: Option<&mut crate::approvals::Request>,
     seen: Option<Decimal>,
+    within: Option<crate::db::Tx>,
 ) -> AppResult<Stored> {
     let id = s.id;
     if s.issued() {
@@ -3363,7 +3366,10 @@ pub(crate) async fn issue_loaded(
     s.doc.seller = Some(Box::new(seller));
     // Pin the company row before reading the phase. A concurrent change to retail-only
     // must either be seen here or see this business sale when checking eligibility.
-    let mut tx = ctx.begin(&st.db).await?;
+    let mut tx = match within {
+        Some(tx) => tx,
+        None => ctx.begin(&st.db).await?,
+    };
     // Excluded from e-invoicing or not, its deadlines (docs/E-INVOICING.md "Deadlines").
     crate::mandate::on_issue(st, ctx, &mut s, &customer.data, inherited_exclusion.clone()).await?;
     // An e-invoice's issue date (IBT-002) is the day it is issued: an earlier date of supply goes in `supply_date`
@@ -3442,7 +3448,12 @@ pub(crate) async fn issue_loaded(
         let field = if s.doc.input.supply_date.is_some() { "supply_date" } else { "issue_date" };
         return Err(AppError::field(field, "before_vat"));
     }
-    pint_ae::check(&s.doc)?;
+    // The company's own go-live counts only for a buyer an e-invoice could not name.
+    let live = match crate::filings::tax_date(&s).filter(|_| pint_ae::buyer_unnamed(&s.doc)) {
+        Some(on) => on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?,
+        None => true,
+    };
+    pint_ae::check_issue(&s.doc, live)?;
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -3637,6 +3648,9 @@ pub(crate) async fn issue_loaded(
     // left.
     let stale =
         if credit && !self_billed { Box::pin(settle_references(st, &mut tx, ctx, &mut s)).await? } else { Vec::new() };
+    if credit && !self_billed {
+        crate::projects::release_credited(&mut tx, ctx, Some(&credits::references(&s))).await?;
+    }
     tx.commit().await?;
     crate::statements::audit_check(st, ctx, s.doc.credit_check.as_ref(), s.doc.input.customer_id, id).await;
     // For a self-billed purchase integrations hear of the expense it booked.
@@ -4331,8 +4345,13 @@ pub async fn insert_received(
     }
     crate::review::consider_in(tx, ctx, "invoice", s.id, Some("import")).await?;
     queue_issued(st, tx, ctx, s).await?;
+    if s.kind != "credit_note" {
+        return Ok(Vec::new());
+    }
     // A credit note settles the sale it corrects.
-    if s.kind == "credit_note" { Box::pin(settle_references(st, tx, ctx, s)).await } else { Ok(Vec::new()) }
+    let stale = Box::pin(settle_references(st, tx, ctx, s)).await?;
+    crate::projects::release_credited(tx, ctx, Some(&credits::references(s))).await?;
+    Ok(stale)
 }
 
 /// Once a received sale is committed: the Stripe links it retired go off, and the customer's portal shows it.
@@ -4492,10 +4511,44 @@ struct NoteDetails<'a> {
     creation: Option<&'a str>,
 }
 
+/// Issues a credit note of all of invoice `id` (its supply is cancelled, Art. 61(1)(a) of the VAT law) in `tx`, with
+/// what the caller wrote there, and commits it. Where this member's credit notes wait for approval, nothing is written.
+pub(crate) async fn credit_whole(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    mut tx: crate::db::Tx,
+    id: Uuid,
+) -> AppResult<Stored> {
+    let orig = load_in(&mut tx, ctx, id).await?;
+    if crate::approvals::needed(st, ctx, "credit_note", orig.doc.totals().tax_inclusive_aed).await? {
+        return Err(AppError::conflict(
+            "approval_required",
+            "Credit notes need approval: create the credit note and issue it for approval, or ask an admin",
+        ));
+    }
+    let details = NoteDetails { reason_code: Some("DL8.61.1.A".into()), ..Default::default() };
+    let (draft, _) = note_draft_in(&mut tx, ctx, orig, false, details).await?;
+    Box::pin(issue_loaded(st, ctx, draft, None, None, None, None, Some(tx))).await
+}
+
 /// A draft credit note or (`debit`) debit note for the issued invoice `orig` (a self-billed credit note for a
 /// self-billed invoice).
 async fn note_draft(
     st: &AppState,
+    ctx: &CompanyCtx,
+    orig: Stored,
+    debit: bool,
+    details: NoteDetails<'_>,
+) -> AppResult<(Stored, Option<Customer>)> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let out = note_draft_in(&mut tx, ctx, orig, debit, details).await?;
+    tx.commit().await?;
+    Ok(out)
+}
+
+/// [`note_draft`] in the caller's transaction.
+async fn note_draft_in(
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     orig: Stored,
     debit: bool,
@@ -4520,7 +4573,6 @@ async fn note_draft(
         fx_source: orig.doc.fx_source.clone(),
         ..Default::default()
     };
-    let mut tx = ctx.begin(&st.db).await?;
     let r = sqlx::query(
         "INSERT INTO invoices (id, company_id, kind, status, data, plugin_creation) VALUES ($1, $2, $3, 'draft', $4, $5) RETURNING created_at, updated_at",
     )
@@ -4531,10 +4583,10 @@ async fn note_draft(
     .bind(creation)
     .fetch_one(&mut *tx)
     .await?;
-    crate::review::consider_in(&mut tx, ctx, "invoice", new_id, None).await?;
-    tx.commit().await?;
+    crate::review::consider_in(&mut *tx, ctx, "invoice", new_id, None).await?;
     let note = if debit { "debit_note" } else { "credit_note" };
-    ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": new_id, "kind": note, "from": id })).await;
+    let audited = json!({ "invoice_id": new_id, "kind": note, "from": id });
+    ctx.audit_tx(&mut *tx, "invoice.draft_created", audited).await?;
     let s = Stored {
         id: new_id,
         kind,

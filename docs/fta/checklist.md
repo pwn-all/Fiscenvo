@@ -318,7 +318,9 @@ change of amount, deletion of an entry)?"**
   expenses (and their trash and restore), imports, journals and their reversals, payments, applied credit
   and refunds, bank reconciliation, stock movements and counts, fixed assets (acquisition, depreciation,
   disposal) and payroll (runs, approval, payment) (`409 period_locked`). A filed return cannot be
-  reopened; closed books are reopened only by the owner, with a reason kept in the accounting settings'
+  reopened. A filed mark set by mistake, on a return the FTA does not have, can be taken back by an owner or admin with a
+  reason, audited, while no later return, disclosure, payment or closed books rest on it and no integrator confirmed the
+  filing; closed books are reopened only by the owner, with a reason kept in the accounting settings'
   history and the change in the audit log. Issued documents are immutable even before. Marking a VAT or
   Excise return filed holds the company record while it commits: a write that checked the period before is
   refused once the filing commits (`409 period_locked`), and a filing whose books changed after approval is

@@ -659,6 +659,9 @@ async fn stale_filing_writes_never_unlock_a_filed_period() {
     approve(&mut ceo, &apr).await;
     release.notify_one();
     assert_eq!(ceo.ok("POST", &format!("{apr}/submit"), None).await["status"], "filed");
+    // The integrator said the FTA has it: its filed mark is not taken back.
+    let (status, err) = ceo.call("POST", &format!("{apr}/take-back"), Some(json!({ "reason": "By mistake" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("provider_confirmed")), "{err}");
     let events: Vec<String> = sqlx::query_scalar(
         "SELECT e.data->>'period_start' FROM webhook_events e JOIN webhook_deliveries d ON d.event_id=e.id \
          WHERE e.company_id=$1 AND e.type='filing.filed' AND e.data->>'kind'='vat' AND e.data->>'status'='filed' \

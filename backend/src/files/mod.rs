@@ -958,6 +958,28 @@ async fn archive_folder_for(st: &AppState, ctx: &CompanyCtx, path: &[&str], year
     Ok(parent.expect("a path"))
 }
 
+/// Renames the tax archive's folder `name`, if there is one, in the caller's transaction (`return_file::set_aside`).
+pub(crate) async fn rename_archived(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    name: &str,
+    to: &str,
+) -> AppResult<()> {
+    let tree = Tree::locked(&mut *tx, ctx, false).await?;
+    let root = tree.0.values().find(|f| f.parent_id.is_none() && f.data.managed_archive && f.data.name == ARCHIVE);
+    let Some(root) = root.map(|f| f.id) else { return Ok(()) };
+    for f in tree.0.values().filter(|f| f.parent_id == Some(root) && f.data.managed_archive && f.data.name == name) {
+        let data = FolderData { name: to.into(), ..f.data.clone() };
+        sqlx::query("UPDATE file_folders SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+            .bind(f.id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "file_folders", f.id, &data))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
+}
+
 /// Keeps `bytes` as file `name` in `folder`: a new version of the file of that name when there is one (an archive made
 /// again keeps the earlier copy as a version), else a new file.
 pub(crate) async fn archive_file(

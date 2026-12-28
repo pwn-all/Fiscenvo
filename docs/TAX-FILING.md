@@ -1290,6 +1290,7 @@ stateDiagram-v2
     submitted --> filed
     approved --> open: Reopen
     submitted --> open: Reopen
+    filed --> approved: Take back a mark set by mistake
     filed --> [*]: period locked
 ```
 
@@ -1346,7 +1347,23 @@ stateDiagram-v2
   applied automatically only if the approved figures are still current.
 - **Corrections after filing** go into a later period: up to AED 10,000 net difference in a later return
   ([Corrections of earlier returns](#corrections-of-earlier-returns)), above that a [voluntary
-  disclosure](#voluntary-disclosures) prepared here. Filed returns cannot be reopened.
+  disclosure](#voluntary-disclosures) prepared here. A return the FTA has is not reopened.
+- **A wrong filed mark.** An owner or admin, giving a reason, can
+  - **correct the reference or the date** (`PUT …/mark-filed`, audited `filing.mark_corrected`): figures and period stay,
+    the assessment in the FTA account moves to the new day, and the tax archive gets the files again. The date follows the
+    same rules as when marking, and is not after a disclosure of the return or the FTA's answer to its refund;
+  - **take back** the mark of a VAT, Excise or Corporate Tax return that was never filed (`POST …/take-back`, audited
+    `filing.taken_back`). In one transaction the return is approved again with the same figures, its period opens (a VAT
+    group's for every member, each audited `vat_group.taken_back`), its assessment leaves the
+    [FTA account](#fta-account) with the refund it asked for, and its folder in the tax archive is renamed
+    *… (taken back <date>)*. Mark it filed again or reopen it.
+
+  Taking back is refused (`409`) while something rests on the return: `later_return_filed` (a later return of the tax is
+  filed or submitted, for a VAT group any member's, for Corporate Tax a Tax Group's too), `return_disclosed`,
+  `corrected_later` (a later return holds a correction of it), `books_closed` (an owner reopens them first),
+  `provider_confirmed` (the integrator said the FTA has it), `tax_account_entries` (payments or penalties recorded against
+  it, listed in `entries`: remove them, or undo their bank lines, first), `refund_answered` or `credit_in_use`. The reason
+  is sealed with the return and shown on it (`filing_changes`); the audit log keeps the old reference and date.
 - **Filing** writes what the return assessed into the [FTA account](#fta-account), and a VAT or Excise return's
   audit file, return files and audit trail into the [tax archive](#tax-archive).
 
@@ -1399,7 +1416,8 @@ while a penalty on that return is open it counts as unsettled, and a payment mad
 - **Filing a return** writes what it assessed: the approved payable (VAT box 14, Excise box 8, Corporate Tax payable),
   due on the return's due date. A payment date typed when marking it filed records its payment. A VAT return asking
   for its refund (box 15) records the amount available after settling earlier tax and penalties.
-  No application is created if the full credit was used. Returns filed before the account existed are not in it:
+  No application is created if the full credit was used. Taking the filed mark back takes the assessment and that
+  application out. Returns filed before the account existed are not in it:
   record a credit from one as a *credit from before the app*.
 - **Credits.** A return with a negative payable, an overpayment, a disclosure in the company's favour and a credit from
   before the app are credits, usable until five years after the end of the period they arose in (Art. 74(3) as
@@ -1678,7 +1696,8 @@ failed. Until then the notice `archive_missing` names the period. The return's o
 whenever they are made. The audit file is of the books as they are then: books of a closed or filed period do not
 change, and when they give other figures than the approved return all the same (one filed over changed books), the notice
 `archive_differs` says so. Archiving again adds
-versions; nothing is deleted. Tax → Archive lists them; *Archive again* on a filed
+versions; nothing is deleted. The folder of a return whose filed mark was taken back is renamed *… (taken back <date>)*
+and keeps its files; the return filed again gets a folder of its own. Tax → Archive lists them; *Archive again* on a filed
 return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real
 estate keeps VAT records 15 years. Lengthen the folder's retention for those records.
 Use the **Managed** folder. Earlier archives remain accessible in Files. Check their retention

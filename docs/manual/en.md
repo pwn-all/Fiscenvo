@@ -740,6 +740,10 @@ mandatory date. Record the day you appointed your provider and the day you onboa
 **Readiness checklist** below shows what is left, and lists customers without a TIN, licence or emirate and
 goods without an HS code, which e-invoices need.
 
+**Customers without a TIN.** Until your own date above, you can invoice a business that is not registered for VAT without its
+TIN; the readiness list reminds you of it. From your date its TIN is required. A customer registered for VAT always needs
+its TRN and TIN on the invoice.
+
 **Natural persons.** If you are neither VAT registered nor required to register, enter the first eligible
 day under the Revenue option after confirming MD 269/2026 is in force. Enter the first day VAT registration
 is required or effective as soon as you know it. The exclusion ends that day even if a TRN is pending.
@@ -1457,7 +1461,9 @@ Time keeps the rates recorded when you entered it. Choose **Use current billing 
 an entry. Supply any missing rates before invoicing. Review the selected minutes and billable purchase lines
 for each project. If someone edits a selection, reload and check it again. A draft restored from the trash
 must still have the same work available. If you corrected a purchase line while the draft was
-in the trash, create a fresh draft for that project. See [Projects and time tracking](../PROJECTS.md).
+in the trash, create a fresh draft for that project. Billed work stays billed while an invoice holds it. To correct
+billed time, credit the invoice in full: the time and costs are then unbilled again, or belong to the copy when you
+credit and re-issue. A credit for a part of the invoice frees nothing. See [Projects and time tracking](../PROJECTS.md).
 
 ### 4.17 Moving CRM records
 
@@ -1941,7 +1947,10 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   there.
 - **Zero-rated income after your e-invoicing go-live** needs an e-invoice: post it with the reason there is none (a
   consumer, an excluded transaction) or use **Create invoice from this line**. If interrupted, retry with the same customer
-  and description. Undoing the match removes the payment and keeps the invoice for reuse.
+  and description. When you undo the line, choose whether the invoice is cancelled with a credit note or stays for reuse.
+- **Undo on a line that created a purchase or an invoice** asks whether that goes too. Choose **Undo and delete the
+  purchase** (reversed instead, when your books are corrected by adjusting entries only; an invoice gets a credit note) or
+  **Undo, keep it in the books**: it then stays as paid from this account and is suggested for the line again.
 - **Bank facilities** (Bank → Bank facilities): loans with their schedules (interest accrued each month, instalments
   split from the bank, the part due within 12 months; tick **Variable rate** for an EIBOR-linked loan; when matching a
   repayment in **Find and match** of a variable-rate loan, or one that is not exactly the next scheduled instalment,
@@ -1954,7 +1963,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - Matching a facility fee records a purchase with zero VAT recovery. In Purchases enter the receipt date
   and recoverable percentage when you have the tax invoice. If the VAT return of the payment's period is already
   filed, leave the purchase and enter the VAT in the adjustment column of box 9 in the return for the day you
-  received the invoice. Resetting and matching reuses the purchase.
+  received the invoice. Undoing the line and keeping the purchase, then matching again, reuses it.
 - For a guarantee claim, record the invocation and match only what the bank debited after using the margin.
   Undo those debits before taking back the invocation.
 - When a loan pays a supplier directly, select the bill first. Enter what the supplier receives in the bill's currency.
@@ -2347,7 +2356,15 @@ filing before the period locks. When it reports the return rejected, reopen the 
 - The dashboard's VAT estimate follows the current period. The deadline card shows the earliest
   unpaid return and the amount still outstanding after payments and credits.
 - The VAT period is locked (section 10).
-- A filed return cannot be reopened, by anyone.
+- A return the FTA has is not reopened.
+- Did you mistype the reference or the date? An owner or admin chooses **Correct reference or date** on the return and gives
+  a reason. The figures stay as filed.
+- Was it marked as filed by mistake, although it was never filed? An owner or admin chooses **Take back** and gives a
+  reason. The return is approved again as before and its period opens (for a VAT group, for every member). Its assessment
+  leaves the FTA account and its files stay in the tax archive, marked as taken back. Fiscenvo refuses while a later
+  return of the tax is filed, a disclosure or correction of it exists, the books are closed over the period or your
+  integrator confirmed the filing. Payments recorded against the return are listed: remove them first. This works for VAT,
+  Excise and Corporate Tax.
 - Corrections go into a later period: a net difference up to AED 10,000 in a later return, above that
   a voluntary disclosure (6.13).
 - The return's **Payment** card shows what it owes the FTA, what came from your credits and what is still
@@ -3264,8 +3281,8 @@ Marking a Corporate Tax return as filed does not lock anything.
 
 ### 10.4 Who can reopen
 
-A filed VAT return: nobody. It cannot be reopened by an owner, an admin or the vendor through the
-application. Before filing, an owner or admin can **Reopen** an approved or submitted return.
+A filed VAT return: nobody, once the FTA has it. An owner or admin can take back a filed mark that was set by mistake
+(section 6.7), with a reason, which opens the period again. Before filing, an owner or admin can **Reopen** an approved or submitted return.
 
 Closed books: only the **owner**, by moving the date back or clearing it and giving a **reason**. The
 reason is kept in the history under **Accounting → Settings**, and the audit log records

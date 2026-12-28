@@ -747,7 +747,8 @@ Marking a Corporate Tax return filed locks nothing by itself; its tax goes into 
 account](TAX-FILING.md#fta-account), due nine months after the period. While the books are open to the period's end
 the filed return offers *Close the books to <period end>* (`offer_close_books`): the existing close-the-books date,
 so an expense of the year answers `409 period_locked` afterwards and adjustments go into an open period. VAT quarters
-reaching past the year keep their own lock.
+reaching past the year keep their own lock. The mark's reference and date can be corrected and a mark set by mistake
+taken back, as for the other returns ([TAX-FILING.md](TAX-FILING.md#review-workflow)).
 
 ## Tax Groups
 

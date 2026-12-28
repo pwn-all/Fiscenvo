@@ -671,6 +671,97 @@ pub(crate) async fn check_sources(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
     Ok(())
 }
 
+/// The work invoice `from` bills, noted for its re-issued draft `to` as well (`einvoices::reissue`): the draft takes it
+/// over once `from` is credited in full ([`release_credited`]) and cannot be issued or restored before (`check_sources`).
+pub(crate) async fn copy_links(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Uuid, to: Uuid) -> AppResult<()> {
+    for sql in [
+        "INSERT INTO project_time_billings (invoice_id, company_id, entry_id, entry_version) \
+         SELECT $3, company_id, id, updated_at FROM time_entries WHERE company_id = $1 AND invoice_id = $2 \
+         ON CONFLICT (invoice_id, entry_id) DO UPDATE SET entry_version = EXCLUDED.entry_version",
+        "INSERT INTO project_expense_billings (expense_id, company_id, invoice_id, project_id, line_numbers) \
+         SELECT expense_id, company_id, $3, project_id, line_numbers FROM project_expense_billings \
+         WHERE company_id = $1 AND invoice_id = $2 ON CONFLICT DO NOTHING",
+    ] {
+        sqlx::query(sql).bind(ctx.id).bind(from).bind(to).execute(&mut *tx).await?;
+    }
+    Ok(())
+}
+
+/// Work is billed as long as an invoice or its re-issued copy holds it: what an invoice credited in full billed passes to
+/// that copy (`InvoiceDoc::reissued_as`), else it is open again. `credited`: the invoices a note just issued in `tx`
+/// corrects; `None`: every invoice that still holds work (credited before this rule, or brought in with a note).
+/// Returns how many invoices gave their work up.
+pub(crate) async fn release_credited(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    credited: Option<&[Uuid]>,
+) -> AppResult<usize> {
+    let holding: Vec<Uuid> = sqlx::query_scalar(
+        "SELECT i.id FROM invoices i WHERE i.company_id = $1 AND i.status = 'issued' \
+         AND ($2::uuid[] IS NULL OR i.id = ANY($2)) \
+         AND (EXISTS (SELECT 1 FROM time_entries t WHERE t.company_id = $1 AND t.invoice_id = i.id) \
+              OR EXISTS (SELECT 1 FROM project_expense_billings b WHERE b.company_id = $1 AND b.invoice_id = i.id)) \
+         AND EXISTS (SELECT 1 FROM invoices n WHERE n.company_id = $1 AND n.kind = 'credit_note' AND n.status = 'issued') \
+         ORDER BY i.id",
+    )
+    .bind(ctx.id)
+    .bind(credited)
+    .fetch_all(&mut *tx)
+    .await?;
+    if holding.is_empty() {
+        return Ok(0);
+    }
+    let docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
+    let copy_of = |id: Uuid| docs.iter().find(|s| s.id == id).and_then(|s| s.doc.reissued_as);
+    let mut released = 0;
+    for id in holding {
+        // A copy may have been credited and re-issued in its turn.
+        let mut holder = Some(id);
+        for _ in 0..docs.len() {
+            let Some(x) = holder.filter(|x| invoices::credits::in_full(&docs, *x)) else { break };
+            holder = copy_of(x);
+        }
+        if holder == Some(id) {
+            continue;
+        }
+        // One deleted from the trash is no holder; one still in it is, as any draft there (`check_sources`).
+        if let Some(copy) = holder {
+            let kept: bool =
+                sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM invoices WHERE id = $1 AND company_id = $2)")
+                    .bind(copy)
+                    .bind(ctx.id)
+                    .fetch_one(&mut *tx)
+                    .await?;
+            holder = holder.filter(|_| kept);
+        }
+        let entries = sqlx::query(
+            "UPDATE time_entries SET invoice_id = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+             WHERE company_id = $1 AND invoice_id = $2",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .bind(holder)
+        .execute(&mut *tx)
+        .await?
+        .rows_affected();
+        if let Some(copy) = holder {
+            // The entries are the copy's by now, the costs still this invoice's.
+            copy_links(&mut *tx, ctx, copy, copy).await?;
+            copy_links(&mut *tx, ctx, id, copy).await?;
+        }
+        let costs = sqlx::query("DELETE FROM project_expense_billings WHERE company_id = $1 AND invoice_id = $2")
+            .bind(ctx.id)
+            .bind(id)
+            .execute(&mut *tx)
+            .await?
+            .rows_affected();
+        let details = json!({ "invoice_id": id, "reissued_as": holder, "entries": entries, "expenses": costs });
+        ctx.audit_tx(&mut *tx, "project.work_released", details).await?;
+        released += 1;
+    }
+    Ok(released)
+}
+
 /// Member names of the company (also of people who left but still own entries).
 pub(crate) async fn member_names(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
     let rows = sqlx::query(
@@ -745,7 +836,8 @@ fn check_owner(ctx: &CompanyCtx, user: Option<Uuid>) -> AppResult<()> {
     }
 }
 
-/// SQL: entry `t` is on no live invoice (a trashed invoice releases it).
+/// SQL: entry `t` is on no live invoice (a trashed invoice releases it; one credited in full keeps no link,
+/// `release_credited`).
 macro_rules! open_entry {
     () => {
         "(t.invoice_id IS NULL OR EXISTS (SELECT 1 FROM invoices i WHERE i.id = t.invoice_id AND i.deleted_at IS NOT NULL))"
@@ -753,7 +845,10 @@ macro_rules! open_entry {
 }
 
 fn billed() -> AppError {
-    AppError::conflict("billed", "This time is on an invoice; delete that draft or credit it first")
+    AppError::conflict(
+        "billed",
+        "This time is on an invoice: delete that draft, or credit the issued invoice in full, first",
+    )
 }
 
 fn check_open(e: &Entry) -> AppResult<()> {
