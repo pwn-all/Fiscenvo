@@ -248,6 +248,7 @@ formula; the Inventory account always equals the valuation):
 | The bill charges more than the price the goods came in at (`price`, on the later of the receipt and the bill's posting date): the share still in the average cost of the stock / the rest | 1200 Inventory / 5000 Cost of sales | 2000 Payables |
 | The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
 | The bill changes the price of units written down: the share still in stock, up to their loss when it charges less | 5100 Stock adjustments / 2000 | 2000 Payables / 5100 |
+| An advance paid before the bill at a lower rate (the other way round at a higher one), from the day it is applied: as a bill that charges less; its clearing, on both bases | 2000 / the line's account | 1200, 5000 or 5100 / 2000 |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
@@ -256,12 +257,13 @@ formula; the Inventory account always equals the valuation):
 | Landed cost (freight, duty, insurance, clearing): the share of its receipt's units still held | 1200 Inventory | 2000 Payables |
 | Landed cost: the share of its receipt's units already sold or used | 5000 Cost of sales | 2000 Payables |
 | The purchase that charged it posts (its posting date, never before the landed cost's date) | 2000 Payables | the purchase's account |
+| A supplier's credit note for a price, taken off its receipts: the share still held (its write-down first, never below zero) / the share gone; its clearing | 2000 / the credit note's account | 1200 or 5100 / 5000; 2000 |
 | Assembly order (one posting): finished units in, components out at their average | 1200 Inventory (net) | 5180 Production costs absorbed (labour and overhead) |
 | A component's later price or landed cost: the share its finished units still in stock carry (the component's own entry books it as sold) | 1200 Inventory | 5000 Cost of sales |
 | Disassembly: what back-dated movements later changed in the finished units' cost | 1200 / 5000 | 5000 / 1200 |
 | Transfer with per-location costing reaching a location that sold units short (difference to their cost) | 1200 / 5000 | 5000 / 1200 |
 | Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
-| Excise deducted on duty-paid goods brought into a designated zone | 5150 Excise tax | 1200 Inventory |
+| Excise deducted on duty-paid goods brought into a designated zone; of goods written down, their write-down first (5100) and the value never below zero | 5150 Excise tax | 1200 Inventory / 5100 |
 | Digital tax stamps capitalised | 1200 Inventory | 5160 Digital tax stamps |
 | Transfer, bin move | – | – |
 
@@ -527,8 +529,13 @@ rounding when stock history is replayed.
 - Only what the purchase booked **as cost** can be added: its expense account's debits (the net, plus VAT that
   cannot be recovered under partial exemption). Recoverable VAT, import VAT paid at customs or reverse charged
   included, is in 1300 Input VAT and never part of it. What other landed costs and the stock receipts the purchase
-  bills already took is not available again (`422 amount: out_of_range`). Pending, rejected, capitalised
-  purchases and supplier credit notes cannot be used (`422 expense_id`).
+  bills already took is not available again (`422 amount: out_of_range`). Pending, rejected and capitalised
+  purchases cannot be used (`422 expense_id`).
+- **A supplier's credit note for a price** (a volume rebate, a wrong price) is taken off receipts the same way, with a negative
+  amount: rebates are deducted from the cost of purchase (IAS 2.11). What is still in stock gets cheaper, what was sold lowers the
+  cost of sales. Of 100 units billed at 10, half sold, a credit note of 200 leaves 400 in stock and 400 in cost of sales (test
+  `a_price_the_supplier_credits_comes_off_the_goods`). No receipt goes below zero (`422 amount: out_of_range`); on the cash
+  basis it counts as the supplier pays the credit note or a bill takes it. Until it is allocated, the credit note stays in its own account.
 - Dated by default on the latest receipt's date, never before a receipt (`422 date: out_of_range`). It is split
   **once, on its date**, the way mainstream systems value it (Odoo applies a landed cost to the receipt's remaining
   valuation layers): the share of the receipt's units still in stock is capitalised into the stock value where they
@@ -560,10 +567,13 @@ rounding when stock history is replayed.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
-| GET / POST | `/stock/landed-costs` | viewer / accountant | List; create `{ expense_id, charge: freight\|duty\|insurance\|clearing\|other, method: quantity\|value\|weight, amount? (default all available), date?, movement_ids: [] (1–200 receipts), notes?, preview? }` → `201 LandedCost` (`200`, nothing saved, with `preview`) |
+| GET / POST | `/stock/landed-costs` | viewer / accountant | List; create `{ expense_id, charge: freight\|duty\|insurance\|clearing\|other, method: quantity\|value\|weight, amount? (default all available; negative for a supplier credit note), date?, movement_ids: [] (1–200 receipts), notes?, preview? }` → `201 LandedCost` (`200`, nothing saved, with `preview`) |
 | GET | `/stock/landed-costs/:id` · POST `/stock/landed-costs/:id/cancel` | viewer · accountant | `LandedCost = { id, number, status: posted\|cancelled, expense_id, charge, method, amount, date, lines: [{ movement_id, item_id, location_id, quantity, value, amount }], notes, created_by }` |
-| GET | `/stock/landed-costs/expenses` | viewer | Every purchase with a cost for stock, newest first (a manual receipt links to one of them too): `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }` |
+| GET | `/stock/landed-costs/expenses` | viewer | Every purchase with a cost for stock, newest first (a manual receipt links to one of them too): `{ expenses: [{ id, date, supplier_name, document_number, description, cost, allocated, available }] }`. Also each supplier credit note for a bill with received goods (`original_document`), with negative amounts, `credit_note: true` and `movement_ids`, the receipts of that bill |
 | GET | `/stock/receipts?q=` | viewer | Stock receipts to choose from, newest first: `{ receipts: [{ movement_id, item_id, name, sku, date, quantity, unit_cost, value, location_id, reference }] }` |
+
+An advance in another currency that paid part of a freight bill ahead changes that bill's own account, not the landed cost
+([LEDGER.md](LEDGER.md#exchange-differences)).
 
 ## Kits and assembly
 

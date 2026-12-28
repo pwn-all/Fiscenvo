@@ -214,9 +214,25 @@ impl Asset {
         let (method, rate, units) = t.method();
         let mut units = units.unwrap_or_default();
         let mut s = Schedule::default();
-        let mut dates = BTreeMap::new();
+        let mut dates = BTreeMap::<Date, [Decimal; 5]>::new();
         let mut day = opt_day(&t.in_use_from).unwrap_or(self.acquired);
         let mut months = 0;
+        for (d, x) in &self.ahead {
+            // After it left the register, what its bill still adds to the cost account is a cost.
+            if self.disposed.is_some_and(|end| *d > end) {
+                let lines = vec![signed(imp, *x), signed(cost, -*x)];
+                s.adjustments.push(entry(
+                    *d,
+                    "impairment",
+                    self.id,
+                    &self.name,
+                    "Price of an asset disposed of",
+                    lines,
+                ));
+            } else {
+                dates.entry(*d).or_default()[4] += *x;
+            }
+        }
         while months < self.useful_life_months {
             let end = month_end(day);
             if self.disposed.is_some_and(|d| end > d) {
@@ -226,7 +242,7 @@ impl Asset {
             if self.returned_sale().is_some_and(|(sold, back)| sold < end && end <= back) {
                 continue;
             }
-            dates.insert(end, [Decimal::ONE, Decimal::ZERO, Decimal::ZERO, Decimal::ZERO]);
+            dates.entry(end).or_default()[0] = Decimal::ONE;
             months += 1;
         }
         for (index, list) in [(1, &t.production), (2, &t.impairments), (3, &t.partial_disposals)] {
@@ -244,7 +260,12 @@ impl Asset {
         let mut elapsed = [0; 2];
         let mut base = [nbv, ceiling];
         let mut term = [remaining; 2];
-        for (d, [monthly, used, loss, part]) in dates {
+        for (d, [monthly, used, loss, part, added]) in dates {
+            if !added.is_zero() {
+                // The rest of its life carries it, as it does an impairment (IAS 16.51).
+                (nbv, ceiling, gross) = (nbv + added, ceiling + added, gross + added);
+                (base, term, elapsed) = ([nbv, ceiling], [remaining; 2], [0; 2]);
+            }
             if !monthly.is_zero() && remaining > 0 {
                 if used > units {
                     s.invalid = Some("production");

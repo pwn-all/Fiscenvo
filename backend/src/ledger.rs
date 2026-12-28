@@ -2168,8 +2168,56 @@ pub(crate) fn cash_vat_shares(e: &StoredExpense, amount: Decimal, credits: &Cred
         .collect()
 }
 
+/// An advance paid before the bill it is applied to: the payment, its day and, by line of the bill, what the advance was
+/// paid at above or below what it settles.
+pub(crate) type PaidAhead = (Uuid, Date, Vec<Decimal>);
+
+/// The part of a bill paid ahead costs what was paid for it, at the rate of that day (IFRIC 22.8): the difference to the
+/// bill's rate is in its cost, shared over its lines by what they cost. Money given after the bill settles a debt, and the
+/// difference is an exchange difference (IAS 21.28); so it stays for days before the rule (`Rules::credited`), for a bill
+/// brought over (its cost is not here) and for a lease.
+pub(crate) fn paid_ahead(e: &StoredExpense) -> Vec<PaidAhead> {
+    let d = &e.data;
+    let advance = |p: &crate::expenses::BillPayment| p.method == "advance" && p.rate.is_some();
+    if !d.paid().iter().any(advance) || !e.is_bill() || d.credit_note || e.imported.is_some() || d.lease_id.is_some() {
+        return Vec::new();
+    }
+    let Some(billed) = d.tax_point() else { return Vec::new() };
+    let weights: Vec<Decimal> = (0..d.parts().len()).map(|part| part_cost(d, part)).collect();
+    d.paid()
+        .iter()
+        .zip(bill_values(e, d.totals().total_aed, None))
+        .filter(|(p, _)| advance(p) && p.paid_on.as_deref().and_then(v::parse_date).is_none_or(|on| on <= billed))
+        .filter_map(|(p, (aed, money))| {
+            let day = v::parse_date(&p.date).filter(|day| e.rules_from.is_none_or(|from| *day >= from))?;
+            let lines = crate::assembly::shares(money - aed, &weights);
+            lines.iter().any(|x| !x.is_zero()).then_some((p.id, day, lines))
+        })
+        .collect()
+}
+
+/// What payment `id` of the bill adds to its cost, by line (`paid_ahead`).
+fn ahead_of(e: &StoredExpense, id: Uuid) -> Vec<Decimal> {
+    paid_ahead(e).into_iter().find(|a| a.0 == id).map(|a| a.2).unwrap_or_default()
+}
+
+/// `amounts` by line on the accounts, dimensions and tax tags of the bill's lines.
+fn on_cost(d: &crate::expenses::ExpenseData, amounts: &[Decimal]) -> Vec<PostLine> {
+    let line = |(p, x): (crate::expenses::ExpenseData, &Decimal)| PostLine {
+        deductibility: (!d.lines.is_empty()).then(|| p.deductibility().to_string()),
+        ..signed(&p.cost_account(), *x).with_dims(&p.dims)
+    };
+    d.parts().into_iter().zip(amounts).map(line).collect()
+}
+
+/// The account a capital purchase is kept on.
+fn asset_account(d: &crate::expenses::ExpenseData) -> &str {
+    d.asset_class.as_ref().map_or(acct::FIXED_ASSETS, |c| &c.cost_account)
+}
+
 /// A bill's payment entry (Dr payables, Cr the account it left), a returned cheque's the other way round, and for a
-/// cheque the bank paid, its clearing on that day (Dr the issued cheques' account, Cr the bank).
+/// cheque the bank paid, its clearing on that day (Dr the issued cheques' account, Cr the bank). What an advance adds to
+/// the cost joins it where the bill put it: an asset, or month by month over a service period.
 fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: &str) -> Vec<Posting> {
     let reference = e.data.document_number.clone().unwrap_or_default();
     let what = match (m.retention, m.amount < Decimal::ZERO) {
@@ -2178,12 +2226,33 @@ fn bill_payment_entries(e: &StoredExpense, m: &BillMoney, memo: &str, currency: 
         (false, true) => "Cheque returned",
         (false, false) => "Paid",
     };
-    let lines = vec![
+    let d = &e.data;
+    let ahead = ahead_of(e, m.id);
+    let added: Decimal = ahead.iter().sum();
+    let mut lines = vec![
         PostLine::debit(acct::PAYABLES, m.aed).fcy(currency, m.amount),
         PostLine::credit(&m.account, m.money).fcy(currency, m.amount),
-        signed(acct::FX_DIFFERENCES, m.money - m.aed),
+        signed(acct::FX_DIFFERENCES, m.money - m.aed - added),
     ];
+    let mut months = Vec::new();
+    if d.capitalize {
+        lines.push(signed(asset_account(d), added));
+    } else if let Some((start, end)) = d.tax_point().and_then(|day| spread_over(d, day)).filter(|_| !ahead.is_empty()) {
+        lines.push(signed(acct::PREPAID, added));
+        let schedules: Vec<_> = ahead.iter().map(|x| spread(*x, start, end)).collect();
+        for (k, (when, _)) in schedules[0].iter().enumerate() {
+            let month: Vec<Decimal> = schedules.iter().map(|s| s[k].1).collect();
+            let mut lines = on_cost(d, &month);
+            lines.push(signed(acct::PREPAID, -month.iter().sum::<Decimal>()));
+            let memo = format!("Cost incurred: {memo}");
+            months.push(entry((*when).max(m.day), "expense_recognition", e.id, &reference, &memo, lines));
+        }
+        months.retain(|p| !p.lines.is_empty());
+    } else {
+        lines.extend(on_cost(d, &ahead));
+    }
     let mut out = vec![normal(entry(m.day, "expense_payment", e.id, &reference, &format!("{what}: {memo}"), lines))];
+    out.extend(months);
     if let Some((day, bank, line)) = m.cleared.as_ref().filter(|_| m.cheque && m.amount > Decimal::ZERO) {
         // A bill's payment leaving the bank (the FAF's "Cash Disbursement", the cash summary's suppliers).
         let lines = vec![PostLine::debit(&m.account, m.money), PostLine::credit(bank, m.money).cleared_by(*line)];
@@ -2322,7 +2391,7 @@ fn purchase_postings(e: &StoredExpense, basis: Basis, rules_from: Option<Date>, 
     }
     let mut out = Vec::new();
     if d.capitalize {
-        lines.push(PostLine::debit(d.asset_class.as_ref().map_or(acct::FIXED_ASSETS, |c| &c.cost_account), cost));
+        lines.push(PostLine::debit(asset_account(d), cost));
     } else if let Some((start, end)) = spread_over(d, date) {
         // Each account's (and dimension's) cost over the period by days, one entry a month.
         let schedules: Vec<_> = costs.iter().map(|c| (c, spread(c.total, start, end))).collect();
@@ -2373,7 +2442,7 @@ fn self_assessed_vat(d: &crate::expenses::ExpenseData) -> Decimal {
     d.parts().iter().filter(|p| p.self_assessed()).map(|p| p.totals().vat_aed).sum()
 }
 
-fn paid_share(cost: Decimal, paid: Decimal, total: Decimal) -> Decimal {
+pub(crate) fn paid_share(cost: Decimal, paid: Decimal, total: Decimal) -> Decimal {
     if paid >= total { cost } else { round2(cost * paid / total) }
 }
 
@@ -2396,6 +2465,12 @@ pub(crate) struct CashStock {
 
 impl CashStock {
     pub fn new(e: &StoredExpense, account: &str, dims: &Dims, credits: &Credits) -> Self {
+        // What an advance adds to the cost clears by itself (`items::postings`).
+        let mut e = e.clone();
+        for p in e.data.payments.iter_mut().flatten().filter(|p| p.method == "advance") {
+            p.rate = None;
+        }
+        let e = &e;
         let remaining = part_costs(&e.data)
             .into_iter()
             .find(|c| c.account == account && &c.dims == dims)
@@ -2558,7 +2633,9 @@ fn cash_bill(
             let mut payment = PostLine::credit(&m.account, m.money);
             payment.bank_line = m.cleared.as_ref().map(|(_, _, line)| *line);
             lines.push(payment);
-            lines.push(signed(acct::FX_DIFFERENCES, m.money - m.aed));
+            let ahead = ahead_of(e, m.id);
+            lines.extend(on_cost(d, &ahead));
+            lines.push(signed(acct::FX_DIFFERENCES, m.money - m.aed - ahead.iter().sum::<Decimal>()));
         }
         out.extend(Some(entry(day, "expense", e.id, reference, memo, lines)).filter(|p| !p.lines.is_empty()));
         out.extend(money.as_ref().and_then(|m| advance_applied(e, m, credits)));
@@ -2720,9 +2797,18 @@ pub struct Asset {
     pub sale: Option<AssetSale>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub dims: Dims,
+    /// What advances applied to its bill added to its cost since, by day (`paid_ahead`): the bill posts it.
+    #[serde(skip)]
+    pub ahead: Vec<(Date, Decimal)>,
 }
 
 impl Asset {
+    /// What `ahead` has added by the end of `day`, while it is in the register.
+    fn added(&self, day: Date) -> Decimal {
+        let here = |on: Date| on <= day && self.disposed.is_none_or(|end| on <= end);
+        self.ahead.iter().filter(|x| here(x.0)).map(|x| x.1).sum()
+    }
+
     /// A sale on an invoice the credit notes took back: `(sold, returned)`.
     fn returned_sale(&self) -> Option<(Date, Date)> {
         let sale = self.sale.as_ref()?;
@@ -2817,7 +2903,7 @@ fn asset_entries(a: &Asset, basis: Basis) -> Vec<Posting> {
                 .sum::<Decimal>()
         };
         let accumulated = accumulated - delta(acc);
-        let gross = a.cost + delta(cost);
+        let gross = a.cost + a.added(d) + delta(cost);
         let gain = proceeds - (gross - accumulated);
         entry(
             d,
@@ -3065,6 +3151,7 @@ fn manual_asset(id: Uuid, d: &AssetData) -> Option<Asset> {
         capital_scheme: d.capital_scheme.clone(),
         sale: d.sale.clone(),
         dims: d.dims.clone(),
+        ahead: Vec::new(),
     }))
 }
 
@@ -3140,6 +3227,7 @@ fn posted_changed(before: &Asset, after: &Asset) -> bool {
 }
 
 fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset> {
+    let acquired = e.data.tax_point()?;
     Some(with_sale(Asset {
         id: e.id,
         source: "expense",
@@ -3153,7 +3241,7 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
             .map(|o| o.name.clone())
             .filter(|n| !n.is_empty())
             .unwrap_or_else(|| format!("{}: {}", e.data.supplier_name, e.data.description)),
-        acquired: e.data.tax_point()?,
+        acquired,
         cost: expense_cost(e),
         residual: overlay.map(|o| o.residual).unwrap_or_default(),
         useful_life_months: e.data.useful_life_months.unwrap_or(0),
@@ -3170,6 +3258,7 @@ fn expense_asset(e: &StoredExpense, overlay: Option<&AssetData>) -> Option<Asset
             .filter(|x| !x.is_empty())
             .or_else(|| e.data.parts().into_iter().next().map(|p| p.dims))
             .unwrap_or_default(),
+        ahead: paid_ahead(e).into_iter().map(|(_, day, by)| (day.max(acquired), by.iter().sum())).collect(),
     }))
 }
 
@@ -4449,6 +4538,7 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
         let payments = if cash { bill_cash_money(e, &values) } else { bill_payments_aed(e, &values) };
         for m in payments.into_iter().filter(|m| e.imported.is_none_or(|cut| m.day > cut)) {
             let gain = if e.data.credit_note { m.money - m.aed } else { m.aed - m.money };
+            let gain = gain + ahead_of(e, m.id).iter().sum::<Decimal>();
             out.push((m.day, currency.clone(), "bill_payment", e.id, number.clone(), m.amount, gain));
         }
         if cash {
@@ -5121,7 +5211,7 @@ fn profit_and_loss_with(
         })
         .sum();
     let assets = if gaps.cost.is_empty() { Vec::new() } else { register(src) };
-    let costs = assets.iter().filter(|a| gaps.cost.contains_key(&a.id)).map(|a| (a.id, a.cost)).collect();
+    let costs = assets.iter().filter(|a| gaps.cost.contains_key(&a.id)).map(|a| (a.id, a.cost + a.added(to))).collect();
     let codes = depreciation_codes(src, chart);
     pl.tax = tax_summary(&postings, chart, &tags(src), (gaps, &costs), &codes, |_| true, from, to);
     pl
@@ -5838,7 +5928,7 @@ fn asset_json(a: &Asset, today: Date) -> Value {
     let out_of_books = a.acquired > today
         || a.disposed.is_some_and(|d| d <= today)
         || a.returned_sale().is_some_and(|(sold, back)| sold <= today && today < back);
-    let held = if out_of_books { Decimal::ZERO } else { a.cost + delta(cost) };
+    let held = if out_of_books { Decimal::ZERO } else { a.cost + a.added(today) + delta(cost) };
     out["cost_held"] = json!(held);
     out["net_book_value"] = json!(if held.is_zero() { Decimal::ZERO } else { held - accumulated });
     out["monthly_depreciation"] = json!(schedule.first().map(|x| x.1).unwrap_or_default());
@@ -8076,6 +8166,103 @@ mod tests {
         assert_eq!(at(&ps, None, "2027-01-31"), ["0", "50000", "2500", "0", "-52500"].map(d));
     }
 
+    /// EUR 4,000 paid to a supplier abroad at 3.90 on `paid`, a bill of EUR 10,000 at 4.10 on 1 September, and `applied`
+    /// of the advance set against it on 5 October.
+    fn paid_partly_ahead(
+        category: &str,
+        paid: &str,
+        applied: &str,
+        f: impl FnOnce(&mut ExpenseData),
+    ) -> (StoredExpense, StoredExpense) {
+        let abroad = |e: &mut ExpenseData, rate: &str| {
+            (e.currency, e.exchange_rate) = ("EUR".into(), Some(d(rate)));
+            (e.vat_amount, e.treatment) = (d("0"), "out_of_scope".into());
+        };
+        let mut advance = expense(paid, "4000", "supplier_advance", |e| abroad(e, "3.9"));
+        let mut bill = expense("2026-09-01", "10000", category, |e| {
+            abroad(e, "4.1");
+            e.due_date = Some("2026-12-31".into());
+            f(e);
+        });
+        apply_bill(&mut bill, &mut advance, "2026-10-05", applied);
+        let on_bill = &mut bill.data.payments.as_mut().unwrap()[0];
+        (on_bill.rate, on_bill.paid_on) = (Some(d("3.9")), Some(paid.into()));
+        (advance, bill)
+    }
+
+    /// The part of a bill paid ahead costs what was paid for it (IFRIC 22.8): 4,000 x 3.90 + 6,000 x 4.10 = 40,200, and
+    /// nothing on 7300. A part of the advance: 1,000 x 3.90 + 9,000 x 4.10 = 40,800. Paid after the bill it settles a debt:
+    /// 41,000 and a gain of 800; so it stays on days closed before the rule.
+    #[test]
+    fn a_bill_paid_ahead_costs_what_was_paid() {
+        let account = expense_account("office");
+        let books = |paid: &str, applied: &str, rules: Option<&str>, basis: Basis| {
+            let (advance, mut bill) = paid_partly_ahead("office", paid, applied, |_| {});
+            bill.rules_from = rules.map(day);
+            let mut src = sources_of(vec![], vec![advance, bill]);
+            src.rules.credited = rules.map(day);
+            let ps = derive(&src, basis);
+            all_balanced(&ps);
+            let b = by_account(&ps, "2026-12-31");
+            let gain: Decimal = realised_fx(&src, basis).iter().map(|x| x.6).sum();
+            assert_eq!(gain, -b.get("7300").copied().unwrap_or_default(), "the exchange report says the same");
+            [account, "7300", "1450", "2000", "1010"].map(|c| b.get(c).copied().unwrap_or_default())
+        };
+        let ahead = "2026-08-01";
+        let accrual = |paid, applied, rules| books(paid, applied, rules, Basis::Accrual);
+        assert_eq!(accrual(ahead, "4000", None), ["40200", "0", "0", "-24600", "-15600"].map(d));
+        assert_eq!(accrual(ahead, "1000", None), ["40800", "0", "11700", "-36900", "-15600"].map(d));
+        assert_eq!(accrual("2026-09-20", "4000", None), ["41000", "-800", "0", "-24600", "-15600"].map(d));
+        assert_eq!(accrual(ahead, "4000", Some("2026-11-01")), ["41000", "-800", "0", "-24600", "-15600"].map(d));
+        // On cash books the cost is the money paid.
+        assert_eq!(books(ahead, "4000", None, Basis::Cash), ["15600", "0", "0", "0", "-15600"].map(d));
+    }
+
+    /// The same over a service period of 122 days, September to December: 30 days of the 41,000 are 10,081.97, 31 are
+    /// 10,418.03; of the 800 less 196.72 and 203.28, from the day the advance is applied.
+    #[test]
+    fn a_service_paid_ahead_is_cheaper_month_by_month() {
+        let (advance, bill) = paid_partly_ahead("office", "2026-08-01", "4000", |e| {
+            (e.service_start, e.service_end) = (Some("2026-09-01".into()), Some("2026-12-31".into()));
+        });
+        let ps = derive(&sources_of(vec![], vec![advance, bill]), Basis::Accrual);
+        all_balanced(&ps);
+        let at = |to: &str| {
+            let b = by_account(&ps, to);
+            [expense_account("office"), "1400", "7300"].map(|c| b.get(c).copied().unwrap_or_default())
+        };
+        assert_eq!(at("2026-09-30"), ["10081.97", "30918.03", "0"].map(d));
+        assert_eq!(at("2026-10-31"), ["20100.00", "20100.00", "0"].map(d));
+        assert_eq!(at("2026-12-31"), ["40200", "0", "0"].map(d));
+    }
+
+    /// A machine of EUR 10,000 used for ten months: 4,100 in September; the 800 less from 5 October lowers what is left,
+    /// 36,100 over nine months, 4,011.11 each. Scrapped on 15 December, the 40,200 leave the books.
+    #[test]
+    fn an_asset_paid_ahead_is_depreciated_on_what_was_paid() {
+        let (advance, bill) = paid_partly_ahead("equipment", "2026-08-01", "4000", |e| {
+            (e.capitalize, e.useful_life_months) = (true, Some(10));
+        });
+        let scrapped = AssetData { disposed: Some("2026-12-15".into()), ..Default::default() };
+        let overlay = StoredAsset { id: Uuid::now_v7(), expense_id: Some(bill.id), data: scrapped };
+        let mut src = sources_of(vec![], vec![advance, bill]);
+        let at = |src: &Sources, to: &str| {
+            let ps = derive(src, Basis::Accrual);
+            all_balanced(&ps);
+            let b = by_account(&ps, to);
+            [acct::FIXED_ASSETS, acct::ACCUMULATED_DEPRECIATION, acct::DEPRECIATION, "7300"]
+                .map(|c| b.get(c).copied().unwrap_or_default())
+        };
+        assert_eq!(at(&src, "2026-09-30"), ["41000", "-4100", "4100", "0"].map(d));
+        assert_eq!(at(&src, "2026-10-31"), ["40200", "-8111.11", "8111.11", "0"].map(d));
+        assert_eq!(at(&src, "2027-12-31"), ["40200", "-40200", "40200", "0"].map(d));
+        src.assets.push(overlay);
+        // Three months: 4,100 + 2 x 4,011.11.
+        assert_eq!(at(&src, "2026-12-31"), ["0", "0", "12122.22", "0"].map(d));
+        let left = by_account(&derive(&src, Basis::Accrual), "2026-12-31")[acct::OTHER_EXPENSES];
+        assert_eq!(left, d("28077.78"));
+    }
+
     /// Bank lines booked to 1450 without a purchase: 1,000 paid and 1,500 given back on the cash basis, with 700 still held
     /// from before the rule: the money back clears the 700 first, the other 800 are less cost.
     #[test]
@@ -8436,6 +8623,7 @@ mod tests {
             capital_scheme: None,
             sale: None,
             dims: Dims::new(),
+            ahead: Vec::new(),
         };
         let s = depreciation(&a);
         assert_eq!(s.len(), 36);

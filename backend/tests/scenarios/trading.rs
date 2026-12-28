@@ -1015,6 +1015,74 @@ async fn intercompany_goods_resold_before_their_receipt_leave_nothing() {
     assert_eq!(d(&r["result"]["accounting_income"]), dec("20"));
 }
 
+/// A scanner that cost the group 80 is bought inside it for 100 and made into a desk sold at 150: the group earns 70, also in
+/// its Tax Group, and holds nothing.
+#[tokio::test]
+async fn intercompany_goods_made_into_others_release_their_margin() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let settings = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+    for base in [&g.buyer, &g.co.base] {
+        g.co.owner.put(&format!("{base}/tax-settings"), settings.clone()).await;
+    }
+    let url = format!("/api/groups/{}", g.group);
+    let buyer_id = g.buyer.rsplit('/').next().unwrap();
+    let tax_group = json!({"parent":g.co.cid,"effective_from":"2026-01-01","ownership":{(buyer_id):"100"}});
+    g.co.owner.put(&format!("{url}/tax-group"), tax_group).await;
+    let desk = json!({"name":"Desk","item_type":"G","unit_code":"H87","hs_code":"847130","price":"150","track_stock":true,
+        "components":[{"item_id":g.items[0],"quantity":"1"}]});
+    let desk = id(&g.co.owner.post(&format!("{}/items", g.buyer), desk).await);
+    let order = json!({"kind":"assembly","item_id":desk,"quantity":"1","date":"2026-03-05"});
+    g.co.owner.post(&format!("{}/stock/assemblies", g.buyer), order).await;
+    assert_eq!(g.account("2026-03-31", "1200").await, dec("80"));
+    assert_eq!(g.profit("2026-03-01", "2026-03-31").await, Decimal::ZERO);
+    let mut line = InternalSale::line(&desk);
+    line["unit_price"] = json!("150");
+    let sale = json!({"customer_id":g.outside,"issue_date":"2026-04-01","kind":"invoice","currency":"AED","payment_means":"30",
+        "lines":[line]});
+    let invoice = id(&g.co.owner.post(&format!("{}/invoices", g.buyer), sale).await);
+    g.co.owner.post(&format!("{}/invoices/{invoice}/issue", g.buyer), json!({})).await;
+    assert_eq!(g.account("2026-04-30", "1200").await, Decimal::ZERO);
+    assert_eq!(g.profit("2026-03-01", "2026-04-30").await, dec("70"));
+    let r = g.co.owner.get(&format!("{url}/corporate-tax?start=2026-01-01")).await;
+    assert_eq!(d(&r["result"]["accounting_income"]), dec("70"));
+}
+
+/// The buyer's customer brings the scanner back: the 20 the sale earned the group are held again and its stock is worth 80.
+/// Then the buyer sends it back to the seller, both book it, and the group has the scanner at 80 and no loss.
+#[tokio::test]
+async fn intercompany_goods_that_come_back_leave_no_profit() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let (seller, buyer) = (g.co.base.clone(), g.buyer.clone());
+    g.resell(0).await;
+    assert_eq!(g.profit("2026-03-01", "2026-04-30").await, dec("20"));
+    let returned = async |g: &mut InternalSale, base: &str, day: &str| {
+        let u = &mut g.co.owner;
+        let list = u.get(&format!("{base}/invoices")).await;
+        let sale = list.as_array().unwrap().iter().find(|s| s["kind"] == "invoice").unwrap();
+        let mut note = u.post(&format!("{base}/invoices/{}/credit-note", id(sale)), json!({})).await;
+        let path = format!("{base}/invoices/{}", id(&note));
+        (note["issue_date"], note["credit_note"]["reason_code"]) = (json!(day), json!("DL8.61.1.D"));
+        u.put(&path, note).await;
+        (sale["number"].clone(), u.post(&format!("{path}/issue"), json!({})).await["number"].clone())
+    };
+    returned(&mut g, &buyer, "2026-04-05").await;
+    assert_eq!(g.account("2026-04-30", "1200").await, dec("80"));
+    assert_eq!(g.profit("2026-03-01", "2026-04-30").await, Decimal::ZERO);
+
+    let (number, note) = returned(&mut g, &seller, "2026-04-10").await;
+    let credit = json!({"date":"2026-04-10","supplier_trn":"100123456700003","supplier_country":"AE","supplier_name":"Seller LLC",
+        "document_number":note,"original_document":number,"credit_note":true,"description":"Scanner returned","category":"cost_of_sales",
+        "currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard","recoverable_percent":"100","due_date":"2026-04-30"});
+    g.co.owner.post(&format!("{buyer}/expenses"), credit).await;
+    let gone = json!({"date":"2026-04-12","kind":"adjustment","quantity":"-1","reason":"Sent back"});
+    g.co.owner.post(&format!("{buyer}/items/{}/movements", g.items[0]), gone).await;
+    assert_eq!(g.account("2026-04-30", "1200").await, dec("80"));
+    for code in ["5100", "IC"] {
+        assert_eq!(g.account("2026-04-30", code).await, Decimal::ZERO, "{code}");
+    }
+    assert_eq!(g.profit("2026-03-01", "2026-04-30").await, Decimal::ZERO);
+}
+
 /// A second scanner, sold inside the group for 100 (cost 80), comes in at the order's 90; both are written down from 190 to
 /// 160, and the bill then charges 100: 10 more, a loss of the buyer. The group's two scanners cost it 160 all along.
 #[tokio::test]

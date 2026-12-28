@@ -5,11 +5,10 @@
 	import { onMount } from 'svelte';
 	import BillAmounts from '#lib/components/BillAmounts.svelte';
 	import { page } from '$app/state';
-	import { t } from '#lib/i18n/index.svelte.ts';
+	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { sumAmounts } from '#lib/calc.ts';
 	import { link, PortalError, type Link } from '#lib/portal.ts';
-	import { answerOrder, openSupplierPortal, sendInvoice, type SupplierOrder, type SupplierPortal } from '#lib/suppliers.ts';
+	import { answerOrder, openSupplierPortal, sendInvoice, stillOwed, type SupplierOrder, type SupplierPortal } from '#lib/suppliers.ts';
 	import LangSwitch from '#lib/components/LangSwitch.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
@@ -39,14 +38,7 @@
 	// A partly billed order takes the invoice for the rest (as `purchasing::allowed(status, "bill")`).
 	const canSend = (o: SupplierOrder) => ['sent', 'partially_received', 'received', 'partially_billed'].includes(o.status);
 	const openOrders = $derived(p ? p.orders.filter(canAnswer).length : 0);
-	const owed = $derived(
-		p
-			? [...new Set(p.bills.filter((b) => b.state !== 'paid').map((b) => b.currency))].sort().map((c) => ({
-					currency: c,
-					amount: sumAmounts(p.bills.filter((b) => b.currency === c && b.state !== 'paid').map((b) => b.outstanding ?? b.amount))
-				}))
-			: []
-	);
+	const owed = $derived(p ? stillOwed(p) : []);
 
 	// --- Answer ---------------------------------------------------------------------------------------------
 	let answering = $state<{ order: SupplierOrder; decision: 'accepted' | 'rejected' } | null>(null);
@@ -150,7 +142,8 @@
 
 			<section class="grid kpis">
 				{#each owed as o (o.currency)}
-					<div class="card kpi"><span class="muted small">{t('sp.owed')}</span><span class="value num">{money(o.amount, o.currency)}</span></div>
+					{@const ahead = o.amount.startsWith('-')}
+					<div class="card kpi"><span class="muted small">{t(ahead ? 'sp.ahead' : 'sp.owed')}</span><span class="value num">{money(ahead ? o.amount.slice(1) : o.amount, o.currency)}</span></div>
 				{/each}
 				{#if openOrders}
 					<div class="card kpi"><span class="muted small">{t('sp.open_orders')}</span><span class="value">{openOrders}</span></div>
@@ -192,7 +185,7 @@
 										{#each o.lines as line, i (i)}
 											<tr>
 												<td>{line.description}</td>
-												<td class="num nowrap"><span dir="ltr">{line.quantity} {line.unit_code}</span></td>
+												<td class="num nowrap"><span dir="ltr">{line.quantity}</span> {tc('unit', line.unit_code)}</td>
 												<td class="num nowrap">{money(line.unit_price, o.currency, 4)}</td>
 											</tr>
 										{/each}
@@ -214,7 +207,7 @@
 					{/each}
 				{/if}
 			{:else if tab === 'bills'}
-				{#if !p.bills.length}
+				{#if !p.bills.length && !p.credits?.length}
 					<section class="card empty"><p>{t('sp.no_bills')}</p></section>
 				{:else}
 					<section class="card flush">
@@ -231,6 +224,15 @@
 										</span>
 									</span>
 									<BillAmounts bill={b} />
+								</li>
+							{/each}
+							{#each p.credits ?? [] as c (c.id)}
+								<li class="list-item">
+									<span class="grow stack tight">
+										<span class="row wrap"><span class="strong mono">{c.number ?? '—'}</span><span class="badge info">{t(`sp.${c.kind}`)}</span></span>
+										<span class="small muted">{date(c.date)}</span>
+									</span>
+									<span class="stack tight" style="text-align: end"><span class="small muted">{t('sp.unused')}</span><span class="num strong">{money(c.amount, c.currency)}</span></span>
 								</li>
 							{/each}
 						</ul>

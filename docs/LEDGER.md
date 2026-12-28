@@ -249,8 +249,13 @@ A refund on a credit note and a supplier credit note's money back work the other
 between an invoice and a credit note at different rates is accepted: the invoice books the difference on the day it is
 applied (its receivable at its rate against the credit at the credit note's), so 1100 nets to zero once both are
 settled; a supplier credit note applied to a bill (by hand or set off in a payment batch) the same on the bill's side
-(2000), and an advance applied leaves 1450 at the advance's rate, the difference in the bill's entry. On the cash basis
-applied credit books no exchange difference, unless one side was brought over (its opening balance is in 1100 or 2000). Payments recorded before rates were kept have none and post at
+(2000). **An advance paid before the bill** it is applied to leaves 1450 at its own rate, and that part of the bill costs what
+was paid for it (IFRIC 22.8, `ledger::paid_ahead`): the difference is in the bill's cost accounts (or the cost of its asset, or
+month by month over its service period), shared over its lines by their cost, from the day it is applied, and in the price of the
+goods the bill covers ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). Only an advance paid after the bill, which settles a
+debt, makes an exchange difference. Example: EUR 10,000 of goods billed at 4.104286, 4,000 of it paid ahead at 3.90, cost
+15,600.00 + 24,625.72 = 40,225.72. Advances applied before `ledger_rules2_from`, on a bill brought over or on a lease's bill keep
+the difference on 7300. On the cash basis applied credit books no exchange difference, unless one side was brought over (its opening balance is in 1100 or 2000). Payments recorded before rates were kept have none and post at
 the document's rate.
 
 The payment or credit application that clears the balance takes the remaining fils. A later

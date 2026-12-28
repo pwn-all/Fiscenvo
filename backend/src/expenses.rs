@@ -299,6 +299,9 @@ pub struct BillPayment {
     /// The application uses 1450 in the ledger. For the cash limit the advance's original funding still counts.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub cash_funded: bool,
+    /// The day an advance applied to this bill was paid (`ledger::paid_ahead`). Applied without it: before the bill.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub paid_on: Option<String>,
     /// Applied share of a credit correcting this bill. Direct and residual VAT by box, in AED.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credited_vat: Option<[[Decimal; 2]; 2]>,
@@ -326,6 +329,7 @@ impl Default for BillPayment {
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
+            paid_on: None,
             credited_vat: None,
             cleared: None,
             voucher: None,
@@ -759,6 +763,17 @@ impl ExpenseData {
     pub(crate) fn asked(asked: &Value) -> serde_json::Result<Self> {
         let mut d: Self = serde_json::from_value(asked.clone())?;
         let currency = d.currency.to_ascii_uppercase();
+        // A supplier abroad without a TRN charges no UAE VAT: nothing says whether the purchase is under the reverse
+        // charge, imported or out of scope, so the treatment is asked for (`validate_line`: `required`).
+        let unregistered = d.supplier_trn.as_deref().is_none_or(|t| t.trim().is_empty());
+        let abroad = unregistered && !d.supplier_country.trim().eq_ignore_ascii_case("AE");
+        let unsaid = |x: &Value| abroad && x["treatment"].is_null() && x["vat_amount"].is_null();
+        if d.lines.is_empty() && unsaid(asked) {
+            d.treatment.clear();
+        }
+        for (_, l) in d.lines.iter_mut().enumerate().filter(|(i, _)| unsaid(&asked["lines"][*i])) {
+            l.treatment.clear();
+        }
         let mut head = d.head_line();
         fill_line(&mut head, asked, &currency);
         (d.vat_amount, d.recoverable_percent) = (head.vat_amount, head.recoverable_percent);
@@ -1085,6 +1100,20 @@ impl ExpenseData {
             (self.exchange_rate, self.rate_unchecked) = (typed, true);
         }
         Ok(())
+    }
+
+    /// Whether `credit` is this supplier's credit note for this bill.
+    pub(crate) fn corrected_by(&self, credit: &Self) -> bool {
+        let number = |x: &Option<String>| x.as_deref().map(v::fold).filter(|x| !x.is_empty());
+        !self.credit_note
+            && credit.credit_note
+            && number(&self.document_number).is_some_and(|n| number(&credit.original_document) == Some(n))
+            && crate::suppliers::same(
+                self.supplier_trn.as_deref(),
+                &self.supplier_name,
+                credit.supplier_trn.as_deref(),
+                &credit.supplier_name,
+            )
     }
 
     /// Art. 63(2). Only a credit naming this bill reduces the underlying supply.
@@ -1706,7 +1735,7 @@ impl ExpenseData {
             e.add(f("category"), "invalid");
         }
         if !TREATMENTS.contains(&self.treatment.as_str()) {
-            e.add(f("treatment"), "invalid");
+            e.add(f("treatment"), if self.treatment.is_empty() { "required" } else { "invalid" });
         }
         if !ATTRIBUTIONS.contains(&self.attribution.as_str()) {
             e.add(f("attribution"), "invalid");
@@ -2430,9 +2459,11 @@ fn out(e: &StoredExpense, residual: (Decimal, Decimal), locked: bool, frozen: bo
         let last = e.data.paid().iter().rev().find(|p| p.ledger_account().is_some()).filter(|_| settled.is_some());
         o.insert("paid_at".into(), json!(settled.map(|d| d.to_string())));
         o.insert("paid_account".into(), json!(last.and_then(|p| p.account.clone())));
-        o.insert("open_balance".into(), json!(e.open_balance()));
+        // Reversed, it is out of the books: nothing is due on it.
+        let open = if e.data.reversal.is_some() { round2(Decimal::ZERO) } else { e.open_balance() };
+        o.insert("open_balance".into(), json!(open));
         o.insert("retention_held".into(), json!(retention_held(e))); // B151: in retention payable until released
-        let (open, today) = (e.open_balance(), crate::invoices::today());
+        let today = crate::invoices::today();
         let overdue = open > Decimal::ZERO && e.due_on(open, today).is_some_and(|d| d < today);
         o.insert("overdue".into(), json!(overdue));
     } else if e.data.category == "supplier_advance" {
@@ -2927,6 +2958,9 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     if e.data.has_application() {
         if data.fx() != e.data.fx() {
             return Err(AppError::field("exchange_rate", "has_payments"));
+        }
+        if advance(&e.data) && data.paid_date() != e.data.paid_date() {
+            return Err(AppError::field("date", "has_payments"));
         }
         // The bill holds the credit's tax split as applied. Undo it before changing the credit.
         if e.data.credit_note
@@ -4040,6 +4074,7 @@ pub(crate) async fn apply_in(
         amount,
         method: if advance { "advance" } else { "credit_note" }.into(),
         cash_funded: advance && c.cash_share(None) > Decimal::ZERO,
+        paid_on: c.paid_date().filter(|_| advance).map(|d| d.to_string()),
         credited_vat: b.credited_vat(c, amount),
         reference: c.document_number.clone(),
         account,
@@ -4057,6 +4092,7 @@ pub(crate) async fn apply_in(
     let on_credit = BillPayment {
         method: "applied".into(),
         cash_funded: false,
+        paid_on: None,
         reference: b.document_number.clone(),
         account: None,
         applied_with: Some(id),
@@ -5207,6 +5243,25 @@ mod tests {
             let body: ExpenseIn = serde_json::from_value(body).unwrap();
             assert_eq!((body.data.vat_amount, body.data.recoverable_percent), expected, "{c}");
             assert_eq!(body.updated_at.as_deref(), Some("x"));
+        }
+        // A supplier abroad without a TRN: a purchase that names neither its treatment nor its VAT is not guessed.
+        let hosting = json!({ "supplier_name": "Hetzner", "supplier_country": "DE", "description": "Hosting", "date": "2026-11-02",
+                              "category": "software", "currency": "EUR", "exchange_rate": "4.2", "net_amount": "500" });
+        let refused = |asked: &Value| match ExpenseData::asked(asked).unwrap().validate() {
+            Err(AppError::Validation(fields)) => fields,
+            other => panic!("{other:?}"),
+        };
+        assert_eq!(refused(&hosting), [("treatment".to_string(), "required")]);
+        let mut lines = hosting.clone();
+        lines["lines"] = json!([{ "description": "Hosting", "net_amount": "500" },
+                                { "description": "Domain", "net_amount": "10", "treatment": "reverse_charge" }]);
+        assert_eq!(refused(&lines), [("lines.0.treatment".to_string(), "required")]);
+        for (field, value) in
+            [("treatment", "reverse_charge"), ("vat_amount", "0"), ("supplier_trn", "100123456700003")]
+        {
+            let mut said = hosting.clone();
+            said[field] = json!(value);
+            assert!(ExpenseData::asked(&said).unwrap().validate().is_ok(), "{field}");
         }
         // What is said stays, zero included; a benefit with its exception recovers.
         let said = json!({ "net_amount": "1000", "category": "entertainment", "vat_amount": "0", "recoverable_percent": "40" });

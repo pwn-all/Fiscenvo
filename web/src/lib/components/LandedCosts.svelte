@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Landed costs: freight, duty, insurance or clearing on a supplier's bill, spread over the stock receipts it
-	// brought in, so it becomes part of their cost (IAS 2.10–11). Recoverable import VAT is never part of it.
+	// brought in, so it becomes part of their cost (IAS 2.10–11). Recoverable import VAT is never part of it. A supplier's
+	// credit note for a price comes off the receipts of its bill the same way: the form asks for the amount as it is on the
+	// credit note, the server takes it negative.
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { ApiError, get, post } from '#lib/api.ts';
@@ -42,6 +44,8 @@
 	const where = (id: string) => locName(locations, id, t('stk.main'));
 	const itemName = (id: string) => items.find((i) => i.id === id)?.name ?? '—';
 	const expense = $derived(expenses.find((x) => x.id === f.expense_id));
+	/** Without the minus of a credit note. */
+	const size = (x: string) => x.replace('-', '');
 	const picked = $derived(receipts.filter((r) => f.movement_ids.includes(r.movement_id)));
 	const receiptOf = (id: string) => receipts.find((r) => r.movement_id === id);
 
@@ -72,7 +76,7 @@
 		open = true;
 		try {
 			[expenses, receipts] = await Promise.all([
-				get<{ expenses: LandedExpense[] }>(`${base}/expenses`).then((r) => r.expenses.filter((x) => Number(x.available) > 0)),
+				get<{ expenses: LandedExpense[] }>(`${base}/expenses`).then((r) => r.expenses.filter((x) => Number(x.available))),
 				get<{ receipts: StockReceipt[] }>(`/api/companies/${cid}/stock/receipts`).then((r) => r.receipts)
 			]);
 		} catch (e) {
@@ -93,8 +97,12 @@
 	}
 
 	function pickExpense(id: string) {
+		const x = expenses.find((e) => e.id === id);
+		// What a credit note is for: the receipts of its bill, by their price.
+		if (x?.credit_note) [f.charge, f.method, f.movement_ids] = ['other', 'value', [...(x.movement_ids ?? [])]];
+		else if (expense?.credit_note) f.movement_ids = [];
 		f.expense_id = id;
-		f.amount = expenses.find((x) => x.id === id)?.available ?? '';
+		f.amount = size(x?.available ?? '');
 	}
 
 	/** What blocks leaving a step (local checks; the server repeats them). */
@@ -102,7 +110,7 @@
 		if (n === 1) {
 			if (!f.expense_id) return { expense_id: 'required' };
 			if (!isDecimal(f.amount.trim(), 2) || Number(f.amount) <= 0) return { amount: 'invalid_decimal' };
-			if (expense && Number(f.amount) > Number(expense.available)) return { amount: 'out_of_range' };
+			if (expense && Number(f.amount) > Number(size(expense.available))) return { amount: 'out_of_range' };
 		}
 		if (n === 3 && !f.movement_ids.length) return { movement_ids: 'required' };
 		return {};
@@ -112,7 +120,7 @@
 		expense_id: f.expense_id,
 		charge: f.charge,
 		method: f.method,
-		amount: f.amount.trim() || undefined,
+		amount: f.amount.trim() ? `${expense?.credit_note ? '-' : ''}${f.amount.trim()}` : undefined,
 		date: f.date || undefined,
 		movement_ids: f.movement_ids,
 		notes: f.notes.trim() || undefined,
@@ -182,8 +190,8 @@
 		expenses.map((x) => ({
 			value: x.id,
 			label: [x.supplier_name, x.document_number].filter(Boolean).join(' · '),
-			hint: [date(x.date), x.description].filter(Boolean).join(' · '),
-			badge: t('lot.available', { amount: money(x.available) }),
+			hint: [x.credit_note ? t('exp.doc.credit_note') : '', date(x.date), x.description].filter(Boolean).join(' · '),
+			badge: t('lot.available', { amount: money(size(x.available)) }),
 			tone: 'ok' as const
 		}))
 	);
@@ -293,7 +301,7 @@
 					<Picker id="lc-expense" label={t('lot.bill')} value={f.expense_id} options={expenseOpts} placeholder={t('lot.choose_bill')} onchange={pickExpense} error={errs.expense_id} />
 					{#if expense}
 						<div class="grid c2">
-							<Field id="lc-amount" label={t('lot.amount')} bind:value={f.amount} inputmode="decimal" dir="ltr" hint={t('lot.amount_hint', { cost: money(expense.cost), allocated: money(expense.allocated) })} error={errs.amount} />
+							<Field id="lc-amount" label={t('lot.amount')} bind:value={f.amount} inputmode="decimal" dir="ltr" hint={t(expense.credit_note ? 'lot.credit_hint' : 'lot.amount_hint', { cost: money(size(expense.cost)), allocated: money(size(expense.allocated)) })} error={errs.amount} />
 						</div>
 					{/if}
 				{:else}

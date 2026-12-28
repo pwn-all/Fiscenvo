@@ -118,7 +118,7 @@ export type ExpiryRow = { item_id: string; name: string; sku?: string | null; un
 export type ExpiryReport = { days: number; today: string; rows: ExpiryRow[] };
 
 export type StockReceipt = { movement_id: string; item_id: string; name: string; sku?: string | null; date: string; quantity: string; unit_cost: string; value: string; location_id: string; reference: string };
-export type LandedExpense = { id: string; date: string; supplier_name: string; document_number?: string | null; description?: string | null; cost: string; allocated: string; available: string };
+export type LandedExpense = { id: string; date: string; supplier_name: string; document_number?: string | null; description?: string | null; cost: string; allocated: string; available: string; credit_note?: boolean; /** The receipts of the bill a credit note is for. */ movement_ids?: string[] };
 export const CHARGES = ['freight', 'duty', 'insurance', 'clearing', 'other'] as const;
 export const METHODS = ['quantity', 'value', 'weight'] as const;
 export type LandedCost = {

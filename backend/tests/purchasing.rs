@@ -2347,6 +2347,91 @@ async fn goods_received_keep_the_rate_of_their_day() {
     assert!(aged["reconciliation"]["unbilled"].as_array().unwrap().is_empty(), "{aged}");
 }
 
+/// EUR 10,000 of valves, 4,000 of it paid ahead at 3.90, received and billed at 4.104286: the part paid ahead costs what was
+/// paid for it (IFRIC 22.8), 15,600.00 + 24,625.72 = 40,225.72, and nothing is on 7300. Half sold, half of it is the cost of
+/// sales. The advance keeps its day while it is applied; taken off the bill, the goods are at the bill's price again.
+#[tokio::test]
+async fn goods_paid_ahead_cost_what_was_paid() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "paidahead").await;
+    sqlx::query(
+        "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', '2026-09-01', 'EUR', 'AED', 4.104286) \
+         ON CONFLICT (provider, date, base, currency) DO UPDATE SET rate = excluded.rate",
+    )
+    .execute(&db)
+    .await
+    .unwrap();
+    let item = json!({ "name": "Valve", "item_type": "G", "unit_code": "H87", "price": "900", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let order = json!({ "supplier": { "name": "Berlin Ventile GmbH", "country": "DE" }, "issue_date": "2026-08-01",
+        "currency": "EUR", "exchange_rate": "4", "lines": [{ "item_id": item["id"], "description": "Valve", "quantity": "100",
+        "unit_code": "H87", "unit_price": "100", "tax_category": "S" }] });
+    let expenses = format!("{base}/expenses");
+    let advance = json!({ "date": "2026-08-01", "supplier_name": "Berlin Ventile GmbH", "supplier_country": "DE",
+        "description": "Deposit 40%", "category": "supplier_advance", "treatment": "out_of_scope", "currency": "EUR",
+        "exchange_rate": "3.9", "net_amount": "4000", "vat_amount": "0", "payment_method": "bank_transfer" });
+    let advance = ceo.ok("POST", &expenses, Some(advance)).await;
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
+    ceo.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-09-01", "receive_all": true }))).await;
+    let bill = json!({ "date": "2026-09-01", "document_number": "DE-1" });
+    let bill = ceo.ok("POST", &format!("{url}/bill"), Some(bill)).await["expense"].clone();
+    assert_eq!(num(&bill["exchange_rate"]), Decimal::new(4104286, 6), "{bill}");
+    let bill = format!("{expenses}/{}", bill["id"].as_str().unwrap());
+    let today = fiscenvo::invoices::today().to_string();
+    // 1200, 5000, 1450, 2000 and 7300.
+    let books = async |b: &mut Browser| {
+        let mut out = Vec::new();
+        for basis in ["accrual", "cash"] {
+            let tb = format!("{base}/ledger/reports/trial-balance?as_of={today}&basis={basis}");
+            let tb = b.ok("GET", &tb, None).await;
+            assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+            out.push(["1200", "5000", "1450", "2000", "7300"].map(|code| tb_amount(&tb, code)));
+        }
+        out
+    };
+    let five = |a: [&str; 5]| a.map(|x| x.parse::<Decimal>().unwrap());
+    assert_eq!(books(&mut ceo).await[0], five(["41042.86", "0", "15600", "-41042.86", "0"]));
+    let apply = json!({ "credit_note_id": advance["id"] });
+    let applied = ceo.ok("POST", &format!("{bill}/apply-credit"), Some(apply)).await;
+    // On cash books the goods not paid for yet are owed in 2000 at what they came in at.
+    let paid = vec![five(["40225.72", "0", "0", "-24625.72", "0"]); 2];
+    assert_eq!(books(&mut ceo).await, paid);
+    let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables?as_of={today}"), None).await;
+    assert_eq!(num(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{aged}");
+    let mut later = ceo.ok("GET", &format!("{expenses}/{}", advance["id"].as_str().unwrap()), None).await;
+    (later["date"], later["paid_at"]) = (json!("2026-09-15"), json!("2026-09-15"));
+    let (status, err) = ceo.call("PUT", &format!("{expenses}/{}", advance["id"].as_str().unwrap()), Some(later)).await;
+    assert_eq!((status, err["fields"]["date"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("has_payments")));
+
+    let payment = applied["payments"][0]["id"].as_str().unwrap();
+    assert_eq!(ceo.call("DELETE", &format!("{bill}/payments/{payment}"), None).await.0, StatusCode::OK);
+    assert_eq!(books(&mut ceo).await[0], five(["41042.86", "0", "15600", "-41042.86", "0"]));
+    ceo.ok("POST", &format!("{bill}/apply-credit"), Some(json!({ "credit_note_id": advance["id"] }))).await;
+    let out = json!({ "date": today, "kind": "adjustment", "quantity": "-50", "reason": "Scrapped" });
+    ceo.ok("POST", &format!("{base}/items/{}/movements", item["id"].as_str().unwrap()), Some(out)).await;
+    assert_eq!(books(&mut ceo).await[0][0], "20112.86".parse::<Decimal>().unwrap(), "half of 40,225.72");
+}
+
+/// A bill reversed is out of the books: nothing is due on it in the list, though its due date is past.
+#[tokio::test]
+async fn a_reversed_bill_is_not_due() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "notdue").await;
+    let bill = json!({ "date": "2026-03-02", "supplier_name": "Gulf Steel", "supplier_trn": "100222333444003", "document_number": "GS-1",
+        "description": "Steel", "category": "office", "currency": "AED", "net_amount": "1100", "vat_amount": "55",
+        "treatment": "standard", "due_date": "2026-04-01" });
+    let bill = ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let id = bill["id"].as_str().unwrap();
+    assert_eq!((num(&bill["open_balance"]), &bill["overdue"]), (Decimal::from(1155), &json!(true)));
+    ceo.ok("POST", &format!("{base}/expenses/{id}/reverse"), Some(json!({}))).await;
+    let list = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let shown = find(&list, "id", id).unwrap();
+    assert!(shown["reversal"].is_object(), "{shown}");
+    assert_eq!((num(&shown["open_balance"]), &shown["overdue"]), (Decimal::ZERO, &json!(false)), "{shown}");
+}
+
 /// A million units at USD 0.01 are worth USD 10,000 at the rate of their day, however small a unit's price is in dirhams:
 /// 36,725.00 in stock and owed, also received in two parts (4,000.01 and 5,999.99), and USD 10,000 are revalued.
 #[tokio::test]

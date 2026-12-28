@@ -1678,7 +1678,9 @@ there.
 **Advances to suppliers.** Money paid to a supplier before its bill is recorded with the category **Advance to
 a supplier**: it is held as an asset (no VAT, no cost) and applied to the supplier's bill when it comes, from the
 bill's **Payments**. If you report on the cash basis, it is a cost of the day you pay it, under Other expenses; when you
-apply it, it moves to the accounts and VAT of the bill.
+apply it, it moves to the accounts and VAT of the bill. In a foreign currency, the part of the bill you paid ahead costs what
+you paid for it: the goods, the asset or the expense take the rate of the advance, and only what you pay after the bill makes
+an exchange difference.
 
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
@@ -1795,7 +1797,8 @@ Goods of an order in another currency enter stock at the Central Bank's rate of 
 moved when the bill comes, the difference is booked as an exchange difference, not as a price of the goods.
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 When recording a partial delivery or bill, check the remaining quantities. The form accepts four decimal places.
-The supplier portal shows the original bill total and the balance still owed. Payment vouchers document money
+The supplier portal shows the original bill total, your credit notes and advances not used yet, and what is still to be
+paid, as on your statement of the supplier. Payment vouchers document money
 paid. Withholding retention or applying an earlier advance creates no new payment voucher.
 
 **Several bills.** A supplier may bill an order in parts. **Create purchase** shows each line with what was ordered,
@@ -2179,6 +2182,9 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   first line's account and dimensions. A bill received before delivery reserves the cost of goods still
   expected on the order. Close a short delivery to release the unused amount. An edit must still cover
   linked receipts, expected goods and landed costs. To delete the bill, cancel its landed cost first.
+- **A price the supplier credits.** A volume rebate or a corrected price comes as a credit note: record it with the number of
+  the bill it corrects, then choose it under **Inventory → Landed costs** like a freight bill. The receipts of that bill are ticked
+  for you. What is still in stock gets cheaper; what you have sold lowers the cost of sales.
 - **Returns.** Goods that come back on a credit note or a refund return to stock at the cost they left at, not at
   today's average: a sale credited in full leaves no cost of sales. Goods written down before the sale come back at the
   value written down to, and you can reverse the loss as before. Name the batch or serial that came back: freight entered

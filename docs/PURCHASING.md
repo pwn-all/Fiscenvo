@@ -405,7 +405,8 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
   (`DELETE /expenses/:id/payments/:pid`) takes back both; payments a bank line or a batch recorded (`by`) are undone
   there. While linked, both documents keep their supplier, document numbers and exchange rates. To correct
   a rate, remove and reapply the credit so both records and the realised exchange difference agree
-  (IAS 21.28).
+  (IAS 21.28). An advance applied keeps its date too (`422 date: has_payments`): whether it was paid before the bill decides
+  what the bill costs.
 - **Self-billed credit notes** (Executive Regulation Art. 59(9)): one raised for a bill still owed is applied to it
   in the same transaction, so only the rest is paid, whenever and however the bill is paid.
 - A bill with payments or credit applied (an advance once applied) is neither reversed nor deleted
@@ -431,7 +432,8 @@ bank, carries no VAT (treatment out of scope) and no cost, and is applied to the
 (`apply-credit`); `open_balance` is what is left to apply. On the cash basis it is a cost of the day it is paid (Ministerial
 Decision 114/2023 Art. 1), like a prepaid rent: Dr 7900 Other expenses / Cr the bank. Applied to a bill, that cost comes back
 (Dr 1450 / Cr 7900) and the bill's own accounts and input VAT take its share (Cr 1450), so 40,000 paid in December is a cost
-of that year and the January bill of 50,000 adds 10,000. A bank line booked straight to 1450 is a cost, and money a
+of that year and the January bill of 50,000 adds 10,000. In another currency, the part of a bill paid ahead costs what was paid
+for it, at the advance's rate ([LEDGER.md](LEDGER.md#exchange-differences)). A bank line booked straight to 1450 is a cost, and money a
 supplier gives back less cost, the same way; a journal posts as written. An advance paid before `ledger_rules2_from` stays in
 1450 until it is applied. An advance that is itself a supply (the supplier's
 tax invoice for it, imported services paid ahead) is entered as a purchase, and the final bill deducts it on a

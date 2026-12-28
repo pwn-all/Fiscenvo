@@ -4627,6 +4627,7 @@ async fn book_self_billed(
             cheque: None,
             reverse_settlement: false,
             cash_funded: false,
+            paid_on: None,
             credited_vat: b.data.credited_vat(&credit.data, amount),
             cleared: None,
             voucher: None,

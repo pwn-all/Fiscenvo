@@ -206,7 +206,10 @@ without an account and sees, in English or Arabic, on a phone or a desktop:
 - its **bills** (approved purchases linked to its profile) with their payment state: unpaid (with the due
   date), payment in progress (in a batch sent to the bank) or paid (with the date). The supplier profile and
   portal show the original supplier amount and outstanding balance separately, even after settlement. For
-  existing links the next refresh adds the original amount.
+  existing links the next refresh adds the original amount;
+- its **credit notes and advances not used yet**, and per currency what is **still to be paid**: the closing balance of our own
+  statement of the supplier that day ([STATEMENTS.md](STATEMENTS.md)), its bills less those (test
+  `the_supplier_page_says_what_the_statement_does`);
 - **remittance advice** of the payment batches that paid it: reference, requested date, amount and the
   invoices each payment covers;
 - **Send invoice** on an open order (sent, partly or fully received, or partly billed: the invoice for the rest; not

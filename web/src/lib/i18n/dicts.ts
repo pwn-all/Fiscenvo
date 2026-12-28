@@ -31,6 +31,7 @@ import * as paybank from './modules/paybank.ts';
 import * as bankevents from './modules/bankevents.ts';
 import * as webhooks from './modules/webhooks.ts';
 import * as practice from './modules/practice.ts';
+import * as refusals from './modules/refusals.ts';
 import * as payrollimport from './modules/payrollimport.ts';
 import * as faf from './modules/faf.ts';
 import * as crm from './modules/crm.ts';
@@ -131,6 +132,7 @@ export const en = {
 	...messengers.en,
 	...webhooks.en,
 	...practice.en,
+	...refusals.en,
 	...payrollimport.en,
 	...faf.en,
 	...crm.en,
@@ -236,6 +238,7 @@ export const ar: Record<Key, string> = {
 	...messengers.ar,
 	...webhooks.ar,
 	...practice.ar,
+	...refusals.ar,
 	...payrollimport.ar,
 	...faf.ar,
 	...crm.ar,
