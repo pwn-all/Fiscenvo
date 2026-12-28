@@ -225,6 +225,10 @@ async fn timed_tasks_reminders_and_the_bell() {
         .execute(&db)
         .await
         .unwrap();
+    // Without a mail server the task is not claimed: it is reminded of once there is one.
+    let unmailed = AppState::new(db.clone(), test_config(std::env::var("DATABASE_URL_TEST").unwrap()));
+    assert_eq!(crm::send_reminders(&unmailed).await.unwrap(), 0);
+    assert_eq!(reminded(theirs_id.clone()).await, None);
     assert!(crm::send_reminders(&state).await.unwrap() >= 1);
     crm::send_reminders(&state).await.unwrap();
     wait_reminders(&inbox, &acct_email, 1).await;

@@ -2094,6 +2094,48 @@ async fn a_restored_company_sends_nothing_until_it_is_resumed() {
     assert_eq!(resumed.as_array().unwrap().len(), 1);
 }
 
+/// What a rule already did for an invoice comes back with the backup: the overdue invoice whose collection task was made
+/// before the backup gets no second one when the restored company's automatic work resumes.
+#[tokio::test]
+async fn a_restored_rule_does_not_repeat_its_task() {
+    let Some((db, mut b)) = backup_owner().await else { return };
+    let base = new_company(&mut b, "Falcon Trading LLC").await;
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = b.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let day = |n: i64| (fiscenvo::invoices::today() + time::Duration::days(n)).to_string();
+    let late = json!({ "kind": "invoice", "customer_id": customer, "issue_date": day(-40), "due_date": day(-30), "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let late = b.ok("POST", &format!("{base}/invoices"), Some(late)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{late}/issue"), None).await;
+    let rule = json!({ "name": "Collect", "object": "invoice", "event": "overdue", "days": 5,
+                       "actions": [{ "kind": "task", "text": "Collect {number}" }] });
+    b.ok("POST", &format!("{base}/automation-rules"), Some(rule)).await;
+    let tasks = async |b: &mut Browser, base: &str| {
+        let all = b.ok("GET", &format!("{base}/crm/tasks?scope=all"), None).await;
+        all.as_array().unwrap().iter().filter(|t| t["title"].as_str().unwrap().starts_with("Collect")).count()
+    };
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    assert_eq!(tasks(&mut b, &base).await, 1);
+    let parts: Vec<_> = export(&mut b, &base, 1).await.into_iter().map(|(_, b)| b).collect();
+    let copy = new_company(&mut b, "Copy of Falcon LLC").await;
+    assert_eq!(restore(&mut b, &copy, &parts, ZIP_PW, true).await["status"], "restored");
+    b.ok("POST", &format!("{copy}/automation/resume"), None).await;
+    let dest: Uuid = copy.rsplit('/').next().unwrap().parse().unwrap();
+    let due = "UPDATE automation_rules SET next_run = current_date - 1 WHERE company_id = $1";
+    assert_eq!(sqlx::query(due).bind(dest).execute(&db).await.unwrap().rows_affected(), 1, "the rule came back");
+    b.ok("POST", &format!("{copy}/automation/run"), None).await;
+    let ran: bool =
+        sqlx::query_scalar("SELECT bool_and(next_run > current_date - 1) FROM automation_rules WHERE company_id = $1")
+            .bind(dest)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert!(ran, "the rule ran");
+    assert_eq!(tasks(&mut b, &copy).await, 1);
+}
+
 /// The readiness check counts a full backup only when every part of it arrived, not one that failed or was left: a part
 /// whose download broke off, at its first bytes too, is still there to be downloaded again.
 #[tokio::test]

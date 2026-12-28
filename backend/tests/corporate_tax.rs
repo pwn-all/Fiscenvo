@@ -1878,6 +1878,35 @@ async fn an_id_number_added_to_a_holder_keeps_the_loss() {
     );
 }
 
+/// A holder's ID typed wrong and corrected on the same day is one correction, not another holder: Amal holds 100%
+/// throughout, entered in 2025 without an ID, so the 2025 loss of 100,000 is used in 2026 (1,000,000): payable
+/// (1,000,000 - 100,000 - 375,000) × 9% = 47,250.
+#[tokio::test]
+async fn an_id_number_corrected_on_its_own_day_keeps_the_loss() {
+    let Some(mut ceo) = owner("ct-loss-corr").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12 });
+    let base = company(&mut ceo, "Falcon Trading LLC", calendar).await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    for (date, debit, credit, amount) in
+        [("2025-03-15", "6300", "1010", "100000"), ("2026-03-15", "1010", "4000", "1000000")]
+    {
+        ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal(date, debit, credit, amount))).await;
+    }
+    let holders = format!("{base}/registers/shareholders");
+    for (day, id) in [("2025-01-01", Value::Null), ("2026-01-01", json!("A123")), ("2026-01-01", json!("B123"))] {
+        let amal = json!({ "name": "Amal", "kind": "natural", "percent": "100", "id_number": id });
+        ceo.ok("PUT", &holders, Some(json!({ "effective_on": day, "people": [amal] }))).await;
+    }
+    file(&mut ceo, &ct(2025), "2026-01-01").await;
+    let f = ceo.ok("GET", &ct(2026), None).await;
+    assert_eq!(
+        (f["ct"]["losses"]["used"].as_str(), f["ct"]["payable"].as_str()),
+        (Some("100000.00"), Some("47250.00")),
+        "{}",
+        f["ct"]
+    );
+}
+
 /// A prior-period error is charged only the R&D shortfall it adds to later filed returns (Executive Regulation of the
 /// Tax Procedures Law, Art. 10(1)): 2026 (nil) claims 75,000; 2027 (nil) is filed; 2028 (875,000, tax 45,000) uses 45,000
 /// and is filed. 2026 corrected by +875,000 uses 45,000 itself: 2028 is already 15,000 short, that disclosure's matter.
@@ -2201,7 +2230,16 @@ async fn register_distinguishes_namesakes_and_follows_identity_changes() {
     let shares = json!({"effective_on":"2026-06-01","people":[person("Zain","P1","15"),person("Zain","P2","15"),person("Nora","P3","70")]});
     let saved = b.ok("PUT", &holders, Some(shares)).await;
     assert_eq!(saved["beneficial"].as_array().unwrap().len(), 1);
-    let same = json!({"effective_on":"2026-09-01","people":[person("Zain","P1","15"),person("Zain Ahmad","P1","15"),person("Nora","P3","70")]});
+    // Two names under one number: who issued it says whether they are one person.
+    let mut same = json!({"effective_on":"2026-09-01","people":[person("Zain","P1","15"),person("Zain Ahmad","P1","15"),person("Nora","P3","70")]});
+    let (status, err) = b.call("PUT", &holders, Some(same.clone())).await;
+    assert_eq!(status.as_u16(), 422);
+    assert_eq!(err["fields"], json!({ "people.0.id_country": "required", "people.1.id_country": "required" }));
+    same["people"][0]["id_country"] = json!("India");
+    same["people"][1]["id_country"] = json!("Pakistan");
+    let saved = b.ok("PUT", &holders, Some(same.clone())).await;
+    assert_eq!(saved["beneficial"].as_array().unwrap().len(), 1, "two people of 15% each");
+    same["people"][1]["id_country"] = json!("IN");
     let saved = b.ok("PUT", &holders, Some(same)).await;
     assert_eq!(saved["beneficial"].as_array().unwrap().len(), 2);
 }

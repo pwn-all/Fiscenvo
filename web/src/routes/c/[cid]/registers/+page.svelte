@@ -116,6 +116,7 @@
 			toast(t('reg.save'));
 			await load();
 		} catch (err) {
+			errors = fieldErrors(err);
 			toastError(err);
 		} finally {
 			busy = false;
@@ -133,8 +134,8 @@
 	}
 </script>
 
-{#snippet particulars(person: Person, prefix: string, withId = false)}
-	<details class="stack tight">
+{#snippet particulars(person: Person, prefix: string, path: string, withId = false)}
+	<details class="stack tight" open={!!errors[`${path}.id_country`]}>
 		<summary>{t('reg.details')}</summary>
 		<div class="grid c2">
 			<Field id="{prefix}-nationality" label={t('reg.nationality')} bind:value={person.nationality} maxlength={100} />
@@ -143,7 +144,7 @@
 			<Field id="{prefix}-address" label={t('reg.address')} bind:value={person.address} maxlength={500} />
 			<!-- Shareholders and owners have the ID beside their name; only the represented person enters it here. -->
 			{#if withId}<Field id="{prefix}-id_number" label={t('reg.id_number')} bind:value={person.id_number} maxlength={50} dir="ltr" />{/if}
-			<Field id="{prefix}-id_country" label={t('reg.id_country')} bind:value={person.id_country} maxlength={100} />
+			<Field id="{prefix}-id_country" label={t('reg.id_country')} bind:value={person.id_country} maxlength={100} error={errors[`${path}.id_country`]} />
 			<Field id="{prefix}-id_issued" label={t('reg.id_issued')} bind:value={person.id_issued} type="date" />
 			<Field id="{prefix}-id_expiry" label={t('reg.id_expiry')} bind:value={person.id_expiry} type="date" />
 		</div>
@@ -236,8 +237,9 @@
 						<label class="check"><input type="checkbox" bind:checked={row.control} />{t('reg.control')}</label>
 						<label class="check"><input type="checkbox" bind:checked={row.senior} />{t('reg.senior')}</label>
 					</div>
-					{@render particulars(row, `reg-${i}`)}
+					{@render particulars(row, `reg-${i}`, `people.${i}`)}
 				{:else}
+					<div class="grid c2"><Field id="reg-{i}-id_country" label={t('reg.id_country')} bind:value={row.id_country} maxlength={100} error={errors[`people.${i}.id_country`]} optional /></div>
 					<div class="stack tight owners">
 						<span class="small muted">{t('reg.owners_of', { name: row.name || t('reg.kind.legal') })}</span>
 						{#each row.owners ?? [] as o, j (j)}
@@ -246,14 +248,15 @@
 								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} maxlength={50} dir="ltr" />
 								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />
+								{#if o.kind === 'legal'}<Field id="reg-o-{i}-{j}-id_country" label={t('reg.id_country')} bind:value={o.id_country} maxlength={100} error={errors[`people.${i}.owners.${j}.id_country`]} optional />{/if}
 							</div>
-							{#if o.kind === 'natural'}{@render particulars(o, `reg-o-${i}-${j}`)}{/if}
+							{#if o.kind === 'natural'}{@render particulars(o, `reg-o-${i}-${j}`, `people.${i}.owners.${j}`)}{/if}
 						{/each}
 						<div><button class="btn sm" type="button" onclick={() => (row.owners = [...(row.owners ?? []), blank()])}>{t('reg.add_owner')}</button></div>
 					</div>
 				{/if}
 				{#if row.represented?.kind === 'natural'}
-					<div class="stack tight"><strong>{row.represented.name}</strong>{@render particulars(row.represented, `reg-rep-${i}`, true)}</div>
+					<div class="stack tight"><strong>{row.represented.name}</strong>{@render particulars(row.represented, `reg-rep-${i}`, `people.${i}.represented.0`, true)}</div>
 				{/if}
 				{#if rows.length > 1}
 					<div class="row end"><button class="btn sm" type="button" onclick={() => (rows = rows.filter((_, k) => k !== i))}>{t('reg.remove')}</button></div>

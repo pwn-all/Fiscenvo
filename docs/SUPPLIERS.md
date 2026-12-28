@@ -194,7 +194,10 @@ One private link per supplier, the customer portal's design ([PORTAL.md](PORTAL.
 without an account and sees, in English or Arabic, on a phone or a desktop:
 
 - the **purchase orders** you sent it (not drafts), with their lines and totals, to **acknowledge** or
-  **reject** once each, with an optional note (a delivery date, a reason);
+  **reject** once each, with an optional note (a delivery date, a reason). An order belongs to one supplier: the profile
+  it is linked to (`supplier_id`, set when the order is saved), else the profile with its TRN, else the only profile of
+  its name. One that several suppliers of one name could be is in no portal until you say which: on a draft next to the
+  supplier's name, on a sent order at the top of its page;
 - its **bills** (approved purchases linked to its profile) with their payment state: unpaid (with the due
   date), payment in progress (in a batch sent to the bank) or paid (with the date). The supplier profile and
   portal show the original supplier amount and outstanding balance separately, even after settlement. For

@@ -325,7 +325,8 @@ justification. Creating an invoice still needs the sales area in full.
 
 **Review queue** (Compliance → Review): a purchase recorded with an API token or by a member below
 accountant waits there for an accountant. Add internal notes (mention a member to give them a task), then
-**Mark reviewed**: the queue records who reviewed it and when.
+**Mark reviewed**: the queue records who reviewed it and when. If its amounts, tax, party or dates change
+afterwards, it waits for review again and keeps its notes.
 
 Notes:
 
@@ -1550,7 +1551,8 @@ an admin.
 On a supplier's page an owner, admin or accountant can create a **supplier portal** link (30 or 90 days, a
 year or until revoked) and email it. The supplier sees the purchase orders you sent it and acknowledges or
 rejects them, follows its invoices and their payment state, reads remittance advice, and can send you its
-invoice (PDF or PINT AE XML) against an order. The invoice lands in **Incoming e-invoices** (XML) or the
+invoice (PDF or PINT AE XML) against an order. An order that could belong to several suppliers of one name
+shows in no portal until you say **Which supplier is it for?** on the order. The invoice lands in **Incoming e-invoices** (XML) or the
 **Document inbox** (PDF) for you to review and convert; the supplier never writes your books. Details:
 [SUPPLIERS.md](../SUPPLIERS.md).
 
@@ -3006,6 +3008,8 @@ return as filed does not lock any period.
 
 Record an ID or registration number for each holder and use it across dates and ownership chains.
 The register follows the same ID through a name change. Without IDs, namesakes of the same type count as one.
+Give the **country of issue** with the ID: the same number from two countries is two people, and the register asks for
+it when two names share a number.
 
 Owners and admins keep the register of partners or shareholders under **Compliance → Registers**
 (Cabinet Decision No. 109 of 2023). Enter each holder with their percentage; for a company that holds

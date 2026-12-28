@@ -2258,6 +2258,12 @@ pub(crate) async fn salary_fields(
     if e.data.end_date.as_deref().and_then(v::parse_date).is_some_and(|d| d < crate::invoices::today()) {
         return Err(AppError::conflict("employee_left", "This employee has left: issue an experience certificate"));
     }
+    if v::parse_date(&e.data.joining_date).is_some_and(|d| d > crate::invoices::today()) {
+        return Err(AppError::conflict(
+            "not_joined_yet",
+            "This employee has not joined yet: the certificate says that they work here, so issue it from the joining date",
+        ));
+    }
     if e.data.validate().is_err() {
         return Err(AppError::conflict(
             "payroll_details_missing",

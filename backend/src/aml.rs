@@ -32,7 +32,7 @@ pub fn threshold() -> Decimal {
 
 const DUE_DAYS: i64 = 14;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Event {
     pub contact_id: Option<Uuid>,
     pub amount: Decimal,
@@ -59,10 +59,10 @@ struct Settings {
     data: SettingsData,
 }
 
-async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
+async fn settings(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Settings> {
     let row = sqlx::query("SELECT profile, window_days, enabled_on, data FROM aml_settings WHERE company_id = $1")
         .bind(ctx.id)
-        .fetch_optional(&st.db)
+        .fetch_optional(db)
         .await?;
     Ok(match row {
         Some(r) => Settings {
@@ -84,6 +84,8 @@ pub fn money_method(m: &str) -> String {
         "card" | "48" | "54" | "55" => "card",
         "bank_transfer" | "transfer" | "wire" | "30" => "wire",
         "virtual_asset" => "virtual_asset",
+        // A receipt an employee paid out of pocket (`claims`) does not say how: it counts as cash.
+        "employee" => "cash",
         other => other,
     }
     .into()
@@ -111,13 +113,21 @@ fn has_cdd(c: &CustomerData) -> bool {
 
 /// A customer's (entity, has due diligence). `None` for no customer: a supplier profile (it keeps no due-diligence
 /// record here), or none named.
-async fn customer(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Option<(bool, bool)>> {
+async fn customer(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+) -> AppResult<Option<(bool, bool)>> {
     let Some(id) = id else { return Ok(None) };
-    match customers::load(&st.db, ctx, id).await {
-        Ok(c) => Ok(Some((c.data.kind != "individual", has_cdd(&c.data)))),
-        Err(AppError::Api { code: "not_found", .. }) => Ok(None),
-        Err(e) => Err(e),
-    }
+    let sealed: Option<Vec<u8>> =
+        sqlx::query_scalar("SELECT data FROM customers WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(db)
+            .await?;
+    let Some(sealed) = sealed else { return Ok(None) };
+    let c: CustomerData = open_doc(&ctx.dek, "customers", id, &sealed)?;
+    Ok(Some((c.kind != "individual", has_cdd(&c))))
 }
 
 /// A purchase (a bill or its payment): recorded and linked, never refused here, since the seller's identification
@@ -129,7 +139,7 @@ fn purchase(ev: &Event) -> bool {
 /// The cash from which `before_save` refuses a sale to nobody named, so a till without the network refuses it before the
 /// receipt is printed; `None` when the company's profile does not look at cash.
 pub async fn walk_in_cash_limit(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Decimal>> {
-    let s = settings(st, ctx).await?;
+    let s = settings(&st.db, ctx).await?;
     let on = s.enabled_on.is_none_or(|d| d <= crate::invoices::today());
     Ok((on && counts(&s.profile, false, "cash")).then(threshold))
 }
@@ -138,11 +148,11 @@ pub async fn walk_in_cash_limit(st: &AppState, ctx: &CompanyCtx) -> AppResult<Op
 /// customer is named (the walk-in customer). Under the threshold, a purchase, and anything the profile ignores,
 /// is saved. Linked amounts are not refused here: they open a case after the movement is stored.
 pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
-    let s = settings(st, ctx).await?;
+    let s = settings(&st.db, ctx).await?;
     if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) || purchase(ev) {
         return Ok(());
     }
-    let found = customer(st, ctx, ev.contact_id).await?;
+    let found = customer(&st.db, ctx, ev.contact_id).await?;
     let entity = found.map_or(ev.entity, |(entity, _)| entity);
     if !counts(&s.profile, entity, &ev.method) || ev.amount < threshold() {
         return Ok(());
@@ -185,17 +195,23 @@ async fn lock_group(tx: &mut sqlx::PgConnection, company: Uuid, contact: Uuid, r
 
 /// Stores the movement (its AED value) and opens or joins one case when the linked window reaches the threshold:
 /// the same contact's counted movements within `window_days`. A movement without a contact is never linked to
-/// another. The same source is stored once; saved again (a deal edited) while in no case, it takes the new amount.
-/// A card, or a profile that is off, stores nothing. In the transaction that saves the movement itself, so neither
-/// stands without the other.
-pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
-    let s = settings(st, ctx).await?;
-    if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) {
-        return Ok(());
-    }
-    let found = customer(st, ctx, ev.contact_id).await?;
+/// another. The same source is stored once; saved again while in no case, it takes the new amount, day and contact, or
+/// goes when it moved nothing, or nothing that counts (a card, a profile that is off). In the transaction that saves the
+/// movement itself, so neither stands without the other.
+pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
+    let s = settings(&mut *tx, ctx).await?;
+    let found = customer(&mut *tx, ctx, ev.contact_id).await?;
     let entity = found.map_or(ev.entity, |(entity, _)| entity);
-    if !counts(&s.profile, entity, &ev.method) {
+    if ev.amount <= Decimal::ZERO || s.enabled_on.is_some_and(|d| ev.on < d) || !counts(&s.profile, entity, &ev.method)
+    {
+        sqlx::query(
+            "DELETE FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL",
+        )
+        .bind(ctx.id)
+        .bind(&ev.source_kind)
+        .bind(ev.source_id)
+        .execute(tx)
+        .await?;
         return Ok(());
     }
     let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
@@ -232,20 +248,25 @@ pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &Compan
         else {
             return Ok(()); // already in a case
         };
-        sqlx::query("UPDATE aml_events SET contact_id = $2, method = $3, data = $4 WHERE id = $1")
-            .bind(existing)
-            .bind(ev.contact_id)
-            .bind(&ev.method)
-            .bind(seal_doc(&ctx.dek, "aml_events", existing, &Amount { amount: ev.amount }))
-            .execute(&mut *tx)
-            .await?;
+        // A deal names no day of its money: its movement stays on the day it was first entered.
+        sqlx::query(
+            "UPDATE aml_events SET contact_id = $2, method = $3, data = $4, \
+             occurred_on = CASE WHEN source_kind LIKE 'deal%' THEN occurred_on ELSE $5 END WHERE id = $1",
+        )
+        .bind(existing)
+        .bind(ev.contact_id)
+        .bind(&ev.method)
+        .bind(seal_doc(&ctx.dek, "aml_events", existing, &Amount { amount: ev.amount }))
+        .bind(ev.on)
+        .execute(&mut *tx)
+        .await?;
         existing
     };
     let window = Duration::days(i64::from(s.window_days));
-    // The first window holding this movement that reaches the threshold: each ends on this movement or on a later one
-    // already recorded (a movement recorded late completes the window of those dated after it).
-    let end = match ev.contact_id {
-        None => (ev.amount >= threshold()).then_some(ev.on),
+    // The first and the last window holding this movement that reach the threshold: each ends on this movement or on a
+    // later one already recorded (a movement recorded late completes the windows of those dated after it).
+    let reached = match ev.contact_id {
+        None => (ev.amount >= threshold()).then_some((ev.on, ev.on)),
         Some(contact) => {
             let rows = sqlx::query(
                 "SELECT id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
@@ -266,12 +287,14 @@ pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &Compan
             }
             let mut ends: Vec<Date> = moves.iter().map(|m| m.0).filter(|d| *d >= ev.on).collect();
             ends.sort();
-            ends.into_iter().find(|t| {
+            ends.retain(|t| {
                 moves.iter().filter(|(d, _)| *d >= *t - window && d <= t).map(|m| m.1).sum::<Decimal>() >= threshold()
-            })
+            });
+            ends.first().copied().zip(ends.last().copied())
         }
     };
-    let Some(end) = end else { return Ok(()) };
+    let Some((end, last)) = reached else { return Ok(()) };
+    let due = end + Duration::days(DUE_DAYS);
     let open: Option<Uuid> = match ev.contact_id {
         None => None,
         Some(contact) => {
@@ -287,10 +310,17 @@ pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &Compan
         }
     };
     let case_id = match open {
-        Some(id) => id,
+        Some(id) => {
+            // Recorded late, it can show that the threshold was reached before the movement that opened the case.
+            sqlx::query("UPDATE aml_cases SET due_on = least(due_on, $2) WHERE id = $1")
+                .bind(id)
+                .bind(due)
+                .execute(&mut *tx)
+                .await?;
+            id
+        }
         None => {
             let cid = Uuid::now_v7();
-            let due = end + Duration::days(DUE_DAYS);
             sqlx::query(
                 "INSERT INTO aml_cases (id, company_id, contact_id, report_kind, due_on, data) \
                  VALUES ($1, $2, $3, $4, $5, $6)",
@@ -307,7 +337,7 @@ pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &Compan
             cid
         }
     };
-    // The linked movements of the window join the case with this one.
+    // The linked movements of those windows join the case with this one.
     sqlx::query(
         "UPDATE aml_events SET case_id = $2 WHERE company_id = $1 AND case_id IS NULL AND (id = $3 OR (contact_id = $4 \
          AND occurred_on >= $5 AND occurred_on <= $6))",
@@ -317,7 +347,7 @@ pub async fn after_save(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &Compan
     .bind(id)
     .bind(ev.contact_id)
     .bind(end - window)
-    .bind(end)
+    .bind(last)
     .execute(&mut *tx)
     .await?;
     Ok(())
@@ -328,6 +358,17 @@ pub async fn forget(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, source_id: Uu
     sqlx::query("DELETE FROM aml_events WHERE company_id = $1 AND source_id = $2 AND case_id IS NULL")
         .bind(ctx.id)
         .bind(source_id)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// The movement of a record entered again as its corrected copy is the copy's.
+pub async fn follow(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, from: Uuid, to: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE aml_events SET source_id = $3 WHERE company_id = $1 AND source_id = $2")
+        .bind(ctx.id)
+        .bind(from)
+        .bind(to)
         .execute(tx)
         .await?;
     Ok(())
@@ -361,7 +402,7 @@ async fn put_settings(
     // Unsaid, the day it was first turned on stays (or today).
     let enabled = match req.enabled_on.as_deref().filter(|s| !s.is_empty()) {
         Some(s) => v::parse_date(s).ok_or_else(|| AppError::field("enabled_on", "invalid_date"))?,
-        None => settings(&st, &ctx).await?.enabled_on.unwrap_or_else(crate::invoices::today),
+        None => settings(&st.db, &ctx).await?.enabled_on.unwrap_or_else(crate::invoices::today),
     };
     let mlro = req.mlro.map(|m| m.trim().to_string()).filter(|m| !m.is_empty());
     e.opt_text("mlro", &mlro, 200);
@@ -388,7 +429,7 @@ async fn put_settings(
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Viewer)?;
     ctx.need(crate::access::Area::Aml, false)?;
-    let s = settings(&st, &ctx).await?;
+    let s = settings(&st.db, &ctx).await?;
     Ok(Json(json!({
         "profile": s.profile, "window_days": s.window_days,
         "enabled_on": s.enabled_on.map(|d| d.to_string()), "mlro": s.data.mlro,

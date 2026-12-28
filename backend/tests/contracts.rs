@@ -253,6 +253,9 @@ async fn contracts_files_terms_and_reminders() {
         Some(json!({ "end_date": (soon + time::Duration::days(60)).to_string(), "notice_days": 60 })),
     )
     .await;
+    // Without a mail server the reminder is not spent: it goes out once there is one.
+    let unmailed = AppState::new(db.clone(), test_config(std::env::var("DATABASE_URL_TEST").unwrap()));
+    assert_eq!(contracts::send_reminders(&unmailed).await.unwrap(), 0);
     let before = inbox.lock().unwrap().len();
     assert!(contracts::send_reminders(&state).await.unwrap() >= 1);
     assert_eq!(contracts::send_reminders(&state).await.unwrap(), 0, "not again this week");

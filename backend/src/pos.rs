@@ -1929,7 +1929,7 @@ fn cash_event(id: Uuid, input: &InvoiceInput, cash: Decimal, walk_in: Option<Uui
 /// Records it once the sale is issued: a return filed or books closed since must not fail it.
 async fn record_cash(st: &AppState, ctx: &CompanyCtx, ev: &crate::aml::Event) -> AppResult<()> {
     let mut tx = ctx.refreshed(&st.db).await?.begin(&st.db).await?;
-    crate::aml::after_save(st, &mut tx, ctx, ev).await?;
+    crate::aml::after_save(&mut tx, ctx, ev).await?;
     tx.commit().await?;
     Ok(())
 }

@@ -2160,14 +2160,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
              {n} تنتهي صلاحية التسهيلات المصرفية (القروض، وخطابات الاعتماد، والضمانات) أو يحين موعد استحقاقها في غضون 30 يومًا. افتح Fiscenvo → «البنك» → «التسهيلات» لمراجعتها.{}",
             crate::mail::FOOTER
         );
-        if crate::mail::send_later(
-            st,
-            to,
-            "Bank facilities to review / التسهيلات المصرفية التي يجب مراجعتها".into(),
-            body,
-        ) {
-            sent += 1;
+        let subject = "Bank facilities to review / التسهيلات المصرفية التي يجب مراجعتها";
+        // Without a mail server (or anyone to tell) nothing is spent: it goes out once mail is set up.
+        if to.is_empty() || !crate::mail::send_later(st, to, subject.into(), body) {
+            continue;
         }
+        sent += 1;
         sqlx::query(
             "UPDATE bank_facilities SET reminded_on = $2 WHERE company_id = $1 AND status = 'open' AND expires_on BETWEEN $2 AND $3",
         )

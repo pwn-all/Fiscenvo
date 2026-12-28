@@ -1,5 +1,6 @@
 // Strings for importing a CRM from another app (CRM → Import from another CRM). `ar` must cover every key of `en`.
 export const en = {
+	'crmi.f.closed_date': 'Date won or lost',
 	'crmi.open': 'Import',
 	'crmi.title': 'Import from another CRM',
 	'crmi.step.source': 'App',
@@ -180,6 +181,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'crmi.f.closed_date': 'تاريخ الفوز أو الخسارة',
 	'crmi.open': 'استيراد',
 	'crmi.title': 'الاستيراد من نظام إدارة علاقات العملاء (CRM) آخر',
 	'crmi.step.source': 'النظام',

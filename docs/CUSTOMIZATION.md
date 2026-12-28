@@ -299,7 +299,8 @@ The audit log has `custom_fields.updated` (count), `custom_fields.values_set` (o
 `automation_rule.created | updated | deleted` (rule id) and the actions' own entries under the saver. The
 full backup ([BACKUP.md](BACKUP.md)) restores the definitions, the values (in their records) and the
 rules; a rule whose saver is not a member of the new company does not run until an owner or admin saves
-it again (`no_owner`). The queue, run log and bell notices are left out.
+it again (`no_owner`). The run log comes back too, so a rule does not act twice on a record; the queue and the bell
+notices are left out.
 
 ## Limits
 

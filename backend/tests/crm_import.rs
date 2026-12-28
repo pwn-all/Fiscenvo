@@ -640,13 +640,13 @@ async fn fake(State(f): State<Arc<Fake>>, uri: Uri, headers: HeaderMap, body: By
             "/v2/deals" => list(
                 json!([
                 { "id": 301, "title": "Oasis POS rollout", "value": 120000, "currency": "AED", "stage_id": 2, "status": "open", "expected_close_date": "2027-01-31", "org_id": 101, "person_id": 201, "owner_id": 1, "add_time": "2025-06-01T10:00:00Z" },
-                { "id": 302, "title": "Marine fleet tracking", "value": 45000.5, "currency": "USD", "stage_id": 2, "status": "won", "org_id": 102, "owner_id": 2 },
+                { "id": 302, "title": "Marine fleet tracking", "value": 45000.5, "currency": "USD", "stage_id": 2, "status": "won", "expected_close_date": "2026-04-15", "won_time": "2026-03-28T21:30:00Z", "org_id": 102, "owner_id": 2 },
                 { "id": 303, "title": "Website refresh", "value": 8000, "currency": "AED", "stage_id": 1, "status": "lost", "person_id": 202, "owner_id": 1 }]),
                 Value::Null,
             ),
             "/v2/activities" => list(
                 json!([
-                { "id": 401, "subject": "Send revised quote", "type": "task", "due_date": "2027-01-10", "done": false, "note": "Include the loyalty module", "deal_id": 301, "owner_id": 1 },
+                { "id": 401, "subject": "Send revised quote", "type": "task", "due_date": "2027-01-09", "due_time": "21:30", "done": false, "note": "Include the loyalty module", "deal_id": 301, "owner_id": 1 },
                 { "id": 402, "subject": "Intro call", "type": "call", "due_date": "2025-04-02", "done": true, "note": "Discussed fleet size", "org_id": 102, "owner_id": 2 }]),
                 Value::Null,
             ),
@@ -992,6 +992,25 @@ async fn api_connections() {
         let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(json!({ "job": id }))).await;
         assert_eq!(counts(&done["result"]), expected, "{source}");
         check_scenario(&mut ceo, &base, &sara_id, &me, source, person_on_lost, "AED").await;
+        // Times are the UAE's: a task due at 21:30 UTC is one of 01:30 the next day, with its time; a won deal closed on
+        // the day it was won, whatever day it was expected to.
+        let due = match source {
+            "pipedrive" => Some("2027-01-09T21:30:00Z"),
+            "kommo" => Some("2027-01-10T09:00:00Z"),
+            _ => None,
+        };
+        if let Some(at) = due {
+            let tasks = ceo.ok("GET", &format!("{base}/crm/tasks?scope=all&include_done=true"), None).await;
+            assert_eq!(by(&tasks, "title", "Send revised quote")["due_at"], at, "{source}");
+        }
+        if source == "pipedrive" {
+            let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
+            let won = by(&deals, "title", "Marine fleet tracking");
+            assert_eq!(
+                (won["closed_at"].as_str(), won["expected_close"].as_str()),
+                (Some("2026-03-29"), Some("2026-04-15"))
+            );
+        }
         // The connection is done: the data read is gone, and it cannot be imported twice.
         let after = ceo.ok("GET", &format!("{base}/crm/import/jobs/{id}"), None).await;
         assert_eq!((after["status"].as_str(), after["counts"].is_null()), (Some("done"), true));
@@ -1167,4 +1186,36 @@ async fn api_connections() {
         tokio::time::sleep(std::time::Duration::from_millis(100)).await;
     }
     assert_eq!(left, None, "a connection that could not be saved keeps no credentials");
+}
+
+#[tokio::test]
+async fn companies_of_one_name_and_their_instructions_stay_as_they_were() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("crmn-{}@falcon.ae", crypto::hex(&crypto::random_bytes::<4>())), PW).await;
+    let base = company(&mut ceo, "Falcon Names LLC").await;
+    let text = "Accept only if price < 5000 AED. Call Omar first.";
+    let account = |id: &str, trn: &str| json!({ "id": id, "name": "Al Noor", "trn": trn });
+    let deal = |id: &str, account: &str, name: &str, description: &str| json!({ "id": id, "title": format!("Deal {id}"), "account": account, "account_name": name, "description": description });
+    let body = json!({ "source": "zoho", "namespace": "main", "dry_run": false, "bundle": {
+        "accounts": [account("A", "100123456700003"), account("B", "100123456800003")],
+        "deals": [deal("1", "A", "Al Noor", text), deal("2", "B", "Al Noor", "<p>Two<br>lines</p>"), deal("3", "", "Al Noor", "")],
+    } });
+    for run in 0..2 {
+        let done = ceo.ok("POST", &format!("{base}/crm/import"), Some(body.clone())).await;
+        assert_eq!(counts(&done["result"]), if run == 0 { [2, 0, 3, 0, 0] } else { [0; 5] }, "{done}");
+        let customers = ceo.ok("GET", &format!("{base}/customers"), None).await;
+        assert_eq!(customers.as_array().unwrap().len(), 2, "{customers}");
+        let of = |trn: &str| by(&customers, "trn", trn)["id"].clone();
+        let deals = ceo.ok("GET", &format!("{base}/crm/deals"), None).await;
+        let (one, two) = (by(&deals, "title", "Deal 1"), by(&deals, "title", "Deal 2"));
+        assert_eq!((&one["customer_id"], &two["customer_id"]), (&of("100123456700003"), &of("100123456800003")));
+        assert_eq!((one["notes"].as_str(), two["notes"].as_str()), (Some(text), Some("Two\nlines")));
+        assert!(by(&deals, "title", "Deal 3")["customer_id"].is_null(), "which of the two is not said");
+    }
 }

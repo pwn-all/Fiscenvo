@@ -1979,3 +1979,162 @@ async fn a_contact_is_screened_however_it_arrives() {
     let (status, e) = owner.call("POST", &issue, None).await;
     assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("sanctions_hold")));
 }
+
+/// 25,000, 30,000 and 25,000 in cash of one customer over fifteen days, whatever the order they are recorded in: the
+/// threshold was reached by the second (55,000), so the case is due 14 days after it, and all three are in it.
+#[tokio::test]
+async fn an_aml_case_is_due_from_the_first_window_that_reaches_the_threshold() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("aml-due-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Gold Due LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let day = |back: i64| (fiscenvo::invoices::today() - Duration::days(back)).to_string();
+    let on = json!({ "profile": "dpms", "enabled_on": day(60) });
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(on)).await;
+    let moves = [(day(25), "25000"), (day(20), "30000"), (day(10), "25000")];
+    for (i, order) in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]].into_iter().enumerate() {
+        let seller = json!({ "name": format!("Seller {i}") });
+        let seller = owner.ok("POST", &format!("{base}/suppliers"), Some(seller)).await["id"].clone();
+        for n in order {
+            let bought = json!({ "date": moves[n].0, "supplier_name": format!("Seller {i}"), "document_number": format!("S{i}-{n}"),
+                "description": "Scrap gold", "category": "cost_of_sales", "currency": "AED", "net_amount": moves[n].1,
+                "vat_amount": "0", "treatment": "exempt", "payment_method": "cash" });
+            owner.ok("POST", &format!("{base}/expenses"), Some(bought)).await;
+        }
+        let cases = owner.ok("GET", &format!("{base}/aml/cases"), None).await;
+        let of: Vec<&Value> = cases.as_array().unwrap().iter().filter(|c| c["contact_id"] == seller).collect();
+        assert_eq!(of.len(), 1, "{order:?}: {cases}");
+        assert_eq!(of[0]["due_on"], day(6), "{order:?}");
+        let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", of[0]["id"].as_str().unwrap())).await;
+        assert_eq!(String::from_utf8(pack).unwrap().matches("\nexpense,").count(), 3, "{order:?}");
+    }
+}
+
+/// A purchase of AED 55,000 in cash opens its case however it comes in, and one that is edited, entered again as its
+/// corrected copy or deleted before that counts for what it is now.
+#[tokio::test]
+async fn aml_movements_follow_every_purchase_and_deal() {
+    let Some((db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("aml-ways-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Gold Ways LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let today = fiscenvo::invoices::today().to_string();
+    let on = |profile: &str| json!({ "profile": profile, "enabled_on": today });
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(on("dpms"))).await;
+    let bought = |seller: &str, number: &str, amount: &str| {
+        json!({ "date": today, "supplier_name": seller, "document_number": number, "description": "Scrap gold",
+                "category": "cost_of_sales", "currency": "AED", "net_amount": amount, "vat_amount": "0", "treatment": "exempt",
+                "payment_method": "cash" })
+    };
+    let count = async |b: &mut Browser| b.ok("GET", &format!("{base}/aml/cases"), None).await.as_array().unwrap().len();
+    // How many movements are in no case.
+    let loose = async || {
+        sqlx::query_scalar::<_, i64>("SELECT count(*) FROM aml_events WHERE company_id = $1::uuid AND case_id IS NULL")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap()
+    };
+    let upload = json!({ "filename": "r.pdf", "file": data_url("application/pdf", b"%PDF-1.4\n%%EOF") });
+    let doc = owner.ok("POST", &format!("{base}/documents"), Some(upload)).await;
+    let convert = format!("{base}/documents/{}/convert", doc["id"].as_str().unwrap());
+    owner.ok("POST", &convert, Some(json!({ "expense": bought("Scanned", "D-1", "55000") }))).await;
+    assert_eq!(count(&mut owner).await, 1, "a converted document");
+    let rows = json!({ "rows": [bought("Imported", "I-1", "55000"), bought("Imported", "I-2", "54999")] });
+    owner.ok("POST", &format!("{base}/import/expenses"), Some(rows)).await;
+    assert_eq!((count(&mut owner).await, loose().await), (2, 1), "an import");
+
+    // 30,000 and then 25,000 of one seller would be 55,000: not when the first is deleted, edited down or paid by card.
+    owner.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "Seller" }))).await;
+    let expenses = format!("{base}/expenses");
+    let first = owner.ok("POST", &expenses, Some(bought("Seller", "S-1", "30000"))).await;
+    assert_eq!(loose().await, 2);
+    owner.ok("DELETE", &format!("{expenses}/{}", first["id"].as_str().unwrap()), None).await;
+    assert_eq!(loose().await, 1, "deleted");
+    let restore = format!("{base}/trash/expense/{}/restore", first["id"].as_str().unwrap());
+    owner.ok("POST", &restore, None).await;
+    assert_eq!(loose().await, 2, "restored");
+    let mut card = bought("Seller", "S-1", "30000");
+    card["payment_method"] = json!("card");
+    owner.ok("PUT", &format!("{expenses}/{}", first["id"].as_str().unwrap()), Some(card)).await;
+    assert_eq!(loose().await, 1, "it was a card");
+    owner
+        .ok("PUT", &format!("{expenses}/{}", first["id"].as_str().unwrap()), Some(bought("Seller", "S-1", "29999")))
+        .await;
+    // Entered again as its corrected copy it counts once: 30,000 + 24,999 stays under the threshold.
+    let reverse = format!("{expenses}/{}/reverse", first["id"].as_str().unwrap());
+    owner.ok("POST", &reverse, Some(json!({ "replacement": bought("Seller", "S-1", "30000") }))).await;
+    assert_eq!(loose().await, 2);
+    owner.ok("POST", &expenses, Some(bought("Seller", "S-2", "24999"))).await;
+    assert_eq!((count(&mut owner).await, loose().await), (2, 3));
+    owner.ok("POST", &expenses, Some(bought("Seller", "S-3", "1"))).await;
+    assert_eq!((count(&mut owner).await, loose().await), (3, 1), "55,000 together");
+
+    // A customer's cheque in the register counts as one entered on the invoice: 55,000 needs the customer's
+    // identification first, then opens the case.
+    let buyer = |name: &str, cdd: Value| {
+        json!({ "kind": "individual", "name": name, "cdd": cdd,
+                "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
+    };
+    for (n, cdd) in [("1", json!({})), ("2", json!({ "id_number": "784-1" }))] {
+        let known = cdd["id_number"].is_string();
+        let customer = buyer(&format!("Cheque Buyer {n}"), cdd);
+        let customer = owner.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+        let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": today, "currency": "AED",
+            "payment_means": "20", "transaction_flags": "00000000",
+            "lines": [{ "description": "Gold bar", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "55000", "tax_category": "Z", "hs_code": "710812" }] });
+        let sale = issue_invoice(&mut owner, &base, sale).await;
+        let cheque = json!({ "direction": "in", "number": format!("00070{n}"), "bank": "ADCB", "contact_id": customer,
+            "amount": "55000", "date": today, "cheque_date": today, "links": [{ "id": sale["id"] }] });
+        let (status, body) = owner.call("POST", &format!("{base}/cheques"), Some(cheque)).await;
+        if known {
+            assert!(status.is_success(), "{body}");
+        } else {
+            assert_eq!((status, err(&body)), (StatusCode::CONFLICT, Some("cdd_required")));
+        }
+    }
+    assert_eq!((count(&mut owner).await, loose().await), (4, 1));
+
+    // A broker's deal whose 30,000 in cash became 25,000 in virtual assets moved 25,000.
+    owner.ok("PUT", &format!("{base}/aml/settings"), Some(on("broker"))).await;
+    let buyer = buyer("Unit Buyer", json!({ "id_number": "784-2" }));
+    let buyer = owner.ok("POST", &format!("{base}/customers"), Some(buyer)).await["id"].clone();
+    let deal = |cash: &str, assets: &str| json!({ "title": "Apartment", "customer_id": buyer, "property_cash": cash, "property_virtual_asset": assets });
+    let made = owner.ok("POST", &format!("{base}/crm/deals"), Some(deal("30000", "0"))).await;
+    let path = format!("{base}/crm/deals/{}", made["id"].as_str().unwrap());
+    owner.ok("PUT", &path, Some(deal("0", "25000"))).await;
+    assert_eq!((count(&mut owner).await, loose().await), (4, 2), "the cash is gone, the virtual assets count");
+    owner.ok("DELETE", &path, None).await;
+    assert_eq!((count(&mut owner).await, loose().await), (4, 1), "a deleted deal moved nothing");
+}
+
+/// A reviewed purchase needs review again when its amount changes, by an accountant too, and keeps its notes; another
+/// note of its own does not reopen it.
+#[tokio::test]
+async fn a_reviewed_purchase_changed_afterwards_is_open_again() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("rev-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Review LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let row = json!({ "date": fiscenvo::invoices::today().to_string(), "supplier_name": "Gulf Paper",
+        "document_number": "G-1", "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100",
+        "vat_amount": "0", "treatment": "exempt" });
+    owner.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [row] }))).await;
+    let list = format!("{base}/review?open=false");
+    let item = owner.ok("GET", &list, None).await[0].clone();
+    let id = item["record_id"].as_str().unwrap();
+    let done = json!({ "reviewed": true, "note": "Checked against the invoice" });
+    owner.ok("PUT", &format!("{base}/review/expense/{id}"), Some(done)).await;
+    let path = format!("{base}/expenses/{id}");
+    let mut edit = async |field: &str, value: &str| {
+        let mut e = owner.ok("GET", &path, None).await;
+        e[field] = json!(value);
+        owner.ok("PUT", &path, Some(e)).await;
+        owner.ok("GET", &list, None).await[0].clone()
+    };
+    assert_eq!(edit("notes", "Paid by Omar").await["open"], false);
+    assert_eq!(edit("net_amount", "900").await["open"], true);
+    let again = owner.ok("GET", &list, None).await[0].clone();
+    assert_eq!((&again["open"], &again["reviewed_by"]), (&json!(true), &Value::Null), "{again}");
+    assert_eq!(again["notes"][0]["text"], "Checked against the invoice");
+}

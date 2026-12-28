@@ -1035,6 +1035,7 @@ mod tests {
             gtin: None,
             item_id,
             project_id: None,
+            project_work: false,
             asset_id: None,
             would_be_taxable: false,
             summary: false,

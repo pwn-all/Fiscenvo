@@ -1,6 +1,8 @@
 // Strings of the cheque register and cheque printing (docs/BANK.md "Cheques", "Printing cheques"), receipt and payment
 // vouchers and the amount in words (docs/SALES.md "Vouchers", "Amount in words"). `ar` must cover every key of `en`.
 export const en = {
+	'err.cheque_words_overflow': 'The amount in words does not fit on its two lines, so the cheque was not printed. In the cheque book\'s print layout, make the text smaller or the words\' line wider.',
+	'err.cheque_payee_overflow': 'The payee\'s name does not fit on its line, so the cheque was not printed. In the cheque book\'s print layout, make the text smaller or the payee\'s line wider, or shorten the name on the cheque.',
 	'err.cheque_book_overlap': 'A leaf number is already reserved by another cheque book on this account. Check the first and last numbers.',
 	'chq.view_lines': 'Statement lines',
 	'chq.view_cheques': 'Cheques',
@@ -219,6 +221,8 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.cheque_words_overflow': 'المبلغ بالحروف لا يتسع له سطراه، لذلك لم يُطبع الشيك. في تخطيط طباعة دفتر الشيكات، صغّر النص أو وسّع سطر المبلغ بالحروف.',
+	'err.cheque_payee_overflow': 'اسم المستفيد لا يتسع له سطره، لذلك لم يُطبع الشيك. في تخطيط طباعة دفتر الشيكات، صغّر النص أو وسّع سطر المستفيد، أو اختصر الاسم على الشيك.',
 	'err.cheque_book_overlap': 'رقم الصفحة محجوز بالفعل لدفتر شيكات آخر في هذا الحساب. تحقق من الرقم الأول والأخير.',
 	'chq.view_lines': 'أسطر كشف الحساب',
 	'chq.view_cheques': 'الشيكات',

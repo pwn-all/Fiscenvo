@@ -152,6 +152,9 @@ impl PoLine {
 #[serde(default)]
 pub struct PoInput {
     pub supplier: Supplier,
+    /// The supplier profile the order belongs to (`link_supplier`); `None`: none, or several fit and nobody chose yet.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub supplier_id: Option<Uuid>,
     pub issue_date: String,
     pub expected_date: Option<String>,
     pub currency: String,
@@ -170,6 +173,7 @@ impl Default for PoInput {
     fn default() -> Self {
         Self {
             supplier: Supplier::default(),
+            supplier_id: None,
             issue_date: String::new(),
             expected_date: None,
             currency: "AED".into(),
@@ -761,9 +765,64 @@ pub async fn checked(st: &AppState, ctx: &CompanyCtx, mut input: PoInput) -> App
     Ok(input)
 }
 
+/// Links the order to the profile it belongs to: the one chosen (which must fit, `422 supplier_id: invalid`), else the
+/// only one there can be (`suppliers::order_profiles`). An edit that keeps the supplier of `old` keeps its link.
+async fn link_supplier(st: &AppState, ctx: &CompanyCtx, input: &mut PoInput, old: Option<&PoInput>) -> AppResult<()> {
+    if let Some(old) = old.filter(|o| o.supplier_id.is_some()) {
+        let kept =
+            old.supplier.trn == input.supplier.trn && v::fold(&old.supplier.name) == v::fold(&input.supplier.name);
+        if input.supplier_id.is_none_or(|id| Some(id) == old.supplier_id) {
+            input.supplier_id = old.supplier_id.filter(|_| kept);
+            if kept {
+                return Ok(());
+            }
+        }
+    }
+    let all = crate::suppliers::load_all(st, ctx).await?;
+    let fits = crate::suppliers::order_profiles(&all, &input.supplier);
+    input.supplier_id = match (input.supplier_id, fits.as_slice()) {
+        (Some(id), fits) if fits.iter().any(|p| p.id == id) => Some(id),
+        (Some(_), _) => return Err(AppError::field("supplier_id", "invalid")),
+        (None, [one]) => Some(one.id),
+        (None, _) => None,
+    };
+    Ok(())
+}
+
+#[derive(Deserialize)]
+struct SupplierPick {
+    supplier_id: Uuid,
+}
+
+/// Says which of the suppliers that fit an order it belongs to, whatever its status: only that one's portal shows it.
+async fn pick_supplier(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<SupplierPick>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut po = load(&st, &ctx, id).await?;
+    let all = crate::suppliers::load_all(&st, &ctx).await?;
+    if !crate::suppliers::order_profiles(&all, &po.doc.input.supplier).iter().any(|p| p.id == req.supplier_id) {
+        return Err(AppError::field("supplier_id", "invalid"));
+    }
+    let before = po.doc.input.supplier_id.replace(req.supplier_id);
+    let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, &ctx, &mut po).await?;
+    let details = json!({ "purchase_order_id": id, "from": before, "to": req.supplier_id });
+    ctx.audit_tx(&mut tx, "purchase_order.supplier_chosen", details).await?;
+    tx.commit().await?;
+    for supplier in before.into_iter().chain([req.supplier_id]) {
+        crate::supplier_portal::touch(&st, &ctx, supplier).await;
+    }
+    Ok(Json(with_holds(&st, &ctx, &po).await?))
+}
+
 pub async fn create_po(st: &AppState, ctx: &CompanyCtx, input: PoInput) -> AppResult<Po> {
     ctx.require(Role::Accountant)?;
-    let input = checked(st, ctx, input).await?;
+    let mut input = checked(st, ctx, input).await?;
+    link_supplier(st, ctx, &mut input, None).await?;
     let id = Uuid::now_v7();
     let doc = PoDoc { input, created_by: Some(ctx.auth.name.clone()), ..Default::default() };
     let mut tx = ctx.begin(&st.db).await?;
@@ -902,7 +961,9 @@ async fn update(
     if !allowed(&po.status, "edit") {
         return Err(not_allowed(&po.status));
     }
-    po.doc.input = checked(&st, &ctx, input).await?;
+    let mut input = checked(&st, &ctx, input).await?;
+    link_supplier(&st, &ctx, &mut input, Some(&po.doc.input)).await?;
+    po.doc.input = input;
     let changed =
         crate::custom_fields::check(&st, &ctx, "purchase_order", Some(id), &mut po.doc.input.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -988,7 +1049,7 @@ async fn mark_sent(
     po.doc.sent_at.get_or_insert_with(now);
     save(&st, &ctx, &mut po).await?;
     ctx.audit(&st.db, "purchase_order.marked_sent", json!({ "purchase_order_id": id })).await;
-    crate::supplier_portal::touch_supplier(&st, &ctx, &po.doc.input.supplier).await; // to acknowledge in its portal
+    crate::supplier_portal::touch_order(&st, &ctx, &po.doc.input).await; // to acknowledge in its portal
     crate::rules::emit(&st, ctx.id, "purchase_order", id, "sent", &[], &[]).await;
     Ok(Json(po.to_json()).into_response())
 }
@@ -1117,7 +1178,7 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     save(st, ctx, &mut po).await?;
     let data = json!({ "object": "purchase_order", "id": po.id, "number": po.number, "status": po.status });
     crate::webhooks::emit(st, ctx.id, "purchase_order.sent", data).await;
-    crate::supplier_portal::touch_supplier(st, ctx, &po.doc.input.supplier).await;
+    crate::supplier_portal::touch_order(st, ctx, &po.doc.input).await;
     Ok((po, true))
 }
 
@@ -2713,6 +2774,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/purchase-orders", get(list).post(create))
         .route("/api/companies/{cid}/purchase-orders/suppliers", get(suppliers))
         .route("/api/companies/{cid}/purchase-orders/{id}", get(read).put(update).delete(remove))
+        .route("/api/companies/{cid}/purchase-orders/{id}/supplier", put(pick_supplier))
         .route("/api/companies/{cid}/purchase-orders/{id}/email", post(email))
         .route("/api/companies/{cid}/purchase-orders/{id}/pdf", get(download_pdf))
         .route("/api/companies/{cid}/purchase-orders/{id}/mark-sent", post(mark_sent))

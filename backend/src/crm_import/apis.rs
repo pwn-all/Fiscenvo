@@ -673,6 +673,10 @@ async fn pipedrive(st: &AppState, host: &str, token: &str) -> AppResult<Bundle> 
             close_date: Some(s(&d["expected_close_date"]))
                 .filter(|x| !x.is_empty())
                 .unwrap_or_else(|| s(&d["close_time"])),
+            // Which of the two closed it: a deal lost once and won later has both.
+            closed_date: Some(s(&d[if d["status"] == "lost" { "lost_time" } else { "won_time" }]))
+                .filter(|x| !x.is_empty())
+                .unwrap_or_else(|| s(&d["close_time"])),
             owner: s(&d["owner_id"]),
             created: s(&d["add_time"]),
             ..Default::default()
@@ -684,7 +688,11 @@ async fn pipedrive(st: &AppState, host: &str, token: &str) -> AppResult<Bundle> 
             kind: s(&x["type"]),
             subject: s(&x["subject"]),
             body: s(&x["note"]),
-            date: s(&x["due_date"]),
+            // The due time, where it has one, is `HH:MM` in UTC.
+            date: match (s(&x["due_date"]), s(&x["due_time"])) {
+                (day, time) if !day.is_empty() && time.len() == 5 => format!("{day}T{time}:00Z"),
+                (day, _) => day,
+            },
             done: x["done"] == true,
             account: s(&x["org_id"]),
             contact: s(&x["person_id"]),
@@ -706,7 +714,11 @@ async fn pipedrive(st: &AppState, host: &str, token: &str) -> AppResult<Bundle> 
                 id: format!("note:{}", s(&n["id"])),
                 kind: "note".into(),
                 body: s(&n["content"]),
-                date: s(&n["add_time"]).replacen(' ', "T", 1),
+                // `2026-01-31 21:00:00`, in UTC.
+                date: match s(&n["add_time"]).replacen(' ', "T", 1) {
+                    at if at.len() == 19 => at + "Z",
+                    at => at,
+                },
                 account: s(&n["org_id"]),
                 contact: s(&n["person_id"]),
                 deal: s(&n["deal_id"]),
@@ -833,7 +845,8 @@ async fn freshsales(st: &AppState, host: &str, key: &str) -> AppResult<Bundle> {
             amount: s(&d["amount"]),
             currency: currency.unwrap_or_default(),
             stage: s(&d["deal_stage_id"]),
-            close_date: Some(s(&d["closed_date"])).filter(|x| !x.is_empty()).unwrap_or_else(|| s(&d["expected_close"])),
+            close_date: Some(s(&d["expected_close"])).filter(|x| !x.is_empty()).unwrap_or_else(|| s(&d["closed_date"])),
+            closed_date: s(&d["closed_date"]),
             owner: s(&d["owner_id"]),
             created: s(&d["created_at"]),
             ..Default::default()

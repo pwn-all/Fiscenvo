@@ -88,6 +88,8 @@ struct Books {
     at: OffsetDateTime,
     seller: CompanyProfile,
     logo: Option<String>,
+    /// Every profile: an order belongs to one of them (`suppliers::of_order`).
+    suppliers: Vec<Profile>,
     orders: Vec<Po>,
     bills: Vec<BillRow>,
     batches: Vec<Batch>,
@@ -98,6 +100,7 @@ async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
         at: sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?,
         seller: ctx.profile(&st.db).await?,
         logo: sales::company_logo(st, ctx).await?,
+        suppliers: suppliers::load_all(st, ctx).await?,
         orders: purchasing::load_all(st, ctx).await?,
         bills: supplier_payments::linked_bills(st, ctx).await?,
         batches: supplier_payments::load_batches(st, ctx).await?,
@@ -114,13 +117,10 @@ struct Snapshot {
 /// One supplier's page: only its own orders, bills and payments ever enter it.
 fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
     let d = &p.data;
-    let mine = |trn: Option<&str>, name: &str| d.is(trn, name);
     let (mut orders, mut open, mut billable) = (Vec::new(), Vec::new(), Vec::new());
-    for o in b
-        .orders
-        .iter()
-        .filter(|o| o.status != "draft" && mine(o.doc.input.supplier.trn.as_deref(), &o.doc.input.supplier.name))
-    {
+    for o in b.orders.iter().filter(|o| {
+        o.status != "draft" && suppliers::of_order(&b.suppliers, &o.doc.input).is_some_and(|x| x.id == p.id)
+    }) {
         let i = &o.doc.input;
         let t = o.doc.totals();
         let answer = o.doc.supplier_ack.as_ref().map(|a| a.decision.clone());
@@ -298,11 +298,11 @@ pub async fn touch(st: &AppState, ctx: &CompanyCtx, supplier: Uuid) {
     }
 }
 
-/// `touch` for the supplier on an order (its profile by TRN, else name).
-pub async fn touch_supplier(st: &AppState, ctx: &CompanyCtx, s: &purchasing::Supplier) {
+/// `touch` for the supplier an order belongs to.
+pub async fn touch_order(st: &AppState, ctx: &CompanyCtx, o: &purchasing::PoInput) {
     match suppliers::load_all(st, ctx).await {
         Ok(all) => {
-            if let Some(p) = suppliers::find(&all, s.trn.as_deref(), &s.name) {
+            if let Some(p) = suppliers::of_order(&all, o) {
                 touch(st, ctx, p.id).await;
             }
         }

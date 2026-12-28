@@ -153,7 +153,12 @@ pub(crate) async fn move_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, kind:
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
     }
+    if kind == "deal" {
+        crate::aml::forget(&mut *tx, ctx, id).await?;
+    }
     if kind == "expense" {
+        let e = crate::expenses::load_locked(&mut *tx, ctx, id, true).await?;
+        crate::expenses::movements(&mut *tx, ctx, id, Some(&e.data), None).await?;
         crate::vat_records::ensure_margin_source_kept(&mut *tx, ctx, id).await?;
         crate::ledger::ensure_not_sold_id(&mut *tx, ctx, id).await?;
     }
@@ -351,6 +356,7 @@ pub async fn restore(
         let effects = crate::items::bill_effects(&mut tx, &ctx, &e).await?;
         crate::items::ensure_effects_open(&st, &ctx, &[], &effects).await?;
         crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
+        crate::expenses::movements(&mut tx, &ctx, id, None, Some(&e.data)).await?;
     }
     if kind == "invoice" {
         crate::projects::check_sources(&mut tx, &ctx, id).await?;
@@ -368,6 +374,11 @@ pub async fn restore(
     let done = sqlx::query(restore).bind(id).bind(ctx.id).execute(&mut *tx).await?;
     if done.rows_affected() == 0 {
         return Err(AppError::not_found());
+    }
+    if kind == "deal" {
+        let data: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM crm_deals WHERE id = $1").bind(id).fetch_one(&mut *tx).await?;
+        crm::deal_movements(&mut tx, &ctx, id, &open_doc(&ctx.dek, "crm_deals", id, &data)?).await?;
     }
     if kind == "customer" {
         // The sanctions list may have changed while it was in the trash.

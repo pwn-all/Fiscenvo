@@ -12,6 +12,7 @@
 	import type { Item } from '#lib/items.ts';
 	import { UNIT_CODES, type Line } from '#lib/types.ts';
 	import { namedSupplier, supplierCategory, type PoInput, type PoLine, type PurchaseOrder, type Supplier } from '#lib/purchasing.ts';
+	import { fold, orderProfiles, type Supplier as Profile } from '#lib/suppliers.ts';
 	import type { Locations } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
@@ -24,8 +25,8 @@
 	const blankLine = (): PoLine => ({ item_id: '', description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S' });
 	// svelte-ignore state_referenced_locally
 	const start: PoInput = order
-		? $state.snapshot({ supplier: order.supplier, issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '', location_id: order.location_id ?? '', custom_fields: { ...order.custom_fields } })
-		: { supplier: { name: '', country: 'AE' }, issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '', location_id: '', custom_fields: {} };
+		? $state.snapshot({ supplier: order.supplier, supplier_id: order.supplier_id ?? '', issue_date: order.issue_date, expected_date: order.expected_date ?? '', currency: order.currency, exchange_rate: order.exchange_rate ?? '', lines: order.lines.map((l) => ({ ...l, item_id: l.item_id ?? '' })), notes: order.notes ?? '', location_id: order.location_id ?? '', custom_fields: { ...order.custom_fields } })
+		: { supplier: { name: '', country: 'AE' }, supplier_id: '', issue_date: today(), expected_date: '', currency: 'AED', exchange_rate: '', lines: [blankLine()], notes: '', location_id: '', custom_fields: {} };
 	let f = $state<PoInput>(start);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -33,11 +34,14 @@
 	guardUnsaved(() => edits.edited);
 	let catalogue = $state<Item[]>([]);
 	let suppliers = $state<Supplier[]>([]);
+	let profiles = $state<Profile[]>([]);
+	const namesakes = $derived(profiles.filter((p) => p.id && f.supplier.name.trim() && fold(p.name) === fold(f.supplier.name)));
 	let locs = $state<Locations | null>(null);
 
 	onMount(() => {
 		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
 		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
+		get<Profile[]>(`/api/companies/${cid}/suppliers`).then((x) => (profiles = x), () => {});
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => {
 			locs = l;
 			f.location_id ||= l.default_location_id;
@@ -49,6 +53,12 @@
 	function supplierPicked() {
 		f.supplier = namedSupplier(suppliers, named, f.supplier);
 		named = f.supplier.name;
+		f.supplier_id = '';
+	}
+
+	function profilePicked() {
+		const p = profiles.find((x) => x.id === f.supplier_id);
+		if (p) f.supplier = { ...f.supplier, trn: p.trn ?? '', email: p.email ?? '', country: p.country };
 	}
 
 	const defaults = new WeakMap<PoLine, Item>();
@@ -87,6 +97,8 @@
 			expected_date: blank(f.expected_date),
 			exchange_rate: f.currency === 'AED' ? null : blank(f.exchange_rate),
 			notes: blank(f.notes),
+			// A TRN typed since names another supplier than the one picked.
+			supplier_id: orderProfiles(profiles, f.supplier).some((p) => p.id === f.supplier_id) ? f.supplier_id : null,
 			location_id: tracked ? blank(f.location_id) : null,
 			lines: f.lines.map((l) => ({ ...l, item_id: l.item_id || null }))
 		};
@@ -128,6 +140,17 @@
 					<span class="hint" id="po-sup-name-msg">{t('po.supplier_name_hint')}</span>
 				{/if}
 			</div>
+			{#if namesakes.length > 1}
+				<Field
+					id="po-sup-profile"
+					label={t('po.which_supplier')}
+					hint={t('po.which_supplier_hint')}
+					bind:value={f.supplier_id}
+					options={[{ value: '', label: '—' }, ...namesakes.map((p) => ({ value: p.id!, label: p.trn ? `${p.name} · TRN ${p.trn}` : p.name }))]}
+					error={errs.supplier_id}
+					oninput={profilePicked}
+				/>
+			{/if}
 			<Field id="po-sup-email" label={t('po.supplier_email')} type="email" bind:value={f.supplier.email} error={errs['supplier.email']} optional dir="ltr" />
 			<Field id="po-sup-trn" label={t('po.supplier_trn')} bind:value={f.supplier.trn} error={errs['supplier.trn']} optional inputmode="numeric" dir="ltr" />
 			<CountrySelect id="po-sup-country" label={t('po.supplier_country')} bind:value={f.supplier.country} error={errs['supplier.country']} />

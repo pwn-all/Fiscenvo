@@ -117,7 +117,11 @@ pub struct Deal {
     pub stage: String,
     /// "open", "won" or "lost" when the other app says so apart from the stage (Pipedrive, Salesforce).
     pub status: String,
+    /// When it is expected to close, else when it did.
     pub close_date: String,
+    /// When it was won or lost, where the app says that apart from the expected day.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub closed_date: String,
     pub owner: String,
     pub description: String,
     pub created: String,
@@ -695,8 +699,8 @@ struct Plan {
     customers: Vec<(Uuid, CustomerData)>,
     deals: Vec<(Uuid, DealData, OffsetDateTime)>,
     notes: Vec<(Uuid, NoteData, OffsetDateTime)>,
-    /// (id, data, assignee, due date, done)
-    tasks: Vec<(Uuid, TaskData, Uuid, Option<Date>, bool)>,
+    /// (id, data, assignee, due date, due time, done)
+    tasks: Vec<(Uuid, TaskData, Uuid, Option<Date>, Option<OffsetDateTime>, bool)>,
     records: Vec<(&'static str, String, Uuid)>,
 }
 
@@ -719,6 +723,10 @@ impl<T: Copy + PartialEq> Names<T> {
     }
     fn get(&self, name: &str) -> Option<T> {
         self.0.get(&fold(name)).copied().flatten()
+    }
+    /// Two records have this name.
+    fn shared(&self, name: &str) -> bool {
+        self.0.get(&fold(name)) == Some(&None)
     }
 }
 
@@ -786,6 +794,9 @@ impl Builder {
         if let Some(id) = self.account_names.get(&name).or_else(|| self.contact_names.get(&name)) {
             return Some(id);
         }
+        if self.account_names.shared(&name) {
+            return None; // which of the companies of this name is not said, and it is no new one
+        }
         let d = CustomerData {
             kind: "business".into(),
             name: name.clone(),
@@ -842,16 +853,29 @@ fn opt(s: &str) -> Option<String> {
     Some(s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// A date or timestamp in the forms the apps write (RFC 3339, or a date first).
-pub(crate) fn when(s: &str) -> Option<OffsetDateTime> {
+/// A timestamp that says its offset: RFC 3339, or Salesforce's `+0000`.
+fn moment(s: &str) -> Option<OffsetDateTime> {
     let s = s.trim();
-    OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
-        .ok()
-        .or_else(|| Some(v::parse_date(s.get(..10)?)?.midnight().assume_utc()))
+    let sign = s
+        .len()
+        .checked_sub(5)
+        .filter(|i| matches!(s.as_bytes()[*i], b'+' | b'-') && s.as_bytes()[i + 1..].iter().all(u8::is_ascii_digit));
+    let colon = sign.map(|i| format!("{}:{}", &s[..i + 3], &s[i + 3..]));
+    let parse = |s: &str| OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339).ok();
+    parse(s).or_else(|| parse(&colon?))
 }
 
+/// A date or timestamp in the forms the apps write (RFC 3339, or a date first).
+pub(crate) fn when(s: &str) -> Option<OffsetDateTime> {
+    moment(s).or_else(|| Some(v::parse_date(s.trim().get(..10)?)?.midnight().assume_utc()))
+}
+
+/// The day of a date, or the UAE day of a timestamp: 21:00 UTC is 01:00 of the next day here.
 pub(crate) fn day(s: &str) -> Option<Date> {
-    v::parse_date(s.trim().get(..10)?)
+    match moment(s) {
+        Some(at) => v::parse_date(&at.checked_to_offset(crate::crm::UAE)?.date().to_string()),
+        None => v::parse_date(s.trim().get(..10)?),
+    }
 }
 
 /// Phone numbers to E.164; UAE numbers written the local way (050…, 04…) get +971.
@@ -1022,32 +1046,49 @@ fn full_name(c: &Contact) -> String {
     cut(&n, 200)
 }
 
-/// HTML from notes (HubSpot, Pipedrive) as text: line breaks kept, tags dropped, common entities decoded.
-pub(crate) fn plain(s: &str) -> String {
-    if !s.contains('<') && !s.contains('&') {
-        return s.trim().to_string();
+/// The elements a note or an email is written with. Anything else after a "<" is what somebody typed.
+const HTML: &str = " a abbr address article aside audio b base big blockquote body br button caption center cite code col \
+    colgroup dd del details div dl dt em fieldset figcaption figure font footer form h1 h2 h3 h4 h5 h6 head header hr html i \
+    iframe img input ins kbd label legend li link main map mark meta nav o:p object ol option p picture pre q s samp section \
+    select small source span strike strong style sub summary sup svg table tbody td textarea tfoot th thead time title tr tt u \
+    ul var video wbr ";
+
+/// The HTML tag `s` starts with, without its brackets: a known element, bare or with attributes (`name=`), a comment or
+/// a doctype. `None` where the "<" is text ("price < 5000", "<Omar>", "a <b and c> d").
+fn html_tag(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('<')?;
+    let tag = &rest[..rest.find(['<', '>']).filter(|i| rest.as_bytes()[*i] == b'>')?];
+    let lower = tag.get(..8).unwrap_or(tag).to_ascii_lowercase();
+    if lower.starts_with("!--") || lower == "!doctype" {
+        return Some(tag);
     }
-    let mut out = String::new();
-    let mut tag = String::new();
-    let mut in_tag = false;
-    for ch in s.chars() {
-        match (in_tag, ch) {
-            (false, '<') => {
-                in_tag = true;
-                tag.clear();
-            }
-            (true, '>') => {
-                in_tag = false;
-                let name: String =
-                    tag.trim_start_matches('/').chars().take_while(char::is_ascii_alphanumeric).collect();
-                if ["br", "p", "div", "li", "tr", "h1", "h2", "h3"].contains(&name.to_lowercase().as_str()) {
-                    out.push('\n');
-                }
-            }
-            (true, c) => tag.push(c),
-            (false, c) => out.push(c),
+    let inner = tag.strip_prefix('/').unwrap_or(tag).trim_end_matches('/').trim_end();
+    let (name, attributes) = inner.split_once(|c: char| c.is_ascii_whitespace()).unwrap_or((inner, ""));
+    let known = !name.is_empty() && HTML.contains(&format!(" {} ", name.to_ascii_lowercase()));
+    (known && (attributes.trim().is_empty() || attributes.contains('='))).then_some(tag)
+}
+
+/// Text from another app or a received message, which may be HTML (HubSpot, Pipedrive): tags dropped, their line breaks
+/// kept, common entities decoded. What is no tag stays as it was written.
+pub(crate) fn plain(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let (mut rest, mut html) = (s, false);
+    while let Some(i) = rest.find('<') {
+        out.push_str(&rest[..i]);
+        rest = &rest[i..];
+        let Some(tag) = html_tag(rest) else {
+            out.push('<');
+            rest = &rest[1..];
+            continue;
+        };
+        html = true;
+        rest = &rest[tag.len() + 2..];
+        let name: String = tag.trim_start_matches('/').chars().take_while(char::is_ascii_alphanumeric).collect();
+        if ["br", "p", "div", "li", "tr", "h1", "h2", "h3"].contains(&name.to_lowercase().as_str()) {
+            out.push('\n');
         }
     }
+    out.push_str(rest);
     let out = out
         .replace("&nbsp;", " ")
         .replace("&lt;", "<")
@@ -1055,6 +1096,9 @@ pub(crate) fn plain(s: &str) -> String {
         .replace("&quot;", "\"")
         .replace("&#39;", "'")
         .replace("&amp;", "&");
+    if !html {
+        return out.trim().to_string();
+    }
     let lines: Vec<&str> = out.lines().map(str::trim).collect();
     lines.join("\n").split("\n\n\n").collect::<Vec<_>>().join("\n\n").trim().to_string()
 }
@@ -1370,7 +1414,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
     let today = invoices::today();
     for d in &b.deals {
         let title = cut(&d.title, 200);
-        let k = key(&d.id, d);
+        // Rows without an id keep the fingerprint they had before the day of closing was read apart.
+        let k = key(&d.id, &Deal { closed_date: String::new(), ..d.clone() });
         if let Some(t) = x.done.get(&("deal".to_string(), k.clone())).copied() {
             if x.live.contains(&t) {
                 let link = (t, x.deal_customer.get(&t).copied().flatten());
@@ -1419,7 +1464,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
             }
         };
         let close = day(&d.close_date);
-        if close.is_none() && !d.close_date.trim().is_empty() {
+        let closed = day(&d.closed_date);
+        if (close.is_none() && !d.close_date.trim().is_empty())
+            || (closed.is_none() && !d.closed_date.trim().is_empty())
+        {
             x.problem("invalid_date");
         }
         let (label, _) = stage_of(d);
@@ -1439,7 +1487,9 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
             notes: opt(&cut(&plain(&d.description), 5000)),
             quote_ids: Vec::new(),
             invoice_ids: Vec::new(),
-            closed_at: (stage_kind != "open").then(|| close.unwrap_or(created.date().min(today)).to_string()),
+            // A closed deal closed when the app says it did; else on the day it was expected to, by today at the latest.
+            closed_at: (stage_kind != "open")
+                .then(|| closed.or(close).or_else(|| day(&d.created)).unwrap_or(today).min(today).to_string()),
             history: vec![StageChange { stage, at: rfc3339(created), by: Some(me) }],
             source: x.source("deal", &k),
             custom_fields: Default::default(),
@@ -1525,7 +1575,12 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
             };
             x.remember(record, k, id);
             x.count("tasks");
-            tasks.push((id, data, owner(&a.owner).unwrap_or(me), day(&a.date), a.done));
+            let due = day(&a.date);
+            // To the minute, as a task's time is typed (`crm::check_task`).
+            let at = moment(&a.date)
+                .filter(|_| due.is_some())
+                .and_then(|t| t.replace_second(0).ok()?.replace_nanosecond(0).ok());
+            tasks.push((id, data, owner(&a.owner).unwrap_or(me), due, at, a.done));
         }
     }
 
@@ -1610,14 +1665,16 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, p: &Plan, job: Option<&Job>) -> 
             .execute(&mut *tx)
             .await?;
     }
-    for (id, t, assignee, due, done) in &p.tasks {
+    for (id, t, assignee, due, due_at, done) in &p.tasks {
         sqlx::query(
-            "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, done, data) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO crm_tasks (id, company_id, assignee_id, due_date, due_at, done, data) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
         )
         .bind(id)
         .bind(ctx.id)
         .bind(assignee)
         .bind(due)
+        .bind(due_at)
         .bind(done)
         .bind(seal_doc(&ctx.dek, "crm_tasks", *id, t))
         .execute(&mut *tx)
@@ -1699,10 +1756,32 @@ mod tests {
         assert_eq!(country("Atlantis"), None);
         assert_eq!(emirate("", "Abu Dhabi").as_deref(), Some("AUH"));
         assert_eq!(plain("<p>Hello&nbsp;<b>there</b></p><p>Second &amp; last</p>"), "Hello there\n\nSecond & last");
+        for text in [
+            "Accept only if price < 5000 AED. Call Omar first.",
+            "Ask <Omar> at <omar@example.ae>; margin > 10% and < 20%",
+            "if a <b and c> d, wait\n  - indented\n\n\n\nend",
+            "<<b <3 </ > <",
+        ] {
+            assert_eq!(plain(text), text, "ordinary text stays");
+        }
+        assert_eq!(
+            plain("<!-- c --><P class=\"x\">Price < 5000<br/>Call <B>Omar</B> <a href='tel:1'>first</a></P>"),
+            "Price < 5000\nCall Omar first"
+        );
+        assert_eq!(plain(&"<b".repeat(100_000)).len(), 200_000, "no tag ever closes");
         assert_eq!(note_kind("Phone Call"), "call", "Dynamics");
         assert_eq!(note_kind("Follow up"), "note");
         assert_eq!(note_kind("Call"), "call");
         assert_eq!(when("2026-03-01T10:00:00.000+0000").map(|t| t.date().to_string()).as_deref(), Some("2026-03-01"));
+        let on = |s: &str| day(s).map(|d| d.to_string());
+        assert_eq!(on("2027-01-01T21:00:00Z").as_deref(), Some("2027-01-02"), "01:00 in the UAE");
+        assert_eq!(on("2027-01-01T21:00:00.000+0000").as_deref(), Some("2027-01-02"), "Salesforce's offset");
+        assert_eq!(on("2027-01-01T19:59:00Z").as_deref(), Some("2027-01-01"));
+        assert_eq!(on("2027-01-01T21:00:00").as_deref(), Some("2027-01-01"), "a file's own clock");
+        assert_eq!(on("2027-01-01").as_deref(), Some("2027-01-01"));
+        for odd in ["9999-12-31T23:59:00Z", "\u{661}\u{661}+\u{661}\u{661}", "+0000", "2027-0101"] {
+            assert_eq!(on(odd), None, "{odd}");
+        }
         assert_eq!(key("", &["a", "b"]), key("", &["A", "B"]), "a fingerprint ignores case");
         assert_ne!(key("", &["a", "b"]), key("", &["a", "c"]));
         assert_eq!(key(" 001 ", &()), "001");
@@ -1729,6 +1808,32 @@ mod tests {
         assert_eq!(far.address.country, "", "unknown country left for the user");
         let none = account_customer(&Account { name: "Y".into(), ..Default::default() }).unwrap();
         assert_eq!(none.address.country, "AE", "no address: the usual default");
+    }
+
+    #[test]
+    fn customers_of_one_name_with_other_numbers_stay_apart() {
+        let c = |name: &str, trn: Option<&str>| CustomerData {
+            name: name.into(),
+            trn: trn.map(String::from),
+            ..Default::default()
+        };
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let mut idx = io::CustomerIndex::new(&[]);
+        idx.add(&c("Al Noor", Some("100123456700003")), a);
+        assert_eq!(idx.find(&c("AL NOOR", None)), Some(a), "the only one of its name");
+        assert_eq!(idx.find(&c("Al Noor", Some("100123456800003"))), None, "another TRN: another company");
+        idx.add(&c("Al Noor", Some("100123456800003")), b);
+        assert_eq!(idx.find(&c("Al Noor", Some("100123456700003"))), Some(a));
+        assert_eq!(idx.find(&c("Other name", Some("100123456800003"))), Some(b), "the TRN decides");
+        assert_eq!(idx.find(&c("Al Noor", None)), None, "which of the two is not said");
+        let named = Uuid::now_v7();
+        idx.add(&c("Al Noor", None), named);
+        assert_eq!(idx.find(&c("Al Noor", None)), Some(named), "a second run finds what the first one made of it");
+        // One without a TRN is the first company that comes with one, not the next too.
+        let mut idx = io::CustomerIndex::new(&[]);
+        idx.add(&c("Pearl", None), a);
+        assert_eq!(idx.find(&c("Pearl", Some("100123456700003"))), Some(a));
+        assert_eq!(idx.find(&c("Pearl", Some("100123456800003"))), None);
     }
 
     #[test]

@@ -45,12 +45,15 @@ progress and can be closed. The credentials are forgotten as soon as the data is
 
 | From the other app | Here |
 | --- | --- |
-| Company (account, organisation) | A **business customer**: name and legal name, TRN when a column holds one (15 digits in any script; anything else is kept in the notes), email, phone, address. Matched to an existing customer by TRN, then by name. |
+| Company (account, organisation) | A **business customer**: name and legal name, TRN when a column holds one (15 digits in any script; anything else is kept in the notes), email, phone, address. Matched to an existing customer by TRN, then by name; companies of one name with different TRNs stay separate customers. |
 | Person at a company | A **note on the company's timeline** (`Contact: name`, title, email, phone); the first person's email and phone fill a new company's empty ones. Fiscenvo keeps people as customers, not as contacts of a customer. |
 | Person on their own | An **individual customer** (matched by name like any customer). |
-| Deal (opportunity, lead in Kommo) | A **deal**: title, customer (the company, else the person), value and currency, expected close date, owner, stage, description as its notes. A won or lost deal gets `closed_at` (the close date). Its history starts at the source's creation date. |
-| Note, logged call, meeting, email | A **timeline entry** of that kind on the customer and deal, by its author (the mapped owner), at its date. HTML (HubSpot, Pipedrive) is turned into text. |
-| Task, planned call or meeting | A **task**: title (a call or meeting is prefixed "Call:" / "Meeting:"), notes, due date, assignee (the mapped owner), customer and deal, done or open. A *done* call, meeting or email is history and becomes a timeline entry instead. |
+| Deal (opportunity, lead in Kommo) | A **deal**: title, customer (the company, else the person), value and currency, expected close date, owner, stage, description as its notes. A won or lost deal gets `closed_at`: the day the app says it was won or lost, else the close date (never after today). Its history starts at the source's creation date. |
+| Note, logged call, meeting, email | A **timeline entry** of that kind on the customer and deal, by its author (the mapped owner), at its date. HTML (HubSpot, Pipedrive) is turned into text; a "<" that starts no HTML tag ("price < 5000") stays. |
+| Task, planned call or meeting | A **task**: title (a call or meeting is prefixed "Call:" / "Meeting:"), notes, due date, and the due time where the app gives one, assignee (the mapped owner), customer and deal, done or open. A *done* call, meeting or email is history and becomes a timeline entry instead. |
+
+A timestamp that says its time zone counts on its **UAE day**: a task due at 21:00 UTC on 1 January is due at 01:00 on
+2 January. A date, or a time without a zone in a file, is taken as written.
 
 Values the checks here refuse are not lost: a phone number that cannot be written as E.164 (a UAE number
 written the local way, `050…` or `04…`, gets `+971`) or a malformed email goes into the customer's notes;
@@ -80,7 +83,7 @@ name only):
   parent (`WhatId`, `ParentId`, "Related To", Dynamics' "Regarding"); a note on a deal also shows on the
   deal's customer. A note that links to nothing here (a lead, for example) is left out and counted.
 
-A name shared by two records links to neither. Ids from an earlier run count: deals imported last week
+A name shared by two records links to neither (a deal that names only such a company comes over without a customer). Ids from an earlier run count: deals imported last week
 take this week's notes.
 
 ### Stages

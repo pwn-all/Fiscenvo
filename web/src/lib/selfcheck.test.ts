@@ -86,7 +86,7 @@ test('Receipt quantities leave cleared goods out of a delivery', () => {
 import { expiryState, itemLine, lotsLeft, priceRequests, trimLots, type ItemData } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
-import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
+import { checkLevel, fold, orderProfiles, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration, purchaseProject, unbilledTime, type TimeEntry } from './projects.ts';
 import { latest } from './latest.ts';
 import { classificationVersion, sameCtVersion, ctExemptionAdjustment, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, trueUpNotes, trueUpShare, type RdFigures } from './ct.ts';
@@ -1800,6 +1800,9 @@ test('CRM files: kinds by columns, encodings, HTML tables, currencies and yes/no
 	// A HubSpot association list links to its first record; an unmapped column stays out of the row.
 	const f = crmFile('hubspot', 'deals.csv', parseCsv('Deal Name,Associated Company IDs,Colour\nX,"11;12",red\n'));
 	assert.deepEqual(toBundle([f], 'YMD').deals, [{ title: 'X', account: '11' }]);
+	// The day a deal was won and the day it was expected to are two; with one of them, it is the date of both columns' meaning.
+	const won = crmFile('pipedrive', 'deals-1.csv', parseCsv('Deal - ID,Deal - Title,Deal - Status,Deal - Expected close date,Deal - Won time\n1,X,Won,2026-04-15,2026-03-29 10:00:00\n2,Y,Won,,2026-03-29 10:00:00\n'));
+	assert.deepEqual(toBundle([won], 'YMD').deals.map((d) => [d.close_date, d.closed_date]), [['2026-04-15', '2026-03-29'], ['2026-03-29', '2026-03-29']]);
 });
 
 test('CRM import strings: every app, kind, field and activity has its words', () => {
@@ -3465,6 +3468,12 @@ test('Another supplier on an order leaves nothing of the one before', () => {
 	const typed = { name: 'Gama', email: 'g@gamma.ae', country: 'AE' };
 	assert.equal(namedSupplier(known, 'Gamma', typed), typed, 'a new supplier spelt again keeps what was typed for it');
 	assert.equal(namedSupplier(known, 'Beta', { name: 'beta', email: 'b@beta.ae', country: 'AE' }).email, 'b@beta.ae', 'the same one keeps an address typed for it');
+	const two = [{ name: 'Al Noor', trn: '100123456700003', country: 'AE' }, { name: 'Al Noor', trn: '100123456800003', country: 'AE' }];
+	assert.equal(namedSupplier(two, '', { name: 'Al Noor', country: 'AE' }).trn, undefined, 'of two suppliers of one name none is chosen unasked');
+	const profiles = two.map((s, i) => ({ ...s, id: String(i), email: null, iban: null, bic: null }));
+	assert.deepEqual(orderProfiles(profiles, { name: 'AL NOOR' }).map((p) => p.id), ['0', '1']);
+	assert.deepEqual(orderProfiles(profiles, { name: 'Al Noor', trn: '100123456800003' }).map((p) => p.id), ['1']);
+	assert.deepEqual(orderProfiles(profiles, { name: 'Al Noor', trn: '100123456900003' }), [], 'a TRN of neither');
 });
 
 test('Only hourly work bills its hours', () => {

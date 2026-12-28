@@ -477,7 +477,10 @@ with a sample: held against a real leaf it shows how far to move each field. No 
 Banks' leaves differ; measure yours and adjust before printing real cheques.
 
 Printing (`POST /cheques/print`, accountants with purchases; the full scope for API tokens) puts each issued cheque on
-a page the size of its leaf. A cheque printed before needs a reprint reason (`409 reprint`), kept in its history.
+a page the size of its leaf. A cheque printed before needs a reprint reason (`409 reprint`), kept in its history. The
+amount in words shrinks down to 6 points to fit on its two lines; one that still does not fit, or a payee's name longer
+than its line, is not printed (`409 cheque_words_overflow`, `cheque_payee_overflow`): use a smaller text or a wider line in
+the book's layout.
 
 **Payment batches by cheque.** A supplier payment batch made with `method: "cheque"` needs no IBANs: marking it sent
 issues one cheque per supplier for its bills (from the account's newest cheque book when there is one) and the batch
@@ -703,7 +706,7 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | GET / PUT | `/cheques/:id` | `{ number?, bank?, party?, memo?, cheque_date? }` while held or outstanding | `Cheque` |
 | POST | `/cheques/:id/{deposit,clear,bounce,partial,undo_partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |
 | POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id?, allow_duplicate? }` | `201` the new `Cheque`; `422 date: before_bounce`, `409 duplicate` |
-| POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint` |
+| POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint`, `cheque_words_overflow`, `cheque_payee_overflow` |
 | GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book, `409 cheque_book_overlap` |
 | PUT | `/bank/cheque-books/:id` | `{ layout }` | book; `422 layout.<field>: out_of_range` |
 | POST | `/bank/cheque-books/:id/void` | `{ number, reason }` | book |

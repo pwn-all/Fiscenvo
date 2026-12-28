@@ -132,14 +132,70 @@ struct Identity {
     legal: bool,
     numbered: bool,
     value: String,
+    /// Who issued the numbered document: two countries can give the same number to two people. Empty: not recorded.
+    issuer: String,
+    /// The folded name beside a number whose issuer is not recorded: such a number alone says nobody.
+    name: String,
 }
 
 impl Person {
-    fn identity(&self) -> Identity {
-        let id = v::fold(self.particulars.id_number.as_deref().unwrap_or_default());
-        let numbered = !id.is_empty();
-        Identity { legal: self.kind == "legal", numbered, value: if numbered { id } else { v::fold(&self.name) } }
+    fn number(&self) -> String {
+        v::fold(self.particulars.id_number.as_deref().unwrap_or_default())
     }
+
+    /// The country that issued its document, one way however it is written ("UAE", "United Arab Emirates", "AE").
+    fn issuer(&self) -> String {
+        let country = self.particulars.id_country.as_deref().unwrap_or_default();
+        crate::crm_import::country(country).unwrap_or_else(|| v::fold(country))
+    }
+
+    fn identity(&self) -> Identity {
+        let (legal, id, issuer) = (self.kind == "legal", self.number(), self.issuer());
+        if id.is_empty() {
+            return Identity { legal, value: v::fold(&self.name), ..Default::default() };
+        }
+        let name = if issuer.is_empty() { v::fold(&self.name) } else { String::new() };
+        Identity { legal, numbered: true, value: id, issuer, name }
+    }
+}
+
+/// `p` and everybody behind it: its owners and the person it represents.
+fn each(p: &mut Person, f: &mut dyn FnMut(&mut Person)) {
+    f(p);
+    p.owners.iter_mut().for_each(|o| each(o, f));
+    if let Some(r) = p.represented.as_deref_mut() {
+        each(r, f);
+    }
+}
+
+/// Entries whose document's issuer is not recorded take that of the one entry with the same number and name that has it.
+/// `any_name`: whatever the name, for asking whether it matters who they are (`continuity_keeps`).
+fn fill_issuers(people: &mut [&mut Person], any_name: bool) {
+    let key = |p: &Person| (p.kind == "legal", p.number(), if any_name { String::new() } else { v::fold(&p.name) });
+    let mut known: BTreeMap<_, BTreeMap<String, Option<String>>> = BTreeMap::new();
+    for p in people.iter_mut() {
+        each(p, &mut |q| {
+            if !q.number().is_empty() && !q.issuer().is_empty() {
+                known.entry(key(q)).or_default().insert(q.issuer(), q.particulars.id_country.clone());
+            }
+        });
+    }
+    for p in people.iter_mut() {
+        each(p, &mut |q| {
+            if q.issuer().is_empty()
+                && let Some(one) = known.get(&key(q)).filter(|m| m.len() == 1)
+            {
+                q.particulars.id_country = one.values().next().cloned().flatten();
+            }
+        });
+    }
+}
+
+/// `people` as `beneficial` reads them: the issuer one entry gives a document counts for the same person's others.
+fn with_issuers(people: &[Person]) -> Vec<Person> {
+    let mut out = people.to_vec();
+    fill_issuers(&mut out.iter_mut().collect::<Vec<_>>(), false);
+    out
 }
 
 /// Beneficial owners of `people`, who together own 100% of the company. Legal persons are not listed:
@@ -147,7 +203,7 @@ impl Person {
 /// nobody reaches 25%, nobody has control, and no senior manager was named.
 pub fn beneficial(people: &[Person]) -> (Vec<Beneficial>, bool) {
     let mut owned: BTreeMap<Identity, Person> = BTreeMap::new();
-    for p in people {
+    for p in &with_issuers(people) {
         walk(p, p.percent, &mut owned);
     }
     let senior_only = !owned.values().any(|p| p.percent >= dec(BO_MIN) || p.control);
@@ -247,24 +303,18 @@ fn continuity(snapshots: &[Vec<(Identity, Decimal)>]) -> Decimal {
     least.map_or(Decimal::ZERO, |m| m.values().copied().sum())
 }
 
-/// Entries saved without an ID number (before particulars were kept) take the number of the one numbered entry of the
+/// Entries saved without an ID number (before particulars were kept) take the document of the one numbered entry of the
 /// same name and kind, as `tenure` follows an owner: adding a passport number to an unchanged holder is no change of
 /// persons (CT Law Art. 39(1)(a)). A name under two numbers stays apart.
 fn fill_ids(people: &mut [&mut Person]) {
-    fn each(p: &mut Person, f: &mut dyn FnMut(&mut Person)) {
-        f(p);
-        p.owners.iter_mut().for_each(|o| each(o, f));
-        if let Some(r) = p.represented.as_deref_mut() {
-            each(r, f);
-        }
-    }
     let key = |p: &Person| (p.kind == "legal", v::fold(&p.name));
-    let mut ids: BTreeMap<(bool, String), BTreeMap<String, Option<String>>> = BTreeMap::new();
+    let mut ids: BTreeMap<(bool, String), BTreeMap<Identity, (Option<String>, Option<String>)>> = BTreeMap::new();
     for p in people.iter_mut() {
         each(p, &mut |q| {
             let k = q.identity();
             if k.numbered {
-                ids.entry(key(q)).or_default().insert(k.value, q.particulars.id_number.clone());
+                let document = (q.particulars.id_number.clone(), q.particulars.id_country.clone());
+                ids.entry(key(q)).or_default().insert(k, document);
             }
         });
     }
@@ -272,8 +322,9 @@ fn fill_ids(people: &mut [&mut Person]) {
         each(p, &mut |q| {
             if !q.identity().numbered
                 && let Some(one) = ids.get(&key(q)).filter(|m| m.len() == 1)
+                && let Some((number, country)) = one.values().next().cloned()
             {
-                q.particulars.id_number = one.values().next().cloned().flatten();
+                (q.particulars.id_number, q.particulars.id_country) = (number, country);
             }
         });
     }
@@ -289,6 +340,29 @@ pub fn exempt(jurisdiction: &str) -> bool {
         jurisdiction.trim().to_ascii_lowercase().as_str(),
         "difc" | "adgm" | "financial_free_zone" | "ffz" | "government"
     )
+}
+
+/// Entries that name different people under one document number say who issued it (`id_country: required`): the same
+/// number from two issuers is two people, from one issuer one person, and which it is cannot be guessed.
+fn check_documents(people: &[Person], e: &mut Errors) {
+    fn go(p: &Person, at: String, out: &mut Vec<(String, Identity, String)>) {
+        out.push((at.clone(), p.identity(), v::fold(&p.name)));
+        p.owners.iter().enumerate().for_each(|(i, o)| go(o, format!("{at}.owners.{i}"), out));
+        if let Some(r) = &p.represented {
+            go(r, format!("{at}.represented.0"), out);
+        }
+    }
+    let mut all = Vec::new();
+    people.iter().enumerate().for_each(|(i, p)| go(p, format!("people.{i}"), &mut all));
+    let mut names: BTreeMap<(bool, String), std::collections::BTreeSet<String>> = BTreeMap::new();
+    for (_, id, name) in all.iter().filter(|(_, id, _)| id.numbered) {
+        names.entry((id.legal, id.value.clone())).or_default().insert(name.clone());
+    }
+    for (at, id, _) in all.iter().filter(|(_, id, _)| id.numbered && id.issuer.is_empty()) {
+        if names[&(id.legal, id.value.clone())].len() > 1 {
+            e.add(format!("{at}.id_country"), "required");
+        }
+    }
 }
 
 /// `top`: the company's own shareholders must add up to 100%. A legal person's owners may be a partial
@@ -554,6 +628,7 @@ async fn save_shareholders(
     let day = v::parse_date(&req.effective_on).ok_or_else(|| AppError::field("effective_on", "invalid_date"))?;
     let mut e = Errors::default();
     check_people(&req.people, &mut e, "people", true);
+    check_documents(&req.people, &mut e);
     e.finish()?;
     let (bos, warn) = beneficial(&req.people);
     // The company row is held, so a double submit cannot add the same register twice.
@@ -678,14 +753,17 @@ struct ExportQuery {
 
 /// A new shareholder snapshot need not interrupt beneficial ownership. Join adjacent
 /// intervals for the same owner, ignoring rows superseded on the day they began (Art. 8(2)(d)–(e)).
-/// The owner is followed by identity; a row without an identifier (saved before particulars were kept) by name.
+/// The owner is followed by identity; a row without an identifier (saved before particulars were kept), or a number
+/// whose issuer one of the two lacks, by name.
 fn tenure(history: &[Held], owner: &Beneficial, on: Date) -> Option<(Date, Option<Date>)> {
     let same = |p: &Person| {
-        let k = p.identity();
-        if k.numbered && owner.identity.numbered {
-            k == owner.identity
+        let (k, o) = (p.identity(), &owner.identity);
+        let both = |a: &str, b: &str| !a.is_empty() && !b.is_empty();
+        let named = v::fold(&p.name) == v::fold(&owner.name);
+        if k.numbered && o.numbered {
+            k.value == o.value && if both(&k.issuer, &o.issuer) { k.issuer == o.issuer } else { named }
         } else {
-            v::fold(&p.name) == v::fold(&owner.name)
+            named
         }
     };
     let mut period: Option<(Date, Option<Date>)> = None;
@@ -851,7 +929,8 @@ pub async fn held_by_company(
 /// CT Law Art. 39(1)(a) (and MD 24/2026 Art. 5(1)(a)) from each of `froms` (the start of a Tax Period a loss or credit
 /// arose in) to `to` (the end of the period using it): whether the same persons held at least 50% on that day and after
 /// every change up to `to`. `None` when the register does not say who held the company on that day (the return keeps
-/// its own answer, which defaults to losses continuing).
+/// its own answer, which defaults to losses continuing), or when the answer turns on whether two names under one document
+/// number, whose issuer is not recorded, are one person.
 pub async fn continuity_keeps(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -859,7 +938,15 @@ pub async fn continuity_keeps(
     to: Date,
 ) -> AppResult<Vec<Option<bool>>> {
     let mut all = all_rows(st, ctx, "shareholder").await?;
-    fill_ids(&mut all.iter_mut().map(|r| &mut r.person).collect::<Vec<_>>());
+    // An entry corrected on the day it starts never counted: neither does the ID number it had.
+    all.retain(|r| r.ended_on != Some(r.effective_on));
+    let filled = |any_name: bool| {
+        let mut people: Vec<Person> = all.iter().map(|r| r.person.clone()).collect();
+        fill_issuers(&mut people.iter_mut().collect::<Vec<_>>(), any_name);
+        fill_ids(&mut people.iter_mut().collect::<Vec<_>>());
+        people
+    };
+    let (apart, together) = (filled(false), filled(true));
     let keeps = |from: Date| {
         if !all.iter().any(|r| in_force(r, from)) {
             return None;
@@ -868,11 +955,17 @@ pub async fn continuity_keeps(
         days.push(from);
         days.sort();
         days.dedup();
-        let snapshots: Vec<_> = days
-            .iter()
-            .map(|d| holdings(&all.iter().filter(|r| in_force(r, *d)).map(|r| r.person.clone()).collect::<Vec<_>>()))
-            .collect();
-        Some(keeps_losses(continuity(&snapshots)))
+        let held = |people: &[Person]| -> Vec<Vec<(Identity, Decimal)>> {
+            let on = |d: &Date| {
+                let there = all.iter().zip(people).filter(|(r, _)| in_force(r, *d));
+                holdings(&there.map(|(_, p)| p.clone()).collect::<Vec<_>>())
+            };
+            days.iter().map(on).collect()
+        };
+        let mut one = held(&together);
+        one.iter_mut().flatten().for_each(|(id, _)| id.name.clear());
+        let kept = keeps_losses(continuity(&held(&apart)));
+        (kept == keeps_losses(continuity(&one))).then_some(kept)
     };
     Ok(froms.iter().map(|f| keeps(*f)).collect())
 }
@@ -881,10 +974,10 @@ pub async fn continuity_keeps(
 async fn related(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let people = rows(&st, &ctx, "shareholder", None).await?;
-    let (bos, _) = beneficial(&people.iter().map(|r| r.person.clone()).collect::<Vec<_>>());
+    let people = with_issuers(&people.into_iter().map(|r| r.person).collect::<Vec<_>>());
+    let (bos, _) = beneficial(&people);
     let mut seen: BTreeMap<Identity, (String, Decimal)> = BTreeMap::new();
-    for r in &people {
-        let p = &r.person;
+    for p in &people {
         seen.entry(p.identity()).or_insert_with(|| (p.name.clone(), Decimal::ZERO)).1 += p.percent;
     }
     for b in bos {
@@ -1012,6 +1105,40 @@ mod tests {
     }
 
     #[test]
+    fn a_document_number_is_one_person_only_with_its_issuer() {
+        let doc = |name: &str, pct: i64, id: &str, country: &str| {
+            let mut p = n(name, pct);
+            p.particulars.id_number = Some(id.into());
+            p.particulars.id_country = Some(country.into()).filter(|c: &String| !c.is_empty());
+            p
+        };
+        // 15% each under one number of two countries: two people, so only the holder of 70% is a beneficial owner.
+        let owners = |a: &str, b: &str| {
+            let people = [doc("Ravi", 15, "P1", a), doc("Imran", 15, "P1", b), doc("Nora", 70, "P2", "AE")];
+            let mut e = Errors::default();
+            check_documents(&people, &mut e);
+            (beneficial(&people).0.iter().map(|b| b.percent).collect::<Vec<_>>(), e.0.len())
+        };
+        assert_eq!(owners("India", "Pakistan"), (vec![dec(70)], 0));
+        assert_eq!(owners("India", "in"), (vec![dec(70), dec(30)], 0), "one issuer, one person");
+        assert_eq!(owners("India", ""), (vec![dec(70)], 1), "asked for the one without an issuer");
+        assert_eq!(owners("", ""), (vec![dec(70)], 2));
+        // The same person directly and through a company, the issuer given once: 10% + 20% = 30%.
+        let mut mid = pct("Mid", "legal", "20");
+        mid.owners = vec![doc("Ravi", 100, "P1", "")];
+        let people = [doc("Ravi", 10, "P1", "India"), mid, doc("Nora", 70, "P2", "AE")];
+        let mut e = Errors::default();
+        check_documents(&people, &mut e);
+        assert!(e.0.is_empty());
+        assert_eq!(beneficial(&people).0.iter().map(|b| b.percent).collect::<Vec<_>>(), [dec(70), dec(30)]);
+        // All of it passes to somebody else whose passport has the same number: nothing was held throughout.
+        let held = |a: Person, b: Person| continuity(&[holdings(&[a]), holdings(&[b])]);
+        assert_eq!(held(doc("Ravi", 100, "P1", "India"), doc("Imran", 100, "P1", "Pakistan")), Decimal::ZERO);
+        assert_eq!(held(doc("Ravi", 100, "P1", "India"), doc("Ravi Kumar", 100, "P1", "IN")), dec(100));
+        assert_eq!(held(doc("Ravi", 100, "P1", ""), doc("Imran", 100, "P1", "")), Decimal::ZERO);
+    }
+
+    #[test]
     fn holdings_look_through_chains_and_keep_the_unexplained_part() {
         let mut b = pct("B Ltd", "legal", "40");
         b.owners = vec![pct("C", "natural", "70")];
@@ -1084,6 +1211,7 @@ mod tests {
         let held = |name: &str, id: Option<&str>, from: &str, to: Option<&str>| {
             let mut person = n(name, 100);
             person.particulars.id_number = id.map(str::to_string);
+            person.particulars.id_country = id.map(|_| "UAE".into());
             Held {
                 id: Uuid::nil(),
                 effective_on: d(from),
@@ -1100,6 +1228,7 @@ mod tests {
         let owner = |name: &str| {
             let mut p = n(name, 100);
             p.particulars.id_number = Some("P1".into());
+            p.particulars.id_country = Some("United Arab Emirates".into());
             beneficial(&[p]).0.remove(0)
         };
         assert_eq!(tenure(&history, &owner("Zain"), d("2025-08-01")), Some((d("2025-01-01"), None)));

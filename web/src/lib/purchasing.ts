@@ -94,7 +94,11 @@ export type Supplier = { lead_time_days?: number; safety_days?: number; name: st
 /** The supplier of an order after another name is typed (`before`: the name it had). A known one brings its own details, empty
  * where it has none; for a name nobody knows, nothing stays of a known one before it. */
 export function namedSupplier(known: Supplier[], before: string, typed: Supplier): Supplier {
-	const find = (name: string) => known.find((x) => x.name.toLowerCase() === name.trim().toLowerCase());
+	// Two suppliers of one name: neither is brought in unasked, the user says which (`orderProfiles`).
+	const find = (name: string) => {
+		const all = known.filter((x) => x.name.toLowerCase() === name.trim().toLowerCase());
+		return new Set(all.map((x) => x.trn).filter(Boolean)).size > 1 ? undefined : all[0];
+	};
 	const [was, now] = [find(before), find(typed.name)];
 	if (!now) return was ? { name: typed.name, country: 'AE', trn: '', email: '', address: '' } : typed;
 	const kept = was === now ? typed : undefined;
@@ -114,6 +118,8 @@ export type PoLine = {
 };
 export type PoInput = {
 	supplier: Supplier;
+	/** The supplier profile it belongs to: only its portal shows the order. Absent: none, or several fit. */
+	supplier_id?: string | null;
 	issue_date: string;
 	expected_date?: string | null;
 	currency: string;

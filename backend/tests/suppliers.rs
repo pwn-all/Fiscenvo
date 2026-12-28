@@ -2782,3 +2782,67 @@ async fn a_supplier_changed_meanwhile_is_not_overwritten() {
     let (status, err) = ceo.call("PUT", &path, Some(save("ABC", abc["iban"].as_str(), &json!("yesterday")))).await;
     assert_eq!((status, err["fields"]["updated_at"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
 }
+
+#[tokio::test]
+async fn an_order_shows_in_the_portal_of_one_supplier() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let (mut ceo, base, _) = bills_company(&app, "namesakes").await;
+    let (sup, pos) = (format!("{base}/suppliers"), format!("{base}/purchase-orders"));
+    let mut ids = Vec::new();
+    let mut links = Vec::new();
+    for trn in ["100123456700003", "100123456800003"] {
+        let s = ceo.ok("POST", &sup, Some(json!({ "name": "Al Noor", "trn": trn }))).await;
+        let id = s["id"].as_str().unwrap().to_string();
+        let made = ceo.ok("POST", &format!("{sup}/{id}/portal"), Some(json!({}))).await;
+        links.push(link(made["url"].as_str().unwrap()));
+        ids.push(id);
+    }
+    let po = |trn: Option<&str>, supplier: Option<&str>| {
+        json!({ "supplier": { "name": "AL NOOR", "trn": trn, "country": "AE" }, "supplier_id": supplier,
+                "issue_date": day(0), "currency": "AED",
+                "lines": [{ "description": "Paper", "quantity": "1", "unit_code": "C62", "unit_price": "10", "tax_category": "S" }] })
+    };
+    let refresh = format!("{base}/automation/run");
+    let shown = async |ceo: &mut Browser| {
+        ceo.ok("POST", &refresh, None).await;
+        let mut out = Vec::new();
+        for l in &links {
+            out.push(numbers(&view(&app, l).await.1.unwrap()["orders"]));
+        }
+        (out.remove(0), out.remove(0))
+    };
+    // No TRN and two suppliers of that name: neither sees its prices, nor may answer it.
+    let open = ceo.ok("POST", &pos, Some(po(None, None))).await;
+    assert_eq!(open["supplier_id"], Value::Null);
+    let (open_id, open_no) = (open["id"].as_str().unwrap(), open["number"].as_str().unwrap().to_string());
+    ceo.ok("POST", &format!("{pos}/{open_id}/mark-sent"), None).await;
+    assert_eq!(shown(&mut ceo).await, (vec![], vec![]));
+    let answer = json!({ "decision": "accepted", "version": "x" });
+    for l in &links {
+        let (status, err) =
+            public(&app, l, "POST", &format!("/orders/{open_id}"), Some(answer.clone()), &l.proof).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_closed")));
+    }
+    // Chosen: that one's only. A supplier it cannot be is refused.
+    let other = ceo.ok("POST", &sup, Some(json!({ "name": "Desert Ink" }))).await;
+    let pick = format!("{pos}/{open_id}/supplier");
+    let (status, err) = ceo.call("PUT", &pick, Some(json!({ "supplier_id": other["id"] }))).await;
+    assert_eq!((status, err["fields"]["supplier_id"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")));
+    ceo.ok("PUT", &pick, Some(json!({ "supplier_id": ids[1] }))).await;
+    assert_eq!(shown(&mut ceo).await, (vec![], vec![open_no.clone()]));
+    // By its TRN, and by the supplier chosen on the order itself.
+    let by_trn = ceo.ok("POST", &pos, Some(po(Some("100123456700003"), None))).await;
+    assert_eq!(by_trn["supplier_id"], json!(ids[0]));
+    let by_choice = ceo.ok("POST", &pos, Some(po(None, Some(&ids[0])))).await;
+    for o in [&by_trn, &by_choice] {
+        ceo.ok("POST", &format!("{pos}/{}/mark-sent", o["id"].as_str().unwrap()), None).await;
+    }
+    let mut first = vec![by_trn["number"].as_str().unwrap().to_string(), by_choice["number"].as_str().unwrap().into()];
+    first.sort();
+    assert_eq!(shown(&mut ceo).await, (first, vec![open_no]));
+}

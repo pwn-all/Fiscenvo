@@ -2409,26 +2409,12 @@ pub async fn classify(st: &AppState, ctx: &CompanyCtx, c: &CampaignData, reply: 
 
 /// The text a person wrote: the plain part (else the HTML without tags), without the quoted thread.
 pub(crate) fn reply_text(m: &mail_parser::Message) -> String {
-    let body =
-        m.body_text(0).map(|t| t.to_string()).or_else(|| m.body_html(0).map(|h| strip_tags(&h))).unwrap_or_default();
+    let body = m
+        .body_text(0)
+        .map(|t| t.to_string())
+        .or_else(|| m.body_html(0).map(|h| crate::crm_import::plain(&h)))
+        .unwrap_or_default();
     strip_quoted(&body)
-}
-
-fn strip_tags(html: &str) -> String {
-    let mut out = String::new();
-    let mut tag = false;
-    for ch in html.chars() {
-        match ch {
-            '<' => tag = true,
-            '>' => {
-                tag = false;
-                out.push(' ');
-            }
-            _ if !tag => out.push(ch),
-            _ => {}
-        }
-    }
-    out.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">")
 }
 
 /// Cuts the quoted earlier messages a mail client appends.

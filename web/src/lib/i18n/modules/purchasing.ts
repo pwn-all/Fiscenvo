@@ -1,5 +1,7 @@
 // Strings for purchase orders and expense approvals. `ar` must cover every key of `en`.
 export const en = {
+	'po.which_supplier': 'Which supplier is it for?',
+	'po.which_supplier_hint': 'Several suppliers have this name. Until you choose one, the order shows in no supplier\'s portal.',
 	'nav.purchase_orders': 'Purchase orders',
 	'nav.approvals': 'Approvals',
 
@@ -133,6 +135,8 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'po.which_supplier': 'لأي مورد هذا الأمر؟',
+	'po.which_supplier_hint': 'يحمل عدة موردين هذا الاسم. إلى أن تختار أحدهم، لا يظهر الأمر في بوابة أي مورد.',
 	'nav.purchase_orders': 'أوامر الشراء',
 	'nav.approvals': 'الموافقات',
 
