@@ -100,6 +100,11 @@ impl BasisHistory {
         self.previous = Some(r.basis);
     }
 
+    /// What a company on the cash basis so far brings into its first period of a Tax Group, always on the accrual basis.
+    pub fn into_accrual(&self) -> Decimal {
+        if self.previous == Some(Basis::Cash) { round2(self.accrual_less_cash) } else { Decimal::ZERO }
+    }
+
     pub fn apply(&self, input: &mut Input) {
         let basis = compute_basis(input);
         input.basis_change = self.previous.filter(|b| *b != basis).map(|from| {
@@ -709,6 +714,10 @@ pub struct Result {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub basis_change: Option<BasisChange>,
     pub revenue: Decimal,
+    /// A natural person's business turnover of the calendar year: Small Business Relief takes the higher of the two
+    /// (`relief_revenue`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turnover: Option<Decimal>,
     pub accounting_income: Decimal,
     pub add_backs: Decimal,
     pub exempt_income: Decimal,
@@ -814,6 +823,12 @@ pub struct Result {
 }
 
 impl Result {
+    /// The revenue Small Business Relief tests (Art. 21(1)(a)), in this period and as an earlier one of later periods: a
+    /// natural person's other businesses count, so the higher of these books' and the turnover declared.
+    pub(crate) fn relief_revenue(&self) -> Decimal {
+        self.revenue.max(self.turnover.unwrap_or_default())
+    }
+
     /// A loss or R&D credit that arose in the Tax Period ending `origin` meets this period's ownership test, as far as the
     /// shareholder register decided it (`continuity_cut`).
     pub(crate) fn passes(&self, origin: Date) -> bool {
@@ -992,6 +1007,7 @@ pub(crate) fn compute_with_attribution(
     // 3. Taxable income before losses: every adjustment, then the interest limitation, which comes after all of them
     // and before the loss rules (FTA guide CTGIDL1 §4.1; MD 126/2023 Art. 10).
     out.revenue = round2(f.revenue);
+    out.turnover = inp.turnover.filter(|_| inp.entity == Entity::NaturalPerson);
     out.accounting_income = round2(f.accounting_income);
     out.add_backs = f.add_backs.total();
     out.exempt_income = round2(f.exempt_income);
@@ -1059,6 +1075,7 @@ pub(crate) fn compute_with_attribution(
     // 4. Small Business Relief.
     let (from, to) = sbr_window();
     let limit = Decimal::from(SMALL_BUSINESS_LIMIT);
+    let relief_revenue = out.revenue.max(out.turnover.unwrap_or_default()); // `Result::relief_revenue`
     let blockers = &mut out.sbr_blockers;
     if !inp.resident {
         blockers.push("non_resident".into());
@@ -1069,7 +1086,7 @@ pub(crate) fn compute_with_attribution(
     if inp.mne_member {
         blockers.push("mne_group_member".into());
     }
-    if out.revenue > limit {
+    if relief_revenue > limit {
         blockers.push("revenue_above_limit".into());
     }
     // Earlier Tax Periods count; financial years before CT started are not Tax Periods.
@@ -1538,8 +1555,9 @@ pub(crate) fn correct_revenue(r: &mut Result, amount: Decimal, prior_high: Optio
     }
     let elected = r.sbr_applied || r.warnings.iter().any(|w| w == "sbr_elected_but_not_eligible");
     r.revenue = round2(r.revenue + amount);
+    r.turnover = r.turnover.map(|t| round2(t + amount));
     r.sbr_blockers.retain(|b| b != "revenue_above_limit");
-    if r.revenue > Decimal::from(SMALL_BUSINESS_LIMIT) {
+    if r.relief_revenue() > Decimal::from(SMALL_BUSINESS_LIMIT) {
         r.sbr_blockers.push("revenue_above_limit".into());
     }
     match prior_high {
@@ -2987,6 +3005,28 @@ mod tests {
         fz.qualifying_free_zone = true;
         fz.mne_member = true;
         assert_eq!(compute(&fz).sbr_blockers, ["qualifying_free_zone_person", "mne_group_member"]);
+    }
+
+    /// A person with two licences keeps one here (revenue 1,200,000, profit 600,000): the turnover declared for both
+    /// decides (Art. 21(1)(a)), also in a disclosure and for later periods. 9% of 600,000 - 375,000 is 20,250.
+    #[test]
+    fn a_natural_persons_turnover_decides_the_relief() {
+        let (s, e) = year(2026);
+        let mut i = input(s, e, "600000", "1200000");
+        (i.entity, i.sbr_elected) = (Entity::NaturalPerson, true);
+        for (turnover, applied, tax) in [("3000000", true, "0.00"), ("3000000.01", false, "20250.00")] {
+            i.turnover = Some(d(turnover));
+            let r = compute(&i);
+            assert_eq!((r.sbr_applied, r.tax, r.relief_revenue()), (applied, d(tax), d(turnover)), "{turnover}");
+            assert_eq!(r.revenue, d("1200000.00"), "the return's revenue is the books'");
+        }
+        i.turnover = Some(d("2999999.99"));
+        let mut r = compute(&i);
+        correct_revenue(&mut r, d("0.02"), None);
+        assert_eq!((r.sbr_applied, r.sbr_blockers.as_slice()), (false, &["revenue_above_limit".to_string()][..]));
+        // Of a company the field says nothing.
+        (i.entity, i.turnover) = (Entity::Juridical, Some(d("5000000")));
+        assert!(compute(&i).sbr_applied);
     }
 
     #[test]

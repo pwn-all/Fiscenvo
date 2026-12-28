@@ -1126,9 +1126,14 @@ pub fn tables(company: &str, title: &str, sheets: &[Sheet]) -> Result<Vec<u8>, S
 }
 
 fn finish(l: &Layout, title: &str) -> Result<Vec<u8>, String> {
+    finish_sized(l, title, W, H)
+}
+
+/// `finish` on pages of `w` × `h` points.
+fn finish_sized(l: &Layout, title: &str, w: f32, h: f32) -> Result<Vec<u8>, String> {
     let mut doc = Document::new();
     doc.set_metadata(Metadata::new().title(title.trim().to_string()).creator(crate::version::product()));
-    draw(&mut doc, l);
+    draw_sized(&mut doc, l, w, h);
     doc.finish().map_err(|e| format!("PDF: {e:?}"))
 }
 
@@ -1935,61 +1940,149 @@ pub fn bundle(c: &Cover, attachments: &[Attachment], slot: Option<&ProbeSlot>) -
     doc.finish().map_err(|e| format!("PDF: {e:?}"))
 }
 
-/// A report as a table on A4: title, notes, then rows. The first column is text
-/// (wrapped), the others are right-aligned; empty rows leave a gap and a row whose other cells are
-/// all empty is a bold section heading. Used for tax schedules (transfer pricing, tax groups).
+/// A report as a table on A4, on its side above six columns: title, notes, then rows. Columns share the width by their
+/// content and every cell wraps in its own; figures are right-aligned; empty rows leave a gap and a row whose other cells
+/// are all empty is a bold section heading across the page. Used for the return files and the report downloads.
 pub fn table(title: &str, notes: &[String], header: &[String], rows: &[Vec<String>]) -> Result<Vec<u8>, String> {
+    let (l, (w, h)) = table_layout(title, notes, header, rows);
+    finish_sized(&l, title, w, h)
+}
+
+fn table_layout(title: &str, notes: &[String], header: &[String], rows: &[Vec<String>]) -> (Layout, (f32, f32)) {
     let mut l = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
-    let content = W - 2.0 * M;
     let n = header.len().max(1);
-    // The text column takes what the figure columns leave (at least a third of the page).
-    let figure = if n > 1 { (content * 0.66 / (n - 1) as f32).min(95.0) } else { 0.0 };
-    let first = content - figure * (n - 1) as f32;
+    let (w, h) = if n > 6 { (H, W) } else { (W, H) };
+    let (content, bottom, pad) = (w - 2.0 * M, h - 60.0, 6.0);
+    let is_heading = |row: &[String]| row.iter().skip(1).all(|c| c.is_empty());
+    let is_figure = |c: &str| c.trim_end_matches('%').replace(',', "").parse::<Decimal>().is_ok();
+    let cells = |c: usize| {
+        let filled = rows.iter().filter(|r| !is_heading(r)).filter_map(move |r| r.get(c));
+        filled.map(|v| crate::calc::plain_zero(v)).filter(|v| !v.is_empty())
+    };
+    // A column of figures may hold a word or two (an audit answer among the amounts of a return).
+    let figures: Vec<bool> = (0..n)
+        .map(|c| {
+            let (all, figures) = cells(c).fold((0, 0), |(a, f), v| (a + 1, f + usize::from(is_figure(v))));
+            figures * 2 > all
+        })
+        .collect();
+    // What each column needs at least (its figures and the longest word whole) and at most (no cell wrapped), in ems.
+    let word = |text: &str| text.split_whitespace().max_by_key(|x| x.chars().count()).unwrap_or("").to_string();
+    let (mut least, mut most) = (vec![0.0f32; n], vec![0.0f32; n]);
+    for c in 0..n {
+        let mut longest = String::new();
+        for v in cells(c) {
+            // No line of a page holds more than 300 characters.
+            let start = v.char_indices().nth(300).map_or(v, |(end, _)| &v[..end]);
+            let width = l.sh.width(start, 1.0, false);
+            most[c] = most[c].max(width);
+            if figures[c] && is_figure(v) {
+                least[c] = least[c].max(width);
+            } else if word(v).chars().count() > longest.chars().count() {
+                longest = word(v);
+            }
+        }
+        // One long word (a reference, an address) breaks rather than takes the page.
+        least[c] = least[c].max(l.sh.width(&longest, 1.0, false).min(8.0));
+        for x in header.get(c).into_iter().flat_map(|x| x.split_whitespace()) {
+            least[c] = least[c].max(l.sh.width(x, 1.0, true));
+        }
+        most[c] = most[c].max(least[c]);
+    }
+    let needs = |em: &[f32], size: f32| em.iter().sum::<f32>() * size + pad * n as f32;
+    let mut size = 8.0f32;
+    while size > 4.5 && needs(&least, size) > content {
+        size -= 0.25;
+    }
+    let (low, high) = (needs(&least, size), needs(&most, size));
+    let widths: Vec<f32> = (0..n)
+        .map(|c| {
+            let (low_c, high_c) = (least[c] * size + pad, most[c] * size + pad);
+            if high <= content {
+                high_c * content / high
+            } else if low <= content {
+                low_c + (high_c - low_c) * (content - low) / (high - low)
+            } else {
+                low_c * content / low
+            }
+        })
+        .collect();
+    let leading = size * 1.375;
+    // The cells of a row, each wrapped in its column, a line of the page at a time.
+    let wrapped = |l: &Layout, row: &[String], bold: bool| -> Vec<Vec<String>> {
+        let cell = |c: usize| row.get(c).map(|v| crate::calc::plain_zero(v)).unwrap_or("");
+        (0..n).map(|c| l.sh.wrap(cell(c), size, bold, widths[c] - pad + 0.1)).collect()
+    };
+    let height = |cells: &[Vec<String>]| cells.iter().map(Vec::len).max().unwrap_or(0).max(1);
+    let line = |l: &mut Layout, y: f32, cells: &[Vec<String>], k: usize, bold: bool| {
+        let mut x = M;
+        for (c, width) in widths.iter().enumerate() {
+            let text = cells[c].get(k).map(String::as_str).unwrap_or("");
+            if figures[c] {
+                l.right(x + width - pad / 2.0, y, size, bold, INK, text);
+            } else {
+                l.text(x + pad / 2.0, y, size, bold, INK, text);
+            }
+            x += width;
+        }
+    };
+    let heads = wrapped(&l, header, true);
+    let head = |l: &mut Layout, y: f32| {
+        let lines = height(&heads);
+        l.rect(M, y - size - 2.0, content, leading * lines as f32 + 4.0, SHADE);
+        for k in 0..lines {
+            line(l, y + leading * k as f32, &heads, k, true);
+        }
+        y + leading * lines as f32 + 5.0
+    };
     let top = M + 14.0;
     let mut y = top;
-    l.text(M, y, 14.0, true, INK, title);
-    y += 22.0;
+    for text in l.sh.wrap(title, 14.0, true, content) {
+        l.text(M, y, 14.0, true, INK, &text);
+        y += 22.0;
+    }
     for note in notes {
         y = l.para(y, content, 8.5, false, MUTED, note);
     }
-    y += 6.0;
-    let head = |l: &mut Layout, y: f32| {
-        l.rect(M, y - 10.0, content, 15.0, SHADE);
-        for (i, h) in header.iter().enumerate() {
-            if i == 0 {
-                l.text(M + 3.0, y, 7.5, true, INK, h);
-            } else {
-                l.right(M + first + figure * i as f32 - 3.0, y, 7.5, true, INK, h);
-            }
-        }
-        y + 16.0
-    };
-    y = head(&mut l, y);
+    y = head(&mut l, y + 6.0);
+    let page = bottom - head(&mut Layout { sh: Shaper::new(), pages: vec![Vec::new()] }, top);
     for row in rows {
-        let heading = row.iter().skip(1).all(|c| c.is_empty());
-        let lines = l.sh.wrap(row.first().map(String::as_str).unwrap_or(""), 8.0, heading, first - 6.0);
-        let height = 11.0 * lines.len() as f32 + 3.0;
-        if y + height > BOTTOM {
+        let heading = is_heading(row);
+        let cells = if heading {
+            vec![l.sh.wrap(row.first().map(String::as_str).unwrap_or(""), size, true, content - pad)]
+        } else {
+            wrapped(&l, row, false)
+        };
+        let lines = height(&cells);
+        // Kept together unless it is taller than a page.
+        if y + leading * lines as f32 > bottom && leading * lines as f32 <= page {
             l.pages.push(Vec::new());
             y = head(&mut l, top);
         }
-        for (k, line) in lines.iter().enumerate() {
-            l.text(M + 3.0, y + 11.0 * k as f32, 8.0, heading, INK, line);
+        for k in 0..lines {
+            if y + leading > bottom {
+                l.pages.push(Vec::new());
+                y = head(&mut l, top);
+            }
+            if heading {
+                l.text(M + pad / 2.0, y, size, true, INK, cells[0].get(k).map(String::as_str).unwrap_or(""));
+            } else {
+                line(&mut l, y, &cells, k, false);
+            }
+            y += leading;
         }
-        for (i, cell) in row.iter().enumerate().skip(1).take(n - 1) {
-            l.right(M + first + figure * i as f32 - 3.0, y, 8.0, false, INK, crate::calc::plain_zero(cell));
-        }
-        y += height;
-        l.rect(M, y - 9.0, content, 0.4, RULE);
+        y += 3.0;
+        l.rect(M, y - size - 1.0, content, 0.4, RULE);
     }
     let pages = l.pages.len();
     for (p, page) in l.pages.iter_mut().enumerate() {
         let mut footer = Layout { sh: Shaper::new(), pages: vec![Vec::new()] };
-        footer.text(M, H - 26.0, 7.5, false, MUTED, title);
-        footer.right(W - M, H - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
+        let name = fit(&footer.sh, title, 7.5, false, content - 60.0);
+        footer.text(M, h - 26.0, 7.5, false, MUTED, &name);
+        footer.right(w - M, h - 26.0, 7.5, false, MUTED, &format!("{} / {pages}", p + 1));
         page.extend(footer.pages.pop().unwrap_or_default());
     }
-    finish(&l, title)
+    (l, (w, h))
 }
 
 /// A letter or statement on A4: a title, paragraphs, label/value rows (labels wrapped, values bold at the right; a
@@ -3142,6 +3235,98 @@ mod tests {
         assert!(text.contains(&format!("/Creator({})", crate::version::product())), "creator in /Info");
     }
 
+    /// The files of a Corporate Tax return (5 columns), of a Tax Group (14, seven-digit figures) and of the transfer pricing
+    /// schedule (13), and Arabic rows: no two cells overlap, none leaves the page, no figure is broken over two lines.
+    #[test]
+    fn wide_and_wordy_tables_stay_readable() {
+        use serde_json::json;
+        let owned = |cells: &[&str]| cells.iter().map(|c| c.to_string()).collect::<Vec<_>>();
+        let figures = json!({
+            "accounting_schedule": {
+                "comprehensive_income": [{ "key": "oci_not_reclassified", "amount": "1234567.89", "aed": "1234568" }],
+                "financial_position": [{ "key": "total_equity_and_liabilities", "amount": "98765432.10", "aed": "98765432" }],
+            },
+            "inputs": { "audited": true, "auditor": "Falcon Audit and Assurance Services (Abu Dhabi) LLC" },
+            "tax_summary": [
+                { "line": 5, "key": "not_recycled", "amount": "0.00", "aed": "0" },
+                { "line": 23, "key": "taxable_income", "amount": "-1016000.36", "aed": "-1016000" },
+            ],
+        });
+        let (ct_header, ct_rows) = crate::ct_schedule::table(&figures);
+        let group_header = owned(&[
+            "Member",
+            "Ownership %",
+            "Accounting income",
+            "Add-backs",
+            "Exempt income and deductions",
+            "Intercompany income removed",
+            "Intercompany costs removed",
+            "Participations, realisation basis and other adjustments",
+            "Transfers taken in",
+            "Contribution",
+            "Pre-grouping losses used",
+            "Attributable income",
+            "Group (AED)",
+            "EmaraTax (AED)",
+        ]);
+        let mut member = owned(&["Falcon Holding and Investments LLC (Parent)", "100"]);
+        member.resize(14, "-11016000.36".into());
+        let mut transfer = owned(&[
+            "Transfer of goods from Falcon Holding LLC to Falcon Services LLC, invoice INV-2025-00017: 240000.00 taken in",
+        ]);
+        transfer.resize(14, String::new());
+        let tp_header = owned(&[
+            "Party",
+            "Country",
+            "Relationship",
+            "Type",
+            "Method",
+            "Documents",
+            "Income",
+            "Expenditure",
+            "Market income",
+            "Market expenditure",
+            "Upward adjustment",
+            "Downward adjustment",
+            "Disclosed",
+        ]);
+        let tp = owned(&[
+            "شركة الصقر للخدمات والاستشارات LLC",
+            "AE",
+            "Related Party, common control",
+            "services",
+            "cup",
+            "12",
+            "1250000.00",
+            "980000.50",
+            "1300000.00",
+            "900000.00",
+            "80000.50",
+            "0.00",
+            "yes",
+        ]);
+        let arabic =
+            owned(&["بيان ضريبة القيمة المضافة على المشتريات المستلمة من الموردين المسجلين", "الإمارات", "12.50"]);
+        for (header, rows, landscape) in [
+            (ct_header, ct_rows, false),
+            (group_header, vec![member.clone(), transfer, Vec::new(), member], true),
+            (tp_header, vec![tp; 60], true),
+            (owned(&["البند", "الدولة", "المبلغ"]), vec![arabic; 60], false),
+        ] {
+            let (l, size) = table_layout("Falcon - الصقر", &["Tax Period 2026".into()], &header, &rows);
+            assert_eq!(size.0 > size.1, landscape, "{header:?}");
+            assert_no_overlap_on(&l, size);
+            let texts = layout_texts(&l);
+            for cell in rows.iter().flatten().filter(|c| c.parse::<Decimal>().is_ok()) {
+                assert!(texts.contains(&cell.as_str()), "{cell} is whole");
+            }
+        }
+        // A cell taller than a page goes on to the next one.
+        let (l, size) = table_layout("Notes", &[], &owned(&["Item", "Note"]), &[owned(&["A", &"word ".repeat(3000)])]);
+        assert!(l.pages.len() > 1);
+        assert_no_overlap_on(&l, size);
+    }
+
     fn layout_texts(l: &Layout) -> Vec<&str> {
         l.pages
             .iter()
@@ -3155,17 +3340,21 @@ mod tests {
 
     /// Verifies that no two text operations on the same baseline overlap horizontally and all stay inside A4 margins.
     fn assert_no_text_overlap(l: &Layout) {
+        assert_no_overlap_on(l, (W, H));
+    }
+
+    fn assert_no_overlap_on(l: &Layout, (width, height): (f32, f32)) {
         for (p, page) in l.pages.iter().enumerate() {
             let mut spans: Vec<(f32, f32, f32, &str)> = Vec::new();
             for op in page {
                 if let Op::Text { x, y, size, bold, text, .. } = op {
                     let w = l.sh.width(text, *size, *bold);
                     assert!(
-                        *x >= M - 0.5 && *x + w <= W - M + 0.5,
+                        *x >= M - 0.5 && *x + w <= width - M + 0.5,
                         "page {p}: text out of horizontal margins: {text:?} x={x} w={w} right={}",
                         *x + w
                     );
-                    assert!(*y >= M && *y <= H - 20.0, "page {p}: text out of vertical margins: {text:?} y={y}");
+                    assert!(*y >= M && *y <= height - 20.0, "page {p}: text out of vertical margins: {text:?} y={y}");
                     spans.push((*x, *x + w, *y, text.as_str()));
                 }
             }

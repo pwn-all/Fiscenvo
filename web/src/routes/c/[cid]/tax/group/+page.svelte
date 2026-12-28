@@ -380,8 +380,8 @@
 	// worked out again first.
 	let vdChecked = $state('');
 	const vdKey = $derived(vd ? JSON.stringify({ ...vd, view: undefined, reference: undefined }) : '');
-	function openDisclosure() {
-		vd = { rows: [{ company: group?.tax_group?.parent ?? '', amount: '', note: '' }], reason: '', aware_on: uaeToday(), audit_notified: false, submitted_on: uaeToday(), reference: '', view: null };
+	function openDisclosure(rows: { company: string; amount: string }[] = [{ company: group?.tax_group?.parent ?? '', amount: '' }]) {
+		vd = { rows: rows.map((x) => ({ ...x, note: '' })), reason: '', aware_on: uaeToday(), audit_notified: false, submitted_on: uaeToday(), reference: '', view: null };
 		vdErrs = {};
 	}
 	async function disclose(e: SubmitEvent, record: boolean) {
@@ -631,8 +631,15 @@
 					{#each report.pre_grouping_filed ?? [] as x (x.company)}
 						<div class="alert warn" role="status">{t('tg.pre_grouping_filed', { name: companyName(x.company), from: date(x.period_start), filed: money(x.filed), declared: money(x.declared) })}</div>
 					{/each}
-					{#if report.members.some((m) => m.transfers_unknown)}<div class="alert warn" role="status">{t('tg.transfers_unknown')}</div>{/if}
-					{#if dueNow.length}<div class="alert warn" role="status">{t('tg.transfers_due', { amount: money(sumAmounts(dueNow.map((x) => x.amount))) })}</div>{/if}
+					{#if report.members.some((m) => m.transfers_unknown)}<div class="alert warn" role="status">{t(report.filed && group.tax_group.effective_to === report.period.end ? 'tg.transfers_unknown_filed' : 'tg.transfers_unknown')}</div>{/if}
+					{#if dueNow.length}<div class="alert warn" role="status">{t('tg.transfers_due', { amount: money(sumAmounts(dueNow.map((x) => x.amount))) })}{#if report.disclosures?.length}{' '}{t('tg.transfers_due_disclosed')}{/if}</div>{/if}
+					{#if report.books_changed?.length}
+						<div class="alert warn stack tight" role="status">
+							<span>{t('tg.books_changed')}</span>
+							{#each report.books_changed as x (x.company)}<span>{companyName(x.company)}: {money(x.amount)}</span>{/each}
+							{#if !vd}<span><button class="btn sm" onclick={() => openDisclosure(report.books_changed)}><Icon name="edit" size={16} />{t('vd.prepare')}</button></span>{/if}
+						</div>
+					{/if}
 					{#each report.participation_clawbacks ?? [] as x (x.company + x.holding)}
 						<div class="alert warn" role="status">{companyName(x.company)}, {x.holding}: {t('chk.ct_participation_clawback')}</div>
 					{/each}
@@ -680,6 +687,7 @@
 												{:else if Number(m.pre_grouping_available) && m.attributable_income}
 													<div class="small muted">{t('tg.attributable_income', { amount: money(m.attributable_income) })}</div>
 												{/if}
+												{#if Number(m.basis_change)}<div class="small muted">{t('tg.basis_change', { amount: money(m.basis_change) })}</div>{/if}
 												{#if m.parent}<span class="badge accent">{t('tg.parent_badge')}</span>{:else if m.ownership}<span class="small muted">{m.ownership}%</span>{/if}
 											</td>
 											<td class="num">{money(m.accounting_income)}</td>
@@ -743,7 +751,7 @@
 					<section class="card stack">
 						<div class="row between wrap">
 							<h2>{t('vd.title')}</h2>
-							<button class="btn sm" onclick={openDisclosure}><Icon name="edit" size={16} />{t('vd.prepare')}</button>
+							<button class="btn sm" onclick={() => openDisclosure()}><Icon name="edit" size={16} />{t('vd.prepare')}</button>
 						</div>
 						<p class="small muted">{t('tg.vd_hint')}</p>
 						{#if report.disclosures?.length}

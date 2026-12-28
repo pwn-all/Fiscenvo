@@ -2866,7 +2866,9 @@ after filing 2025, an approved short period would run from 1 January to 30 June 
 4. Review the add-backs that come from expense tags (for example 50% of client entertainment, fines,
    non-qualifying donations, private use) and enter other adjustments.
 5. Decide on **Small Business Relief**. Fiscenvo offers it when revenue is AED 3 million or less in this
-   and every earlier Tax Period, and the period ends by 31 December 2029. It is not available to
+   and every earlier Tax Period, and the period ends by 31 December 2029. Earlier years in a Tax Group count with
+   the group's revenue for its parent and the company's own for a subsidiary; for a natural person the turnover you
+   declare counts when it is higher than the revenue here. It is not available to
    Qualifying Free Zone Persons or constituent companies of multinational groups meeting the AED 3.15 billion threshold. Multinational members enter the preceding fiscal year’s consolidated revenue in the return to check eligibility. The return shows the tax with and
    without the relief.
 6. Follow the same review flow as the VAT return (6.5): request review, confirm the checklist (revenue
@@ -3010,7 +3012,21 @@ What the computation includes:
   lists each transfer with its invoice, day and amount. If the company is still at least 75% in the same hands as the
   group, tick it under the list and the gains on fixed assets stay out (goods in stock have no such relief). Receive goods
   bought from a member into stock, with their purchase, before you mark the year filed: only then does the app know what
-  is still held. Mark the last year with the company filed before you hand it over: the group's return keeps the amounts.
+  is still held. Mark the last year with the company filed before you hand it over: the group's return keeps the amounts,
+  and a year that is not filed yet needs the company's books.
+
+  Untick the company under **Group reports → Edit group**: the app asks for its first day outside the Tax Group, the
+  first day of a tax year. Years that ended before that day stay the group's, filed or not. If the group ends with a year
+  already filed, the page says what is due in that return; if you have disclosed something since, check whether it holds
+  the amount.
+
+  **When the books change after filing.** A filed year keeps its figures. If a member's books no longer give them (an invoice
+  entered late, a corrected cost), the page names the member and the difference: check it, then **Prepare a voluntary
+  disclosure** starts with those amounts.
+
+  **A member on the cash basis.** The group counts income when earned. What such a member had invoiced or owed but not been
+  paid or paid itself before it joined counts in its first year in the group; if it goes back to the cash basis after leaving, what the
+  group already counted is taken out of its return.
 
   **Kept by the companies.** The parent company keeps the Tax Group and its filed years, in its backups; every other
   member keeps only its own part of them (its dates and its own lines), so its admins never see the other companies'

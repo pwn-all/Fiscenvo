@@ -9,6 +9,8 @@
 	import { date, money, monthLabel, today } from '#lib/format.ts';
 	import { accountName, toCsv, type Basis } from '#lib/ledger.ts';
 	import type { Group, GroupReport } from '#lib/reporting.ts';
+	import { firstDayOutside } from '#lib/ct.ts';
+	import { uaeToday } from '#lib/dates.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -69,24 +71,29 @@
 
 	// --- Create and edit ----------------------------------------------------------------------
 	let editing = $state(false);
-	let draft = $state({ id: '', name: '', companies: [] as string[], year_end_month: '12', revision: '' });
+	let draft = $state({ id: '', name: '', companies: [] as string[], year_end_month: '12', revision: '', left_on: {} as Record<string, string> });
+	/** The Tax Group's members ticked off: each is asked for its first day outside it. */
+	const taxGroup = $derived(groups?.find((g) => g.id === draft.id)?.tax_group ?? null);
+	const wasMember = (id: string) => !!taxGroup && !!groups?.find((g) => g.id === draft.id)?.companies.includes(id);
 	let errs = $state<Record<string, string>>({});
 	function openEditor(g: Group | null) {
 		draft = g
-			? { id: g.id, name: g.name, companies: [...g.companies], year_end_month: String(g.year_end_month), revision: g.revision }
-			: { id: '', name: '', companies: eligible.map((c) => c.id), year_end_month: '12', revision: '' };
+			? { id: g.id, name: g.name, companies: [...g.companies], year_end_month: String(g.year_end_month), revision: g.revision, left_on: {} }
+			: { id: '', name: '', companies: eligible.map((c) => c.id), year_end_month: '12', revision: '', left_on: {} };
 		errs = {};
 		editing = true;
 	}
 	function toggle(id: string, on: boolean) {
 		draft.companies = on ? [...draft.companies, id] : draft.companies.filter((c) => c !== id);
+		if (on) delete draft.left_on[id];
+		else if (taxGroup && wasMember(id) && id !== taxGroup.parent) draft.left_on[id] = firstDayOutside(taxGroup, id, uaeToday());
 	}
 	let busy = $state(false);
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
 		errs = {};
 		// The version edited: a group changed meanwhile (a Tax Group return marked filed) is not overwritten (`409 group_changed`).
-		const body = { name: draft.name, companies: draft.companies, year_end_month: Number(draft.year_end_month), revision: draft.revision || undefined };
+		const body = { name: draft.name, companies: draft.companies, year_end_month: Number(draft.year_end_month), revision: draft.revision || undefined, left_on: draft.left_on };
 		if (busy) return;
 		busy = true;
 		try {
@@ -295,6 +302,9 @@
 			<p class="small muted">{t('grp.companies_hint')}</p>
 			{#each eligible as c (c.id)}
 				<label class="check"><input type="checkbox" checked={draft.companies.includes(c.id)} onchange={(e) => toggle(c.id, e.currentTarget.checked)} /><span>{c.name}</span></label>
+				{#if c.id in draft.left_on}
+					<Field id="grp-left-{c.id}" label={t('grp.left_on', { name: c.name })} type="date" bind:value={draft.left_on[c.id]} hint={t('grp.left_on_hint')} error={errs[`left_on.${c.id}`]} />
+				{/if}
 			{/each}
 			{#if companyError}<span class="err" role="alert">{tc('v', companyError)}</span>{/if}
 		</fieldset>

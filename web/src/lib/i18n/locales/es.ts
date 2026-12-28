@@ -13268,4 +13268,10 @@ export const es: Record<string, string> = {
   "err.charge_not_issued": "Una nota de crédito retiró la venta para facturarla de nuevo con esta nota de débito. Emítala; si no se debe nada, abónela después.",
   "err.correction_limit": "Otra declaración presentada desde entonces corrige la misma declaración anterior, y juntas las correcciones superan los 10.000 AED. Vuelva a abrir esta declaración, quite las correcciones y haga una divulgación voluntaria. Si la FTA ya la tiene como se aprobó, confírmelo al marcarla como presentada.",
   "fw.accept_limit": "Ya se presentó en EmaraTax con estas correcciones",
+  "grp.left_on": "{name}: primer día fuera del grupo fiscal",
+  "grp.left_on_hint": "El primer día de un periodo impositivo. Los años anteriores siguen en las declaraciones del grupo, presentadas o no; desde ese día la empresa presenta las suyas.",
+  "tg.transfers_unknown_filed": "El grupo terminó con este periodo y no se sabe qué dejaron fuera de su renta las transmisiones entre miembros: la declaración presentada no lo dice y la contabilidad de un miembro no se puede abrir. Revise las existencias y los activos fijos transmitidos entre los miembros en los dos años anteriores; esa renta corresponde a esta declaración, la última: corríjala con una divulgación voluntaria (art. 42, apartados 9 y 10).",
+  "tg.transfers_due_disclosed": "Ya se presentó una divulgación voluntaria de esta declaración: compruebe si incluye este importe.",
+  "tg.books_changed": "La contabilidad de los miembros ya no da las cifras de esta declaración presentada. La base imponible antes de las pérdidas cambiaría en los importes siguientes: revíselos y corrija la declaración con una divulgación voluntaria.",
+  "tg.basis_change": "Incluye {amount} de antes de incorporarse que sus declaraciones con criterio de caja aún no habían gravado",
 };
