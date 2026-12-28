@@ -2700,7 +2700,7 @@ async fn read_recurring(
 fn pending_start() -> AppError {
     AppError::conflict(
         "pending_start",
-        "A plan change waits for the next invoice: change the start once that invoice is made",
+        "A plan change waits for the next invoice: change the start or how often it bills once that invoice is made",
     )
 }
 
@@ -2728,6 +2728,7 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
     let mut data = checked_recurring(st, ctx, data, kind).await?;
     // The difference a plan change left for the next invoice is an amount of that invoice's currency and period.
     let currency = data.template.currency != before.data.template.currency;
+    let period = (&data.frequency, data.interval) != (&before.data.frequency, before.data.interval);
     if let Some(sub) = &before.data.subscription
         && sub.waits(before.next_run)
     {
@@ -2740,7 +2741,7 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
                 ),
             ));
         }
-        if before.next_run.is_some() && data.start_date != before.data.start_date {
+        if before.next_run.is_some() && (period || data.start_date != before.data.start_date) {
             return Err(pending_start());
         }
     }
@@ -2761,8 +2762,8 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
             plan: std::mem::take(&mut sub.plan),
             ..before.data.subscription.clone().unwrap_or_default()
         };
-        // Left from a period that was skipped: an earlier start would bill it in the new currency.
-        if currency {
+        // Left from a period that was skipped: an earlier start would bill it in the new currency or for another period.
+        if currency || period {
             (sub.pending, sub.pending_on) = (Vec::new(), None);
         }
         if sub.cancelled_on.is_none() {

@@ -1029,7 +1029,7 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    be opened again. On a return filed before, its books are read while you own it; else the report says so
    (`transfers_unknown`) and you enter the income in the Parent's own return of the period (`other_addbacks`). A group
    ended with a period already filed lists what is due in that return (`transfers_due`, those kept out by the relief marked) for a disclosure,
-   from the same two sources; `transfers_unknown` here means that you correct that return itself. The amount stays listed until a
+   from the members' books as they are now, or from `held_back` while one of them is out of your reach; `transfers_unknown` here means that you correct that return itself. The amount stays listed until a
    disclosure says that its rows hold it (`transfers: true`; tests `a_filed_group_that_ends_says_what_its_transfers_left_out`,
    `a_disclosure_says_that_it_holds_the_transfers_due`). One recorded before the app asked (`disclosures[].transfers` null) does
    not say it: check whether it holds the amount.

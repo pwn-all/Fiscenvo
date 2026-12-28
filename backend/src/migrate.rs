@@ -1102,6 +1102,7 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 if doc.tax.is_zero() {
                     doc.tax = dec(&one["tax_total"]); // the list may leave it out
                 }
+                let stated = opt_text(&d["tax_total"]).or_else(|| opt_text(&one["tax_total"])).is_some();
                 // A discount is an amount, or a share of what it is taken off ("10%").
                 let off = |v: &Value, of: Decimal| match v.as_str().and_then(|s| s.trim().strip_suffix('%')) {
                     Some(p) => dec(&json!(p)).checked_mul(of).map_or(Decimal::ZERO, |x| x / Decimal::ONE_HUNDRED),
@@ -1142,7 +1143,7 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                         lines.push(SrcLine { description: name.into(), quantity: Decimal::ONE, price, tax, rate });
                     }
                 }
-                set_lines(&mut doc, lines, one["is_inclusive_tax"] == true);
+                set_lines(&mut doc, lines, one["is_inclusive_tax"] == true, stated);
             }
             b.documents.push(doc);
         }
@@ -1152,11 +1153,18 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
 
 /// The lines of `doc`, each given with its whole amount in `price`: before VAT, and at the price of one where that gives
 /// the amount back (1,200 screws for 1,000 are one line of 1,000). The amounts of an `inclusive` document hold their VAT,
-/// unless they add up to its net as they are.
-fn set_lines(doc: &mut SrcDoc, lines: Vec<SrcLine>, inclusive: bool) {
-    let sum = lines.iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.price));
-    let inclusive = inclusive && money(sum) != money(doc.total.saturating_sub(doc.tax));
+/// unless they add up to its net as they are: to its total less its VAT, or where the source does not state that (`stated`)
+/// nearer to the total with the VAT of their rates than without.
+fn set_lines(doc: &mut SrcDoc, lines: Vec<SrcLine>, inclusive: bool, stated: bool) {
     let hundred = Decimal::ONE_HUNDRED;
+    let sum = lines.iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.price));
+    let vat = |l: &SrcLine| l.price.checked_mul(l.rate).map_or(Decimal::ZERO, |x| x / hundred);
+    let off = |sum: Decimal| sum.saturating_sub(doc.total).abs();
+    let net = match stated {
+        true => money(sum) == money(doc.total.saturating_sub(doc.tax)),
+        false => off(lines.iter().fold(sum, |a, l| a.saturating_add(vat(l)))) <= off(sum),
+    };
+    let inclusive = inclusive && !net;
     let line = |mut l: SrcLine| {
         let net = l.price.checked_mul(hundred).and_then(|x| x.checked_div(hundred.saturating_add(l.rate)));
         let amount = net.filter(|_| inclusive).map_or(l.price, round2);
@@ -1491,7 +1499,8 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                     (l.tax, l.rate) = of;
                 }
             }
-            set_lines(&mut doc, lines, text(&d["GlobalTaxCalculation"]) == "TaxInclusive");
+            let stated = opt_text(&d["TxnTaxDetail"]["TotalTax"]).is_some();
+            set_lines(&mut doc, lines, text(&d["GlobalTaxCalculation"]) == "TaxInclusive", stated);
             b.documents.push(doc);
         }
     }
@@ -1629,7 +1638,7 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                     rate,
                 });
             }
-            set_lines(&mut doc, lines, false);
+            set_lines(&mut doc, lines, false, true);
             b.documents.push(doc);
         }
     }
@@ -1941,7 +1950,7 @@ pub mod tally {
             for (l, of) in sold.iter_mut().zip(by_vat(&amounts, tax)) {
                 (l.tax, l.rate) = of;
             }
-            set_lines(&mut doc, sold, false);
+            set_lines(&mut doc, sold, false, true);
             docs.push((doc, references, signed));
         }
         let billwise = docs.iter().any(|(_, r, _)| !r.is_empty());
@@ -3106,8 +3115,8 @@ mod tests {
             ..Default::default()
         };
         let set = |total: &str, tax: &str, inclusive: bool, l: SrcLine| {
-            let mut doc = SrcDoc { total: d(total), tax: d(tax), ..Default::default() };
-            set_lines(&mut doc, vec![l], inclusive);
+            let mut doc = SrcDoc { total: d(total), tax: tax.parse().unwrap_or_default(), ..Default::default() };
+            set_lines(&mut doc, vec![l], inclusive, !tax.is_empty());
             (doc.lines[0].quantity, doc.lines[0].price)
         };
         assert_eq!(set("1050", "50", false, line("4", "1000")), (d("4"), d("250")));
@@ -3115,6 +3124,10 @@ mod tests {
         assert_eq!(set("1050", "50", true, line("4", "1050")), (d("4"), d("250")));
         assert_eq!(set("1050", "50", true, line("4", "1000")), (d("4"), d("250")), "stated before VAT already");
         assert_eq!(set("1050", "50", false, line("0", "1000")), (d("1"), d("1000")));
+        // No VAT stated: at a price with VAT the total holds it. Stated as none, the price is all there is.
+        assert_eq!(set("1050", "", true, line("4", "1050")), (d("4"), d("250")));
+        assert_eq!(set("1050", "", true, line("4", "1000")), (d("4"), d("250")), "stated before VAT already");
+        assert_eq!(set("1050", "0", true, line("4", "1050")), (d("4"), d("262.5")));
     }
 
     #[test]

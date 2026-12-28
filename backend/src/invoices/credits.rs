@@ -207,7 +207,7 @@ fn vat_share(own: Decimal, left: Decimal, after: Decimal, last: bool) -> Decimal
 const SETTLED: &str = "Rounding of the earlier credit notes";
 
 /// Takes off what `settle_net` put on a note: worked out again as the books stand.
-pub(super) fn unsettle(i: &mut InvoiceInput) {
+pub(crate) fn unsettle(i: &mut InvoiceInput) {
     i.adjustments.retain(|a| a.reason.as_deref() != Some(SETTLED));
 }
 

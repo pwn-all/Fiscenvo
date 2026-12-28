@@ -246,6 +246,9 @@ pub struct BilledDelivery {
     /// The index of the note's line.
     pub line: u32,
     pub quantity: Decimal,
+    /// The units of that line before them. None on invoices issued before it was kept: they took the first that waited.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from: Option<Decimal>,
 }
 
 /// A custom field printed on a document (docs/CUSTOMIZATION.md): its English and Arabic label and the value.
@@ -716,6 +719,37 @@ impl InvoiceInput {
         for a in &mut self.adjustments {
             a.before_retention = retained && a.percent.is_some();
         }
+    }
+
+    /// The value of each line at the exchange rate `fx`, each category's own allowances and charges shared over its
+    /// supplies ([`InvoiceDoc::line_values_aed`]). `t`: its totals.
+    pub(crate) fn line_values(&self, t: &Totals, fx: Decimal) -> Vec<Decimal> {
+        let mut values: Vec<_> = t.lines.iter().map(|l| round2(l.net * fx)).collect();
+        for b in &t.breakdown {
+            let change: Decimal = self
+                .adjustments
+                .iter()
+                .zip(&t.adjustments)
+                .filter(|(a, _)| a.tax_category == b.category && !a.on_behalf)
+                .map(|(a, x)| if a.charge { x.amount } else { -x.amount })
+                .sum();
+            if change.is_zero() {
+                continue;
+            }
+            let eligible = self
+                .lines
+                .iter()
+                .zip(&t.lines)
+                .enumerate()
+                .filter(|(_, (l, x))| l.tax_category == b.category && l.is_supply() && x.net > Decimal::ZERO);
+            let total: Decimal = eligible.clone().map(|(_, (_, x))| x.net).sum();
+            let net = round2((total + change) * fx);
+            let mut share = calc::running_shares(net, total);
+            for (i, (_, x)) in eligible {
+                values[i] = share(x.net);
+            }
+        }
+        values
     }
 
     /// A note takes its percentages of what its invoice took them of (`calc::Adjustment::before_retention`).
@@ -1462,34 +1496,7 @@ impl InvoiceDoc {
 
     /// The same whatever the document's books do (`allocate_adjustments`): the lines' weights in a return.
     pub(crate) fn line_values_by_category(&self, t: &Totals) -> Vec<Decimal> {
-        let mut values: Vec<_> = t.lines.iter().map(|l| l.net_aed).collect();
-        for b in &t.breakdown {
-            let change: Decimal = self
-                .input
-                .adjustments
-                .iter()
-                .zip(&t.adjustments)
-                .filter(|(a, _)| a.tax_category == b.category && !a.on_behalf)
-                .map(|(a, x)| if a.charge { x.amount } else { -x.amount })
-                .sum();
-            if change.is_zero() {
-                continue;
-            }
-            let eligible = self.input.lines.iter().zip(&t.lines).enumerate().filter(|(_, (l, x))| {
-                l.tax_category == b.category
-                    && l.deposit_id.is_none()
-                    && !l.retention
-                    && l.retention_of.is_none()
-                    && x.net > Decimal::ZERO
-            });
-            let total: Decimal = eligible.clone().map(|(_, (_, x))| x.net).sum();
-            let net = round2((total + change) * self.fx());
-            let mut share = calc::running_shares(net, total);
-            for (i, (_, x)) in eligible {
-                values[i] = share(x.net);
-            }
-        }
-        values
+        self.input.line_values(t, self.fx())
     }
 
     pub(crate) fn asset_net_aed(&self, t: &Totals) -> Decimal {

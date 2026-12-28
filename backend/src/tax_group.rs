@@ -3737,7 +3737,8 @@ impl<'a> OpenEnv<'a> {
         if self.tg.effective_to.as_deref().and_then(v::parse_date) == Some(p.end) {
             let gone: Vec<Uuid> = here.into_iter().filter(|c| *c != self.tg.parent).collect();
             let day = p.end.next_day().unwrap_or(p.end);
-            let all = self.held_back(st, p).await?.unwrap_or_default();
+            // From the books, whose income it completes: a filed return's `held_back` lacks what a disclosure took in.
+            let all = self.held_by_books(st, p).await?.unwrap_or_default();
             out.extend(all.into_iter().filter_map(|t| t.left(&gone, day, &relieved)));
         }
         self.cached_left.insert(p.start, (out.clone(), unknown));
@@ -4900,8 +4901,8 @@ async fn stated(st: &AppState, l: &Loaded, all_ms: &[&Member], p: &Period) -> Ap
 }
 
 /// The filed period `p` (`f`) worked out from the members' books again, with the losses, interest and credits the return
-/// brought in: the result and the lines, and what their transfers still left out on its last day
-/// (`OpenEnv::held_back`). None each when a member of the period is out of the user's reach.
+/// brought in: the result and the lines, and what their transfers still leave out on its last day. With a member of the
+/// period out of the user's reach none of the first, and of the second what the return kept (`OpenEnv::held_back`).
 #[allow(clippy::type_complexity)]
 async fn from_books(
     st: &AppState,
@@ -4912,11 +4913,11 @@ async fn from_books(
 ) -> AppResult<(Option<(corporate_tax::Result, Vec<MemberOut>)>, Option<Vec<Transfer>>)> {
     let ms = all_ms.to_vec();
     let mut env = OpenEnv::load(st, ms, l.parent, &l.g.companies, &l.settings, &l.tg, p.end).await?;
-    let held = env.held_back(st, p).await?;
     let here = env.members_of(p);
     if !here.iter().all(|c| all_ms.iter().any(|m| m.id == *c)) {
-        return Ok((None, held));
+        return Ok((None, env.held_back(st, p).await?));
     }
+    let held = env.held_by_books(st, p).await?;
     let (r, _, lines) = f.latest();
     let lines = named(lines, l.g.companies.iter().copied());
     let brought = |c: &Uuid| lines.iter().find(|x| x.company == *c).map_or(Decimal::ZERO, |x| x.pre_grouping_available);

@@ -1328,7 +1328,7 @@ read-only REST API key and the customer to bill in the plugin's settings
    invoice, a wrong order number), can be billed again: the order shows it as still to invoice, with the deadline. Use
    **Invoice delivered**, **Bill progress** or **Credit and re-issue** on the invoice. Stock does not move, and the new
    invoice is taxed on its own day, as the credit note was. Goods that came back and a lower price you agreed leave the
-   order as it is. An advance the invoice deducted, or retention it left off, stays used or held until you credit it too. An
+   order as it is. A discount on the whole credit note counts like one on its lines. An advance the invoice deducted, or retention it left off, stays used or held until you credit it too. An
    invoice of delivered goods and of goods sold directly is credited in two notes (reason C for the delivered goods, A for
    the others) and billed again. Close the order if nothing more will be billed.
 6. **Cancel order** ends an order with nothing delivered or invoiced. Its draft invoices are named and go to the trash
@@ -1352,7 +1352,8 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    what is new since the last certificate, less the advance recovered and the retention. Fill in only the lines
    that changed. Check the preview, which rounds the ordered quantity to four decimal places. The certificates add up
    to the contract to the fils: a later one can be a fils less than its quantity at the price. The invoice prints a
-   progress certificate block (contract value, certified to date, previously certified, this certificate).
+   progress certificate block (contract value, certified to date, previously certified, this certificate). Issuing holds no
+   more than what is left of the retention's cap then, so check the amount to pay on the issued invoice.
 3. **Add variation** adds an approved variation's lines to the confirmed order. Past the customer's credit limit it needs
    an owner's or admin's reason, as confirming the order does.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with

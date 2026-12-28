@@ -12608,16 +12608,7 @@ async fn a_margin_taken_in_by_a_disclosure_does_not_come_back() {
     let (days, amounts) = (("2025-06-30", "2025-07-15"), ("600000", "1000000", "50000"));
     sell_goods(&mut b, (&p, &s), "100123456700003", &cust, days, amounts, false).await;
     b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-    let base = format!("/api/companies/{s}");
-    let items = b.ok("GET", &format!("{base}/items"), None).await;
-    let pump = items.as_array().unwrap().iter().find(|i| i["sku"] == "PUMP-2025-07-15").unwrap()["id"].clone();
-    let outside = customer(&mut b, &s, "Oasis LLC", "100765432100003").await;
-    let draft = json!({ "kind": "invoice", "customer_id": outside, "issue_date": "2025-12-10", "currency": "AED",
-                        "payment_means": "30", "transaction_flags": "00000000",
-                        "lines": [{ "item_id": pump, "description": "Pump", "item_type": "G", "hs_code": "847130",
-                                    "quantity": "1", "unit_code": "H87", "unit_price": "1200000", "tax_category": "S" }] });
-    let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
-    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+    sell_pump_on(&mut b, &s).await;
     let r25 = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     let rows = json!([{ "company": p, "amount": "400000.00" },
                       { "company": s, "amount": "200000.00", "revenue": "1200000.00" }]);
@@ -12639,9 +12630,24 @@ async fn a_margin_taken_in_by_a_disclosure_does_not_come_back() {
     assert_eq!(r26(&mut b).await, (json!("92250.00"), json!(true)));
 }
 
+/// Services sells the pump the Parent sold it on 15 July 2025 on to others, for 1,200,000 in December.
+async fn sell_pump_on(b: &mut Browser, s: &str) {
+    let base = format!("/api/companies/{s}");
+    let items = b.ok("GET", &format!("{base}/items"), None).await;
+    let pump = items.as_array().unwrap().iter().find(|i| i["sku"] == "PUMP-2025-07-15").unwrap()["id"].clone();
+    let outside = customer(b, s, "Oasis LLC", "100765432100003").await;
+    let draft = json!({ "kind": "invoice", "customer_id": outside, "issue_date": "2025-12-10", "currency": "AED",
+                        "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "item_id": pump, "description": "Pump", "item_type": "G", "hs_code": "847130",
+                                    "quantity": "1", "unit_code": "H87", "unit_price": "1200000", "tax_category": "S" }] });
+    let id = b.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+}
+
 /// The group ended with the filed 2025, and 400,000 of a transfer's margin is due in it. A disclosure that says it holds the
 /// transfers settles them (9% of 400,000 - 375,000 = 2,250), and 300,000 of income entered afterwards is the whole
-/// difference left.
+/// difference left. When the goods turn out to be sold on for 1,200,000, the 200,000 Services made is added, not the margin
+/// again.
 #[tokio::test]
 async fn a_disclosure_says_that_it_holds_the_transfers_due() {
     let Some((mut b, _)) = owner("ctg-vd-transfers").await else { return };
@@ -12663,10 +12669,13 @@ async fn a_disclosure_says_that_it_holds_the_transfers_due() {
     book_member(&mut b, &p, "2025-08-01", "1010", "4000", "300000").await;
     let row = json!([{ "company": p, "amount": "300000.00", "revenue": "300000.00" }]);
     assert_eq!(r25(&mut b).await, (0, row.clone(), Value::Null));
-    let again = json!({ "start": "2025-01-01", "rows": row, "transfers": true, "reason": "Books corrected",
+    let again = json!({ "start": "2025-01-01", "rows": row.clone(), "transfers": true, "reason": "Books corrected",
                         "aware_on": "2026-11-20" });
     let (status, err) = b.call("POST", &format!("{report}/disclosures?preview=true"), Some(again)).await;
     assert_eq!((status.as_u16(), err["fields"]["transfers"].as_str()), (422, Some("invalid")), "{err}");
+    sell_pump_on(&mut b, &s).await;
+    let resale = json!({ "company": s, "amount": "200000.00", "revenue": "1200000.00" });
+    assert_eq!(r25(&mut b).await, (0, json!([row[0], resale]), Value::Null));
 }
 
 /// A first Tax Period of January to June 2026: Holding earns 600,000 and Retail 400,000, Services loses 400,000 and left on 1

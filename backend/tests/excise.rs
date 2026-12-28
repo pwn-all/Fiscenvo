@@ -1604,6 +1604,37 @@ async fn a_schedule_a_filed_month_uses_does_not_change() {
     assert_eq!(line(&bs["liabilities"], "2150"), d("3660"));
 }
 
+/// The same with October's books closed and its return never filed: September's schedule is neither reopened nor approved,
+/// which would move Excise Tax payable of 3,660 in them. With only September closed, whose books it does not move, it is.
+#[tokio::test]
+async fn a_schedule_closed_books_use_does_not_change() {
+    let Some((mut w, liquid)) = raised_stock("0").await else { return };
+    let september = w.confirm("2026-09").await;
+    w.b.ok("POST", &format!("{september}/approve"), None).await;
+    w.evidenced_export("2026-10-05", &liquid, "200", &w.main.clone()).await;
+    let settings = format!("{}/ledger/settings", w.base);
+    let refused = async |w: &mut Warehouse, action: &str, month: &str| {
+        let (status, err) = w.b.call("POST", &format!("{september}/{action}"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("schedule_in_use")), "{err}");
+        assert!(err["message"].as_str().unwrap().ends_with(&format!(": {month}")), "{err}");
+    };
+    let october = json!({ "books_closed_until": "2026-10-31" });
+    w.b.ok("PUT", &settings, Some(october.clone())).await;
+    refused(&mut w, "reopen", "2026-10-01").await;
+    let bs = w.b.ok("GET", &format!("{}/ledger/reports/balance-sheet?as_of=2026-10-31", w.base), None).await;
+    assert_eq!(line(&bs["liabilities"], "2150"), d("3660"));
+    let back = |until: &str| json!({ "books_closed_until": until, "reason": "To correct the schedule" });
+    w.b.ok("PUT", &settings, Some(back("2026-09-30"))).await;
+    w.b.ok("POST", &format!("{september}/reopen"), None).await;
+    w.b.ok("PUT", &settings, Some(october)).await;
+    refused(&mut w, "approve", "2026-10-01").await;
+    // Its own month, once something of it is exported.
+    w.b.ok("PUT", &settings, Some(back("2026-08-31"))).await;
+    w.evidenced_export("2026-09-20", &liquid, "100", &w.main.clone()).await;
+    w.b.ok("PUT", &settings, Some(json!({ "books_closed_until": "2026-09-30" }))).await;
+    refused(&mut w, "approve", "2026-09-01").await;
+}
+
 /// 500 units of e-liquid taxed at AED 3 when imported in August. The tax rises to AED 10 on 1 September; 1,200 were sold in
 /// the twelve months before, so 200 are usual stock and 300 excess: AED 2,100. Exported later, the goods give back both:
 /// 1,500 + 2,100, an even share with each unit. The books agree.

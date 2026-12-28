@@ -360,8 +360,9 @@ async fn booked(st: &AppState, ctx: &CompanyCtx, lines: &[Line]) -> AppResult<Ve
     Ok(lines)
 }
 
-/// How much a change of plan from `old` to `new` moves the net of each VAT treatment, account, project and dimensions, with
-/// the percentages on the whole document: a bare line of them and the difference. Those of a treatment come to its `deltas`.
+/// How much a change of plan from `old` to `new` moves the net of each VAT treatment, account, project and dimensions, the
+/// discounts and charges on the whole document shared over its lines as its invoice books them (`InvoiceInput::line_values`):
+/// a bare line of them and the difference. Those of a treatment come to its `deltas`.
 fn moved(old: &InvoiceInput, new: &InvoiceInput) -> Vec<(Line, Decimal)> {
     let mut out: Vec<(Line, Decimal)> = Vec::new();
     let bare = |l: &Line| Line {
@@ -373,12 +374,9 @@ fn moved(old: &InvoiceInput, new: &InvoiceInput) -> Vec<(Line, Decimal)> {
         ..Default::default()
     };
     for (t, sign) in [(new, Decimal::ONE), (old, Decimal::NEGATIVE_ONE)] {
-        for l in t.lines.iter().filter(|l| l.is_supply()) {
-            let percentages = t.adjustments.iter().filter(|a| a.tax_category == l.tax_category && a.amount.is_none());
-            let percent: Decimal =
-                percentages.filter_map(|a| if a.charge { a.percent } else { a.percent.map(|p| -p) }).sum();
-            let net = crate::calc::line_amounts(l, l.quantity).2 * (Decimal::ONE_HUNDRED + percent);
-            let net = sign * round2(net / Decimal::ONE_HUNDRED);
+        let values = t.line_values(&compute_doc(&t.lines, &t.adjustments, &[], Decimal::ONE), Decimal::ONE);
+        for (l, value) in t.lines.iter().zip(values).filter(|(l, _)| l.is_supply()) {
+            let net = sign * value;
             let same = |x: &Line| {
                 (&x.tax_category, &x.exemption_code, &x.account, x.project_id, &x.dims)
                     == (&l.tax_category, &l.exemption_code, &l.account, l.project_id, &l.dims)
@@ -793,6 +791,17 @@ mod tests {
         let less = of("1600", "800", Some("10"), "2027-04-16", april);
         assert_eq!(less, [(true, Some("4055".into()), d("270.00")), (false, None, d("90.00"))]);
         assert!(of("1000", "1000", Some("10"), "2027-04-16", april).is_empty());
+        // 200 off the whole invoice is shared as it is booked: 1,000 and 1,000 are 900 each, 3,000 and 1,000 are 2,850 and
+        // 950. Half of the 1,950 and of the 50 more.
+        let fixed = |a: &str| {
+            let mut t = plan([(a, Some("4055")), ("1000", None), ("0", Some("4056"))], None);
+            let amount = Some(d("200"));
+            t.adjustments = vec![Adjustment { amount, tax_category: "S".into(), ..Default::default() }];
+            t
+        };
+        let lines = change_lines("Pro", moved(&fixed("1000"), &fixed("3000")), day("2027-04-16"), april);
+        let lines: Vec<_> = lines.into_iter().map(|(up, l)| (up, l.account, l.unit_price)).collect();
+        assert_eq!(lines, [(true, Some("4055".into()), d("975.00")), (true, None, d("25.00"))]);
     }
 
     #[test]

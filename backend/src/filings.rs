@@ -8417,15 +8417,17 @@ pub async fn approve(
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 
-/// Refuses to approve or reopen an EX203D schedule that would change the deductions of a month already filed.
+/// Refuses to approve or reopen an EX203D schedule that would change the deductions of a month already filed, or closed in
+/// the books.
 async fn ensure_schedule_free(st: &AppState, ctx: &CompanyCtx, start: Date, figures: &Value) -> AppResult<()> {
-    match excise::filed_month_moved(st, ctx, start, &figures["declarations"]["stockpile"]).await? {
+    match excise::closed_month_moved(st, ctx, start, &figures["declarations"]["stockpile"]).await? {
         Some(month) => Err(AppError::conflict(
             "schedule_in_use",
             format!(
-                "A return already filed deducted goods of this stockpiling schedule, and its figures would change. \
-                 Correct an approved schedule by a voluntary disclosure or in a later return; enter the tax of a new one \
-                 in box 5 by hand. Return of the month from: {month}"
+                "A month already filed, or closed in the books, deducted goods of this stockpiling schedule, and its figures \
+                 would change. Closed but not filed, reopen the books first. Filed, correct an approved schedule by a \
+                 voluntary disclosure or in a later return, and enter the tax of a new one in box 5 by hand. \
+                 The month from: {month}"
             ),
         )),
         None => Ok(()),
