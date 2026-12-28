@@ -560,6 +560,10 @@ pub struct SaleData {
     /// recorded without it defer the points' full value.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub award: Option<Decimal>,
+    /// A refund: the line discounts of the goods it took back, in AED (`discount_back`), whatever its rounding did to
+    /// their price. Refunds recorded without it take back what their lines state.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub discount: Option<Decimal>,
 }
 
 /// Takings by tender and currency: physical amounts (cash net of change).
@@ -716,7 +720,8 @@ pub fn report(data: &SessionData, docs: &[SessionDoc]) -> Report {
             gross += t.tax_inclusive_aed;
             c.gross_sales += t.tax_inclusive;
         }
-        discounts += sign * round2(t.lines.iter().map(|l| l.discount).sum::<Decimal>() * fx);
+        let given = || round2(t.lines.iter().map(|l| l.discount).sum::<Decimal>() * fx);
+        discounts += sign * d.sale.discount.unwrap_or_else(given);
         for b in &t.breakdown {
             let row = entry(
                 &mut vat,
@@ -2498,9 +2503,10 @@ pub struct RefundIn {
 /// document and category (`calc::compute`), so returning two units of AED 0.10 one by one would pay back
 /// 0.11 twice for a sale of 0.21. Per VAT category: a refund that returns the rest of the category takes
 /// exactly the net that is left (`rest`), and so the VAT that is left; a partial one moves its net by a few
-/// fils at most, toward less, so that the rest still carries the VAT that is left (`tax_rest`). The fils go
-/// on the largest line if its unit precision permits it, otherwise on a separate allowance or charge
-/// in the same VAT category. Keeping the original lines preserves return quantities and lot allocations.
+/// fils at most, toward less, so that the rest still carries the VAT that is left (`tax_rest`); goods given free come
+/// back for nothing. The fils go on the largest line if it had no discount and its unit precision permits it, otherwise
+/// on a separate allowance or charge in the same VAT category. Keeping the original lines preserves return quantities,
+/// discounts and lot allocations.
 pub fn allocate_rounding(
     lines: &mut [Line],
     rest: impl Fn(&str) -> (Decimal, Decimal),
@@ -2515,6 +2521,8 @@ pub fn allocate_rounding(
         let (rest, tax_rest) = rest(cat);
         let n = if complete(cat) {
             rest
+        } else if b.taxable.is_zero() {
+            b.taxable
         } else {
             (0..=20i64)
                 .flat_map(|k| [b.taxable - cent * Decimal::from(k), b.taxable + cent * Decimal::from(k)])
@@ -2531,7 +2539,8 @@ pub fn allocate_rounding(
         let Some(i) = line.filter(|_| !shift.is_zero()) else { continue };
         let (target, quantity) = (now.lines[i].net + shift, lines[i].quantity);
         let price = (target / quantity).round_dp_with_strategy(4, rust_decimal::RoundingStrategy::MidpointAwayFromZero);
-        if target > Decimal::ZERO && round2(quantity * price) == target {
+        let discounted = !lines[i].discount_percent.unwrap_or_default().is_zero();
+        if !discounted && target > Decimal::ZERO && round2(quantity * price) == target {
             lines[i] = Line { unit_price: price, discount_percent: None, ..lines[i].clone() };
         } else {
             adjustments.push(calc::Adjustment {
@@ -2545,6 +2554,15 @@ pub fn allocate_rounding(
         }
     }
     Ok(adjustments)
+}
+
+/// The line discounts of the `units` (by line) of a sale that came back, in AED: each line's share of its discount is
+/// rounded on all of its units returned so far, so the parts of a full return add up to the discount given.
+fn discount_back(sale: &InvoiceDoc, units: impl Fn(usize) -> Decimal) -> Decimal {
+    let totals = sale.totals();
+    let lines = sale.input.lines.iter().zip(&totals.lines).enumerate();
+    let back = lines.map(|(j, (l, t))| round2(t.discount * units(j) / l.quantity)).sum::<Decimal>();
+    round2(back * sale.fx())
 }
 
 /// Returns goods of a POS sale: a credit note for the returned quantities at the sale's prices and
@@ -2677,13 +2695,14 @@ async fn refund(
         let (n, t) = of(&sold, cat);
         taken_before.iter().map(|x| of(x, cat)).fold((n, t), |(n, t), (a, b)| (n - a, t - b))
     };
-    // A category is returned in full once every line of it is.
+    let before = |j: usize| back.get(&j).copied().unwrap_or_default();
+    let after = |j: usize| before(j) + taken.iter().filter(|(x, _)| *x == j).map(|(_, q)| *q).sum::<Decimal>();
+    // A category is returned in full once every line of it is that was not given free.
     let complete = |cat: &str| {
-        orig.doc.input.lines.iter().enumerate().filter(|(_, l)| l.tax_category == cat).all(|(j, l)| {
-            let now: Decimal = taken.iter().filter(|(x, _)| *x == j).map(|(_, q)| *q).sum();
-            back.get(&j).copied().unwrap_or_default() + now == l.quantity
-        })
+        let mut of_cat = orig.doc.input.lines.iter().enumerate().filter(|(_, l)| l.tax_category == cat);
+        of_cat.all(|(j, l)| after(j) == l.quantity || sold.lines[j].net.is_zero())
     };
+    let discount = discount_back(&orig.doc, after) - discount_back(&orig.doc, before);
     let adjustments = allocate_rounding(&mut lines, rest, complete)?;
     let mut input = invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.D".into()), req.reason);
     input.adjustments = adjustments;
@@ -2784,6 +2803,7 @@ async fn refund(
         redeemed: if back.is_zero() { Decimal::ZERO } else { -(back / value).round_dp(4) },
         point_value: value,
         terms: (!take_back.is_zero() || !back.is_zero()).then(|| settings.terms()),
+        discount: Some(discount),
         ..Default::default()
     };
     insert_pending(&mut tx, &ctx, cn, &doc, session.id, Some(id), &sale).await?;
@@ -3818,6 +3838,23 @@ mod tests {
             vec![Line { quantity: Decimal::ONE, unit_price: d("20"), tax_category: "S".into(), ..Default::default() }];
         assert!(allocate_rounding(&mut lines, |_| (d("40"), d("2")), |_| false).unwrap().is_empty());
         assert_eq!((lines[0].unit_price, lines[0].discount_percent), (d("20"), None));
+    }
+
+    #[test]
+    fn a_refund_keeps_the_discount_and_goods_given_free_cost_nothing() {
+        // One of two units at 101 less 50%: 50.50 would leave VAT of 2.53 + 2.53 for the 5.05 taken.
+        let mut half = vec![line("1", "101", Some("50"), "S")];
+        let adjustments = allocate_rounding(&mut half, |_| (d("101"), d("5.05")), |_| false).unwrap();
+        assert_eq!((half[0].unit_price, half[0].discount_percent), (d("101"), Some(d("50"))));
+        let t = calc::compute_doc(&half, &adjustments, &[], Decimal::ONE);
+        assert_eq!((t.allowance_total, t.tax_inclusive), (d("0.01"), d("53.01")));
+        let mut free = vec![line("1", "100", Some("100"), "S")];
+        assert!(allocate_rounding(&mut free, |_| (d("100"), d("5")), |_| false).unwrap().is_empty());
+        // Three units at 10.01 less 33%: 9.91 off 30.03, given back as 3.30, 3.31 and 3.30.
+        let input = InvoiceInput { lines: vec![line("3", "10.01", Some("33"), "S")], ..Default::default() };
+        let sale = InvoiceDoc { input, ..Default::default() };
+        let back: Vec<Decimal> = (0..=3).map(|n| discount_back(&sale, |_| Decimal::from(n))).collect();
+        assert_eq!(back, [d("0"), d("3.30"), d("6.61"), d("9.91")]);
     }
 
     #[test]

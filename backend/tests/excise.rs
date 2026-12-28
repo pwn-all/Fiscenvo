@@ -1631,6 +1631,40 @@ async fn deductions_follow_paid_units_between_warehouses() {
     assert_eq!(boxed(&jan, "7").1, d("79.57"));
 }
 
+/// Ten drinks at 10 (duty 50) go from the main store to East and on into the zone on one day. The duty follows them,
+/// though the transfer into the zone was drafted first. Days closed before the rule keep their figures.
+#[tokio::test]
+async fn deductions_follow_the_legs_not_the_drafts() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let transfers = format!("{}/stock/transfers", w.base);
+    let east = w.b.ok("POST", &format!("{}/stock/locations", w.base), Some(json!({"name":"East"}))).await;
+    let receipt = json!({"kind":"receipt","date":"2026-01-02","quantity":"10","unit_cost":"3","location_id":w.main,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    let mut drafted = Vec::new();
+    for (from, to) in [(east["id"].clone(), json!(w.zone)), (json!(w.main), east["id"].clone())] {
+        let body = json!({"from_location_id":from,"to_location_id":to,"lines":[{"item_id":w.energy,"quantity":"10"}]});
+        drafted.push(w.b.ok("POST", &transfers, Some(body)).await["id"].as_str().unwrap().to_string());
+    }
+    for transfer in drafted.iter().rev() {
+        for action in ["send", "receive"] {
+            let day = json!({"date":"2026-01-05"});
+            w.b.ok("POST", &format!("{transfers}/{transfer}/{action}"), Some(day)).await;
+        }
+    }
+    let jan = w.period("2026-01").await;
+    assert_eq!((boxed(&jan, "1").1, boxed(&jan, "7").1), (d("50"), d("50")));
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    for (from, deducted) in [("2026-02-01", "0"), ("2026-01-05", "50")] {
+        sqlx::query("UPDATE companies SET ledger_rules2_from = $2::date WHERE id = $1::uuid")
+            .bind(w.base.rsplit('/').next().unwrap())
+            .bind(from)
+            .execute(&db)
+            .await
+            .unwrap();
+        assert_eq!(boxed(&w.period("2026-01").await, "7").1, d(deducted), "in force from {from}");
+    }
+}
+
 #[tokio::test]
 async fn restored_return_follows_every_credited_invoice() {
     let Some(mut w) = warehouse("2026-01-01").await else { return };

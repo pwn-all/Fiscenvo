@@ -152,7 +152,8 @@ pub struct Totals {
     /// Retention withheld upfront and not yet released or written off: not in `due` (B151, `InvoiceDoc::totals`).
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub retention_held: Decimal,
-    /// What a credit note's VAT is more or less than 5% of its net (`InvoiceDoc::credited_vat`), in `tax_total`.
+    /// What a credit note's or a progress certificate's VAT is more or less than 5% of its net
+    /// (`InvoiceDoc::credited_vat`), in `tax_total`.
     #[serde(skip_serializing_if = "Decimal::is_zero")]
     pub vat_rounding: Decimal,
 }
@@ -174,7 +175,8 @@ pub fn compute(lines: &[Line], payments: &[Payment], fx: Decimal) -> Totals {
 pub(crate) fn line_amounts(l: &Line, quantity: Decimal) -> (Decimal, Decimal, Decimal) {
     let gross = round2(quantity * l.unit_price);
     let discount = round2(gross * l.discount_percent.unwrap_or_default() / HUNDRED);
-    (gross, discount, gross - discount)
+    let net = gross - discount;
+    (gross, discount, l.rounding.map_or(net, |r| (net + r).max(Decimal::ZERO)))
 }
 
 /// `compute` with document-level allowances and charges: each is added to (or taken from) its category's taxable

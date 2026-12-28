@@ -12583,4 +12583,8 @@ export const zh: Record<string, string> = {
   "err.order_billed": "该采购订单的另一张账单已涵盖这些数量。请先冲销或删除那张账单。",
   "err.has_bills": "此订单已记录过账单：它将以已取消状态保留在列表中。",
   "err.edited_while_sending": "此单据在发送过程中被修改：邮件中是修改前的版本。请核对后重新发送。",
+  "ret.being_invoiced": "正在开票",
+  "so.cancel_drafts_body": "该订单停止预留库存。其发票草稿将随订单一起移入回收站，因为它们不能再开具：{drafts}。",
+  "err.open_drafts": "该订单有发票草稿：取消订单时会一并删除。",
+  "err.order_cancelled": "这笔预付款所属的销售订单已取消，因此不能开具。请删除此草稿。",
 };

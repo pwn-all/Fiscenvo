@@ -275,3 +275,74 @@ async fn upfront_retention_cannot_exceed_the_discounted_invoice() {
     let t = tb(&mut co.owner, &co.base, &today().to_string()).await;
     assert_eq!((t.get("1105"), t.get("1100")), (dec("900"), Decimal::ZERO));
 }
+
+/// Retention of 100 whose VAT falls due within a month: with its release drafted it is still outstanding, in the report
+/// and on the dashboard, and only marked as being invoiced; the release issued, it is gone from both.
+#[tokio::test]
+async fn a_release_draft_keeps_the_retention_outstanding() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    input["issue_date"] = json!((today() - time::Duration::days(340)).to_string());
+    input["lines"][0]["unit_price"] = json!("1000");
+    let inv = format!("{base}/invoices/{}", id(&u.post(&format!("{base}/invoices"), input).await));
+    u.post(&format!("{inv}/issue"), json!({})).await;
+    let outstanding = async |u: &mut User| {
+        let r = u.get(&format!("{base}/reports/retention")).await;
+        let row = &r["rows"][0];
+        let bell = u.get(&format!("{base}/filings")).await;
+        let reminded = bell["notices"].as_array().unwrap().iter().any(|n| n["code"] == "retention_vat_due");
+        (d(&row["held"]), d(&row["being_invoiced"]), d(&row["released"]), d(&r["total_aed"]), reminded)
+    };
+    let zero = Decimal::ZERO;
+    assert_eq!(outstanding(u).await, (dec("100"), zero, zero, dec("100"), true));
+    let draft = u.post(&format!("{inv}/retention/release"), json!({})).await;
+    let release = format!("{base}/invoices/{}", draft["invoice_id"].as_str().unwrap());
+    assert_eq!(outstanding(u).await, (dec("100"), dec("100"), zero, dec("100"), true));
+    let card = u.get(&inv).await["retention_totals"].clone();
+    assert_eq!((d(&card["held"]), card["releasable"].as_bool()), (dec("100"), Some(false)));
+    // Nothing is left for a second draft or a write-off.
+    for action in ["release", "write-off"] {
+        let path = format!("{inv}/retention/{action}");
+        let err =
+            u.fails(axum::http::StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(json!({"amount":"1"}))).await;
+        assert_eq!(err["fields"]["amount"], "out_of_range");
+    }
+    u.post(&format!("{release}/issue"), json!({})).await;
+    assert_eq!(outstanding(u).await, (zero, zero, zero, zero, false), "no row is left");
+}
+
+/// USD 2 withheld at 3.6725 is 7.35 in 1105. The first release of USD 1 takes 3.67 and the last one the 3.68 left; its
+/// credit note puts 3.68 back, and a write-off then takes it.
+#[tokio::test]
+async fn the_last_release_takes_the_dirhams_left_of_a_foreign_retention() {
+    let Some((mut co, mut input)) = contract().await else { return };
+    let base = co.base.clone();
+    let inv = co.p("invoices");
+    let now = today().to_string();
+    let u = &mut co.owner;
+    input["currency"] = json!("USD");
+    input["exchange_rate"] = json!("3.6725");
+    input["lines"][0]["unit_price"] = json!("20");
+    let source = id(&u.post(&inv, input.clone()).await);
+    u.post(&format!("{inv}/{source}/issue"), json!({})).await;
+    assert_eq!(tb(u, &base, &now).await.get("1105"), dec("7.35"));
+    input.as_object_mut().unwrap().remove("retention");
+    input["lines"][0]["retention_of"] = json!(source);
+    input["lines"][0]["unit_price"] = json!("1");
+    let mut last = String::new();
+    for left in ["3.68", "0"] {
+        last = format!("{inv}/{}", id(&u.post(&inv, input.clone()).await));
+        u.post(&format!("{last}/issue"), json!({})).await;
+        assert_eq!(tb(u, &base, &now).await.get("1105"), dec(left));
+    }
+    // 3.67 of the receivable against 3.68 of the retention: the fils is an exchange difference.
+    assert_eq!(tb(u, &base, &now).await.get("7300"), dec("0.01"));
+    let note = u.post(&format!("{last}/credit-note"), json!({})).await;
+    u.post(&format!("{inv}/{}/issue", id(&note)), json!({})).await;
+    let t = tb(u, &base, &now).await;
+    assert_eq!((t.get("1105"), t.get("7300")), (dec("3.68"), Decimal::ZERO));
+    u.post(&format!("{inv}/{source}/retention/write-off"), json!({"amount":"1","reason":"Agreed"})).await;
+    let t = tb(u, &base, &now).await;
+    assert_eq!((t.get("1105"), t.get("6950")), (Decimal::ZERO, dec("3.68")));
+}

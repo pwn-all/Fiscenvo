@@ -28,7 +28,12 @@ plaintext columns hold only ids, numbers (`SO-00001`, `DN-00001`), statuses and 
    order's deposits. Issue it as usual. Goods on an order are invoiced as they are delivered; bill ahead
    with a deposit.
 4. **Close** a confirmed order when the rest will not be delivered (reservations end); **Cancel** or move
-   back to **draft** only while nothing is delivered or invoiced.
+   back to **draft** only while nothing is delivered or invoiced. Cancelling an order with draft invoices (a deposit
+   asked for) names them and deletes them with it when you agree (`409 open_drafts` without `delete_drafts: true`): an
+   advance of a cancelled order cannot be issued (`409 order_cancelled`).
+
+Editing a confirmed order or adding a variation, when it raises what the customer owes, goes through the credit limit like
+confirming it ([STATEMENTS.md](STATEMENTS.md#credit-control)).
 
 **Custom fields** ([CUSTOMIZATION.md](CUSTOMIZATION.md)): an order has the sales fields (the quote's carry to
 it, and its own to the invoices it makes), a delivery note the delivery fields. Both are checked where people
@@ -71,8 +76,9 @@ every unit (`422 lines.N.lots: required`), and the note freezes what left. A **k
 an invoice does), frozen on the note, and so are the tracking dimensions of its cost of sales (the order line's,
 else the item's, the customer's and the location's: [DIMENSIONS.md](DIMENSIONS.md)); a confirmed order of kits reserves
 their components. The invoice that
-bills delivered goods names the batches, serials and kit components that left (the earliest deliveries first,
-after what earlier invoices billed) and takes the note's location when it has none; it moves nothing. Its
+bills delivered goods names the batches, serials and kit components that left (the earliest deliveries that wait for an
+invoice) and takes the note's location when it has none; it moves nothing. The deliveries it bills are fixed when it is
+issued (`billed_deliveries`): one recorded later with an earlier date is left for the next invoice. Its
 credit note starts with those lines, so returned goods come back as the same batches and serials.
 If a kit changes between deliveries, the invoice keeps the quantities and components of each version.
 Goods returns use those quantities in delivery order, skipping units already returned. A price correction
@@ -81,9 +87,8 @@ leaves those quantities available. The note's PDF prints each line's batches or 
 A delivery is refused on or before a closed period (a filed VAT period or closed books: `409 period_locked`)
 and in the future. Cancelling a delivered note undoes its movement, so it needs the same: and nothing it
 delivered may be invoiced or on a draft invoice (`409 invoiced`; issue a credit note for returns instead).
-Invoices bill the earliest deliveries first and take their batches and serials, so this holds for every unit
-of the note in that order (two lines of one note on the same order line count together): of two deliveries
-with one invoiced, the later can be cancelled, not the earlier. Its batches and serials come back under the
+Invoices bill the earliest deliveries that wait when they are issued and take their batches and serials: of two
+deliveries with one invoiced, the other can be cancelled. Its batches and serials come back under the
 lot lock; a serial in stock again meanwhile is refused (`422 lines.N.lots.M.lot: duplicate`).
 Excise goods are sold by invoice only (`422 lines.N.item_id: excise_goods`): their release from a designated
 zone is an excise event of the invoice ([EXCISE.md](EXCISE.md)).
@@ -103,7 +108,8 @@ Federal Decree-Law No. 8 of 2017 on VAT (consolidated text published by the Mini
 So every delivered line not yet on an issued invoice carries a **deadline**: the delivery date + 14 days, or
 the delivery date for a consumer. Orders, notes, the deliveries list (`?filter=to_invoice`), the report
 *Deliveries not invoiced* and the notification bell show it, and what is past it is marked overdue. What was
-invoiced is matched to the earliest deliveries first. Each invoice covers a single delivery day, its
+invoiced is matched to the deliveries each invoice billed, the earliest that waited when it was issued; a note's lines
+show what is invoiced of each. Each invoice covers a single delivery day, its
 date of supply (Art. 59(1)(f)), so its VAT falls in that delivery's period; such an invoice
 cannot be issued into a filed period (`409 period_locked`): goods delivered in a filed period and never
 invoiced need a voluntary disclosure.
@@ -178,6 +184,13 @@ answers `422 lines.N.amount: not_representable` (VAT Decree-Law Art. 34(1)). A c
 (and drafts) already bill `below_billed`, goods beyond what is delivered `not_delivered` (goods are still invoiced
 as delivered).
 
+The certificates of a contract add up to it to the fils. Each line bills the work to date at the agreed price less what was
+billed of it, so 2 units at 10.005 (20.01) are certified as 10.01 and then 10.00. The fils it differs by from its own
+quantity at the price is kept on the line (`rounding`, at most 0.02, which PINT AE accepts: ibr-147-ae). The VAT of the
+last certificate takes what is left of the contract's VAT the same way (`totals.vat_rounding`, aligned-ibrp-s-09): three
+certificates of 10.10 on 30.30 with VAT of 1.52 carry 0.51, 0.51 and 0.50. Under the previous PINT AE release (1.0.4),
+which takes no such line, only the VAT is settled so.
+
 - The invoice carries a **certificate** (its number among the order's certificates, the contract value, the
   order's net certified before it and to date), set again when it is issued so it states the order as it stands;
   the PDF and the printed view show the block (contract value, certified to date with its percent, previously
@@ -222,7 +235,10 @@ defects-liability period ends) and the VAT treatment:
   the same (IFRS 15.105-107: a contract asset), so the ledger books the full revenue with the retention in 1105.
   **Release** drafts a tax invoice of its own for the amount released, with VAT, dated the day it is issued: its
   lines name the invoice (`retention_of`) and take 1105 back, at that invoice's exchange rate (a difference is an
-  exchange difference), never revenue again. Creating a release draft reserves that amount. Each release,
+  exchange difference), never revenue again. The last release (or write-off) takes the AED left in 1105
+  (`retention_aed`), so parts of a foreign retention leave nothing there: USD 2 at 3.6725 is 7.35, released as 3.67 and
+  3.68. Creating a release draft reserves that amount: it stays outstanding, marked as being invoiced, until the release
+  is issued. Each release,
   write-off and issue checks the remaining amount under a lock on the original invoice. Each release uses the
   remaining amounts by VAT category and exemption code after earlier releases and credits. A credit can restore
   only what that release billed in each category.
@@ -251,12 +267,12 @@ before a payment makes that payment settle it rather than recover a bad debt wri
 would move such a recovery in or out of a filed or closed period is refused the same way.
 
 **Report and reminders.** *Reports → Retention* (`GET /reports/retention`) lists per invoice what is withheld,
-released, written off and held, its next scheduled release and days overdue, and for on-release retention the day
+released, written off and held (with what release drafts are about to invoice of it), its next scheduled release and days overdue, and for on-release retention the day
 its VAT is due at the latest; totals in AED by age (not due, 1-30, 31-90, 91-180, over 180 days). As at an earlier
 day (`as_of`) it counts only the releases, write-offs, release invoices and credit notes dated by then. The dashboard
 reminds of releases due and of on-release retention whose VAT falls due within 30 days. The invoice's retention card
-(`GET /invoices/:id`: `retention_totals: { withheld, held, releasable }`, net of credit notes and of what later
-invoices bill) offers a release or write-off only while something is held.
+(`GET /invoices/:id`: `retention_totals: { withheld, held, being_invoiced, releasable }`, net of credit notes and of what
+later issued invoices bill) offers a release or write-off only while something is held that no release draft bills.
 
 **Subcontractors.** A subcontractor's bill can hold retention back too: see [PURCHASING.md](PURCHASING.md#retention).
 
@@ -294,11 +310,11 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET / POST | `/sales-orders` | `InvoiceInput` | `OrderSummary[]` / `201 Order` |
-| GET / PUT | `/sales-orders/:id` | `InvoiceInput` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh) |
-| POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled" }` | `Order` |
+| GET / PUT | `/sales-orders/:id` | `InvoiceInput & { credit_override_reason? }` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh); a confirmed order raised past the credit limit: `409 credit_limit_exceeded \| credit_hold` |
+| POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled", credit_override_reason?, delete_drafts?: boolean }` | `Order`; `409 open_drafts`: cancelling an order with draft invoices needs `delete_drafts: true` |
 | POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity, lots? }], notes?, deliver?: boolean, custom_fields? }` | `201 Delivery` (a draft, or delivered at once) |
 | POST | `/sales-orders/:id/invoice` | – or `{ percent? } \| { lines: [{ line, percent? \| quantity? \| amount? }] }` (a progress certificate, cumulative) | `201 { invoice_id }` (draft); `409 nothing_to_invoice`; `422 …: out_of_range \| below_billed \| not_delivered \| invalid_decimal \| not_representable` |
-| POST | `/sales-orders/:id/variation` | `{ lines: Line[] }` | `Order` (confirmed orders only) |
+| POST | `/sales-orders/:id/variation` | `{ lines: Line[], credit_override_reason? }` | `Order` (confirmed orders only); `409 credit_limit_exceeded \| credit_hold` |
 | POST | `/invoices/:id/retention/release` | `{ amount?, date?, reason? }` | upfront: `Invoice`; on release: `201 { invoice_id }` (a draft tax invoice) |
 | POST | `/invoices/:id/retention/write-off` | `{ amount?, date?, reason? }` | `Invoice` |
 | DELETE | `/invoices/:id/retention/:event` | – | `Invoice`; `409 retention_paid` when payments already settle what a release made due; `409 bad_debt_written_off` when a later bad-debt write-off took it |

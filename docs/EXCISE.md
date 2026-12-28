@@ -157,7 +157,9 @@ Notes:
   the last locked date. Filed returns retain their snapshots.
 - Ordinary issues and eligible deductions consume the named batch first, otherwise the earliest
   duty-paid stock of that item in the issuing warehouse. A transfer reserves the same layers while in
-  transit. The receiving warehouse can use those layers from receipt. Entry into a zone consumes them,
+  transit. The receiving warehouse can use those layers from receipt. The legs of transfers on one day count in the order
+  they were sent and received, as in stock costing, whichever was drafted first (days before a company's
+  `ledger_rules2_from`, closed or approved when the rule came, keep the order of drafting). Entry into a zone consumes them,
   and a fresh release starts a new layer at the duty paid then. Remaining quantity and tax in fils limit each claim. Inspect `paid_layers` for the
   receipt, lot, quantity, tax and declaration file. A thousand 330 ml cans taxed at AED 1 each in
   December 2025 still support AED 1,000 on export after the 1 January 2026 sugar change (CD 197/2025).

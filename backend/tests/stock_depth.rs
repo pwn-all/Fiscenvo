@@ -286,12 +286,17 @@ async fn batches_serials_bins_and_expiry() {
             ("return", "1".into()),
             ("sale", "-2".into()),
             ("transfer", "3".into()),
-            ("transfer", "-3".into()),
+            ("transfer", "-2".into()),
+            ("transfer", "-1".into()),
             ("move", "2".into()),
             ("move", "-2".into()),
             ("receipt", "6".into())
         ]
     );
+    // Sent from two bins: a row for each.
+    let bins: Vec<Option<&str>> =
+        trace["movements"].as_array().unwrap()[2..5].iter().map(|m| m["bin"].as_str()).collect();
+    assert_eq!(bins, [Some("S-1"), Some("A-01"), Some("A-02")]);
     assert_eq!(trace["on_hand"], "5");
     let item = ceo.ok("GET", &format!("{base}/items/{med}"), None).await;
     let at = |loc: &str, bin: &str, lot: &str| {

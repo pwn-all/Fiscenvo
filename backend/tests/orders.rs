@@ -1353,3 +1353,164 @@ async fn advances_of_an_order_stay_within_its_value() {
     }
     assert_eq!(nets, [d("50.01"), d("50.00")]);
 }
+
+/// An invoice bills the deliveries that waited for it when it was issued. One recorded afterwards with an earlier date is
+/// the next invoice's: it frees neither the delivery billed nor its serial number. Each note shows what is billed of it.
+#[tokio::test]
+async fn an_invoice_keeps_the_deliveries_it_billed() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let day = |n: i64| (today() - Duration::days(n)).to_string();
+    let laptop = json!({ "name": "Laptop", "item_type": "G", "unit_code": "H87", "price": "3000", "hs_code": "847130",
+                         "track_stock": true, "tracking": "serial" });
+    let laptop = id(&b.ok("POST", &format!("{base}/items"), Some(laptop)).await);
+    let receipt = json!({ "kind": "receipt", "date": day(30), "quantity": "2", "unit_cost": "2000",
+                          "lots": [{ "lot": "X", "quantity": "1" }, { "lot": "Y", "quantity": "1" }] });
+    b.ok("POST", &format!("{base}/items/{laptop}/movements"), Some(receipt)).await;
+    let mut body = order_body(&oasis, &laptop);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    body["lines"][0]["description"] = json!("Laptop");
+    body["lines"][0]["hs_code"] = json!("847130");
+    body["lines"][0]["quantity"] = json!("2");
+    body["lines"][0]["unit_price"] = json!("3000");
+    let confirmed = async |b: &mut Browser, body: Value| {
+        let so = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+        b.ok("POST", &format!("{base}/sales-orders/{so}/status"), Some(json!({ "status": "confirmed" }))).await;
+        format!("{base}/sales-orders/{so}")
+    };
+    let deliver = async |b: &mut Browser, order: &str, ago: i64, quantity: &str, lots: Value| {
+        let note =
+            json!({ "date": day(ago), "deliver": true, "lines": [{ "line": 0, "quantity": quantity, "lots": lots }] });
+        id(&b.ok("POST", &format!("{order}/deliver"), Some(note)).await)
+    };
+    let bill = async |b: &mut Browser, order: &str| {
+        let draft = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+        b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await
+    };
+    let state = async |b: &mut Browser, note: &str| {
+        let n = b.ok("GET", &format!("{base}/delivery-notes/{note}"), None).await;
+        (n["invoiced"].as_str().unwrap().to_string(), dec(&n["lines"][0]["invoiced"]), n["deadline"].is_null())
+    };
+    let refused = async |b: &mut Browser, note: &str| {
+        let (status, err) = b.call("POST", &format!("{base}/delivery-notes/{note}/cancel"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")), "{err}");
+    };
+
+    let order = confirmed(&mut b, body).await;
+    let x = deliver(&mut b, &order, 3, "1", json!([{ "lot": "X", "quantity": "1" }])).await;
+    let first = bill(&mut b, &order).await;
+    assert_eq!(first["lines"][0]["lots"][0]["lot"], "X");
+    let y = deliver(&mut b, &order, 5, "1", json!([{ "lot": "Y", "quantity": "1" }])).await;
+    refused(&mut b, &x).await;
+    assert_eq!(state(&mut b, &x).await, ("full".into(), Decimal::ONE, true));
+    assert_eq!(state(&mut b, &y).await, ("none".into(), Decimal::ZERO, false));
+    let second = bill(&mut b, &order).await;
+    assert_eq!(
+        (second["supply_date"].as_str(), second["lines"][0]["lots"][0]["lot"].as_str()),
+        (Some(&*day(5)), Some("Y"))
+    );
+    refused(&mut b, &y).await;
+
+    // Six units and then four, six billed: all of the first note, nothing of the second.
+    let order = confirmed(&mut b, order_body(&oasis, &paper)).await;
+    let six = deliver(&mut b, &order, 4, "6", json!([])).await;
+    let four = deliver(&mut b, &order, 2, "4", json!([])).await;
+    bill(&mut b, &order).await;
+    assert_eq!(state(&mut b, &six).await, ("full".into(), Decimal::from(6), true));
+    assert_eq!(state(&mut b, &four).await, ("none".into(), Decimal::ZERO, false));
+}
+
+/// Cancelling an order names its draft invoices and deletes them with it when told to; one brought back from the trash
+/// cannot be issued. An order with an issued advance is not cancelled.
+#[tokio::test]
+async fn a_cancelled_order_issues_no_advance() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    for confirm in [false, true] {
+        let so = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(order_body(&oasis, &paper))).await);
+        let order = format!("{base}/sales-orders/{so}");
+        let status = format!("{order}/status");
+        if confirm {
+            b.ok("POST", &status, Some(json!({ "status": "confirmed" }))).await;
+        }
+        let dep = id(&b.ok("POST", &format!("{order}/deposit"), Some(json!({ "amount": "100" }))).await);
+        let (code, err) = b.call("POST", &status, Some(json!({ "status": "cancelled" }))).await;
+        assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("open_drafts")), "{err}");
+        assert!(err["message"].as_str().unwrap().contains("AED 105.00"), "names the draft: {err}");
+        assert_eq!(b.ok("GET", &order, None).await["invoices"].as_array().unwrap().len(), 1);
+        let gone = b.ok("POST", &status, Some(json!({ "status": "cancelled", "delete_drafts": true }))).await;
+        assert_eq!((gone["status"].as_str(), gone["invoices"].as_array().unwrap().len()), (Some("cancelled"), 0));
+        let (code, _) = b.call("GET", &format!("{base}/invoices/{dep}"), None).await;
+        assert_eq!(code, StatusCode::NOT_FOUND);
+        b.ok("POST", &format!("{base}/trash/invoice/{dep}/restore"), None).await;
+        let (code, err) = b.call("POST", &format!("{base}/invoices/{dep}/issue"), None).await;
+        assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_cancelled")), "{err}");
+    }
+    let so = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(order_body(&oasis, &paper))).await);
+    let order = format!("{base}/sales-orders/{so}");
+    b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let dep = id(&b.ok("POST", &format!("{order}/deposit"), Some(json!({ "amount": "100" }))).await);
+    b.ok("POST", &format!("{base}/invoices/{dep}/issue"), None).await;
+    let cancel = json!({ "status": "cancelled", "delete_drafts": true });
+    let (code, err) = b.call("POST", &format!("{order}/status"), Some(cancel)).await;
+    assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("status")), "{err}");
+}
+
+/// The certificates of a contract add up to it to the fils. Two units at 10.005 are 20.01: 10.01, then 10.00. Three at
+/// 10.10 are 30.30 with VAT 1.52 (1.515): 0.51, 0.51 and 0.50, though 5% of each 10.10 is 0.51.
+#[tokio::test]
+async fn certificates_add_up_to_the_contract() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let mut last = String::new();
+    for (units, price, vat, nets, taxes) in [
+        ("2", "10.005", "1.00", vec!["10.01", "10.00"], vec!["0.50", "0.50"]),
+        ("3", "10.10", "1.52", vec!["10.10", "10.10", "10.10"], vec!["0.51", "0.51", "0.50"]),
+    ] {
+        let body = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+            "transaction_flags": "00000000", "lines": [{ "description": "Survey", "item_type": "S", "quantity": units,
+            "unit_code": "C62", "unit_price": price, "tax_category": "S" }] });
+        let so = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+        assert_eq!(dec(&so["totals"]["tax_total"]), d(vat));
+        let order = format!("{base}/sales-orders/{}", id(&so));
+        b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+        for (k, (net, tax)) in nets.iter().zip(&taxes).enumerate() {
+            let done = json!({ "lines": [{ "line": 0, "quantity": (k + 1).to_string() }] });
+            last = id(&b.ok("POST", &format!("{order}/invoice"), Some(done)).await);
+            let draft = b.ok("GET", &format!("{base}/invoices/{last}"), None).await;
+            assert_eq!(dec(&draft["totals"]["tax_exclusive"]), d(net), "the draft shows it");
+            let issued = b.ok("POST", &format!("{base}/invoices/{last}/issue"), None).await;
+            assert_eq!(
+                (dec(&issued["totals"]["tax_exclusive"]), dec(&issued["totals"]["tax_total"])),
+                (d(net), d(tax)),
+                "{units} units, certificate {}",
+                k + 1
+            );
+        }
+        let done = b.ok("GET", &order, None).await;
+        assert_eq!(done["invoiced"], "full");
+        assert_eq!(
+            (dec(&done["contract"]["certified"]), dec(&done["contract"]["to_bill"])),
+            (dec(&so["totals"]["line_total"]), d("0"))
+        );
+    }
+    // The e-invoice states the VAT issued, and a credit note gives back exactly that.
+    let xml = b.call("GET", &format!("{base}/invoices/{last}/xml"), None).await.1;
+    assert!(xml.as_str().unwrap().contains("<cbc:TaxAmount currencyID=\"AED\">0.50</cbc:TaxAmount>"), "{xml}");
+    let note = id(&b.ok("POST", &format!("{base}/invoices/{last}/credit-note"), None).await);
+    let note = b.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    assert_eq!((dec(&note["totals"]["tax_exclusive"]), dec(&note["totals"]["tax_total"])), (d("10.10"), d("0.50")));
+}

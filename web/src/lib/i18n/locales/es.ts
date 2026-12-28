@@ -13155,4 +13155,8 @@ export const es: Record<string, string> = {
   "err.order_billed": "Otra factura del pedido de compra cubre estas cantidades. Anule o elimine primero esa factura.",
   "err.has_bills": "Se registraron facturas en este pedido: permanece en la lista como cancelado.",
   "err.edited_while_sending": "Este documento se modificó mientras se enviaba: el correo lleva la versión anterior al cambio. Revíselo y envíelo de nuevo.",
+  "ret.being_invoiced": "En facturación",
+  "so.cancel_drafts_body": "El pedido deja de reservar existencias. Sus borradores de factura van a la papelera con él, porque ya no se podrían emitir: {drafts}.",
+  "err.open_drafts": "Este pedido tiene borradores de factura: se eliminan con él al cancelarlo.",
+  "err.order_cancelled": "El pedido de venta de este anticipo está cancelado, por lo que no se puede emitir. Elimine este borrador.",
 };

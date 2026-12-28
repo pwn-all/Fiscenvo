@@ -212,6 +212,55 @@ async fn split_refunds_return_every_fils_on_large_quantities() {
     assert_eq!(t.get("4000"), Decimal::ZERO);
 }
 
+/// Two units at 101 with 50% off are 101 + 5.05. Returned one at a time they pay back 53.01 and 53.04, each with its half
+/// of the discount, so the session's discount ends at zero. Goods given free come back for nothing, before or after what
+/// was paid for.
+#[tokio::test]
+async fn refunds_keep_the_discount_apart_from_rounding() {
+    let Some((mut co, _, mut sale)) = shop().await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let item = format!("{base}/items/{}", sale["lines"][0]["item_id"].as_str().unwrap());
+    let mut priced = u.get(&item).await;
+    priced["price"] = json!("101");
+    u.put(&item, priced.clone()).await;
+    let discounts = async |u: &mut User| d(&u.get(&format!("{base}/pos")).await["session"]["report"]["discounts"]);
+    let back = async |u: &mut User, sold: &Value, line: usize| {
+        let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
+        u.post(&url, json!({"method":"cash","lines":[{"line":line,"quantity":"1"}]})).await["document"].clone()
+    };
+    sale["lines"][0]["quantity"] = json!("2");
+    sale["lines"][0]["discount_percent"] = json!("50");
+    sale["payments"][0]["amount"] = json!("106.05");
+    let sold = u.post(&format!("{base}/pos/sales"), sale.clone()).await;
+    assert_eq!(discounts(u).await, dec("101"));
+    for (total, tax, left) in [("53.01", "2.52", "50.50"), ("53.04", "2.53", "0")] {
+        let r = back(u, &sold, 0).await;
+        assert_eq!((d(&r["totals"]["tax_inclusive"]), d(&r["totals"]["tax_total"])), (dec(total), dec(tax)));
+        assert_eq!((d(&r["lines"][0]["unit_price"]), d(&r["lines"][0]["discount_percent"])), (dec("101"), dec("50")));
+        assert_eq!(discounts(u).await, dec(left));
+    }
+
+    priced["price"] = json!("100");
+    u.put(&item, priced).await;
+    let free = json!({"item_id":sale["lines"][0]["item_id"],"quantity":"1","discount_percent":"100"});
+    sale["lines"] = json!([{"item_id":sale["lines"][0]["item_id"],"quantity":"1"}, free]);
+    sale["payments"][0]["amount"] = json!("105");
+    for order in [[0, 1], [1, 0]] {
+        sale["client_id"] = json!(uuid::Uuid::now_v7());
+        let sold = u.post(&format!("{base}/pos/sales"), sale.clone()).await;
+        assert_eq!(discounts(u).await, dec("100"));
+        for line in order {
+            let r = back(u, &sold, line).await;
+            let total = if line == 0 { "105" } else { "0" };
+            assert_eq!(d(&r["totals"]["tax_inclusive"]), dec(total), "line {line} of {order:?}");
+        }
+        assert_eq!(discounts(u).await, Decimal::ZERO);
+    }
+    let t = check_books(u, &base, &today().to_string(), "Everything came back", Expect::default()).await;
+    assert_eq!((t.get("4000"), t.get("1000")), (Decimal::ZERO, Decimal::ZERO));
+}
+
 #[tokio::test]
 async fn foreign_returns_cannot_be_paid_in_dirham_points() {
     let Some((mut co, _, mut sale)) = shop().await else { return };

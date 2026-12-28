@@ -19,7 +19,7 @@ use uuid::Uuid;
 use crate::calc::round2;
 use crate::company::CompanyCtx;
 use crate::error::{AppError, AppResult};
-use crate::items::{self, Applied, EventKind, Item, LotInfo, LotLine, Valuation};
+use crate::items::{self, EventKind, Item, LotInfo, LotLine, Valuation};
 use crate::validate as v;
 use crate::{AppState, inventory, invoices};
 
@@ -838,22 +838,24 @@ async fn get_lots(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<L
     Ok(Json(json!({ "lots": out })))
 }
 
-/// Every movement of one batch or serial with the quantity of that lot in it, and where it is now.
+/// Every movement of one batch or serial with the quantity of that lot in it, a row for each bin, and where it is now.
 pub fn trace(item: &Item, v: &Valuation, lot: &str) -> Value {
     let movements: Vec<Value> = v
         .history
         .iter()
         .rev()
-        .filter_map(|a: &Applied| {
-            let parts: Vec<_> = a.parts().into_iter().filter(|p| p.1 == Some(lot)).collect();
-            if parts.is_empty() {
-                return None;
+        .flat_map(|a| {
+            let mut bins: Vec<(Option<&str>, Decimal)> = Vec::new();
+            for (bin, _, quantity) in a.parts().into_iter().filter(|p| p.1 == Some(lot)) {
+                match bins.iter_mut().find(|b| b.0 == bin) {
+                    Some(b) => b.1 += quantity,
+                    None => bins.push((bin, quantity)),
+                }
             }
-            let quantity: Decimal = parts.iter().map(|p| p.2).sum();
-            Some(
+            bins.into_iter().map(move |(bin, quantity)| {
                 json!({ "date": a.date.to_string(), "kind": a.kind, "quantity": quantity, "location_id": a.location_id,
-                         "bin": parts[0].0, "source_id": a.source_id, "reference": a.reference }),
-            )
+                         "bin": bin, "source_id": a.source_id, "reference": a.reference })
+            })
         })
         .collect();
     json!({ "item_id": item.id, "name": item.data.name, "sku": item.data.sku, "tracking": item.data.tracking, "lot": lot,
@@ -1043,6 +1045,28 @@ mod tests {
             false,
         );
         assert_eq!(ok.unwrap()[0].lot.as_deref(), Some("OLD"));
+    }
+
+    #[test]
+    fn a_trace_names_every_bin_a_batch_left() {
+        let shop = Uuid::now_v7();
+        let from = |bin: &str, qty: &str| LotLine { bin: Some(bin.into()), ..lot("B1", qty, None) };
+        let both = || vec![from("A", "2"), from("B", "3")];
+        let v = value(
+            vec![ev(1, EventKind::Receipt, "5", both(), shop), ev(2, EventKind::Sale, "-5", both(), shop)],
+            Decimal::ZERO,
+        );
+        let item = Item {
+            id: Uuid::now_v7(),
+            data: items::ItemData::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let traced = trace(&item, &v, "B1");
+        let rows: Vec<_> =
+            traced["movements"].as_array().unwrap().iter().map(|m| (m["bin"].clone(), m["quantity"].clone())).collect();
+        let row = |bin: &str, qty: &str| (json!(bin), json!(d(qty)));
+        assert_eq!(rows, [row("A", "-2"), row("B", "-3"), row("A", "2"), row("B", "3")]);
     }
 
     #[test]

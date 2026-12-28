@@ -1290,7 +1290,9 @@ read-only REST API key and the customer to bill in the plugin's settings
 4. **Invoice delivered** drafts the invoice of the earliest delivery still to bill and the services, less
    the remaining advance. Check it and issue it, then repeat for each later delivery day. Its goods do not leave stock
    again; it names the batches and serial numbers that left, and a credit note for returned goods takes the
-   same ones back.
+   same ones back. An issued invoice keeps the deliveries it billed, also when an earlier one is recorded afterwards.
+5. **Cancel order** ends an order with nothing delivered or invoiced. Its draft invoices are named and go to the trash
+   with it: an advance of a cancelled order cannot be issued.
 
 A delivery is a supply for VAT: the tax invoice is due within **14 days** (Art. 67(1); on the day itself for
 a consumer's simplified tax invoice). Orders, delivery notes, the notification bell and the report
@@ -1308,16 +1310,20 @@ list open orders, the backlog and deliveries not invoiced, and download as CSV, 
    the retention.
 2. Confirm the order. **Bill progress** asks how far each line is (cumulative percent) and drafts the invoice for
    what is new since the last certificate, less the advance recovered and the retention. Fill in only the lines
-   that changed. Check the preview, which rounds the ordered quantity to four decimal places. The invoice prints a
+   that changed. Check the preview, which rounds the ordered quantity to four decimal places. The certificates add up
+   to the contract to the fils: a later one can be a fils less than its quantity at the price. The invoice prints a
    progress certificate block (contract value, certified to date, previously certified, this certificate).
-3. **Add variation** adds an approved variation's lines to the confirmed order.
+3. **Add variation** adds an approved variation's lines to the confirmed order. Past the customer's credit limit it needs
+   an owner's or admin's reason, as confirming the order does.
 4. On the invoice, the **Retention** card shows what is withheld and held. **Release** makes retention charged with
    VAT due from that day (no VAT again; with a later date, the customer is asked for it from then, and a payment dated from then may settle it); for retention invoiced when released, **Invoice the release** drafts its tax
    invoice with VAT. **Write off** books what will never be paid as a bad debt.
 
 Retention not invoiced must be invoiced with VAT when it falls due, is paid, or at the latest a year after the work
 (Decree-Law Art. 26). After the last day of your VAT registration it is invoiced without VAT, and the VAT due on it belongs
-to your final return: a check of that return lists retention still held. **Retention report** (on the order and the invoice) lists what is held by age, and the dashboard
+to your final return: a check of that return lists retention still held. **Retention report** (on the order and the
+invoice) lists what is held by age; retention whose release is still a draft stays in it, marked **Being invoiced**, until
+you issue the release. The dashboard
 reminds you of releases due and of VAT falling due within 30 days. A subcontractor's bill can hold retention back too:
 **Retention → Hold back** on the bill, **Release** when the work is accepted (5.8). Statements and the aged
 receivables show retention charged with VAT only once released (until then a *Retention* line takes it off the

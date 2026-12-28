@@ -424,6 +424,9 @@ async fn retention_can_be_released_or_written_off_only_once() {
         );
         let (_, lost) = one_wins(x, y, vat);
         assert_eq!(lost.1["fields"]["amount"], "out_of_range");
-        assert_eq!(d(&acc.get(&path).await["retention_totals"]["held"]), Decimal::ZERO);
+        // A release draft reserves what it bills; the retention is held until the release is issued.
+        let left = acc.get(&path).await["retention_totals"].clone();
+        assert_eq!(d(&left["held"]) - d(&left["being_invoiced"]), Decimal::ZERO, "{left}");
+        assert_eq!(left["releasable"], false);
     }
 }

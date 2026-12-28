@@ -35,14 +35,24 @@ pub fn routes() -> Router<AppState> {
 pub struct Held {
     pub vat: String,
     pub withheld: Decimal,
-    /// Upfront: released by hand; on release: billed by later invoices (drafts included, so two never bill it twice).
+    /// Upfront: released by hand; on release: billed by later issued invoices.
     pub released: Decimal,
     pub written_off: Decimal,
+    /// Still outstanding, what release drafts are about to bill included.
     pub held: Decimal,
+    /// On release: the part of `held` on release drafts, so two never bill it twice.
+    pub being_invoiced: Decimal,
     /// The first scheduled release not yet made in full.
     pub due: Option<String>,
     /// On release: the last day its VAT may wait, a year after the work was provided (Decree-Law Art. 26(1)(d)).
     pub vat_by: Option<String>,
+}
+
+impl Held {
+    /// What another release or write-off may still take.
+    fn free(&self) -> Decimal {
+        self.held - self.being_invoiced
+    }
 }
 
 /// Whether a document is dated on or before the end of `as_of`.
@@ -50,21 +60,63 @@ fn by(s: &Stored, as_of: Date) -> bool {
     v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d <= as_of)
 }
 
-/// What later invoices dated by `as_of` bill of the on-release retention of invoice `id` (issued ones and drafts), less
-/// what issued credit notes of them give back; `skip`: a document left out (the one being issued).
-fn released_by(docs: &[Stored], id: Uuid, skip: Option<Uuid>, as_of: Date) -> Decimal {
-    let mut out = Decimal::ZERO;
-    for s in docs.iter().filter(|s| Some(s.id) != skip && ["invoice", "credit_note"].contains(&s.kind.as_str())) {
+/// What later invoices dated by `as_of` bill of the on-release retention of invoice `id`: issued ones, less what issued
+/// credit notes of them give back, and drafts.
+fn released_by(docs: &[Stored], id: Uuid, as_of: Date) -> (Decimal, Decimal) {
+    let (mut issued, mut drafted) = (Decimal::ZERO, Decimal::ZERO);
+    for s in docs.iter().filter(|s| ["invoice", "credit_note"].contains(&s.kind.as_str())) {
         let credit = s.kind == "credit_note";
         if (credit && !s.issued()) || !by(s, as_of) {
             continue;
         }
-        let t = s.doc.totals();
-        for (_, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention_of == Some(id)) {
-            out += if credit { -lt.net } else { lt.net };
+        let net = released(s, id).0;
+        match (credit, s.issued()) {
+            (true, _) => issued -= net,
+            (false, true) => issued += net,
+            (false, false) => drafted += net,
         }
     }
+    (issued, drafted)
+}
+
+/// What the release lines of `s` bill of invoice `id`'s retention: net, and in AED out of 1105.
+fn released(s: &Stored, id: Uuid) -> (Decimal, Decimal) {
+    if !s.doc.input.lines.iter().any(|l| l.retention_of == Some(id)) {
+        return Default::default();
+    }
+    let t = s.doc.totals();
+    let lines = s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention_of == Some(id));
+    lines.fold(Default::default(), |(net, aed), (l, lt)| (net + lt.net, aed + crate::ledger::released_aed(l, lt)))
+}
+
+/// The AED 1105 still holds of on-release invoice `o`'s retention: what it left off, less what issued credit notes of it
+/// gave back, what issued releases took and what was written off.
+fn held_aed(o: &Stored, docs: &[Stored]) -> Decimal {
+    let left_off = |s: &Stored| -> Decimal {
+        let t = s.doc.totals();
+        -s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.retention).map(|(_, lt)| lt.net_aed).sum::<Decimal>()
+    };
+    let mut out = left_off(o) - crate::ledger::retention_written_off_aed(o);
+    for d in docs.iter().filter(|d| d.issued() && d.id != o.id) {
+        let credit = d.kind == "credit_note";
+        if credit && d.doc.input.credit_note.as_ref().and_then(|n| n.original_invoice_id) == Some(o.id) {
+            out -= left_off(d);
+        }
+        let aed = released(d, o.id).1;
+        out += if credit { aed } else { -aed };
+    }
     out
+}
+
+/// The last of the lines of `s` releasing invoice `id`'s retention takes what the others leave of `aed` in 1105, so
+/// rounding each part of a foreign retention strands nothing there.
+fn take_rest(s: &mut Stored, id: Uuid, aed: Decimal) {
+    let rest = aed - released(s, id).1;
+    let t = s.doc.totals();
+    let lines = s.doc.input.lines.iter_mut().zip(&t.lines).filter(|(l, _)| l.retention_of == Some(id));
+    if let Some((l, lt)) = lines.last().filter(|_| !rest.is_zero()) {
+        l.retention_aed = Some(crate::ledger::released_aed(l, lt) + rest);
+    }
 }
 
 /// What issued credit notes dated by `as_of` of invoice `id` give back of the retention it left off (their retention
@@ -94,7 +146,8 @@ pub fn state_at(s: &Stored, docs: &[Stored], as_of: Date) -> Option<Held> {
     let sum = |k: &str| {
         s.doc.retention_events.iter().filter(|e| e.kind == k).filter(dated).map(|e| e.amount).sum::<Decimal>()
     };
-    let released = if r.vat == "upfront" { sum("release") } else { released_by(docs, s.id, None, as_of) };
+    let (released, being_invoiced) =
+        if r.vat == "upfront" { (sum("release"), Decimal::ZERO) } else { released_by(docs, s.id, as_of) };
     let written_off = sum("write_off");
     let settled = released + written_off;
     let mut share = Decimal::ZERO;
@@ -110,7 +163,8 @@ pub fn state_at(s: &Stored, docs: &[Stored], as_of: Date) -> Option<Held> {
         .then(|| crate::filings::tax_date(s).and_then(|d| crate::sales::add_months(d, 12)))
         .flatten()
         .map(|d| d.to_string());
-    Some(Held { vat: r.vat.clone(), withheld, released, written_off, held: withheld - settled, due, vat_by })
+    let held = withheld - settled;
+    Some(Held { vat: r.vat.clone(), withheld, released, written_off, held, being_invoiced, due, vat_by })
 }
 
 /// The invoices whose taxed retention, left off them, is still held at the end of `as_of`: no return has its VAT, which
@@ -135,13 +189,14 @@ pub(crate) fn untaxed(docs: &[Stored], as_of: Date) -> Vec<Uuid> {
         .collect()
 }
 
-/// An issued invoice's JSON with what its retention still holds, net of credit notes and of what later invoices bill
-/// (`retention_totals`: `withheld`, `held`, `releasable`), so its card offers a release only when the server takes one.
+/// An issued invoice's JSON with what its retention still holds, net of credit notes and of what later issued invoices
+/// bill (`retention_totals`: `withheld`, `held`, `being_invoiced`, `releasable`), so its card offers a release only when
+/// the server takes one.
 pub fn with_state(mut out: Value, s: &Stored, docs: &[Stored]) -> Value {
     if s.doc.input.retention.is_some() && s.issued() && s.kind == "invoice" {
         let h = state(s, docs).unwrap_or_default();
-        out["retention_totals"] =
-            json!({ "withheld": h.withheld.max(Decimal::ZERO), "held": h.held, "releasable": h.held > Decimal::ZERO });
+        out["retention_totals"] = json!({ "withheld": h.withheld.max(Decimal::ZERO), "held": h.held, "being_invoiced": h.being_invoiced,
+                    "releasable": h.free() > Decimal::ZERO });
     }
     out
 }
@@ -218,7 +273,7 @@ fn fits(mut available: Parts, s: &Stored, source: Option<Uuid>, outside: bool) -
 
 /// Checks the retention a document releases when it is issued (in the issuing transaction, the invoices it releases
 /// locked): each an issued on-release invoice of the same customer and currency, at most what it still holds. The
-/// release lines take that invoice's exchange rate, at which the retention leaves 1105.
+/// release lines take that invoice's exchange rate, at which the retention leaves 1105; the last release takes the AED left.
 pub async fn check_invoice(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -281,6 +336,9 @@ pub async fn check_invoice(
         for l in s.doc.input.lines.iter_mut().filter(|l| l.retention_of == Some(*id)) {
             l.retention_rate = Some(o.doc.fx());
         }
+        if now == h.held {
+            take_rest(s, *id, held_aed(o, &docs));
+        }
     }
     e.finish()
 }
@@ -330,7 +388,8 @@ pub(crate) fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
         match original.and_then(|o| state(o, docs)).filter(|h| h.vat == "on_release") {
             None => e.add(back_field, "invalid"),
             Some(h)
-                if back > h.held || original.is_some_and(|o| !fits(remaining(o, docs, None, None), s, None, false)) =>
+                if back > h.free()
+                    || original.is_some_and(|o| !fits(remaining(o, docs, None, None), s, None, false)) =>
             {
                 e.add(back_field, "out_of_range")
             }
@@ -359,13 +418,29 @@ pub(crate) fn check_credit(s: &mut Stored, docs: &[Stored]) -> AppResult<()> {
     if wrong {
         e.add(release_field, "invalid");
     }
+    // The note that gives back all this release billed of an invoice puts back the AED it took.
+    if let Some(o) = original {
+        for id in billed {
+            let given = docs.iter().filter(|d| {
+                d.issued()
+                    && d.kind == "credit_note"
+                    && d.doc.input.credit_note.as_ref().and_then(|n| n.original_invoice_id) == Some(o.id)
+            });
+            let (net, aed) = given
+                .map(|d| released(d, id))
+                .fold(released(o, id), |(net, aed), given| (net - given.0, aed - given.1));
+            if released(s, id).0 == net {
+                take_rest(s, id, aed);
+            }
+        }
+    }
     e.finish()
 }
 
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct EventIn {
-    /// Default: all that is still held.
+    /// Default: all that is still held and on no release draft.
     amount: Option<Decimal>,
     /// Upfront releases and write-offs: the day it becomes due or is written off (default today).
     date: Option<String>,
@@ -412,11 +487,11 @@ async fn checked(
     req: &EventIn,
 ) -> AppResult<(Decimal, Date)> {
     let mut e = Errors::default();
-    let amount = round2(req.amount.unwrap_or(held.held));
-    if amount <= Decimal::ZERO || amount > held.held {
+    let amount = round2(req.amount.unwrap_or(held.free()));
+    if amount <= Decimal::ZERO || amount > held.free() {
         e.add("amount", "out_of_range");
     } else if let Some(a) = req.amount {
-        e.decimal("amount", a, Decimal::ZERO, held.held, 2);
+        e.decimal("amount", a, Decimal::ZERO, held.free(), 2);
     }
     let date = match req.date.as_deref() {
         None => Some(invoices::today()),
@@ -457,6 +532,7 @@ async fn release(
             kind: "release".into(),
             account: None,
             reason: req.reason,
+            aed: None,
         };
         let before = s.doc.bad_debts().events;
         s.doc.retention_events.push(event);
@@ -474,8 +550,8 @@ async fn release(
         return Ok(Json(with_state(s.to_json(None), &s, &docs)).into_response());
     }
     let mut e = Errors::default();
-    let amount = round2(req.amount.unwrap_or(held.held));
-    if amount <= Decimal::ZERO || amount > held.held {
+    let amount = round2(req.amount.unwrap_or(held.free()));
+    if amount <= Decimal::ZERO || amount > held.free() {
         e.add("amount", "out_of_range");
     }
     e.finish()?;
@@ -551,6 +627,9 @@ async fn write_off(
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
     let eid = Uuid::now_v7();
+    // The write-off that leaves nothing of a retention other invoices released a part of takes the AED left of it.
+    let last = held.vat == "on_release" && amount == held.held;
+    let aed = last.then(|| held_aed(&s, &docs)).filter(|aed| *aed != round2(amount * s.doc.fx()));
     s.doc.retention_events.push(RetentionEvent {
         id: eid,
         date: date.to_string(),
@@ -558,6 +637,7 @@ async fn write_off(
         kind: "write_off".into(),
         account: Some(account),
         reason: req.reason,
+        aed,
     });
     let stale = save_event(&mut tx, &ctx, &mut s, "invoice.retention_written_off", eid).await?;
     tx.commit().await?;
@@ -646,8 +726,8 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
             "invoice_id": s.id, "number": s.number, "issue_date": s.doc.input.issue_date,
             "customer_name": s.customer_name(&customers), "sales_order_id": s.doc.input.sales_order_id,
             "vat": h.vat, "currency": s.doc.input.currency, "withheld": h.withheld, "released": h.released,
-            "written_off": h.written_off, "held": h.held, "held_aed": held_aed, "due": h.due, "days_overdue": days,
-            "age": age, "vat_by": h.vat_by,
+            "written_off": h.written_off, "held": h.held, "being_invoiced": h.being_invoiced, "held_aed": held_aed,
+            "due": h.due, "days_overdue": days, "age": age, "vat_by": h.vat_by,
         }));
     }
     let key = |r: &Value| {
@@ -671,6 +751,7 @@ async fn report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Rep
         ("released", "Released"),
         ("written_off", "Written off"),
         ("held", "Held"),
+        ("being_invoiced", "Being invoiced"),
         ("held_aed", "Held (AED)"),
         ("due", "Due"),
         ("days_overdue", "Days overdue"),

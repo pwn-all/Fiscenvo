@@ -529,7 +529,8 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
         } else {
             2
         };
-        (e.date, rank, e.source_id)
+        // The legs of transfers in the order they took place, as stock costing replays them (`items::value_with`).
+        (e.date, rank, e.leg.filter(|_| locations), e.source_id)
     });
     for e in events.iter_mut() {
         let incoming = e.incoming();
@@ -674,6 +675,9 @@ pub struct Ev {
     #[serde(skip_serializing_if = "Option::is_none")]
     version_id: Option<Uuid>,
     missing: bool,
+    /// A transfer's leg: its place among the company's (`inventory::TransferDoc::sent_order`).
+    #[serde(skip)]
+    leg: Option<i64>,
     #[serde(serialize_with = "ymd")]
     pub date: Date,
     pub item_id: Uuid,
@@ -709,6 +713,9 @@ pub struct Books {
     pub half_up_from: Option<Date>,
     paid_from: Option<Date>,
     movements_from: Option<Date>,
+    /// From this day the legs of transfers replay in the order they took place, before it in the order the transfers were
+    /// drafted (`ledger::Rules::credited`); `None`: always.
+    legs_from: Option<Date>,
 }
 
 impl Books {
@@ -753,6 +760,7 @@ impl Books {
             paid_from,
             half_up_from,
             movements_from,
+            legs_from: crate::ledger::rules(st, ctx).await?.credited,
         })
     }
 
@@ -868,7 +876,8 @@ pub fn derive(b: &Books) -> Vec<Ev> {
                     reference: &str,
                     lots: &[items::LotLine],
                     declaration: Option<&Declaration>,
-                    frozen: Option<Decimal>| {
+                    frozen: Option<Decimal>,
+                    leg: Option<i64>| {
         if !b.profile.active_on(date) || qty.is_zero() {
             return;
         }
@@ -897,6 +906,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             version_id: declaration.and_then(|d| d.version_id),
             paid: Vec::new(),
             missing: false,
+            leg: leg.filter(|_| b.legs_from.is_none_or(|from| date >= from)),
             date,
             item_id,
             kind,
@@ -949,6 +959,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             &m.data.lots,
             m.data.supplier_excise_declaration.as_ref(),
             m.data.tax_paid_per_unit,
+            None,
         );
     }
     for t in b.transfers.iter().filter(|t| t.status == "sent" || t.status == "received") {
@@ -965,13 +976,17 @@ pub fn derive(b: &Books) -> Vec<Ev> {
         let to = d.input.to_location_id;
         let legs = [
             if from_zone {
-                ("release", b.release_box(from), &d.sent_date, from)
+                ("release", b.release_box(from), &d.sent_date, from, d.sent_order)
             } else {
-                ("dispatch", "", &d.sent_date, from)
+                ("dispatch", "", &d.sent_date, from, d.sent_order)
             },
-            if to_zone { ("enter_zone", "7", &d.received_date, to) } else { ("arrival", "", &d.received_date, to) },
+            if to_zone {
+                ("enter_zone", "7", &d.received_date, to, d.received_order)
+            } else {
+                ("arrival", "", &d.received_date, to, d.received_order)
+            },
         ];
-        for (kind, box_id, day, loc) in legs {
+        for (kind, box_id, day, loc, leg) in legs {
             let Some(date) = day.as_deref().and_then(v::parse_date) else { continue };
             for l in &d.input.lines {
                 let Some((_, x)) = b.excise(l.item_id) else { continue };
@@ -989,6 +1004,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
                     &l.lots,
                     None,
                     d.release_tax.get(&l.item_id).copied(),
+                    leg,
                 );
             }
         }
@@ -1007,7 +1023,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
         for l in &s.doc.input.lines {
             let Some(id) = l.item_id else { continue };
             let Some((_, x)) = b.excise(id) else { continue };
-            push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number, &l.lots, None, None);
+            push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number, &l.lots, None, None, None);
         }
     }
     allocate(&mut out, b.paid_from, b.movements_from, &b.invoices);
@@ -2415,6 +2431,7 @@ mod tests {
                 reference: String::new(),
                 capitalise: false,
                 missing: false,
+                leg: None,
                 paid: vec![],
                 file: Some(file),
                 version_id: Some(Uuid::now_v7()),

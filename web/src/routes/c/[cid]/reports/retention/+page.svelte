@@ -19,7 +19,7 @@
 		sales_order_id: string | null;
 		vat: 'upfront' | 'on_release';
 		currency: string;
-		withheld: string;
+		withheld: string; being_invoiced?: string;
 		released: string;
 		written_off: string;
 		held: string;
@@ -123,7 +123,7 @@
 									<td><span class="badge">{t(`ret.vat.${r.vat}`)}</span></td>
 									<td class="num nowrap">{money(r.withheld, r.currency)}</td>
 									<td class="num nowrap">{money(r.released, r.currency)}{#if Number(r.written_off) > 0}<div class="small muted">{t('ret.written_off')} {money(r.written_off, r.currency)}</div>{/if}</td>
-									<td class="num nowrap strong">{money(r.held, r.currency)}</td>
+									<td class="num nowrap strong">{money(r.held, r.currency)}{#if Number(r.being_invoiced ?? 0) > 0}<div class="small muted">{t('ret.being_invoiced')} {money(r.being_invoiced!, r.currency)}</div>{/if}</td>
 									<td class="nowrap">
 										{r.due ? date(r.due) : '—'}
 										{#if r.days_overdue > 0}<span class="badge danger">{t('so.days_late', { n: String(r.days_overdue) })}</span>{/if}
