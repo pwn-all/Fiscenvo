@@ -3886,27 +3886,71 @@ pub(crate) async fn remove_shown(
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
-    ensure_independent(st, ctx, id).await?;
-    ensure_not_opening(&e)?;
-    if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
-        return Err(filings::adjusting_entries_only("purchase"));
-    }
-    crate::claims::ensure_owed_kept(st, ctx, id, &e.data, None).await?;
-    ensure_no_payments(&e)?;
-    ensure_open(st, ctx, &e.data, e.imported).await?;
+    ensure_removable(st, ctx, &e).await?;
     // The payment and deletion must observe each other. A payment that won
     // this lock stays in the books. An edit also invalidates the checks above.
     let mut tx = ctx.begin(&st.db).await?;
-    let current = load_locked(&mut tx, ctx, id, false).await?;
+    trash_in(st, &mut tx, ctx, &e).await?;
+    tx.commit().await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn ensure_removable(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    ensure_independent(st, ctx, e.id).await?;
+    ensure_not_opening(e)?;
+    if reversed_only(st, ctx, e).await? {
+        return Err(filings::adjusting_entries_only("purchase"));
+    }
+    crate::claims::ensure_owed_kept(st, ctx, e.id, &e.data, None).await?;
+    ensure_no_payments(e)?;
+    ensure_open(st, ctx, &e.data, e.imported).await
+}
+
+/// Moves `e`, still the version checked (`ensure_removable`), to the trash in the caller's transaction.
+async fn trash_in(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    let current = load_locked(&mut *tx, ctx, e.id, false).await?;
     ensure_no_payments(&current)?;
     if e.updated_at != current.updated_at {
         return Err(changed());
     }
-    let effects = crate::items::bill_effects(&mut tx, ctx, &current).await?;
+    let effects = crate::items::bill_effects(&mut *tx, ctx, &current).await?;
     crate::items::ensure_effects_open(st, ctx, &effects, &[]).await?;
-    crate::trash::move_in(&mut tx, ctx, "expense", id).await?;
-    tx.commit().await?;
-    Ok(StatusCode::NO_CONTENT)
+    crate::trash::move_in(tx, ctx, "expense", e.id).await
+}
+
+/// Whether a purchase in the books can only be reversed, not deleted ("corrections by adjusting entries only").
+pub(crate) async fn reversed_only(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<bool> {
+    Ok(e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await?)
+}
+
+/// Whether purchase `e`, which a bank line created, can go with the undo of that line (`take_back_in`): checked before
+/// the transaction, holding its lease (`bank::claim`).
+pub(crate) async fn ensure_taken_back(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<()> {
+    if reversed_only(st, ctx, e).await? {
+        ensure_reversible_as(st, ctx, e, true).await
+    } else {
+        ensure_removable(st, ctx, e).await
+    }
+}
+
+/// Takes purchase `e` out of the books in the transaction that undoes the bank line which created it: to the trash, or
+/// reversed where a purchase in the books may no longer be deleted.
+pub(crate) async fn take_back_in(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+) -> AppResult<()> {
+    if !reversed_only(st, ctx, e).await? {
+        return trash_in(st, tx, ctx, e).await;
+    }
+    let current = load_locked(&mut *tx, ctx, e.id, false).await?;
+    if e.updated_at != current.updated_at {
+        return Err(changed());
+    }
+    ensure_no_pending_correction(&mut *tx, ctx, e.id).await?;
+    reverse_tx(st, ctx, &mut *tx, e, e.updated_at, None).await?;
+    ctx.audit_tx(tx, "expense.reversed", json!({ "expense_id": e.id, "replaced_by": null })).await
 }
 
 #[derive(Deserialize, Default)]

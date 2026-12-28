@@ -255,12 +255,37 @@ pub fn beneficiary_id<'a>(input: &'a InvoiceInput, buyer: &'a CustomerData) -> O
     }
 }
 
-/// Pre-issue compliance check. Field names match the client form (`company.*`, `customer.*`, `lines.N.*`).
-pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
-    check_document(doc, false)
+/// A buyer in the UAE that an e-invoice could not name: no TIN (its endpoint, IBT-049, and identifier, IBT-046), nor on
+/// a reported document a TRN or Emirates ID in its place (ibr-135-ae, which excepts exports).
+pub(crate) fn buyer_unnamed(doc: &InvoiceDoc) -> bool {
+    let Some(buyer) = doc.customer.as_ref().map(|c| &c.data) else { return false };
+    if doc.b2c || doc.input.kind == "self_billed" || buyer.address.country != "AE" {
+        return false;
+    }
+    match buyer_endpoint(doc, buyer) {
+        None => true,
+        Some((scheme, ep)) => {
+            scheme == EAS_UAE_TIN
+                && !ep.starts_with('1')
+                && !flag(doc, FLAG_EXPORT)
+                && buyer.trn.is_none()
+                && buyer_id(buyer).is_none()
+        }
+    }
 }
 
-fn check_document(doc: &InvoiceDoc, for_xml: bool) -> AppResult<()> {
+/// What a document needs to be an e-invoice. Field names match the client form (`company.*`, `customer.*`, `lines.N.*`).
+pub fn check(doc: &InvoiceDoc) -> AppResult<()> {
+    check_document(doc, false, true)
+}
+
+/// [`check`] before issuing. Until e-invoicing applies to the company (`live`), a buyer that is no Registrant needs no
+/// TIN: a simplified tax invoice, which does not name it, is lawful (Executive Regulation Art. 59(5)(a)).
+pub fn check_issue(doc: &InvoiceDoc, live: bool) -> AppResult<()> {
+    check_document(doc, false, live)
+}
+
+fn check_document(doc: &InvoiceDoc, for_xml: bool, live: bool) -> AppResult<()> {
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("seller snapshot missing"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("customer snapshot missing"))?.data;
     if doc.input.kind == "self_billed" {
@@ -341,22 +366,28 @@ fn check_document(doc: &InvoiceDoc, for_xml: bool) -> AppResult<()> {
     }
     if electronic {
         let uae_buyer = buyer.address.country == "AE";
+        let unnamed = buyer_unnamed(doc);
+        let named_later = unnamed && !live && buyer.trn.is_none();
+        if unnamed && !named_later {
+            e.add("customer.tin", "required");
+        }
         match buyer_endpoint(doc, buyer) {
-            None => e.add("customer.tin", "required"),
+            None => {}
             Some((scheme, ep)) => {
                 let uae = scheme == EAS_UAE_TIN;
                 if legacy && !legacy_scheme(&scheme) {
                     e.add("customer.peppol_endpoint", "pint_legacy");
                 }
                 // A buyer reached through a predefined endpoint is still identified, by IBT-046 or IBT-048, except on
-                // an export (ibr-135-ae): a legal registration alone does not do.
+                // an export (ibr-135-ae): a legal registration alone does not do. (In the UAE: `buyer_unnamed`.)
                 if uae
+                    && !uae_buyer
                     && !ep.starts_with('1')
                     && !flag(doc, FLAG_EXPORT)
                     && buyer.trn.is_none()
                     && buyer_id(buyer).is_none()
                 {
-                    e.add(if uae_buyer { "customer.tin" } else { "customer.foreign_tax_id" }, "required");
+                    e.add("customer.foreign_tax_id", "required");
                 }
                 if uae && !ep.starts_with('1') && !ep.starts_with('9') && buyer.legal_id.is_none() {
                     e.add("customer.legal_id", "required"); // ibr-149-ae
@@ -384,7 +415,7 @@ fn check_document(doc: &InvoiceDoc, for_xml: bool) -> AppResult<()> {
         if buyer.kind != "individual" && buyer.legal_name.is_none() {
             e.add("customer.legal_name", "required");
         }
-        if flag(doc, FLAG_FREE_ZONE) && beneficiary_id(&doc.input, buyer).is_none() {
+        if flag(doc, FLAG_FREE_ZONE) && beneficiary_id(&doc.input, buyer).is_none() && !named_later {
             e.add("beneficiary.id", "required"); // ibr-007-ae
         }
         // Deliver-to (IBG-13): an e-commerce supply names where the goods go (ibr-142-ae), and so does an export
@@ -968,8 +999,9 @@ pub fn to_xml(number: &str, doc: &InvoiceDoc) -> AppResult<String> {
 
 /// `to_xml` with the files it embeds (IBG-24: `InvoiceDoc::embedded`, the invoice's PDF).
 pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppResult<String> {
-    if matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")) {
-        check_document(doc, true)?;
+    // Issued with less than an e-invoice needs.
+    if matches!(doc.excluded(), Some("non_taxable_individual" | "board_duties")) || buyer_unnamed(doc) {
+        check_document(doc, true, true)?;
     }
     let seller = doc.seller.as_ref().ok_or_else(|| AppError::internal("not issued"))?;
     let buyer = &doc.customer.as_ref().ok_or_else(|| AppError::internal("not issued"))?.data;
@@ -2487,6 +2519,29 @@ pub mod tests {
             Err(AppError::Validation(f)) => f.into_iter().map(|(f, c)| format!("{f}={c}")).collect(),
             Err(e) => panic!("{e:?}"),
         }
+    }
+
+    /// A UAE business without a TIN: refused by an e-invoice, and before the company's go-live only while it is a
+    /// Registrant or the reverse charge needs its TRN (Executive Regulation Art. 59(5)(a)).
+    #[test]
+    fn a_buyer_without_a_tin_before_and_after_the_go_live() {
+        let s = |c: &str| vec![l("x", "S", None, "1", "100", None, c)];
+        let bakery = CustomerData { tin: None, trn: None, ..buyer().data };
+        let issue = |doc: &InvoiceDoc, live: bool| match check_issue(doc, live) {
+            Ok(()) => Vec::new(),
+            Err(AppError::Validation(f)) => f.into_iter().map(|(f, c)| format!("{f}={c}")).collect(),
+            Err(e) => panic!("{e:?}"),
+        };
+        let off_peppol = CustomerData { einvoicing_status: Some("not_onboarded".into()), ..bakery.clone() };
+        for (who, flags) in [(&bakery, "00000000"), (&off_peppol, "00000000"), (&bakery, "10000000")] {
+            let doc = doc_for(who.clone(), flags, s("S"));
+            assert!(issue(&doc, false).is_empty(), "{:?}", issue(&doc, false));
+            assert!(issue(&doc, true).contains(&"customer.tin=required".to_string()));
+            assert!(to_xml("T-1", &doc).is_err(), "never an e-invoice without it");
+        }
+        let registrant = CustomerData { trn: Some("100765432100003".into()), ..bakery.clone() };
+        assert_eq!(issue(&doc_for(registrant, "00000000", s("S")), false), ["customer.tin=required"]);
+        assert_eq!(issue(&doc_for(bakery, "00000000", s("AE")), false)[..1], ["customer.trn=required"]);
     }
 
     fn doc_for(buyer: CustomerData, flags: &str, lines: Vec<Line>) -> InvoiceDoc {

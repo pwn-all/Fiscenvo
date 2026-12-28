@@ -826,8 +826,8 @@ fn settle(acc: &mut Account, on: Date) {
 // ---------------------------------------------------------------------------
 
 /// What filing a return writes in the caller's transaction: the tax it assessed (`payable`, negative for a credit),
-/// due on `p.due`, and, when `paid_on` is given, its payment of whatever the FTA's offsets left. A return filed again
-/// (never: filed returns do not reopen) would keep its first assessment.
+/// due on `p.due`, and, when `paid_on` is given, its payment of whatever the FTA's offsets left. A return whose filed mark
+/// is taken back takes its assessment along (`take_back_return`).
 #[allow(clippy::too_many_arguments)] // what one filing writes, from mark_filed's own variables
 pub async fn assess_return(
     tx: &mut sqlx::PgConnection,
@@ -885,6 +885,87 @@ pub async fn assess_return(
     }
     entries.retain(|e| e.id != id);
     check_draws(tx, ctx, &entries, false).await
+}
+
+/// When the FTA first answered the refund requested with return `start` (box 15), if it did.
+async fn filed_refund(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+) -> AppResult<Option<Date>> {
+    Ok(sqlx::query_scalar(
+        "SELECT min(a.on_date) FROM tax_account_entries a JOIN tax_account_entries r ON r.id = a.refund_id \
+         WHERE r.company_id = $1 AND r.kind = $2 AND r.period_start = $3 AND r.entry = 'refund_requested'",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(start)
+    .fetch_one(&mut *tx)
+    .await?)
+}
+
+/// A corrected filing date in the caller's transaction: the assessment, and the refund requested with the return, move to
+/// the day `on`.
+pub(crate) async fn redate_return(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+    on: Date,
+) -> AppResult<()> {
+    lock_sealed(tx, ctx).await?;
+    if filed_refund(tx, ctx, kind, start).await?.is_some_and(|answered| answered < on) {
+        return Err(AppError::field("filed_at", "out_of_range"));
+    }
+    let before = load_tx(tx, ctx).await?;
+    sqlx::query(
+        "UPDATE tax_account_entries SET on_date = $4 WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
+         AND disclosure_id IS NULL AND entry IN ('assessed', 'refund_requested')",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(start)
+    .bind(on)
+    .execute(&mut *tx)
+    .await?;
+    check_draws(tx, ctx, &before, false).await
+}
+
+/// Takes the assessment of return `start` out of the account with its filed mark, and the refund requested with it, in the
+/// caller's transaction. Nothing while payments or penalties are recorded against it: those, to remove first.
+pub(crate) async fn take_back_return(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+) -> AppResult<Vec<Entry>> {
+    lock_sealed(tx, ctx).await?;
+    let before = load_tx(tx, ctx).await?;
+    let mine = |e: &&Entry| e.kind == kind && e.period_start == Some(start) && e.disclosure_id.is_none();
+    let hung: Vec<Entry> = before
+        .iter()
+        .filter(mine)
+        .filter(|e| !["assessed", "refund_requested", "opening"].contains(&e.entry.as_str()))
+        .cloned()
+        .collect();
+    if !hung.is_empty() {
+        return Ok(hung);
+    }
+    if filed_refund(tx, ctx, kind, start).await?.is_some() {
+        return Err(AppError::conflict("refund_answered", "Remove the refund's decision and payments first"));
+    }
+    sqlx::query(
+        "DELETE FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
+         AND disclosure_id IS NULL AND entry IN ('assessed', 'refund_requested')",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(start)
+    .execute(&mut *tx)
+    .await?;
+    check_draws(tx, ctx, &before, false).await?;
+    Ok(Vec::new())
 }
 
 /// The account is replayed as a whole. Serialize writers before any eligibility

@@ -870,7 +870,7 @@
 						<SendShare
 							{cid}
 							kind="invoice"
-							hasXml={!inv.b2c && !excluded}
+							hasXml={!inv.b2c && !excluded && !!inv.buyer_endpoint}
 							id={inv.id}
 							number={inv.number ?? ''}
 							customerEmail={inv.customer?.email ?? null}

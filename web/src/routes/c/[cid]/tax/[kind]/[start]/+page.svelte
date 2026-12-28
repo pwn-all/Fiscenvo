@@ -415,6 +415,44 @@
 		if (done) filedOpen = false;
 	}
 
+	// The filed mark: its reference and date corrected, or taken back when the return was never filed.
+	let fixOpen = $state(false);
+	let fix = $state({ reference: '', filed_at: '', reason: '' });
+	let fixErrors = $state<Record<string, string>>({});
+	/** What the FTA account holds against the return: removed there before its mark can be taken back. */
+	let hung = $state<{ id: string; entry: string; on_date: string; amount: string; reference: string | null }[]>([]);
+
+	async function correctMark(e: SubmitEvent) {
+		e.preventDefault();
+		fixErrors = {};
+		if (!fix.reference.trim()) fixErrors.reference = 'required';
+		if (!isDate(fix.filed_at)) fixErrors.filed_at = 'invalid_date';
+		else if (fix.filed_at <= periodEnd || fix.filed_at > uaeToday()) fixErrors.filed_at = 'out_of_range';
+		if (fix.reason.trim().length < 3) fixErrors.reason = fix.reason.trim() ? 'too_short' : 'required';
+		if (Object.keys(fixErrors).length) return;
+		const done = await act(
+			'fix',
+			() => put<Filing>(`${base}/mark-filed`, { reference: fix.reference.trim(), filed_at: fix.filed_at, reason: fix.reason.trim(), revision: f?.revision }),
+			t('fw.mark_corrected_toast'),
+			(err) => (fixErrors = fieldErrors(err))
+		);
+		if (done) fixOpen = false;
+	}
+
+	async function takeBack() {
+		hung = [];
+		const reason = await ask({ title: t('ctx.tg_unfile_title'), body: t('fw.take_back_body'), reason: t('fw.reason'), confirm: t('ctx.tg_unfile'), danger: true });
+		if (typeof reason !== 'string') return;
+		await act(
+			'take_back',
+			() => post<Filing>(`${base}/take-back`, { reason, revision: f?.revision }),
+			t('fw.taken_back_toast'),
+			(err) => {
+				if (err instanceof ApiError && err.error === 'tax_account_entries') hung = err.data.entries as typeof hung;
+			}
+		);
+	}
+
 	async function exportAs(format: 'json' | 'csv' | 'xlsx' | 'xml' | 'pdf') {
 		try {
 			downloadBlob(await getBlob(`${base}/export?format=${format}`), `${kind}-${start}.${format}`);
@@ -489,8 +527,32 @@
 				<div class="alert ok">
 					{t('fw.filed_info', { date: date(f.filing.filed_at), ref: f.filing.reference ?? '—' })}
 					{#if f.filing.paid_at}{' · '}{t('fw.paid_info', { date: date(f.filing.paid_at) })}{/if}
+					{#if isAdmin() && f.status === 'filed'}
+						<div class="row mark">
+							<button class="btn sm" disabled={!!busy} onclick={() => { fix = { reference: f?.filing?.reference ?? '', filed_at: f?.filing?.filed_at ?? '', reason: '' }; fixErrors = {}; fixOpen = true; }}>{t('fw.correct_mark')}</button>
+							{#if f.filing.via === 'manual' || f.filing.confirmed === false}
+								<button class="btn sm ghost" disabled={!!busy} onclick={takeBack}>{t('ctx.tg_unfile')}</button>
+							{/if}
+						</div>
+					{/if}
 				</div>
 			{/if}
+			{#if hung.length && f.status === 'filed'}
+				<div class="alert warn stack tight" role="alert">
+					<span>{t('fw.take_back_entries')}</span>
+					<ul class="hung">
+						{#each hung as x (x.id)}
+							<li>{tc('fa.e', x.entry)} · {date(x.on_date)} · {money(x.amount)}{#if x.reference}{' · '}<span dir="ltr">{x.reference}</span>{/if}</li>
+						{/each}
+					</ul>
+					<div><a class="btn sm" href="/c/{cid}/tax?tab=account">{t('fw.open_account')}</a></div>
+				</div>
+			{/if}
+			{#each f.filing_changes ?? [] as x (x.at)}
+				<p class="small muted">
+					{t(`fw.mark_${x.action}`, { date: dateTime(x.at), name: x.by, ref: x.reference ?? '—', filed: x.filed_at ? date(x.filed_at) : '—', reason: x.reason })}
+				</p>
+			{/each}
 			{#if f.filing?.message}<div class="alert">{f.filing.message}</div>{/if}
 			<!-- A filing plugin's answer is shown, never applied on its own (B167): the owner confirms it as "Mark filed". -->
 			{#if f.integrator_answer && f.status === 'submitted'}
@@ -895,6 +957,19 @@
 	</form>
 </Modal>
 
+<Modal bind:open={fixOpen} title={t('fw.correct_mark')}>
+	<form class="stack" onsubmit={correctMark} novalidate>
+		<p class="small muted">{t('fw.correct_mark_hint')}</p>
+		<Field id="fix-ref" label={t('fw.reference')} bind:value={fix.reference} dir="ltr" maxlength={60} error={fixErrors.reference} />
+		<Field id="fix-at" label={t('fw.filed_at')} type="date" bind:value={fix.filed_at} error={fixErrors.filed_at} />
+		<Field id="fix-reason" label={t('fw.reason')} type="textarea" rows={2} bind:value={fix.reason} maxlength={500} error={fixErrors.reason} />
+		<div class="row end">
+			<button type="button" class="btn" onclick={() => (fixOpen = false)}>{t('common.cancel')}</button>
+			<button type="submit" class="btn primary" disabled={!!busy}>{t('common.save')}</button>
+		</div>
+	</form>
+</Modal>
+
 <Modal bind:open={filedOpen} title={t('fw.mark_filed')}>
 	<form class="stack" onsubmit={markFiled} novalidate>
 		<Field id="filed-ref" label={t('fw.reference')} bind:value={filed.reference} dir="ltr" error={filedErrors.reference} />
@@ -922,6 +997,13 @@
 	}
 	.nowrap {
 		white-space: nowrap;
+	}
+	.mark {
+		margin-block-start: var(--s1);
+	}
+	.hung {
+		margin: 0;
+		padding-inline-start: 20px;
 	}
 	.big {
 		font-size: 1.6rem;

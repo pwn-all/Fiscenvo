@@ -5105,3 +5105,116 @@ async fn a_filed_return_without_its_archive_is_archived_by_the_next_visit() {
     assert_eq!(doc["figures"]["payable"], "50.00", "{doc}");
     assert_eq!(notices(&mut b).await, told("archive_differs"));
 }
+
+/// A return marked filed with a mistyped reference and date: both are corrected, with a reason, and the FTA account's
+/// assessment follows; a mark set by mistake is taken back while nothing rests on it. Sales of 1,000 and a purchase of
+/// 100 owe 50 - 5 = 45; with another purchase of 100, 40.
+#[tokio::test]
+async fn a_filed_mark_is_corrected_and_taken_back() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    sell(&mut b, &base, "2026-02-10", None, "1000").await;
+    let bought = |n: &str| expense("2026-03-05", "Stationers", Some("100222333400003"), Some(n));
+    let purchases = format!("{base}/expenses");
+    b.ok("POST", &purchases, Some(bought("S-1"))).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-10").await;
+    let q1 = format!("{base}/filings/vat/2026-01-01");
+    let (mark, back) = (format!("{q1}/mark-filed"), format!("{q1}/take-back"));
+    let account = format!("{base}/tax-account");
+
+    // The reference and the date: with a reason, after the period and not in the future.
+    let right = |at: &str, reason: &str| json!({ "reference": "VAT-2026-Q1", "filed_at": at, "reason": reason });
+    assert_eq!(refused(b.call("PUT", &mark, Some(right("2026-04-20", ""))).await, "reason").0.as_u16(), 422);
+    let early = refused(b.call("PUT", &mark, Some(right("2026-03-31", "Typing error"))).await, "filed_at");
+    assert_eq!(early.1.as_deref(), Some("out_of_range"));
+    let f = b.ok("PUT", &mark, Some(right("2026-04-20", "Typing error"))).await;
+    assert_eq!(
+        (f["status"].as_str(), f["filing"]["reference"].as_str(), f["filing"]["filed_at"].as_str()),
+        (Some("filed"), Some("VAT-2026-Q1"), Some("2026-04-20"))
+    );
+    let was = &f["filing_changes"][0];
+    assert_eq!(
+        (was["action"].as_str(), was["reference"].as_str(), was["filed_at"].as_str(), was["reason"].as_str()),
+        (Some("corrected"), Some("FTA-1"), Some("2026-04-10"), Some("Typing error"))
+    );
+    let a = b.ok("GET", &account, None).await;
+    assert_eq!(
+        (a["entries"][0]["on_date"].as_str(), a["obligations"][0]["outstanding"].as_str()),
+        (Some("2026-04-20"), Some("45.00"))
+    );
+    assert_eq!(code(b.call("POST", &purchases, Some(bought("S-2"))).await).1.as_deref(), Some("period_locked"));
+
+    // A payment recorded against it is named and goes first.
+    let pay = json!({ "entry": "payment", "kind": "vat", "period_start": "2026-01-01", "on_date": "2026-04-21", "amount": "45" });
+    let paid = b.ok("POST", &format!("{account}/entries"), Some(pay)).await;
+    let payment = id(paid["entries"].as_array().unwrap().iter().find(|e| e["entry"] == "payment").unwrap());
+    let why = json!({ "reason": "Marked by mistake, never filed" });
+    let (status, err) = b.call("POST", &back, Some(why.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("tax_account_entries")));
+    assert_eq!((err["entries"][0]["id"].as_str(), err["entries"].as_array().unwrap().len()), (Some(&*payment), 1));
+    b.ok("DELETE", &format!("{account}/entries/{payment}"), None).await;
+
+    // Approved as before, its period open, no assessment, its files kept and marked, and the integrity check in order.
+    let f = b.ok("POST", &back, Some(why.clone())).await;
+    assert_eq!((f["status"].as_str(), f["vat"]["payable"].as_str()), (Some("approved"), Some("45.00")));
+    assert!(f["approved"].is_object() && f["filing"].is_null(), "{f}");
+    assert_eq!(f["filing_changes"][1]["action"], "taken_back");
+    assert_eq!(b.ok("GET", &account, None).await["entries"], json!([]));
+    let archive = async |b: &mut Browser| {
+        let a = b.ok("GET", &format!("{base}/filings/archive"), None).await;
+        let of = |p: &Value| (p["name"].as_str().unwrap().to_string(), !p["files"].as_array().unwrap().is_empty());
+        a["periods"].as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+    };
+    let title = "VAT 2026-01-01 – 2026-03-31";
+    let kept = archive(&mut b).await;
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].0.starts_with(&format!("{title} (taken back ")) && kept[0].1, "{kept:?}");
+    assert_eq!(b.ok("GET", &format!("{base}/integrity"), None).await["ok"], true);
+    assert_eq!(code(b.call("POST", &back, Some(why.clone())).await).1.as_deref(), Some("not_filed"));
+
+    // Corrected and filed again: 50 - 10 = 40, with files of its own.
+    b.ok("POST", &purchases, Some(bought("S-2"))).await;
+    b.ok("POST", &format!("{q1}/reopen"), None).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-22").await;
+    assert_eq!(b.ok("GET", &account, None).await["obligations"][0]["outstanding"], "40.00");
+    assert!(archive(&mut b).await.iter().any(|(n, files)| n == title && *files));
+
+    // Nothing is taken back from under a later return, a disclosure or closed books.
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let later = code(b.call("POST", &back, Some(why.clone())).await);
+    assert_eq!(later, (StatusCode::CONFLICT, Some("later_return_filed".into())));
+    let q2 = format!("{base}/filings/vat/2026-04-01");
+    let rows = json!([{ "box": "1b", "amount": "240000", "vat": "12000", "note": "Left out" }]);
+    let vd = json!({ "rows": rows, "reason": "An invoice was left out", "aware_on": "2026-08-03" });
+    let vd = id(&b.ok("POST", &format!("{q2}/disclosures"), Some(vd)).await);
+    let held = code(b.call("POST", &format!("{q2}/take-back"), Some(why.clone())).await);
+    assert_eq!(held.1.as_deref(), Some("return_disclosed"));
+    b.ok("DELETE", &format!("{base}/disclosures/{vd}"), None).await;
+    let settings = format!("{base}/ledger/settings");
+    b.ok("PUT", &settings, Some(json!({ "books_closed_until": "2026-06-30" }))).await;
+    let closed = code(b.call("POST", &format!("{q2}/take-back"), Some(why.clone())).await);
+    assert_eq!(closed.1.as_deref(), Some("books_closed"));
+    let open = json!({ "books_closed_until": null, "reason": "The return was never filed" });
+    b.ok("PUT", &settings, Some(open)).await;
+    assert_eq!(b.ok("POST", &format!("{q2}/take-back"), Some(why)).await["status"], "approved");
+}
+
+/// A Corporate Tax return's filed mark is taken back the same way: 1,000,000 of profit owes 9% of what exceeds 375,000,
+/// 56,250, until then.
+#[tokio::test]
+async fn a_corporate_tax_mark_is_taken_back() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let journal = json!({ "date": "2025-06-30", "memo": "Income of the year", "lines": [
+        { "account": "1010", "debit": "1000000" }, { "account": "4100", "credit": "1000000" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    for item in fiscenvo::filings::CT_CHECKLIST {
+        b.ok("POST", &format!("{ct}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{ct}/approve"), None).await;
+    b.ok("POST", &format!("{ct}/mark-filed"), Some(json!({ "reference": "CT-25", "filed_at": "2026-03-01" }))).await;
+    let account = format!("{base}/tax-account");
+    assert_eq!(b.ok("GET", &account, None).await["obligations"][0]["assessed"], "56250.00");
+    let f = b.ok("POST", &format!("{ct}/take-back"), Some(json!({ "reason": "Marked the wrong year" }))).await;
+    assert_eq!((f["status"].as_str(), f["ct"]["payable"].as_str()), (Some("approved"), Some("56250.00")));
+    assert_eq!(b.ok("GET", &account, None).await["obligations"], json!([]));
+}

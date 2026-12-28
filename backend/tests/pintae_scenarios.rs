@@ -760,7 +760,21 @@ async fn buyers_not_on_peppol_and_abroad() {
     assert_eq!((status, err["fields"]["tin"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
     // ... and its e-invoice on 9900000098 needs IBT-046 or IBT-048: a trade licence alone does not do (ibr-135-ae).
     let licence_only = draft(&mut ceo, &base, invoice(&no_tin, "2027-01-22", "00000000", work("100"))).await;
-    assert_eq!(refused(&mut ceo, &base, &licence_only).await["customer.tin"], "required");
+    // Before the company's own go-live (1 July 2027) a buyer without a VAT registration is invoiced all the same
+    // (Executive Regulation Art. 59(5)(a)), only without an e-invoice.
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{licence_only}/issue"), None).await;
+    assert_eq!((issued["status"].as_str(), issued["b2c"].as_bool()), (Some("issued"), Some(false)));
+    let (status, err) = ceo.call("GET", &format!("{base}/invoices/{licence_only}/xml"), None).await;
+    assert_eq!((status, err["fields"]["customer.tin"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let ready = ceo.ok("GET", &format!("{base}/einvoicing/readiness"), None).await;
+    let gap = ready["customers"].as_array().unwrap().iter().find(|c| c["name"] == "No TIN Trading").unwrap();
+    assert!(gap["missing"].as_array().unwrap().contains(&json!("tin")), "{gap}");
+    // Once e-invoicing started for the company, the same invoice is refused.
+    let live = json!({ "voluntary_from": "2027-01-01" });
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(live)).await;
+    let later = draft(&mut ceo, &base, invoice(&no_tin, "2027-01-22", "00000000", work("100"))).await;
+    assert_eq!(refused(&mut ceo, &base, &later).await["customer.tin"], "required");
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({}))).await;
 
     // Customer records: a participant id of the EAS list with its check digits; a known status.
     for (field, value) in

@@ -1869,12 +1869,137 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
     assert_eq!(inv["issue_date"], fiscenvo::invoices::today().to_string());
     assert_eq!(inv["supply_date"], "2026-12-11");
     assert_eq!(inv["payments"][0]["date"], "2026-12-11");
-    // Reset removes the receipt. A retry resumes the issued sale even when its match is missing.
-    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("Z2")), None).await;
+    // Reset removes the receipt; the invoice stays when asked to. A retry resumes the issued sale even when its match is
+    // missing.
+    let keep = json!({ "created_document": "keep" });
+    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("Z2")), Some(keep)).await;
     let changed = json!({ "customer_id": customer["id"], "description": "Different service" });
     let (status, err) = ceo.call("POST", &path, Some(changed)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")));
     assert_eq!(ceo.ok("POST", &path, Some(body)).await["invoice_id"], r["invoice_id"]);
+}
+
+/// A line that created a purchase asks, when undone, whether the purchase goes too: kept, it stays paid from the bank;
+/// removed, the books are as before the line was touched, by deletion or, where a purchase in the books may no longer be
+/// deleted, by its reversal. AED 5,000 of rent is 4,761.90 and 238.10 of VAT.
+#[tokio::test]
+async fn undoing_a_line_asks_about_the_purchase_it_created() {
+    let Some((db, mut b, base, _, acc)) = bank_fixture("created-purchase").await else { return };
+    let lines = statement(
+        &mut b,
+        &base,
+        &acc,
+        "10/11/2026;TRF OWNER;R1;5000.00;\n11/11/2026;TRF OWNER;R2;5000.00;\n12/11/2026;TRF OWNER;R3;5000.00;\n",
+    )
+    .await;
+    let path = |r: &str| format!("{base}/bank/transactions/{}", lines[r]["id"].as_str().unwrap());
+    let rent = |date: &str| {
+        json!({ "date": date, "supplier_name": "Landlord", "description": "Rent", "category": "rent", "currency": "AED",
+                "net_amount": "4761.90", "vat_amount": "238.10", "treatment": "standard" })
+    };
+    let answer = |a: &str| Some(json!({ "created_document": a }));
+    let books = async |b: &mut Browser| {
+        let mut out = Vec::new();
+        for code in ["1010", "6100", "1300", "3200"] {
+            out.push(balance(b, &base, "2026-12-31", code).await);
+        }
+        out
+    };
+    let is = |a: [&str; 4]| a.map(dec).to_vec();
+
+    let made = b.ok("POST", &format!("{}/expense", path("R1")), Some(rent("2026-11-10"))).await["expense"].clone();
+    let booked = is(["-5000", "4761.90", "238.10", "0"]);
+    assert_eq!(books(&mut b).await, booked);
+    // Without an answer nothing changes, and the refusal says what the line created.
+    let (status, err) = b.call("POST", &format!("{}/reset", path("R1")), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("created_document")), "{err}");
+    let doc = &err["document"];
+    assert_eq!((&doc["id"], &doc["kind"], &doc["action"]), (&made["id"], &json!("expense"), &json!("delete")));
+    assert_eq!((doc["label"].as_str(), dec(doc["amount"].as_str().unwrap())), (Some("Landlord"), dec("5000")));
+    let (status, err) = b.call("POST", &format!("{}/reset", path("R1")), answer("perhaps")).await;
+    assert_eq!((status.as_u16(), err["fields"]["created_document"].as_str()), (422, Some("invalid")));
+    assert_eq!(books(&mut b).await, booked);
+    // Kept: the purchase stays in the books, paid from the bank. Matched again, the line still knows it made it.
+    assert_eq!(b.ok("POST", &format!("{}/reset", path("R1")), answer("keep")).await["status"], "unmatched");
+    assert_eq!(books(&mut b).await, booked);
+    let again = json!({ "links": [{ "kind": "expense", "id": made["id"] }] });
+    b.ok("POST", &format!("{}/match", path("R1")), Some(again.clone())).await;
+    // Removed: the books are as before, and the line takes the account it belongs to.
+    assert_eq!(b.ok("POST", &format!("{}/reset", path("R1")), answer("remove")).await["status"], "unmatched");
+    assert_eq!(books(&mut b).await, is(["0", "0", "0", "0"]));
+    let purchase = format!("{base}/expenses/{}", made["id"].as_str().unwrap());
+    assert_eq!(b.call("GET", &purchase, None).await.0, StatusCode::NOT_FOUND);
+    b.ok("POST", &format!("{}/categorise", path("R1")), Some(json!({ "account": "3200" }))).await;
+    assert_eq!(books(&mut b).await, is(["-5000", "0", "0", "5000"]));
+    // A purchase the line was only matched to is no creation of the line: undone without a question.
+    let own = b.ok("POST", &format!("{base}/expenses"), Some(rent("2026-11-11"))).await;
+    let link = json!({ "links": [{ "kind": "expense", "id": own["id"] }] });
+    b.ok("POST", &format!("{}/match", path("R2")), Some(link)).await;
+    b.ok("POST", &format!("{}/reset", path("R2")), None).await;
+    b.ok("DELETE", &format!("{base}/expenses/{}", own["id"].as_str().unwrap()), None).await;
+
+    // The audit trail says so too, which a line matched before it kept what it created relies on.
+    let made = b.ok("POST", &format!("{}/expense", path("R2")), Some(rent("2026-11-11"))).await["expense"].clone();
+    let line: uuid::Uuid = lines["R2"]["id"].as_str().unwrap().parse().unwrap();
+    let said: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM audit_log WHERE action = 'bank.matched' AND details->>'transaction_id' = $1 \
+         AND details->>'expense_id' = $2 AND details->>'created' = 'true'",
+    )
+    .bind(line.to_string())
+    .bind(made["id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(said, 1);
+    b.ok("POST", &format!("{}/reset", path("R2")), answer("remove")).await;
+
+    // Corrections by adjusting entries only: reversed, not deleted.
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+    let made = b.ok("POST", &format!("{}/expense", path("R3")), Some(rent("2026-11-12"))).await["expense"].clone();
+    let (_, err) = b.call("POST", &format!("{}/reset", path("R3")), None).await;
+    assert_eq!(err["document"]["action"], "reverse", "{err}");
+    b.ok("POST", &format!("{}/reset", path("R3")), answer("remove")).await;
+    let kept = b.ok("GET", &format!("{base}/expenses/{}", made["id"].as_str().unwrap()), None).await;
+    assert!(kept["reversal"].is_object(), "{kept}");
+    assert_eq!(books(&mut b).await, is(["-5000", "0", "0", "5000"]));
+    // Nothing goes in a closed period, and no question is asked there.
+    let made = b.ok("POST", &format!("{}/expense", path("R3")), Some(rent("2026-11-12"))).await["expense"].clone();
+    let close = json!({ "adjusting_entries_only": true, "books_closed_until": "2026-11-30" });
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(close)).await;
+    for body in [None, answer("remove"), answer("keep")] {
+        let (status, err) = b.call("POST", &format!("{}/reset", path("R3")), body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    }
+    let kept = b.ok("GET", &format!("{base}/expenses/{}", made["id"].as_str().unwrap()), None).await;
+    assert!(kept["reversal"].is_null());
+}
+
+/// An invoice a line created cannot be deleted once issued: undone with it, the line is free and a credit note of all of
+/// it cancels the sale (900 of 900), in one transaction.
+#[tokio::test]
+async fn undoing_a_line_credits_the_invoice_it_created() {
+    let Some((_, mut b, base, customer, acc)) = bank_fixture("created-invoice").await else { return };
+    let lines = statement(&mut b, &base, &acc, "11/12/2026;EXPORT SERVICES;E1;;900.00\n").await;
+    let path = format!("{base}/bank/transactions/{}", lines["E1"]["id"].as_str().unwrap());
+    let body = json!({ "customer_id": customer["id"], "description": "Consulting for a client abroad" });
+    let made = b.ok("POST", &format!("{path}/invoice/issue"), Some(body.clone())).await;
+    let (status, err) = b.call("POST", &format!("{path}/reset"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("created_document")));
+    let doc = &err["document"];
+    assert_eq!((&doc["kind"], &doc["id"], &doc["action"]), (&json!("invoice"), &made["invoice_id"], &json!("credit")));
+    let undone = b.ok("POST", &format!("{path}/reset"), Some(json!({ "created_document": "remove" }))).await;
+    assert_eq!(undone["status"], "unmatched");
+    let day = &fiscenvo::invoices::today().to_string();
+    for code in ["1010", "1100", "4000"] {
+        assert_eq!(balance(&mut b, &base, day, code).await, dec("0"), "{code}");
+    }
+    let sale = b.ok("GET", &format!("{base}/invoices/{}", made["invoice_id"].as_str().unwrap()), None).await;
+    assert_eq!((sale["totals"]["due"].as_str(), sale["payments"].as_array().unwrap().len()), (Some("0.00"), 1));
+    // The line can make another invoice now.
+    let next = b.ok("POST", &format!("{path}/invoice/issue"), Some(body)).await;
+    assert_ne!(next["invoice_id"], made["invoice_id"]);
+    assert_eq!(balance(&mut b, &base, day, "1010").await, dec("900"));
+    assert_eq!(balance(&mut b, &base, day, "4000").await, dec("-900"));
 }
 
 async fn bank_fixture(who: &str) -> Option<(sqlx::PgPool, Browser, String, Value, String)> {

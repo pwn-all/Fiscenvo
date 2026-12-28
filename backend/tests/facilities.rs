@@ -517,7 +517,13 @@ async fn letters_of_credit_and_trust_receipts() {
         .await;
     assert_eq!(t["links"][0]["kind"], "expense", "{t}");
     let charge = format!("{base}/bank/transactions/{}", lines["M2"]);
-    ceo.ok("POST", &format!("{charge}/reset"), None).await;
+    let answer = |a: &str| Some(json!({ "created_document": a }));
+    // Taken back with its line, a charge can be booked again; kept, the next match finds it.
+    ceo.ok("POST", &format!("{charge}/reset"), answer("remove")).await;
+    let first = t["links"][0]["id"].clone();
+    let t = ceo.ok("POST", &format!("{charge}/match"), Some(json!({ "links": links }))).await;
+    assert_ne!(t["links"][0]["id"], first);
+    ceo.ok("POST", &format!("{charge}/reset"), answer("keep")).await;
     let expense = format!("{base}/expenses/{}", t["links"][0]["id"].as_str().unwrap());
     let mut bill = ceo.ok("GET", &expense, None).await;
     assert_eq!(dec(bill["recoverable_percent"].as_str().unwrap()), dec("0"));

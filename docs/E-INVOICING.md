@@ -128,7 +128,8 @@ profile never changes a filed return (it keeps its approved figures and checks).
 follow (go-live known, which books without any income in that year are not: enter the Revenue then; ASP
 appointed, TIN on file, EmaraTax onboarding, participant identifier, a live provider connected here, received
 e-invoices fetched) and the data e-invoices still need: the company's TIN,
-TRN and licence; business customers in the UAE without a TIN, licence or registration number, or emirate;
+TRN and licence; business customers in the UAE without a TIN (until the go-live a warning only, [Sales to
+consumers](#sales-to-consumers-b2c)), licence or registration number, or emirate;
 goods without an HS code; units outside UN/ECE Recommendation 20.
 
 ## The 5-corner model and where this app sits
@@ -309,7 +310,17 @@ Finance's consolidated text of the Executive Regulation on 11 December 2026.
 A customer is a **consumer** when its kind is `individual` and it has no TRN, TIN or Peppol endpoint
 (the customer form says so). The reporting address 9900000098 as its endpoint marks an individual without a TIN as a
 business buyer not on e-invoicing yet: it stays on the contact and its invoices are reported e-invoices. An individual with a TRN (a sole trader registered for VAT) is a business
-buyer and gets an e-invoice; a business or government buyer without a TIN is still refused.
+buyer and gets an e-invoice. A business or government buyer without a TIN:
+
+| The buyer | Before the company's go-live | From the go-live |
+| --- | --- | --- |
+| is not registered for VAT (no TRN) | issued: Art. 59(5)(a) allows a simplified tax invoice, which does not name it. The readiness list shows the missing TIN | refused (`422 customer.tin: required`) |
+| is registered for VAT (has a TRN) | refused | refused |
+
+The go-live is the company's own ([Your phase and go-live](#your-phase-and-go-live)), compared with the date of supply.
+The e-invoice itself always needs the TIN: the XML of an invoice issued without one answers `422 customer.tin: required`,
+it is not sent, and emails and share links carry the PDF only. The reverse charge always needs the buyer's TRN.
+
 Invoices and credit notes to a consumer (not deemed supplies):
 
 - skip the PINT AE buyer rules (endpoint, legal ID, legal name, free zone beneficiary, IBAN for credit

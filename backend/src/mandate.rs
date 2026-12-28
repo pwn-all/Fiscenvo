@@ -1148,7 +1148,9 @@ async fn readiness(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
                 if d.kind == "individual" {
                     return None; // a consumer gets no e-invoice
                 }
-                if !abroad && d.tin.is_none() {
+                // One outside the UAE e-invoicing framework is still named by its TIN, TRN or Emirates ID (ibr-135-ae).
+                let named = d.trn.is_some() || d.foreign_tax_id.is_some() || d.legal_id_type.as_deref() == Some("EID");
+                if uae && d.tin.is_none() && (!abroad || !named) {
                     missing.push("tin");
                 }
                 if !abroad && (d.legal_id.is_none() || d.legal_id_type.is_none()) {

@@ -38,8 +38,18 @@ The project currency stays fixed while the project has time entries. Billable pr
 Both `data` columns are re-encrypted on key rotation (`projects::ROTATED`) and included in the full
 backup. Projects are archived, never deleted.
 
-**Billed is derived, not stored.** An entry or expense counts as billed while the invoice that billed
-it is not in the trash. Deleting a draft releases the work but preserves its original links. Restoration
+**What is billed.** An entry or expense is billed as long as an invoice, or its re-issued copy, holds it:
+
+- a draft holds it until it is deleted;
+- an issued invoice holds it until credit notes, one or several, took back all of its consideration. A part credit
+  frees nothing. The credit note that completes it frees the work in the transaction that issues it (audited
+  `project.work_released`): the time can be corrected, deleted and billed again;
+- **credit and re-issue** passes the work to the copy, which holds it by the same rules.
+
+Two invoices never hold the same entry or purchase line. Work of an invoice that was credited in full without freeing
+it is released on the next `POST /automation/run` (`repaired.projects`).
+
+Deleting a draft releases the work but preserves its original links. Restoration
 and issue recheck the entry versions and expense allocations. If released time has changed, disappeared
 or been billed elsewhere, or the costs are no longer available, the draft is refused
 (`409 project_work_changed`). Changing the project, position or AED net of a released purchase line
@@ -91,7 +101,7 @@ transaction; if another request billed some of them first, nothing is created an
 `409 already_billed`. Selected entries are locked and checked against the versions used to price them.
 Send `entry_versions` (entry id to `updated_at`) to check the versions shown when selecting time as well.
 A changed entry returns `409 time_changed`. A repeated id is `422 entry_ids/expense_ids invalid`. An entry billed while it is
-being edited or deleted keeps its invoice (`409 billed`).
+being edited or deleted keeps its invoice (`409 billed`: delete the draft, or credit the issued invoice in full).
 
 ## Profitability
 

@@ -242,6 +242,7 @@
 		{#if !gaps}
 			<p class="small"><span class="badge ok">{t('mnd.gaps.none')}</span></p>
 		{:else}
+			{#if ready.customers.some((c) => c.missing.includes('tin'))}<p class="small muted">{t('mnd.gaps.tin_hint')}</p>{/if}
 			<ul class="gaps stack tight small">
 				{#if ready.company.length}
 					<li><a href="/c/{cid}/settings?tab=company">{t('mnd.gaps.company')}</a>: {missing(ready.company)}</li>

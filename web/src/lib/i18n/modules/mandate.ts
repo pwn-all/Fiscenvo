@@ -152,6 +152,7 @@ export const en = {
 	'mnd.submit_body': 'Your provider transmits it to the buyer and reports its tax data to the FTA. Live transmission cannot be undone.',
 	'mnd.voluntary_q': 'Send this excluded transaction as an e-invoice?',
 	'mnd.voluntary_body': 'Once sent, it follows the e-invoicing rules like a required e-invoice, without the penalties (Ministerial Decision 243/2025, Article 4(3)). Sending cannot be undone.',
+	'mnd.gaps.tin_hint': 'Until e-invoicing starts for your company, a customer that is not registered for VAT can be invoiced without its TIN. From that day the TIN is required.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -306,4 +307,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'mnd.submit_body': 'يقوم مزود الخدمة الخاص بك بإرسالها إلى المشتري وإبلاغ الهيئة الاتحادية للضرائب ببياناتها الضريبية. لا يمكن التراجع عن الإرسال المباشر.',
 	'mnd.voluntary_q': 'هل تريد إرسال هذه المعاملة المستثناة كفاتورة إلكترونية؟',
 	'mnd.voluntary_body': 'بمجرد إرسالها، تتبع قواعد الفواتير الإلكترونية كالفاتورة الإلكترونية المطلوبة، دون فرض أي غرامات (القرار الوزاري رقم 243/2025، المادة 4(3)). لا يمكن التراجع عن الإرسال.',
+	'mnd.gaps.tin_hint': 'إلى أن تبدأ الفوترة الإلكترونية لشركتك، يمكن إصدار فاتورة لعميل غير مسجل لضريبة القيمة المضافة دون رقم تعريفه الضريبي. ومن ذلك اليوم يصبح الرقم مطلوبًا.',
 };

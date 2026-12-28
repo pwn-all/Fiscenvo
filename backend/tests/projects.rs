@@ -576,3 +576,83 @@ async fn exempt_projects_and_billing_races() {
         assert_eq!(billed.as_deref(), Some(iid.as_str()), "{method}");
     }
 }
+
+/// Work is billed while an invoice or its re-issued copy holds it. 15 hours at 200 and a cost of 100 are billed as
+/// 3,100; crediting the cost alone frees nothing, crediting the 3,000 too frees both: 1.5 hours are then billed as 300
+/// with the 100.
+#[tokio::test]
+async fn work_of_an_invoice_credited_in_full_is_billed_again() {
+    let Some((_app, db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "Audit", "200").await;
+    let project = format!("{base}/projects/{pid}");
+    let log = |minutes: u32| json!({ "project_id": pid, "date": "2026-03-03", "minutes": minutes });
+    let time = ceo.ok("POST", &format!("{base}/time-entries"), Some(log(900))).await;
+    let entry = format!("{base}/time-entries/{}", time["id"].as_str().unwrap());
+    let cost = ceo.ok("POST", &format!("{base}/expenses"), Some(json!({
+        "date":"2026-03-03", "supplier_name":"Studio", "supplier_country":"AE", "project_id":pid,
+        "description":"Licences","category":"other","currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard"
+    }))).await;
+    let work = json!({ "entry_ids": [time["id"]], "expense_ids": [cost["id"]] });
+    let bill = async |ceo: &mut Browser| -> String {
+        let out = ceo.ok("POST", &format!("{project}/invoice"), Some(work.clone())).await;
+        out["invoice_id"].as_str().unwrap().to_string()
+    };
+    let figure = async |ceo: &mut Browser| {
+        let f = ceo.ok("GET", &project, None).await["figures"].clone();
+        ["hours", "unbilled_time", "unbilled_expenses", "revenue"]
+            .map(|k| f[k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap().normalize().to_string())
+    };
+    let is = |a: [&str; 4]| a.map(str::to_string);
+    let first = bill(&mut ceo).await;
+    ceo.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+    assert_eq!(figure(&mut ceo).await, is(["15", "0", "0", "3100"]));
+    // Two credit notes, a line each.
+    for (n, line) in [(1, 1), (2, 0)] {
+        let mut note = ceo.ok("POST", &format!("{base}/invoices/{first}/credit-note"), None).await;
+        let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+        note["lines"] = json!([note["lines"][line]]);
+        ceo.ok("PUT", &path, Some(note)).await;
+        ceo.ok("POST", &format!("{path}/issue"), None).await;
+        if n == 1 {
+            let (status, err) = ceo.call("PUT", &entry, Some(log(90))).await;
+            assert_eq!((status.as_u16(), err["error"].as_str()), (409, Some("billed")), "a part credit frees nothing");
+            assert_eq!(figure(&mut ceo).await, is(["15", "0", "0", "3000"]));
+        }
+    }
+    assert_eq!(figure(&mut ceo).await, is(["15", "3000", "100", "0"]));
+    ceo.ok("PUT", &entry, Some(log(90))).await;
+    let second = bill(&mut ceo).await;
+    // One invoice holds it: not billed twice.
+    let twice = ceo.call("POST", &format!("{project}/invoice"), Some(work.clone())).await;
+    assert_eq!(twice.0.as_u16(), 422);
+    ceo.ok("POST", &format!("{base}/invoices/{second}/issue"), None).await;
+    assert_eq!(figure(&mut ceo).await, is(["1.5", "0", "0", "400"]));
+
+    // Credited and re-issued: the copy holds the work, also once issued; in the trash it frees it.
+    let out = ceo.ok("POST", &format!("{base}/invoices/{second}/reissue"), Some(json!({}))).await;
+    let copy = out["draft"]["id"].as_str().unwrap().to_string();
+    let held = ceo.ok("GET", &project, None).await;
+    assert_eq!((&held["entries"][0]["invoice_id"], &held["expenses"][0]["invoice_id"]), (&json!(copy), &json!(copy)));
+    assert_eq!(ceo.call("PUT", &entry, Some(log(60))).await.1["error"], "billed");
+    ceo.ok("DELETE", &format!("{base}/invoices/{copy}"), None).await;
+    assert_eq!(figure(&mut ceo).await, is(["1.5", "300", "100", "0"]));
+    let restore = format!("{base}/trash/invoice/{copy}/restore");
+    ceo.ok("POST", &restore, None).await;
+    ceo.ok("DELETE", &format!("{base}/invoices/{copy}"), None).await;
+    let third = bill(&mut ceo).await;
+    assert_eq!(ceo.call("POST", &restore, None).await.0.as_u16(), 409, "the work is on another invoice now");
+    ceo.ok("DELETE", &format!("{base}/invoices/{third}"), None).await;
+
+    // An invoice credited before its work was freed gives it up on the company's next visit, once.
+    sqlx::query("UPDATE time_entries SET invoice_id = $1::uuid WHERE id = $2::uuid")
+        .bind(&first)
+        .bind(time["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(figure(&mut ceo).await[1], "0");
+    let run = format!("{base}/automation/run");
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["projects"], 1);
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["projects"], 0);
+    assert_eq!(figure(&mut ceo).await[1], "300");
+}

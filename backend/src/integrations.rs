@@ -376,6 +376,7 @@ const CRITICAL_VERBS: &[&str] = &[
     "approve",
     "reopen",
     "mark-filed",
+    "take-back",
     "paid",
     "override",
     "refunds",
@@ -464,6 +465,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
         // `…-settings` (the cash-forecast alert) too.
         || ((*method == Method::PUT || *method == Method::PATCH)
             && (SETTINGS.contains(&first) || last == "settings" || last.ends_with("-settings") || tail == "stock/options"))
+        // A filed return's reference and date, as marking it filed.
+        || (*method == Method::PUT && last == "mark-filed")
         // Who clocks as which employee decides whose time a member sees: a settings change.
         || (*method == Method::PUT && tail.starts_with("attendance/people/"))
         // Folders carry access rules and retention.

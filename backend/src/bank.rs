@@ -138,6 +138,9 @@ pub(crate) struct TxData {
     /// Created from this receipt. Reset removes its payment but the invoice keeps its number.
     #[serde(skip_serializing_if = "Option::is_none")]
     created_invoice: Option<Uuid>,
+    /// The purchase this line created (its undo asks whether it goes too: `created_document`), or its corrected copy.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    created_expense: Option<Uuid>,
     /// Ledger account the line is categorised to.
     account: Option<String>,
     ignored: bool,
@@ -2597,6 +2600,7 @@ pub(crate) async fn move_expense_link(
         for l in t.data.links.iter_mut().filter(|l| l.kind == "expense" && l.id == from) {
             (l.id, l.label) = (to, label.to_string());
         }
+        t.data.created_expense = t.data.created_expense.map(|id| if id == from { to } else { id });
         save_line(&mut *tx, ctx, &mut t, "matched").await?;
     }
     Ok(())
@@ -4667,13 +4671,71 @@ async fn matched_json(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<Valu
     Ok(out)
 }
 
-async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> {
+/// The document line `t` created and is matched to, still in the books: what its undo asks about.
+enum Created {
+    Purchase(expenses::StoredExpense),
+    Invoice(Box<invoices::Stored>),
+}
+
+impl Created {
+    /// What `409 created_document` says: `action` is what the answer `remove` does to it.
+    async fn json(&self, st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+        Ok(match self {
+            Created::Purchase(e) => json!({
+                "kind": "expense", "id": e.id, "label": e.data.supplier_name, "date": e.data.date,
+                "amount": round2(to_supplier(&e.data)), "currency": e.data.currency,
+                "action": if expenses::reversed_only(st, ctx, e).await? { "reverse" } else { "delete" },
+            }),
+            Created::Invoice(s) => json!({
+                "kind": "invoice", "id": s.id, "label": s.number, "date": s.doc.input.issue_date,
+                "amount": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency, "action": "credit",
+            }),
+        })
+    }
+}
+
+/// See [`Created`]. `None` too when it left the books since: deleted, reversed or credited in full.
+async fn created_document(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<Option<Created>> {
+    let linked = |kind: &str, id: Uuid| t.data.links.iter().any(|l| l.kind == kind && l.id == id);
+    if let Some(id) = t.data.created_invoice.filter(|id| linked("invoice", *id)) {
+        let docs = invoices::load_all(st, ctx).await?;
+        let gone = invoices::credits::in_full(&docs, id);
+        let invoice = docs.into_iter().find(|s| s.id == id && !gone);
+        return Ok(invoice.map(|s| Created::Invoice(Box::new(s))));
+    }
+    if !t.data.links.iter().any(|l| l.kind == "expense") {
+        return Ok(None);
+    }
+    let id = match t.data.created_expense {
+        Some(id) => Some(id),
+        // Matched before the line kept it: the audit trail says so.
+        None => sqlx::query_scalar::<_, String>(
+            "SELECT details->>'expense_id' FROM audit_log WHERE company_id = $1 AND action = 'bank.matched' \
+             AND details->>'transaction_id' = $2 AND details->>'created' = 'true' ORDER BY id DESC LIMIT 1",
+        )
+        .bind(ctx.id)
+        .bind(t.id.to_string())
+        .fetch_optional(&st.db)
+        .await?
+        .and_then(|id| id.parse().ok()),
+    };
+    let Some(id) = id.filter(|id| linked("expense", *id)) else { return Ok(None) };
+    match expenses::load_one(st, ctx, id).await {
+        Ok(e) => Ok(e.data.reversal.is_none().then_some(Created::Purchase(e))),
+        Err(AppError::Api { code: "not_found", .. }) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Undoes what reconciled line `t`. `remove`: the document the line created goes in the same transaction (a purchase to
+/// the trash, or reversed where it may no longer be deleted; an invoice by a credit note of all of it), else it stays.
+async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: bool) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
     // The lease first: a sign-off refuses while it is held (`reconciliation::save`), and `reconcilable` waits for one
     // being saved and sees it.
     let lease = lock_line(st, t.id).await?;
-    let mut facility_lease = None;
+    let (mut facility_lease, mut document_lease) = (None, None);
     let done: AppResult<crate::cheques::Touched> = async {
         reconcilable(st, ctx, t).await?;
         // The undo is of the links as they are now: a match may have completed since the line was read.
@@ -4683,6 +4745,11 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         if let Some(r) = &t.data.facility {
             facility_lease = Some(crate::facilities::hold(st, r.id).await?);
             crate::facilities::ensure_reset(st, ctx, r, t.date, t.updated_at, t.data.amount).await?;
+        }
+        let made = if remove { created_document(st, ctx, t).await? } else { None };
+        if let Some(Created::Purchase(e)) = &made {
+            document_lease = Some(claim(st, e.id).await?);
+            expenses::ensure_taken_back(st, ctx, e).await?;
         }
         let from = t.data.status();
         let explicit = t.data.transfer_peer.take();
@@ -4711,6 +4778,14 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
         }
         let mut tx = ctx.begin(&st.db).await?;
         let touched = Box::pin(undo_links(st, &mut tx, ctx, t.id, &links)).await?;
+        match &made {
+            Some(Created::Purchase(e)) => {
+                Box::pin(expenses::take_back_in(st, &mut tx, ctx, e)).await?;
+                t.data.created_expense = None;
+            }
+            Some(Created::Invoice(_)) => t.data.created_invoice = None,
+            None => {}
+        }
         t.data = TxData {
             links: Vec::new(),
             account: None,
@@ -4735,28 +4810,69 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx) -> AppResult<()> 
             save_line(&mut tx, ctx, t, from).await?;
         }
         crate::tax_account::link_bank_line(&mut tx, ctx, t.id, None).await?;
-        ctx.audit_tx(&mut tx, "bank.reset", json!({ "transaction_id": t.id })).await?;
+        let taken = made.as_ref().map(|m| match m {
+            Created::Purchase(e) => e.id,
+            Created::Invoice(s) => s.id,
+        });
+        ctx.audit_tx(&mut tx, "bank.reset", json!({ "transaction_id": t.id, "removed": taken })).await?;
         crate::supplier_payments::settle_batches(st, &mut tx, ctx, &batches(&links)).await?;
-        tx.commit().await?;
+        match made {
+            // The credit note is issued in this transaction and commits it.
+            Some(Created::Invoice(s)) => drop(Box::pin(invoices::credit_whole(st, ctx, tx, s.id)).await?),
+            _ => tx.commit().await?,
+        }
         Ok(touched)
     }
     .await;
-    if let Some(facility) = facility_lease {
-        facility.release().await;
+    for held in [facility_lease, document_lease].into_iter().flatten() {
+        held.release().await;
     }
     lease.release().await;
     done?.finish(st, ctx).await;
     Ok(())
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ResetIn {
+    /// Whether the document the line created goes with the match (`remove`) or stays in the books (`keep`).
+    created_document: Option<String>,
+}
+
+/// Undoes a line. One that created a purchase or an invoice needs an answer: without it `409 created_document` says what
+/// it is, and nothing changes.
 async fn reset(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-) -> AppResult<Json<Value>> {
+    v::InputOr(req): v::InputOr<ResetIn>,
+) -> AppResult<Response> {
+    ctx.require(Role::Accountant)?;
     let mut t = load_tx(&st, &ctx, id).await?;
-    reset_tx(&st, &ctx, &mut t).await?;
-    Ok(Json(tx_json(&t)))
+    let remove = match req.created_document.as_deref() {
+        Some("remove") => {
+            // Deleting a purchase and issuing a credit note are critical, as on their own routes.
+            crate::integrations::require_full_scope(&ctx.auth)?;
+            true
+        }
+        Some("keep") => false,
+        Some(_) => return Err(AppError::field("created_document", "invalid")),
+        None => {
+            need_areas(&ctx, t.data.links.iter().map(|l| l.kind.as_str()))?;
+            reconcilable(&st, &ctx, &t).await?; // no question about a line that cannot be undone
+            if let Some(made) = created_document(&st, &ctx, &t).await? {
+                let body = json!({
+                    "error": "created_document",
+                    "message": "This line created the document it is matched to: say whether it goes too (remove) or stays (keep)",
+                    "document": made.json(&st, &ctx).await?,
+                });
+                return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+            }
+            false
+        }
+    };
+    reset_tx(&st, &ctx, &mut t, remove).await?;
+    Ok(Json(tx_json(&t)).into_response())
 }
 
 /// A marketplace payout: the line is the money the marketplace paid out of 1160 Marketplace clearing, so it
@@ -5348,8 +5464,20 @@ async fn expense_for_line(
         // Entered by a person (a bank rule's expense carries no custom fields).
         crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
     }
-    if (by == Some("rule") || t.data.facility.as_ref().is_some_and(|r| r.part == "charge"))
-        && let Some(id) = prior_purchase(st, ctx, t.id).await?
+    let prior = match by == Some("rule") || t.data.facility.as_ref().is_some_and(|r| r.part == "charge") {
+        true => prior_purchase(st, ctx, t.id).await?,
+        false => None,
+    };
+    // A person books a facility's charge again once its purchase was taken out of the books; a rule never does.
+    let gone = async |id: Uuid| -> AppResult<bool> {
+        match expenses::load_one(st, ctx, id).await {
+            Ok(e) => Ok(e.data.reversal.is_some()),
+            Err(AppError::Api { code: "not_found", .. }) => Ok(true),
+            Err(e) => Err(e),
+        }
+    };
+    if let Some(id) = prior
+        && (by.is_some() || !gone(id).await?)
     {
         let lease = claim(st, id).await?;
         let done = async {
@@ -5366,6 +5494,7 @@ async fn expense_for_line(
                 return Err(AppError::field("links", "payment_not_matchable"));
             }
             t.data.links = vec![purchase_link(&e)];
+            t.data.created_expense = Some(id);
             t.data.by = by.map(str::to_string);
             let mut tx = ctx.begin(&st.db).await?;
             save_line(&mut tx, ctx, t, "unmatched").await?;
@@ -5386,6 +5515,7 @@ async fn expense_for_line(
     }
     crate::review::consider_in(&mut tx, ctx, "expense", e.id, by).await?;
     t.data.links = vec![purchase_link(&e)];
+    t.data.created_expense = Some(e.id);
     t.data.by = by.map(str::to_string);
     // One commit with the expense: a second request for the line gets a 409 and creates nothing.
     save_line(&mut tx, ctx, t, "unmatched").await?;
@@ -5866,7 +5996,7 @@ async fn issue_for_line(
     let issued = if draft.issued() {
         draft
     } else {
-        Box::pin(invoices::issue_loaded(st, ctx, draft, None, None, None, None)).await?
+        Box::pin(invoices::issue_loaded(st, ctx, draft, None, None, None, None, None)).await?
     };
     Ok((t, a, issued))
 }
@@ -6357,7 +6487,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 pub(crate) async fn repair(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let (mut undone, mut completed) = (0, 0);
     for mut t in half_matched(st, ctx).await? {
-        match reset_tx(st, ctx, &mut t).await {
+        match reset_tx(st, ctx, &mut t, false).await {
             Ok(()) => undone += 1,
             Err(e) => tracing::warn!("bank: half-matched line {} not undone: {e:?}", t.id),
         }

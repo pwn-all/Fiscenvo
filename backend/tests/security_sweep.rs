@@ -1746,6 +1746,7 @@ async fn api_token_scopes() {
         "approve",
         "reopen",
         "mark-filed",
+        "take-back",
         "paid",
         "override",
         "correct",
@@ -1779,7 +1780,7 @@ async fn api_token_scopes() {
                     || (t.starts_with("payroll/") && t.split('/').any(|s| s == "bank"))))
             // Direct debits register mandates with banks and collect money (docs/DIRECT-DEBITS.md).
             || (t.starts_with("direct-debits") && r.method != "GET")
-            || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings"))
+            || (r.method == "PUT" && (settings_put.contains(&t) || last == "settings" || last == "mark-filed"))
             // A customer's virtual account is opened and closed at the bank.
             || (r.method == "POST" && t.starts_with("customers/") && t.contains("/virtual-account"));
         let path = seeded.ids.fill(&r.path, &cid).unwrap();

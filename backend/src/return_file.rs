@@ -377,6 +377,19 @@ fn return_title(kind: &str, p: &crate::filings::Period) -> String {
     format!("{} {} – {}", if kind == "vat" { "VAT" } else { "Excise" }, p.start, p.end)
 }
 
+/// What the archive kept of a return whose filed mark is taken back stays, in a folder that says so: the return filed
+/// again gets its own. In the caller's transaction.
+pub(crate) async fn set_aside(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    p: &crate::filings::Period,
+) -> AppResult<()> {
+    let title = return_title(kind, p);
+    let marked = format!("{title} (taken back {})", crate::filings::today());
+    crate::files::rename_archived(tx, ctx, &title, &marked).await
+}
+
 /// Keeps `bytes` as file `name` with the return of `kind` for `p` in the tax archive (a new version of a file of that
 /// name), as the filled EmaraTax template is kept.
 pub async fn keep(
@@ -483,7 +496,7 @@ async fn gaps(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Gap>> {
     }
     let rows: Vec<(String, String, OffsetDateTime)> = sqlx::query_as(
         "SELECT action, details::text, created_at FROM audit_log WHERE company_id = $1 AND action IN \
-         ('filing.archived', 'filing.archive_failed', 'ledger.books_closed', 'ledger.books_reopened', \
+         ('filing.archived', 'filing.archive_failed', 'filing.taken_back', 'ledger.books_closed', 'ledger.books_reopened', \
           'ledger.books_archived', 'ledger.archive_failed') ORDER BY id",
     )
     .bind(ctx.id)
@@ -508,7 +521,9 @@ async fn gaps(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Gap>> {
             crate::filings::Period { start: r.get("period_start"), end: r.get("period_end"), due: r.get("due_date") };
         let start = period.start.to_string();
         let mine = |d: &Value| d["kind"] == kind.as_str() && d["period_start"] == start.as_str();
-        let notice = match trail.iter().rev().find(|(a, d, _)| *a == "filing.archived" && mine(d)) {
+        // What was archived before its filed mark was taken back is of that filing (`set_aside`).
+        let last = trail.iter().rev().find(|(a, d, _)| ["filing.archived", "filing.taken_back"].contains(a) && mine(d));
+        let notice = match last.filter(|(a, ..)| *a == "filing.archived") {
             Some((_, d, _)) if d["incomplete"] == true => "archive_missing",
             Some((_, d, _)) if d["differs"] == true => "archive_differs",
             Some(_) => continue,
