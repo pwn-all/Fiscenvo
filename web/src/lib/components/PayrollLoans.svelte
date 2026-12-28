@@ -25,6 +25,8 @@
 	let form = $state<LoanInput & { id?: string; employee_id: string }>(blank());
 	let consent = $state<File | null>(null);
 	let current = $state<Loan | null>(null);
+	/** The chosen consent as kept in Files: uploaded once per file and worker, however often Save is pressed. */
+	let kept: { file: File; employee: string; id: string } | null = null;
 
 	function blank(): LoanInput & { employee_id: string } {
 		return { employee_id: '', kind: 'advance', date: today(), amount: '', instalment: '', start_month: today().slice(0, 7), note: '' };
@@ -58,16 +60,18 @@
 		errors = {};
 		try {
 			const body: LoanInput & { employee_id: string } = { ...form, note: form.note || undefined };
-			if (consent) {
+			if (consent && (kept?.file !== consent || kept.employee !== form.employee_id)) {
 				// The signed consent is kept in Files, linked to the employee.
+				const [chosen, employee] = [consent, form.employee_id];
 				const file = await post<{ id: string }>(`${base}/files`, {
 					name: t('loan.consent_file', { name: employees.find((x) => x.id === form.employee_id)?.name ?? '' }),
 					filename: consent.name,
 					file: await dataUrl(consent),
 					links: [{ kind: 'employee', id: form.employee_id }]
 				});
-				body.consent_file = file.id;
+				kept = { file: chosen, employee, id: file.id };
 			}
+			if (consent) body.consent_file = kept!.id;
 			const saved = form.id ? await put<Loan>(`${base}/payroll/loans/${form.id}`, body) : await post<Loan>(`${base}/payroll/loans`, body);
 			toast(t('loan.saved'));
 			open = false;

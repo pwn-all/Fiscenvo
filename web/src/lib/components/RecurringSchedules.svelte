@@ -3,6 +3,7 @@
 	// up step by step (docs/PURCHASING.md "Recurring bills", docs/LEDGER.md "Recurring journals").
 	import { untrack } from 'svelte';
 	import { del, get, post, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -45,9 +46,10 @@
 	let error = $state('');
 	let accounts = $state<Account[]>([]);
 
+	const last = latest();
 	async function load() {
 		try {
-			list = await get<Schedule[]>(url);
+			list = await last(get<Schedule[]>(url));
 		} catch (e) {
 			error = errorText(e);
 		}

@@ -2,6 +2,7 @@
 	// Sales order reports: open orders, the order backlog (ordered, not delivered) and deliveries not invoiced
 	// yet with their VAT deadline; CSV/XLSX/PDF through the server's export.
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num, today } from '#lib/format.ts';
@@ -16,11 +17,12 @@
 
 	const path = (format?: string) => `/api/companies/${cid}/sales-orders/report?view=${view}${format ? `&format=${format}` : ''}`;
 
+	const last = latest();
 	$effect(() => {
 		const p = path();
 		data = null;
 		error = '';
-		get<Report>(p).then(
+		last(get<Report>(p)).then(
 			(r) => (data = r),
 			(e) => (error = errorText(e))
 		);

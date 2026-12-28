@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Stock valuation as at a date, by location (weighted average cost, AED), with CSV/XLSX/PDF export.
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { money, num, today } from '#lib/format.ts';
@@ -25,11 +26,12 @@
 		return `/api/companies/${cid}/stock/valuation?${q}`;
 	};
 
+	const last = latest();
 	$effect(() => {
 		if (!isDate(at)) return;
 		const path = query();
 		error = '';
-		get<Valuation>(path).then(
+		last(get<Valuation>(path)).then(
 			(v) => (data = v),
 			(e) => (error = errorText(e))
 		);

@@ -2,6 +2,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
@@ -18,12 +19,13 @@
 	let error = $state('');
 	let busy = $state(false);
 
+	const last = latest();
 	async function run(e?: SubmitEvent) {
 		e?.preventDefault();
 		busy = true;
 		error = '';
 		try {
-			report = await get<VatReport>(`/api/companies/${cid}/reports/vat?${new URLSearchParams({ from, to })}`);
+			report = await last(get<VatReport>(`/api/companies/${cid}/reports/vat?${new URLSearchParams({ from, to })}`));
 		} catch (err) {
 			error = errorText(err);
 		} finally {

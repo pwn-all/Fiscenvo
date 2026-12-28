@@ -4,6 +4,7 @@
 	// the last day its VAT may wait (a year after the work, Decree-Law Art. 26(1)(d)).
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
@@ -39,11 +40,12 @@
 	let busy = $state('');
 	const query = (format?: string) => new URLSearchParams({ as_of: asOf, ...(all ? { all: 'true' } : {}), ...(format ? { format } : {}) });
 
+	const last = latest();
 	$effect(() => {
 		const q = query().toString();
 		report = null;
 		error = '';
-		get<Report>(`/api/companies/${cid}/reports/retention?${q}`).then(
+		last(get<Report>(`/api/companies/${cid}/reports/retention?${q}`)).then(
 			(r) => (report = r),
 			(e) => (error = errorText(e))
 		);

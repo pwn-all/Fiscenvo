@@ -5,6 +5,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, get, getBlob, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -99,12 +100,12 @@
 			error = errorText(e);
 		}
 	}
+	const newest = latest();
 	let last = '';
 	async function loadFiles(query: string) {
 		last = query;
 		try {
-			const r = await get<FileItem[]>(`${api}?${query}`);
-			if (last === query) files = r;
+			files = await newest(get<FileItem[]>(`${api}?${query}`));
 		} catch (e) {
 			if (e instanceof ApiError && e.status === 404) return void (at = '');
 			error = errorText(e);

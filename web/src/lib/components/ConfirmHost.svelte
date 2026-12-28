@@ -10,6 +10,8 @@
 
 	$effect(() => {
 		if (cur) {
+			answer?.(); // asked again before the last one had closed
+			answer = null;
 			password = '';
 			day = cur.date?.value ?? '';
 			open = true;
@@ -17,9 +19,17 @@
 	});
 
 	function finish(result: string | boolean) {
-		cur?.resolve(result);
+		const asked = cur;
 		dialog.current = null;
 		open = false;
+		answer = () => asked?.resolve(result);
+	}
+	/** Given once closed: what is sent on it belongs to the form or page that asked, not to this dialog (api.ts). */
+	let answer: (() => void) | null = null;
+	function closed() {
+		if (dialog.current) finish(false);
+		answer?.();
+		answer = null;
 	}
 
 	function submit(e: SubmitEvent) {
@@ -32,7 +42,7 @@
 </script>
 
 <!-- Never guarded: asking here would replace the question being answered. -->
-<Modal bind:open title={cur?.title ?? ''} dirty={false} onclose={() => dialog.current && finish(false)}>
+<Modal bind:open title={cur?.title ?? ''} dirty={false} onclose={closed}>
 	<form class="stack" onsubmit={submit}>
 		{#if cur?.body}<p class="muted">{cur.body}</p>{/if}
 		{#if cur?.password}

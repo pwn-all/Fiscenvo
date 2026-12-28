@@ -8,14 +8,18 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
+use axum::extract::{Path, State};
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::response::Response;
+use axum::{Json, Router, routing::get};
+use serde_json::{Value, json};
 use sqlx::{PgPool, Row};
 use tokio::time::{Instant, sleep};
 use uuid::Uuid;
 
-use crate::crypto;
+use crate::auth::Auth;
 use crate::error::{AppError, AppResult};
+use crate::{AppState, crypto};
 
 pub const HEADER: &str = "idempotency-key";
 /// A larger answer, or one of unknown length (a stream), is not kept: the repeated request learns that it was done.
@@ -64,6 +68,47 @@ fn passing(status: StatusCode, body: &[u8]) -> bool {
 /// What is kept of an answer: status, headers, body (base64url).
 type Kept = (u16, Vec<(String, String)>, String);
 
+/// The bytes of a key, and whether it is a UUID: that one's own, however it is written, else any 1 to 255 visible characters.
+fn key_bytes(key: &str) -> AppResult<(Vec<u8>, bool)> {
+    let key = key.trim();
+    if let Ok(uuid) = key.parse::<Uuid>() {
+        return Ok((uuid.as_bytes().to_vec(), true));
+    }
+    if !(1..=255).contains(&key.len()) || !key.bytes().all(|b| b.is_ascii_graphic()) {
+        let message = "Idempotency-Key must be 1 to 255 visible ASCII characters, best a random UUID";
+        return Err(AppError::new(StatusCode::BAD_REQUEST, "bad_idempotency_key", message));
+    }
+    Ok((key.as_bytes().to_vec(), false))
+}
+
+/// The row of a user's key.
+fn row_id(key: &[u8], user: Uuid) -> crypto::Secret32 {
+    crypto::hkdf32(key, user.as_bytes(), b"einv/idempotency-id/v1")
+}
+
+pub fn routes() -> Router<AppState> {
+    Router::new().route("/api/idempotency/{key}", get(state))
+}
+
+/// What became of the write this user sent under a key: `done`, `running`, `interrupted` (its server stopped) or
+/// `unknown` (it never came, or was refused and saved nothing). Its answer is given only to the write sent again.
+async fn state(State(st): State<AppState>, auth: Auth, Path(key): Path<String>) -> AppResult<Json<Value>> {
+    let id = row_id(&key_bytes(&key)?.0, auth.user_id);
+    let row: Option<(bool, bool)> =
+        sqlx::query_as("SELECT done, beat_at < now() - make_interval(secs => $2) FROM idempotency_keys WHERE id = $1")
+            .bind(id.as_slice())
+            .bind(SILENT_SECS)
+            .fetch_optional(&st.db)
+            .await?;
+    let state = match row {
+        None => "unknown",
+        Some((true, _)) => "done",
+        Some((_, true)) => "interrupted",
+        Some(_) => "running",
+    };
+    Ok(Json(json!({ "state": state })))
+}
+
 /// Runs `work` unless `user` already sent this request under this key: then the first answer again. Work that ended
 /// without a success frees the key when it committed nothing. When it did, a clear refusal is kept like a success, and
 /// any other error leaves the key done, without an answer.
@@ -74,15 +119,15 @@ pub async fn once(
     (method, path, body): (&Method, &str, &[u8]),
     work: impl Future<Output = Response>,
 ) -> AppResult<Response> {
-    let key = key.to_str().ok().and_then(|k| k.trim().parse::<Uuid>().ok()).ok_or_else(|| {
-        AppError::new(StatusCode::BAD_REQUEST, "bad_idempotency_key", "Idempotency-Key must be a random UUID")
-    })?;
-    let derive = |salt: &[u8], info: &[u8]| crypto::hkdf32(key.as_bytes(), salt, info);
-    let id = derive(user.as_bytes(), b"einv/idempotency-id/v1");
-    let secret = derive(user.as_bytes(), b"einv/idempotency-answer/v1");
+    let (key, random) = key_bytes(key.to_str().unwrap_or_default())?;
+    let derive = |salt: &[u8], info: &[u8]| crypto::hkdf32(&key, salt, info);
+    let id = row_id(&key, user);
     // Keyed like the id: a plain hash of a body with a password or an amount could be guessed.
     let digest = crypto::sha256(&[format!("{method}\n{path}\n").as_bytes(), body].concat());
     let request = derive(&digest, b"einv/idempotency-request/v1");
+    // A key of the client's own (an order number) can be guessed: its answer opens only with the request as well.
+    let opener = if random { key.clone() } else { [key.as_slice(), &digest].concat() };
+    let secret = crypto::hkdf32(&opener, user.as_bytes(), b"einv/idempotency-answer/v1");
 
     let started = Instant::now();
     loop {
@@ -203,6 +248,18 @@ pub async fn purge(db: &PgPool) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn any_visible_characters_are_a_key() {
+        let uuid = "6BD0C1D2-0000-4000-8000-00000000000A";
+        let (bytes, random) = key_bytes(uuid).unwrap();
+        assert!(random && bytes.len() == 16 && key_bytes(&uuid.to_lowercase()).unwrap().0 == bytes);
+        assert_eq!(key_bytes("order-1001").unwrap(), (b"order-1001".to_vec(), false));
+        assert!(key_bytes(&"k".repeat(255)).is_ok());
+        for bad in ["", " ", "two words", "tab\tkey", "\u{645}", &"k".repeat(256)] {
+            assert!(key_bytes(bad).is_err(), "{bad:?}");
+        }
+    }
 
     #[test]
     fn an_answer_that_says_try_again_is_not_kept() {

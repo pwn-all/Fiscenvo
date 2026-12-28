@@ -1036,6 +1036,32 @@ async fn sandbox_queue_and_bulk() {
     assert_eq!(automate(&mut ceo).await["checked"], 1);
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{qid}"), None).await["einvoice"]["status"], "accepted");
 
+    // --- The bridge moves: documents under way are asked for at its new address, and only an answer naming their own UUID
+    // counts there; a last slash is the same address --------------------------------------------------------------------
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let new_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = bridge(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let at = |url: &str| json!({ "provider": "http", "endpoint_url": url, "api_key": "k", "auto_submit": true });
+    let (first, second) = (issue(&mut ceo, &business).await, issue(&mut ceo, &business).await);
+    let doc = |inv: &Value| format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    ceo.ok("PUT", &einv, Some(at(&format!("{fake_url}/")))).await;
+    let now = ceo.ok("POST", &format!("{}/refresh", doc(&first)), None).await;
+    assert_eq!(now["einvoice"]["status"], "accepted", "{now}");
+    ceo.ok("PUT", &einv, Some(at(&new_url))).await;
+    for held in [None, first["uuid"].as_str()] {
+        fake.lock().unwrap().holds = held.map(str::to_string);
+        let (status, err) = ceo.call("POST", &format!("{}/refresh", doc(&second)), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{held:?}");
+        assert_eq!(ceo.ok("GET", &doc(&second), None).await["einvoice"]["status"], "submitted");
+    }
+    fake.lock().unwrap().holds = second["uuid"].as_str().map(str::to_string);
+    let sent_at = second["einvoice"]["sent_at"].clone();
+    let now = ceo.ok("POST", &format!("{}/refresh", doc(&second)), None).await;
+    assert_eq!((now["einvoice"]["status"].as_str(), &now["einvoice"]["sent_at"]), (Some("accepted"), &sent_at));
+    fake.lock().unwrap().holds = None;
+    ceo.ok("PUT", &einv, Some(live(true))).await;
+
     // --- A recurring invoice issued by the automation run is sent as it is issued -----------------------------------
     let today =
         time::OffsetDateTime::now_utc().to_offset(time::UtcOffset::from_hms(4, 0, 0).unwrap()).date().to_string();

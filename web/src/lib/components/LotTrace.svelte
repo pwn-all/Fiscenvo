@@ -1,6 +1,7 @@
 <script lang="ts">
 	// One batch or serial number: where it is now and every movement it took part in (receipt to sale or return).
 	import { get } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, money, num, today } from '#lib/format.ts';
@@ -13,11 +14,12 @@
 	let data = $state<LotTrace | null>(null);
 	let error = $state('');
 
+	const last = latest();
 	$effect(() => {
 		const q = new URLSearchParams({ item_id, lot });
 		data = null;
 		error = '';
-		get<LotTrace>(`/api/companies/${cid}/stock/lots/trace?${q}`).then(
+		last(get<LotTrace>(`/api/companies/${cid}/stock/lots/trace?${q}`)).then(
 			(r) => (data = r),
 			(e) => (error = errorText(e))
 		);

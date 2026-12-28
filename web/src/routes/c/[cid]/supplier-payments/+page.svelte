@@ -6,6 +6,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, get, post, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
@@ -67,15 +68,15 @@
 	const billers = $derived(options?.enabled ? (options.bill_payments?.billers ?? []) : []);
 	const chosenBiller = $derived(billers.find((b) => b.id === biller.biller));
 
+	const lastOptions = latest();
 	async function loadOptions() {
 		options = null;
-		if (!form.account_id) return;
 		try {
-			options = await get<BankOptions>(`${base}/bank?account_id=${form.account_id}`);
+			options = await lastOptions(form.account_id ? get<BankOptions>(`${base}/bank?account_id=${form.account_id}`) : Promise.resolve(null));
 		} catch {
 			options = null; // no bridge, or not reachable: the other methods stay
 		}
-		if (form.method === 'biller' && !billers.length) form.method = 'transfer';
+		if (form.account_id && form.method === 'biller' && !billers.length) form.method = 'transfer';
 	}
 
 	async function checkDue() {

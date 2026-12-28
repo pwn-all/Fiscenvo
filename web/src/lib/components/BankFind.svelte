@@ -4,6 +4,7 @@
 	// discount), with no VAT effect.
 	import { onMount } from 'svelte';
 	import { get, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -73,12 +74,13 @@
 
 	onMount(() => search());
 
+	const last = latest();
 	async function search() {
 		const qs = new URLSearchParams();
 		if (q.trim()) qs.set('q', q.trim());
 		if (kind) qs.set('kind', kind);
 		try {
-			found = await get<BankSuggestion[]>(`${base}/candidates?${qs}`);
+			found = await last(get<BankSuggestion[]>(`${base}/candidates?${qs}`));
 		} catch (e) {
 			found = [];
 			toastError(e);

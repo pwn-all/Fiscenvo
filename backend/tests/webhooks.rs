@@ -16,11 +16,13 @@ use uuid::Uuid;
 type Seen = Arc<Mutex<Vec<(HeaderMap, String)>>>;
 
 /// Set `steal` and the next send is taken over by "another instance" while it is in flight; `claimed`
-/// then holds how many of the company's deliveries were claimed at that moment.
+/// then holds how many of the company's deliveries were claimed at that moment. `refuses`: the status for
+/// `customer.created` alone (0: the same as for the others).
 #[derive(Default)]
 struct Probe {
     steal: AtomicBool,
     claimed: AtomicI64,
+    refuses: AtomicU16,
 }
 
 /// A receiver that records every delivery and answers with the status in `code`.
@@ -51,8 +53,10 @@ async fn receiver(db: sqlx::PgPool) -> (String, Seen, Arc<AtomicU16>, Arc<Probe>
                         .await
                         .unwrap();
                 }
+                let own = p.refuses.load(Ordering::SeqCst);
+                let status = if own != 0 && body.contains("customer.created") { own } else { c.load(Ordering::SeqCst) };
                 s.lock().unwrap().push((headers, body));
-                StatusCode::from_u16(c.load(Ordering::SeqCst)).unwrap()
+                StatusCode::from_u16(status).unwrap()
             }
         }),
     );
@@ -369,6 +373,50 @@ async fn webhooks_deliver_signed_thin_events() {
         .map(|(h, _)| h["fiscenvo-event-id"].to_str().unwrap().to_string())
         .collect();
     assert_eq!(events.len(), 25);
+
+    // --- A receiver that refuses one kind of event takes the others in the same round ---------------------------------
+    probe.refuses.store(422, Ordering::SeqCst);
+    failing_for(61).await;
+    for _ in 0..12 {
+        emit().await;
+    }
+    let issued = json!({ "object": "invoice", "id": Uuid::now_v7() });
+    webhooks::emit(&state, cid.parse().unwrap(), "invoice.issued", issued).await;
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 13);
+    assert!(seen.lock().unwrap().last().unwrap().1.contains("invoice.issued"));
+    let waiting: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM webhook_deliveries WHERE endpoint_id = $1 AND state = 'pending' AND last_status = 422 \
+         AND next_attempt_at > now()",
+    )
+    .bind(endpoint.parse::<Uuid>().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(waiting, 12, "each refused one waits for its own retry");
+    // Its refusals alone never pause it; an address that is gone does, after days without any success.
+    let active = async |b: &Browser| {
+        b.clone().ok("GET", &format!("{base}/webhooks"), None).await["endpoints"][0]["active"].as_bool().unwrap()
+    };
+    failing_for(61).await;
+    emit().await;
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 1);
+    assert!(active(&ceo).await);
+    probe.refuses.store(404, Ordering::SeqCst);
+    emit().await;
+    emit().await;
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 2, "the second did not wait for the first");
+    assert!(active(&ceo).await);
+    failing_for(61).await;
+    emit().await;
+    assert_eq!(webhooks::deliver_due(&state).await.unwrap(), 1);
+    assert!(!active(&ceo).await);
+    probe.refuses.store(0, Ordering::SeqCst);
+    sqlx::query("DELETE FROM webhook_deliveries WHERE endpoint_id = $1")
+        .bind(endpoint.parse::<Uuid>().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("PUT", &format!("{base}/webhooks/{endpoint}"), Some(json!({ "active": true }))).await;
 
     // --- A company whose receivers never answer does not keep another company's waiting -----------------------------
     let hang = Router::new().route("/hang", post(|| async { std::future::pending::<StatusCode>().await }));

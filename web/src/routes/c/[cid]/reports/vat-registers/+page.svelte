@@ -3,6 +3,7 @@
 	// profit margin scheme's stock book and tax-free tags, for a date range; CSV, XLSX or PDF from the server.
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
@@ -25,11 +26,12 @@
 	const path = (format?: string) =>
 		`/api/companies/${cid}/reports/vat-registers/${kind}?${new URLSearchParams({ from, to, ...(format ? { format } : {}) })}`;
 
+	const last = latest();
 	$effect(() => {
 		const p = path();
 		data = null;
 		error = '';
-		get<Register>(p).then(
+		last(get<Register>(p)).then(
 			(r) => (data = r),
 			(e) => (error = errorText(e))
 		);

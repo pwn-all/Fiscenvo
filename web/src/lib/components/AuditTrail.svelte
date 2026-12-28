@@ -68,12 +68,12 @@
 				const before: Record<string, string> = append && entries?.length ? { before: String(entries[entries.length - 1].id) } : {};
 				const page = await get<AuditEntry[]>(`${base}?${query({ limit: String(PAGE), ...before })}`);
 				entries = append ? [...(entries ?? []), ...page] : page;
-				more = page.length === PAGE;
+				if (tab === 'log') more = page.length === PAGE;
 			} else {
 				const before: Record<string, string> = append && amendments?.length ? { before: amendments[amendments.length - 1].id } : {};
 				const page = await get<Amendment[]>(`${base}/amendments?${query({ limit: String(PAGE), ...before })}`);
 				amendments = append ? [...(amendments ?? []), ...page] : page;
-				more = page.length === PAGE;
+				if (tab === 'amendments') more = page.length === PAGE;
 			}
 		} catch (e) {
 			errs = fieldErrors(e);

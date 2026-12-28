@@ -88,6 +88,7 @@ import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } fro
 import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, payeeOf, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration, purchaseProject } from './projects.ts';
+import { latest } from './latest.ts';
 import { classificationVersion, sameCtVersion, ctExemptionAdjustment, ctAdjustmentEntries, memberRow, periodLoader, rdBody, rdErrors, rdInputs, trueUpNotes, trueUpShare, type RdFigures } from './ct.ts';
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
@@ -171,6 +172,26 @@ test('a classification edit uses the version of the displayed CT period', () => 
 	assert.equal(classificationVersion({ ...a, status: 'approved' }, a.period_start), null);
 	assert.deepEqual(classificationVersion(a, a.period_start), { period_start: a.period_start, updated_at: a.updated_at });
 	assert.deepEqual(classificationVersion({ period_start: b, status: 'in_review' }, b), { period_start: b, updated_at: null });
+});
+
+test('Of several questions the answer to the last one counts, whichever comes last', async () => {
+	const last = latest();
+	const open: { give: (v: string) => void; fail: (e: Error) => void }[] = [];
+	const ask = () => last(new Promise<string>((give, fail) => open.push({ give, fail })));
+	const [first, second] = [ask(), ask()];
+	open[1].give('2031');
+	assert.equal(await second, '2031');
+	open[0].give('2026');
+	assert.equal(await first, '2031', 'the slower earlier one ends with the same');
+	const [failing, third] = [ask(), ask()];
+	open[2].fail(new Error('gone'));
+	open[3].give('2040');
+	assert.deepEqual(await Promise.all([failing, third]), ['2040', '2040']);
+	const [early, broken] = [ask(), ask()];
+	open[4].give('old');
+	open[5].fail(new Error('refused'));
+	await assert.rejects(early, /refused/);
+	await assert.rejects(broken, /refused/);
 });
 
 test('a failed period switch hides the old filing and discards late results', async () => {

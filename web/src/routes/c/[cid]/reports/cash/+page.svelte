@@ -5,6 +5,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
@@ -46,12 +47,13 @@
 	let busy = $state(false);
 
 	const query = (format?: string) => new URLSearchParams({ from, to, ...(format ? { format } : {}) });
+	const last = latest();
 	async function run(e?: SubmitEvent) {
 		e?.preventDefault();
 		busy = true;
 		error = '';
 		try {
-			report = await get<Report>(`/api/companies/${cid}/reports/cash-purchases?${query()}`);
+			report = await last(get<Report>(`/api/companies/${cid}/reports/cash-purchases?${query()}`));
 		} catch (err) {
 			error = errorText(err);
 		} finally {

@@ -548,6 +548,7 @@ pub fn app(state: AppState) -> Router {
     let (auth_public, auth_private) = auth::routes();
     let private = Router::new()
         .merge(auth_private)
+        .merge(idempotency::routes())
         .merge(company::routes())
         .merge(setup::routes())
         .merge(team::routes())

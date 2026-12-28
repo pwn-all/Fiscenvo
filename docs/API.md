@@ -314,8 +314,8 @@ sale recognise their own records. Customer imports skip a customer that exists.
 ### Repeating a request safely
 
 A connection that breaks after the server did the work loses only the answer. Send every write (`POST`, `PUT`, `PATCH`,
-`DELETE`) with the header `Idempotency-Key`: a random UUID made for this one action. Sent again with the same key, method, path
-and body, the request does nothing again and gets the first answer, from any instance, for 24 hours. The web app does this
+`DELETE`) with the header `Idempotency-Key`: 1 to 255 visible ASCII characters that name this one action, best a random UUID
+(your own reference such as `order-1001` works too). Sent again with the same key, method, path and body, the request does nothing again and gets the first answer, from any instance, for 24 hours. The web app does this
 for every write. API tokens and `POST /mcp` may do it too (over MCP the JSON-RPC body, its `id` included, must be the same).
 Without the header each request is an action of its own.
 
@@ -328,10 +328,27 @@ Without the header each request is an action of its own.
 | `409 request_done` | done, but the answer is not kept: one above 1 MiB (a large PDF or ZIP) or sent as a stream. Or done at least in part, and it then ended with an answer that says "try again" (5xx, 401, 408, 429, `409 busy`): look at what was saved |
 | `409 request_interrupted` | the server stopped while it worked on it, or it took longer than its limit: look whether it was saved, then use a new key |
 | `422 idempotency_key_reused` | the key was used with another method, path or body |
-| `400 bad_idempotency_key` | the key is not a UUID |
+| `400 bad_idempotency_key` | the key is empty, longer than 255 characters or has a space or another invisible or non-ASCII character |
 
 Keep the key as long as you do not know what became of the request: after a lost answer, a 5xx, 401, 408, 429, `409 busy` or
 `409 request_running`. A success or any other refusal ends it.
+
+`GET /api/idempotency/:key` (a browser session; a key with special characters percent-encoded) answers `{ "state" }`: what
+became of the write **you** sent under that key, and nothing else. API tokens repeat the request instead (`403
+token_not_allowed`).
+
+| `state` | Meaning |
+| ------- | ------- |
+| `done` | it was done, or a part of it |
+| `running` | the server still works on it |
+| `interrupted` | the server stopped while it worked on it: look whether it was saved |
+| `unknown` | it never arrived, was refused and saved nothing, is older than 24 hours, or is another user's |
+
+The web app asks before it sends another body to the same method and path while the answer to the first is missing: `done`
+means the first version was saved, and the changed one is not sent until the person has read that and saves again. It also
+asks when the dialog or page of an unanswered write closes: the same action later goes out under a new key. Another chat
+message or file goes out all the same. Previews, and the point of sale's sales, card payments and closing (which have their
+own ids), are not asked about.
 
 A key belongs to the user: another user's equal key is another action. Uploads (JSON with the file inside) work like any
 write. Reads and the routes used without a session (signing in, registration, recovery, share links, webhooks received) ignore
@@ -993,7 +1010,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | GET | `/api/companies/:cid/invoices/:id/xml` | `?record=<uuid>` optional | `application/xml` PINT AE UBL 2.1 (issued only). A record ID selects the exact `sent` or `attempt` XML on this invoice (otherwise `404`). The default is its current live submission, else XML generated now ([E-INVOICING.md](E-INVOICING.md#records)); `409 not_einvoice` for a B2C document |
 | GET | `/api/companies/:cid/invoices/:id/pdf` | – | `application/pdf` copy (drafts marked DRAFT); quotes: `/quotes/:id/pdf` ([SALES.md](SALES.md#pdf-copies)) |
 | POST | `/api/companies/:cid/invoices/:id/submit[?voluntary=true]` | – | `Invoice` (sends the XML to the configured ASP); `409 excluded` for an excluded transaction unless `voluntary=true` (then sent, `einvoice_voluntary`, audited `einvoice.voluntary`; `409 reissue_required` when it lacks what an issued invoice cannot get), `409 imported` for documents brought over from another app, `409 not_einvoice` for a B2C document (`b2c`), `409 conflict` "Already submitted" once a live provider took it ("Already validated…" while the sandbox or test service that took it is still the one set up), and for a live refusal the buyer or the FTA has or the provider is still working on (as `…/einvoice/correct` refuses it), `409 einvoice_busy` while another hand-over or check of it runs, `409 self_billed_by_buyer` for a sale a customer raised for us (it transmits it). `424 asp_error` when the provider did not answer: the document is then `queued`, with the attempt, and the automation run sends it again |
-| POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (asks the ASP about it; an answer that says nothing new changes nothing). `409 provider_changed` when it went through another provider or environment than the one set up now; `409 einvoice_busy` while a hand-over, correction or another check of it runs; `424 asp_error` when the answer says nothing about it (the stored state stays) |
+| POST | `/api/companies/:cid/invoices/:id/refresh` | – | `Invoice` (asks the ASP about it; an answer that says nothing new changes nothing). `409 provider_changed` when it went through another provider, account or environment than the one set up now; `409 einvoice_busy` while a hand-over, correction or another check of it runs; `424 asp_error` when the answer says nothing about it (the stored state stays), also when a bridge at a new address does not name the document's `uuid` |
 | POST | `/api/companies/:cid/einvoices/submit` | `{ids: string[]}` (1–100) | `{results: [{id, status} \| {id, error, message?}]}`: each as `…/submit` (an excluded one: `excluded`); after the first `asp_error` the rest are `skipped`. `409 conflict` without a provider |
 | GET | `/api/companies/:cid/einvoices/worklist` | – | `{phase, live_from, mandatory_from, counts: {to_send, late, refused, unconfirmed}, documents: [{id, kind, number, issue_date, einvoice_due, einvoice_status, state}], exposure: {total_aed, months: [{month, invoices, invoices_aed, credit_notes, credit_notes_aed}]}}`: issued e-invoices dated from the go-live (self-billed ones with purchases access), each with its deadline (set on issue, else computed now: issued while the go-live was thought later); penalties (Cabinet Decision 173/2026: AED 100 each, AED 5,000 a month for each kind) only from the mandatory date and never for an excluded transaction sent voluntarily or its notes. E-INVOICING.md "Deadlines and penalties" |
 | GET | `/api/companies/:cid/invoices/:id/einvoice` | – | `[{id, kind: "sent" \| "attempt" \| "status" \| "tdd", created_at, uuid, sha256?, spec?, generator?, bytes?, status?, asp_ref?, message?, exchange?, reporting?}]`: its e-invoice record, oldest first, without the XML. `attempt` means no confirmed hand-over for this version. Use `…/xml?record=<id>` to download it |

@@ -12,7 +12,7 @@ const auth = await import('./auth.ts');
 const device = await import('./device.ts');
 const passkeys = await import('./passkeys.ts');
 const state = await import('./state.svelte.ts');
-const { modals, signedOut } = await import('./dialog.svelte.ts');
+const { modals, reloads, signedOut } = await import('./dialog.svelte.ts');
 const unsaved = await import('./unsaved.ts');
 unsaved.askBeforeLeaving();
 
@@ -20,6 +20,7 @@ beforeEach(() => {
 	browser({ indexedDB: idb });
 	visits.length = 0;
 	state.toasts.length = 0;
+	unsaved.unanswered.clear();
 });
 
 const b64u = (b: Uint8Array | ArrayBuffer) => Buffer.from(b as Uint8Array).toString('base64url');
@@ -144,7 +145,6 @@ test('A write whose answer was lost is sent again under the same key, until an a
 		assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-4/);
 		assert.deepEqual(keys(sent), [first]);
 	}
-	assert.notEqual(keys((await refusedWith(failed, { amount: '301.00' })).sent)[0], first, 'another payment');
 	const sent = server(() => ({ id: 'p1' }));
 	await api.post('/api/companies/c1/invoices/i1/payments', { amount: '300.00' });
 	await api.post('/api/companies/c1/invoices/i1/payments', { amount: '300.00' });
@@ -156,6 +156,156 @@ test('A write whose answer was lost is sent again under the same key, until an a
 		const before = keys((await refusedWith(() => [409, { error: clear }])).sent)[0];
 		assert.notEqual(keys((await refusedWith(() => [409, { error: clear }])).sent)[0], before, clear);
 	}
+});
+
+type Sent = { method: string; path: string; headers: Record<string, string>; json?: unknown };
+/** A server that says `state` of the writes it is asked about and gives the others `answer`. */
+const knows = (state: string, answer: (r: Sent) => unknown = () => ({ id: 'p1' })) =>
+	server((r: Sent) => (r.path.startsWith('/api/idempotency/') ? { state } : answer(r))) as Sent[];
+const seen = (sent: Sent[]) => sent.map((r) => (r.method === 'GET' ? r.path : r.json));
+const until = async (done: () => boolean) => {
+	for (const end = Date.now() + 5000; Date.now() < end && !done(); ) await new Promise((next) => setImmediate(next));
+	assert.ok(done());
+};
+const PAY = '/api/companies/c1/invoices/i2/payments';
+/** A write whose answer is lost: its key. */
+const loses = async (path: string, body: object) => {
+	const sent = server(failed);
+	await assert.rejects(api.post(path, body), { status: 0, error: 'network' });
+	assert.equal(sent.length, 1);
+	return keys(sent)[0];
+};
+
+test('A corrected write first asks what became of the one before: saved, it is not sent', async () => {
+	const [plain, corrected] = [{ amount: '300.00' }, { amount: '300.00', reference: 'TT 4711' }];
+	let first = await loses(PAY, plain);
+	const pages = reloads.n;
+	let sent = knows('done');
+	const e = await api.post(PAY, corrected).catch((x) => x);
+	assert.deepEqual([e.status, e.error, seen(sent)], [409, 'saved_before', [`/api/idempotency/${first}`]]);
+	assert.match(state.errorText(e), /What you sent first was saved.*were not sent/);
+	assert.equal(reloads.n, pages + 1, 'the page behind shows it');
+	await api.post(PAY, corrected);
+	assert.deepEqual(seen(sent).slice(1), [corrected], 'told, the person may still add another one');
+
+	// Still running: said so, nothing sent, and asked again next time. Never arrived: the correction goes out as a new one.
+	first = await loses(PAY, plain);
+	sent = knows('running');
+	await assert.rejects(api.post(PAY, corrected), { status: 0, error: 'request_running' });
+	assert.equal(sent.length, 1);
+	sent = knows('unknown');
+	await api.post(PAY, corrected);
+	assert.deepEqual(seen(sent), [`/api/idempotency/${first}`, corrected]);
+	assert.notEqual(keys(sent)[1], first);
+
+	await loses(PAY, plain);
+	sent = knows('interrupted');
+	await assert.rejects(api.post(PAY, corrected), { status: 0, error: 'request_interrupted' });
+	assert.equal(sent.length, 1);
+	// Another place is another matter.
+	await loses(PAY, plain);
+	sent = knows('done');
+	await api.post('/api/companies/c1/customers', corrected);
+	assert.deepEqual(seen(sent), [corrected]);
+	await api.post(PAY, plain);
+});
+
+test('A closed dialog ends its lost write: told when it was done, and the same action again is a new one', async () => {
+	const CASH = '/api/companies/c1/pos/sessions/s1/cash';
+	const water = { kind: 'out', amount: '50', reason: 'Water' };
+	const dialog = {} as HTMLDialogElement;
+	const close = () => {
+		modals.open = [];
+		api.endUnanswered((w) => w.dialog === dialog);
+	};
+	modals.open = [dialog];
+	const first = await loses(CASH, water);
+	let sent = knows('done');
+	const pages = reloads.n;
+	close();
+	await until(() => state.toasts.length === 1);
+	assert.deepEqual([seen(sent), state.toasts[0].kind, reloads.n], [[`/api/idempotency/${first}`], 'ok', pages + 1]);
+	assert.match(state.toasts[0].text, /went through/);
+	await api.post(CASH, water);
+	assert.deepEqual(seen(sent).slice(1), [water], 'nothing left to ask');
+	assert.notEqual(keys(sent)[1], first);
+
+	// Closed while on its way, and never arrived: asked once it is lost, nothing to tell.
+	modals.open = [dialog];
+	state.toasts.length = 0;
+	let drop = () => {};
+	sent = knows('unknown', () => new Promise((_, fail) => (drop = () => fail(new TypeError()))));
+	const closing = assert.rejects(api.post(CASH, water), { error: 'network' });
+	await until(() => sent.length === 1);
+	close();
+	drop();
+	await closing;
+	await until(() => sent.length === 2 && !unsaved.unanswered.size);
+	assert.equal(state.toasts.length, 0);
+});
+
+test('A closed dialog is asked about until the server answers, and an equal action meanwhile is never taken for it', async (t) => {
+	const dialog = {} as HTMLDialogElement;
+	modals.open = [dialog];
+	const first = await loses(PAY, { amount: '50.00' });
+	modals.open = [];
+	t.mock.timers.enable({ apis: ['setTimeout'] });
+	let sent = server(failed) as Sent[];
+	api.endUnanswered((w) => w.dialog === dialog);
+	await until(() => sent.length === 1);
+	// The same payment entered anew asks first.
+	await assert.rejects(api.post(PAY, { amount: '50.00' }), { error: 'network' });
+	assert.deepEqual(seen(sent), [`/api/idempotency/${first}`, `/api/idempotency/${first}`]);
+	sent = knows('done');
+	await new Promise((next) => setImmediate(next));
+	t.mock.timers.tick(5000);
+	await until(() => state.toasts.length === 1);
+	assert.deepEqual([seen(sent), unsaved.unanswered.size], [[`/api/idempotency/${first}`], 0]);
+});
+
+test('Another write to the same place answered, a lost one beside it is settled too', async () => {
+	const held: Record<number, [(v: unknown) => void, (e: Error) => void]> = {};
+	const sent = knows('done', (r) => new Promise((give, fail) => (held[(r.json as { n: number }).n] = [give, fail])));
+	const [first, second] = [assert.rejects(api.post(PAY, { n: 1 }), { error: 'network' }), api.post(PAY, { n: 2 })];
+	await until(() => !!held[1] && !!held[2]);
+	held[1][1](new TypeError());
+	await first;
+	held[2][0]({ id: 'p2' });
+	await second;
+	await until(() => state.toasts.length === 1);
+	assert.deepEqual([sent.length, unsaved.unanswered.size], [3, 0]);
+});
+
+test('The next message of a chat goes out, and the same word later is a message of its own', async () => {
+	const CHAT = '/api/companies/c1/chats/k1/messages';
+	const yes = await loses(CHAT, { message: 'yes' });
+	const sent = knows('done');
+	for (const message of ['Did you do it?', 'yes']) await api.post(CHAT, { message });
+	assert.deepEqual(seen(sent), [`/api/idempotency/${yes}`, { message: 'Did you do it?' }, { message: 'yes' }]);
+	assert.equal(new Set([yes, ...keys(sent).slice(1)]).size, 3);
+	assert.equal(state.toasts.length, 1);
+	await loses(CHAT, { message: 'yes' });
+	const busy = knows('running');
+	await assert.rejects(api.post(CHAT, { message: 'Hello?' }), { error: 'request_running' });
+	assert.equal(busy.length, 1);
+	knows('unknown');
+	await api.post(CHAT, { message: 'yes' });
+});
+
+test('Previews, the till’s sales and routes without a session are never asked about', async () => {
+	const lost = async (path: string, body: object, other: object) => {
+		server(failed);
+		const e = await api.post(path, body).catch((x) => x);
+		const sent = knows('done');
+		await api.post(path, other);
+		assert.deepEqual(seen(sent), [other], path);
+		return state.errorText(e);
+	};
+	const net = 'Network error. Check your connection.';
+	assert.equal(await lost('/api/companies/c1/payment-batches?preview=true', { n: 1 }, { n: 2 }), net);
+	assert.equal(await lost('/api/companies/c1/import/customers', { rows: [1], dry_run: true }, { rows: [1], dry_run: false }), net);
+	assert.equal(await lost('/api/careers/j1/apply', { n: 1 }, { n: 2 }), net);
+	assert.match(await lost('/api/companies/c1/pos/sales', { seq: 1 }, { seq: 2 }), /answer was lost/);
 });
 
 test('A payment done once is found again after the server was busy in between, and a write answered 204 ends its key', async () => {
@@ -181,28 +331,47 @@ test('A payment done once is found again after the server was busy in between, a
 	assert.equal(new Set(keys(again)).size, 2, 'asked for twice on purpose');
 });
 
-test('A lost answer says that saving again is safe; signing in only names the network', async () => {
+test('A lost answer says how saving again is safe; signing in only names the network', async () => {
 	const { e } = await refusedWith(() => html(504));
 	assert.deepEqual([e.status, e.error], [0, 'network']);
-	assert.match(state.errorText(e), /answer was lost.*Saving again is safe/);
+	assert.match(state.errorText(e), /answer was lost.*Save again without changes/);
 	server(failed);
 	for (const call of [api.get('/api/x'), api.post('/api/auth/login', {})]) assert.equal(state.errorText(await call.catch((x) => x)), 'Network error. Check your connection.');
 	assert.deepEqual([(await refusedWith(() => [409, { error: 'request_running' }])).e.status, (await refusedWith(() => [409, { error: 'request_done' }])).e.status], [0, 0]);
 });
 
-test('Another page ends the keys of the page left, but not that of a chat', async () => {
-	const send = async (path: string) => {
-		const sent = server(failed);
-		await assert.rejects(api.post(path, { message: 'x' }));
-		return keys(sent)[0];
-	};
-	const [form, chat] = [await send('/api/companies/c1/customers'), await send('/api/companies/c1/chats')];
+test('Another page ends the lost writes of the page left, but not that of a chat', async () => {
 	const go = (to: string) => arrivals.forEach((run) => run({ from: { url: new URL('https://app.test/a') }, to: { url: new URL(to, 'https://app.test/') } }));
+	const [CUSTOMERS, CHATS] = ['/api/companies/c1/customers', '/api/companies/c1/chats'];
+	const [form, chat, sale] = [await loses(CUSTOMERS, { n: 1 }), await loses(CHATS, { n: 1 }), await loses('/api/companies/c1/pos/sales', { n: 1 })];
 	go('/a?tab=2');
-	assert.equal(await send('/api/companies/c1/customers'), form);
+	assert.equal(await loses(CUSTOMERS, { n: 1 }), form);
+	const sent = knows('done');
 	go('/b');
-	assert.notEqual(await send('/api/companies/c1/customers'), form);
-	assert.equal(await send('/api/companies/c1/chats'), chat);
+	await until(() => state.toasts.length === 1);
+	assert.deepEqual(seen(sent), [`/api/idempotency/${form}`]);
+	assert.notEqual(await loses(CUSTOMERS, { n: 1 }), form);
+	assert.notEqual(await loses('/api/companies/c1/pos/sales', { n: 1 }), sale);
+	assert.equal(await loses(CHATS, { n: 1 }), chat);
+});
+
+test('The page loads again behind a dialog once it closes, and never over what was typed on it', () => {
+	const typed = (inside: boolean) => ({ target: { closest: () => (inside ? {} : null) } }) as unknown as Event;
+	const go = () => arrivals.forEach((run) => run({ from: { url: new URL('https://app.test/a') }, to: { url: new URL('https://app.test/b') } }));
+	const n = reloads.n;
+	go();
+	modals.open = [{} as HTMLDialogElement];
+	unsaved.noteEdit(typed(true));
+	unsaved.reloadBehind(true);
+	assert.equal(reloads.n, n);
+	modals.open = [];
+	unsaved.reloadBehind();
+	unsaved.reloadBehind();
+	assert.equal(reloads.n, n + 1, 'once');
+	unsaved.noteEdit(typed(false));
+	unsaved.reloadBehind(true);
+	assert.equal(reloads.n, n + 1);
+	go();
 });
 
 test('A request the browser had sent twice by itself is signed again at once and signs nobody out', async () => {

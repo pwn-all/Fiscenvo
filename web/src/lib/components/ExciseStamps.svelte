@@ -3,6 +3,7 @@
 	// one-off permission for a draft document to go out without enough stamps recorded.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { canWrite, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
@@ -32,10 +33,11 @@
 	let o = $state({ source_id: '', reason: '' });
 	let oErrs = $state<Record<string, string>>({});
 
+	const last = latest();
 	async function load() {
 		loading = true;
 		try {
-			const r = await get<{ ranges: StampRange[]; overrides: StampOverride[] }>(`${base}${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''}`);
+			const r = await last(get<{ ranges: StampRange[]; overrides: StampOverride[] }>(`${base}${q.trim() ? `?q=${encodeURIComponent(q.trim())}` : ''}`));
 			ranges = r.ranges;
 			overrides = r.overrides;
 		} catch (e) {

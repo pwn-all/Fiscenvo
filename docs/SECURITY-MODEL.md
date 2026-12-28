@@ -821,15 +821,19 @@ in by the host, not trusted:
 - <a id="answers-kept-for-repeated-requests"></a>**Answers kept for repeated requests.** A write sent with an
   `Idempotency-Key` is done once ([API.md](API.md#repeating-a-request-safely)). For 24 hours (removed by the hourly
   housekeeping) `idempotency_keys` holds:
-  - **`id`**: HKDF-SHA256 of the header's UUID with the user's id. No user, company, path or IP address is stored.
-  - **`request`**: HKDF of the UUID with the SHA-256 of method, path and body, so a body with a password or an amount
+  - **`id`**: HKDF-SHA256 of the key in the header with the user's id. No user, company, path or IP address is stored.
+  - **`request`**: HKDF of the key with the SHA-256 of method, path and body, so a body with a password or an amount
     cannot be guessed from it.
   - **`answer`**: status, headers and body of a successful answer up to 1 MiB (or of a refusal that came after a part of
     the work was saved), which can hold business data or a secret shown
-    once (a new API token), encrypted (XChaCha20-Poly1305) under a key derived from the UUID and the user's id.
+    once (a new API token), encrypted (XChaCha20-Poly1305) under a key derived from the key in the header and the user's id.
 
-  The UUID is stored nowhere, is taken off the request before a handler runs and is not logged, so a copy of the database
-  opens none of it. Keep `Idempotency-Key` out of your reverse proxy's logs if it logs request headers. An answer is given
+  The key is stored nowhere, is taken off the request before a handler runs and is not logged, so a copy of the database
+  opens none of it. That rests on a key nobody can guess: the web app's are random UUIDs. Behind a key of the client's own
+  (`order-1001`) the answer also needs the exact request to open, but someone with a copy of the database could try keys and
+  requests: use random ones where answers matter. Keep `Idempotency-Key` out of your reverse proxy's logs if it logs request
+  headers, and the paths `/api/idempotency/…` too: they carry the key of a write whose answer was lost. That route tells the
+  user who sent the write whether it was done, never its answer. An answer is given
   only after the full check of the session or token, to a freshly signed request with the same body; the person gets what
   they were already given, also when their role changed since. The rows are in no company backup, and rotating a company
   key does not concern them.

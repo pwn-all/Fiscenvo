@@ -3,6 +3,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -38,11 +39,12 @@
 			: null
 	);
 
+	const last = latest();
 	async function load() {
 		error = '';
 		try {
 			const qs = new URLSearchParams(Object.entries({ from, to }).filter(([, v]) => v));
-			items = await get<Expense[]>(`/api/companies/${cid}/expenses${qs.size ? `?${qs}` : ''}`);
+			items = await last(get<Expense[]>(`/api/companies/${cid}/expenses${qs.size ? `?${qs}` : ''}`));
 		} catch (e) {
 			error = errorText(e);
 		}
