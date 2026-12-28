@@ -56,6 +56,23 @@ export function onSettled(fn: (state: 'done' | 'interrupted') => void) {
 	settledHook = fn;
 }
 
+/** How the server's parser begins a refusal: its own words, or as plain text its framework's. */
+const PARSER = /^(Invalid (request|JSON): |Failed to (deserialize|parse) )/;
+/** A refusal in the words of the server's parser is not shown to anyone: a value that is no number is a refusal of the
+ * fields of the `body` that hold it. */
+function parserRefusal(message: string, body: string): { error: string; message: string; fields?: Record<string, string> } {
+	const plain = (s: string) => s.trim().replaceAll('\u2060', ''); // typed by a person (calc.ts `asTyped`)
+	const value = /invalid value: string "(.*)", expected a Decimal/s.exec(message)?.[1]?.replaceAll('\\u{2060}', '');
+	if (value === undefined) return { error: 'bad_request', message: '' };
+	const fields: Record<string, string> = {};
+	const look = (v: unknown, path: string) => {
+		if (typeof v === 'string' && plain(v) === value) fields[path] = 'invalid_decimal';
+		else if (v && typeof v === 'object') for (const [k, x] of Object.entries(v)) look(x, path ? `${path}.${k}` : k);
+	};
+	if (body) look(JSON.parse(body), '');
+	return { error: 'invalid_decimal', message: '', fields };
+}
+
 /** What became of a write, as the server knows: `unknown` never came, or was refused and saved nothing. */
 const fate = async (w: Unanswered, background: boolean) =>
 	(await request<{ state: 'done' | 'running' | 'interrupted' | 'unknown' }>('GET', `/api/idempotency/${w.key}`, undefined, json, background)).state;
@@ -165,11 +182,13 @@ async function request<T>(method: string, path: string, body: string | undefined
 	const clockChanged = learnClock(res);
 	if (!res.ok) {
 		let data: { error?: string; message?: string; fields?: Record<string, string>; [k: string]: unknown } = {};
+		const said = await res.text().catch(() => '');
 		try {
-			data = (await res.json()) ?? {};
+			data = JSON.parse(said) ?? {};
 		} catch {
 			/* non-JSON error (proxy, etc.) */
 		}
+		if (PARSER.test(data.message ?? said)) data = { ...data, ...parserRefusal(data.message ?? said, text) };
 		// A gateway gave up waiting: the server may have done it.
 		if (!data.error && method !== 'GET' && res.status >= 500) throw lost();
 		// The browser had sent this very request before, its connection closed without an answer.

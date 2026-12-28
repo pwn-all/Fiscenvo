@@ -673,6 +673,8 @@ async fn suppliers_portal_and_payments() {
     assert_eq!(paid_gp9["state"], "paid");
     assert_eq!(paid_gp9["original_amount"], "1050.00");
     assert_eq!(paid_gp9["outstanding"], "0.00");
+    assert_eq!(paid_page["remittances"].as_array().unwrap().len(), 1);
+    assert_eq!(paid_page["payments"], json!([]), "told once, by its remittance advice");
     assert_eq!(gp9["outstanding"], "1050.00");
     assert_eq!(ceo.call("POST", &format!("{batches}/{batch_id}/cancel"), None).await.0, StatusCode::CONFLICT);
     // Undoing the match takes each bill's payment back: owed again, due when planned; the batch is sent again.
@@ -2858,4 +2860,71 @@ async fn an_order_shows_in_the_portal_of_one_supplier() {
     let mut first = vec![by_trn["number"].as_str().unwrap().to_string(), by_choice["number"].as_str().unwrap().into()];
     first.sort();
     assert_eq!(shown(&mut ceo).await, (first, vec![open_no]));
+}
+
+/// Paid without a payment batch: the supplier's page shows the payment and says of a bill paid in part that it is.
+#[tokio::test]
+async fn a_payment_recorded_by_hand_shows_in_the_portal() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let (mut ceo, base, account) = bills_company(&app, "by-hand").await;
+    let (sup, exp) = (format!("{base}/suppliers"), format!("{base}/expenses"));
+    let supplier =
+        ceo.ok("POST", &sup, Some(json!({ "name": "Gulf Supplies LLC", "trn": "100222333444003" }))).await["id"]
+            .clone();
+    let bill = |number: &str, net: &str, vat: &str, extra: Value| {
+        let mut b = json!({ "date": day(-9), "supplier_id": supplier, "supplier_name": "Gulf Supplies LLC",
+                            "supplier_trn": "100222333444003", "document_number": number, "description": "Stock",
+                            "category": "office", "currency": "AED", "net_amount": net, "vat_amount": vat,
+                            "treatment": "standard", "payment_method": "bank_transfer" });
+        b.as_object_mut().unwrap().extend(extra.as_object().unwrap().clone());
+        b
+    };
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    // 2,100 of which 600 is paid by hand; 300 paid by a bank line; 105 in cash when bought; 1,000 with 400 credited.
+    let part = id(&ceo.ok("POST", &exp, Some(bill("GS-1", "2000", "100", json!({ "due_date": day(20) })))).await);
+    let by_hand = json!({ "date": day(-5), "amount": "600", "reference": "ask Omar before paying more" });
+    ceo.ok("POST", &format!("{exp}/{part}/payments"), Some(by_hand)).await;
+    let line = id(&ceo.ok("POST", &exp, Some(bill("GS-2", "300", "0", json!({ "pay_later": true })))).await);
+    ceo.ok("POST", &exp, Some(bill("GS-3", "100", "5", json!({ "payment_method": "cash" })))).await;
+    let credited = id(&ceo.ok("POST", &exp, Some(bill("GS-4", "1000", "0", json!({ "pay_later": true })))).await);
+    let credit = bill("GS-C1", "400", "0", json!({ "credit_note": true, "pay_later": true }));
+    let credit = id(&ceo.ok("POST", &exp, Some(credit)).await);
+    let apply = json!({ "credit_note_id": credit });
+    ceo.ok("POST", &format!("{exp}/{credited}/apply-credit"), Some(apply)).await;
+    let statement = format!("Date,Description,Amount\n{},GULF,-300.00\n", day(-3));
+    ceo.ok("POST", &format!("{base}/bank/accounts/{account}/import"), Some(json!({ "content": statement }))).await;
+    let lines = ceo.ok("GET", &format!("{base}/bank/transactions?account_id={account}"), None).await;
+    let matching = format!("{base}/bank/transactions/{}/match", lines["items"][0]["id"].as_str().unwrap());
+    ceo.ok("POST", &matching, Some(json!({ "links": [{ "kind": "expense", "id": line }] }))).await;
+
+    let made = ceo.ok("POST", &format!("{sup}/{}/portal", supplier.as_str().unwrap()), Some(json!({}))).await;
+    let page = view(&app, &link(made["url"].as_str().unwrap())).await.1.unwrap();
+    let bill = |number: &str| {
+        let b = page["bills"].as_array().unwrap().iter().find(|b| b["number"] == number).unwrap();
+        (b["state"].as_str().unwrap().to_string(), b["outstanding"].as_str().unwrap().to_string())
+    };
+    assert_eq!(bill("GS-1"), ("partly_paid".into(), "1500.00".into()));
+    assert_eq!(bill("GS-2"), ("paid".into(), "0.00".into()));
+    assert_eq!(bill("GS-4"), ("unpaid".into(), "600.00".into()), "a credit note is no payment");
+    let paid: Vec<(String, String, Decimal)> = page["payments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|p| (p["date"].as_str().unwrap().into(), p["number"].as_str().unwrap().into(), dec(&p["amount"])))
+        .collect();
+    assert_eq!(
+        paid,
+        [
+            (day(-3), "GS-2".to_string(), Decimal::from(300)),
+            (day(-5), "GS-1".to_string(), Decimal::from(600)),
+            (day(-9), "GS-3".to_string(), Decimal::from(105)),
+        ]
+    );
+    assert_eq!(page["remittances"], json!([]));
+    assert!(!page.to_string().contains("ask Omar"), "the buyer's own reference stays with it");
 }

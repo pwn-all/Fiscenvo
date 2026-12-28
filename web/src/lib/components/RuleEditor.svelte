@@ -9,6 +9,7 @@
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { unclearAmount } from '#lib/calc.ts';
+	import { stageName } from '#lib/crm.ts';
 	import { weekdayName } from '#lib/reports.ts';
 	import type { Member } from '#lib/types.ts';
 	import {
@@ -225,7 +226,7 @@
 						{#if f && (f.type === 'choice' || f.type === 'multi_choice')}
 							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} options={[{ value: '', label: '—' }, ...f.options.map((o) => ({ value: o, label: o }))]} error={err(`conditions.${i}.value`)} />
 						{:else if c.field === 'stage' && stages.length}
-							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} options={[{ value: '', label: '—' }, ...stages.map((s) => ({ value: s.id, label: s.name }))]} error={err(`conditions.${i}.value`)} />
+							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} options={[{ value: '', label: '—' }, ...stages.map((s) => ({ value: s.id, label: stageName(s) }))]} error={err(`conditions.${i}.value`)} />
 						{:else}
 							<Field id="rl-c{i}-value" label={t('rl.cond.value')} bind:value={c.value} inputmode={isNumber(c) ? 'decimal' : undefined} dir="auto" error={err(`conditions.${i}.value`)} />
 						{/if}
@@ -277,7 +278,7 @@
 						<div class="grid c2">
 							<Field id="rl-a{i}-field" label={t('rl.field')} bind:value={a.field} options={[...(form.object === 'deal' ? [{ value: 'stage', label: t('rl.stage_field') }] : []), ...custom.map((x) => ({ value: x.key, label: labelOf(x, i18n.locale) }))]} error={err(`${p}field`)} />
 							{#if a.field === 'stage'}
-								<Field id="rl-a{i}-value" label={t('rl.set_value')} bind:value={a.value} options={stages.map((s) => ({ value: s.id, label: s.name }))} />
+								<Field id="rl-a{i}-value" label={t('rl.set_value')} bind:value={a.value} options={stages.map((s) => ({ value: s.id, label: stageName(s) }))} />
 							{:else if f && (f.type === 'choice')}
 								<Field id="rl-a{i}-value" label={t('rl.set_value')} bind:value={a.value} options={[{ value: '', label: '—' }, ...f.options.map((o) => ({ value: o, label: o }))]} />
 							{:else if f?.type === 'yes_no'}

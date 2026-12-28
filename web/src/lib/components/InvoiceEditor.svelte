@@ -53,7 +53,7 @@
 	import DimsPicker from './DimsPicker.svelte';
 	import CustomFields from './CustomFields.svelte';
 	import type { ProjectList } from '#lib/projects.ts';
-	import type { FixedAsset } from '#lib/ledger.ts';
+	import { accountName, type FixedAsset } from '#lib/ledger.ts';
 
 	// `mode`: the same editor writes quotes and recurring-invoice templates; `onsave` then replaces
 	// the invoice API call and `extra` adds a section (e.g. the schedule) under the dates.
@@ -1088,7 +1088,7 @@
 									<label for="l{i}-account">{t('dim.account')}</label>
 									<select id="l{i}-account" bind:value={line.account} aria-invalid={!!lineErr(i, 'account')}>
 										<option value={null}>{t('dim.no_override')}</option>
-										{#each incomeAccounts as a (a.code)}<option value={a.code}>{a.code} · {a.name}</option>{/each}
+										{#each incomeAccounts as a (a.code)}<option value={a.code}>{a.code} · {accountName(a)}</option>{/each}
 									</select>
 									{#if lineErr(i, 'account')}<span class="err">{tc('v', lineErr(i, 'account'))}</span>{/if}
 								</div>

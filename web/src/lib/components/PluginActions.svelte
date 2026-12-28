@@ -7,7 +7,7 @@
 	import { ApiError, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { i18n, t } from '#lib/i18n/index.svelte.ts';
-	import { loc, type ActionContext, type ActionResult, type PluginAction } from '#lib/plugins.ts';
+	import { loc, stepText, type ActionContext, type ActionResult, type PluginAction } from '#lib/plugins.ts';
 	import { canWrite, toast, toastError } from '#lib/state.svelte.ts';
 	import { isHttpsUrl } from '#lib/validators.ts';
 	import Icon from './Icon.svelte';
@@ -42,9 +42,8 @@
 		} catch (e) {
 			if (e instanceof ApiError && e.error === 'confirmation_required') {
 				busy = false;
-				const summary = typeof e.data.summary === 'string' ? e.data.summary : '';
 				const confirmation = typeof e.data.confirmation === 'string' ? e.data.confirmation : undefined;
-				if (await ask({ title: t('plg.confirm_title', { label: label(a) }), body: summary, confirm: t('plg.confirm_run') })) await run(a, { confirmation });
+				if (await ask({ title: t('plg.confirm_title', { label: label(a) }), body: confirmation ? stepText(e.data) : `${a.name}: ${label(a)}`, confirm: t('plg.confirm_run') })) await run(a, { confirmation });
 				else if (confirmed) ondone?.(); // the steps confirmed before stay done
 			} else {
 				toastError(e);

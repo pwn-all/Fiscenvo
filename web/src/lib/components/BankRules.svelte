@@ -10,6 +10,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
 	import { unchosenVat, type BankOverview, type BankRule, type RuleCondition } from '#lib/bank.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import type { Dims } from '#lib/dimensions.ts';
 	import Field from './Field.svelte';
 	import DimsPicker from './DimsPicker.svelte';
@@ -65,9 +66,9 @@
 	const accounts = $derived(overview.accounts.filter((a) => !a.archived));
 	const ledgerName = (code?: string | null) => {
 		const a = overview.ledger_accounts.find((x) => x.code === code);
-		return a ? `${a.code} · ${a.name}` : (code ?? '');
+		return a ? `${a.code} · ${accountName(a)}` : (code ?? '');
 	};
-	const postable = $derived(overview.ledger_accounts.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` })));
+	const postable = $derived(overview.ledger_accounts.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` })));
 
 	$effect(() => {
 		const url = api;

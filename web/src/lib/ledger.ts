@@ -1,5 +1,5 @@
 // Ledger API types (docs/LEDGER.md) and small helpers for the accounting pages.
-import { t } from '#lib/i18n/index.svelte.ts';
+import { bi, t } from '#lib/i18n/index.svelte.ts';
 import type { CloseTask } from './types.ts';
 import type { Key } from '#lib/i18n/index.svelte.ts';
 
@@ -188,11 +188,12 @@ export type CapitalScheme = {
 	continues?: number | null;
 };
 
-/** Account name in the current language: default accounts are translated, custom ones kept. */
-export function accountName(a: { code: string; name: string; role?: string }): string {
-	const key = (a.role ? `lg.role.${a.role}` : `lg.acct.${a.code}`) as Key;
-	const s = t(key);
-	return s === key ? a.name : s;
+/** Account name in the current language: an account of the default chart by its role or code while it has the name it
+ * came with; one the company named itself, also at such a code, by that name. */
+export function accountName(a: { code: string; name: string; role?: string | null }): string {
+	const keys = [`lg.role.${a.role ?? a.code}`, `lg.acct.${a.code}`] as Key[];
+	const key = keys.find((k) => bi(k).en === a.name);
+	return key ? t(key) : a.name;
 }
 
 /** RFC 4180 CSV with a BOM so spreadsheet apps open UTF-8 (Arabic) correctly. A text a spreadsheet would run as a

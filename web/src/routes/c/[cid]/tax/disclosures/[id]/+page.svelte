@@ -11,7 +11,7 @@
 	import { date, money } from '#lib/format.ts';
 	import { uaeToday } from '#lib/dates.ts';
 	import { decimalInput } from '#lib/calc.ts';
-	import type { Account } from '#lib/ledger.ts';
+	import { accountName, type Account } from '#lib/ledger.ts';
 	import type { Disclosure, DisclosureRow, Filing, ReturnCorrection } from '#lib/types.ts';
 	import DisclosureAssessment from '#lib/components/DisclosureAssessment.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -103,7 +103,7 @@
 		{ value: '', label: t('vd.book_none') },
 		...accounts
 			.filter((a) => a.type === 'expense' || (a.type === 'asset' && !a.code.startsWith('10')))
-			.map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))
+			.map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))
 	]);
 	const kindLabel = (k: string) => (k === 'vat' ? t('tx.vat_return') : k === 'excise' ? t('tx.excise_return') : t('tx.ct_return'));
 	const dec = (v: string) => decimalInput(v.trim() || '0').trim();

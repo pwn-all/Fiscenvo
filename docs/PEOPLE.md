@@ -318,7 +318,8 @@ Automation rules hear an applicant's `stage_changed` (people area).
 
 - **Stages.** Configurable, 2 to 12, by default New, Screening, Interview and Offer. New applicants start in
   the first. A stage that still has active applicants cannot be removed (`stages: stage_has_applicants`).
-  Hiring and rejecting are actions, not stages.
+  Hiring and rejecting are actions, not stages. The stages a company starts
+  with are shown in each reader's language until they are renamed.
 - **Each applicant** has contacts, a position, a stage, a rating from 1 to 5, an offer (start date,
   monthly salary in AED, note), notes with author and time, the CV and the time consent was given. Applicants
   can also be added by hand, with an optional CV.

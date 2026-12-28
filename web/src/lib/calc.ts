@@ -78,6 +78,13 @@ export function parseDec(input: string | undefined | null): Dec | null {
 	return { v: BigInt(int + frac), s: frac.length };
 }
 
+/** What `body`, about to be sent, holds at its amounts (`keys`: their names) that is no number: by field path, as the
+ * server names its refusals. */
+export function badAmounts(body: unknown, keys: string[], path = '', key = ''): Record<string, string> {
+	if (body && typeof body === 'object') return Object.assign({}, ...Object.entries(body).map(([k, v]) => badAmounts(v, keys, path ? `${path}.${k}` : k, k)));
+	return keys.includes(key) && typeof body === 'string' && body.trim() && !parseDec(body) ? { [path]: 'invalid_decimal' } : {};
+}
+
 const pow10 = (n: number) => 10n ** BigInt(n);
 
 /** Exact statement totals can have different decimal scales. */

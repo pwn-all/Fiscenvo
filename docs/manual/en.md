@@ -1570,10 +1570,10 @@ an admin.
 
 On a supplier's page an owner, admin or accountant can create a **supplier portal** link (30 or 90 days, a
 year or until revoked) and email it. The supplier sees the purchase orders you sent it and acknowledges or
-rejects them, follows its invoices and their payment state, reads remittance advice, and can send you its
-invoice (PDF or PINT AE XML) against an order. An order that could belong to several suppliers of one name
-shows in no portal until you say **Which supplier is it for?** on the order. Once a supplier has answered an order, it
-stays with that supplier: make a new order for another one. The invoice lands in **Incoming e-invoices** (XML) or the
+rejects them, follows its invoices and their payment state (also of one paid in part), sees each payment you recorded
+or reads its remittance advice, and can send you its invoice (PDF or PINT AE XML) against an order. An order that could
+belong to several suppliers of one name shows in no portal until you say **Which supplier is it for?** on the order.
+Once a supplier has answered an order, it stays with that supplier: make a new order for another one. The invoice lands in **Incoming e-invoices** (XML) or the
 **Document inbox** (PDF) for you to review and convert; the supplier never writes your books. Details:
 [SUPPLIERS.md](../SUPPLIERS.md).
 

@@ -27,6 +27,7 @@
 	import { purchaseProject, type ProjectList } from '#lib/projects.ts';
 	import { editPurchaseLine, purchaseLineInput, registeredForPurchase } from '#lib/purchasing.ts';
 	import type { BankOverview } from '#lib/bank.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import { fitsBill, type Supplier } from '#lib/suppliers.ts';
 	import Field from './Field.svelte';
 	import FxRate from './FxRate.svelte';
@@ -241,7 +242,7 @@
 		get<{ framework?: string; accounts: { code: string; name: string; type: string; }[]; }>(`/api/companies/${cid}/ledger/settings`).then(
 			(s) => {
 				if (s.framework === 'ifrs') get<typeof leases>(`/api/companies/${cid}/ledger/leases`).then(r => leases = r.filter(l => !l.exemption), () => { });
-				accounts = s.accounts.filter(a => a.type === 'expense').map(a => ({ value: a.code, label: `${a.code} ${a.name}` }));
+				accounts = s.accounts.filter(a => a.type === 'expense').map(a => ({ value: a.code, label: `${a.code} ${accountName(a)}` }));
 			},
 			() => {} // the account choice is optional
 		);
@@ -887,7 +888,7 @@
 						id="ex-float"
 						label={t('tr.paid_from')}
 						bind:value={more.paid_account}
-						options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${f.name}` }))]}
+						options={[{ value: '', label: t('tr.paid_from_cash') }, ...floats.map((f) => ({ value: f.code, label: `${f.code} · ${accountName(f)}` }))]}
 						hint={t('tr.paid_from_hint')}
 						error={errors.paid_account}
 					/>

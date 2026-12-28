@@ -69,6 +69,22 @@ test('the stages of the pipeline are set, a deal moves along them and becomes a 
 	await sees(p, 'Villa fit-out', 'main');
 });
 
+test('the list of deals can be read to its end on a phone', async () => {
+	await go(p, co.at('/crm'));
+	await p.setViewportSize({ width: 390, height: 844 });
+	try {
+		await tab('Deals');
+		const last = await main.locator('table').first().evaluate((t) => {
+			const box = t.closest('.table-wrap');
+			box.scrollLeft = box.scrollWidth;
+			return { scrolls: getComputedStyle(box).overflowX, end: Math.round(t.getBoundingClientRect().right) <= innerWidth };
+		});
+		assert.deepEqual(last, { scrolls: 'auto', end: true });
+	} finally {
+		await p.setViewportSize({ width: 1440, height: 1000 });
+	}
+});
+
 test('a task is given, done and found again', async () => {
 	await go(p, co.at('/crm'));
 	await tab('Tasks');

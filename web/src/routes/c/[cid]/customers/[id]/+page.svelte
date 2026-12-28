@@ -9,7 +9,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import type { Customer } from '#lib/types.ts';
-	import type { Contract, CrmSettings, Deal, Member, Task, TimelineEvent } from '#lib/crm.ts';
+	import { dealStage, stageName, type Contract, type CrmSettings, type Deal, type Member, type Task, type TimelineEvent } from '#lib/crm.ts';
 	import CustomerForm from '#lib/components/CustomerForm.svelte';
 	import DealForm from '#lib/components/DealForm.svelte';
 	import TaskForm from '#lib/components/TaskForm.svelte';
@@ -177,7 +177,8 @@
 
 	function label(e: TimelineEvent): string {
 		if (isNote(e)) return tc('crm.note', e.type);
-		return tc('crm.ev', e.type, { title: e.title ?? '', stage: e.stage ?? '' });
+		const stage = settings?.stages.find((s) => s.name === e.stage);
+		return tc('crm.ev', e.type, { title: e.title ?? '', stage: stage ? stageName(stage) : (e.stage ?? '') });
 	}
 </script>
 
@@ -303,7 +304,7 @@
 										<span class="strong">{d.title}</span>
 										<span class="small muted">{money(d.value, d.currency)}{#if d.expected_close}{' · '}{date(d.expected_close)}{/if}{#if d.owner_name}{' · '}{d.owner_name}{/if}</span>
 									</span>
-									<span class="badge" class:ok={d.stage_kind === 'won'} class:danger={d.stage_kind === 'lost'}>{d.stage_name}</span>
+									<span class="badge" class:ok={d.stage_kind === 'won'} class:danger={d.stage_kind === 'lost'}>{dealStage(d)}</span>
 								</button>
 							</li>
 						{/each}

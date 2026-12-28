@@ -4,6 +4,7 @@
 	import { get, post, put } from '#lib/api.ts';
 	import { app, errorText, fieldErrors, level } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { accountName } from '#lib/ledger.ts';
 	import { clean, isDecimal, length } from '#lib/validators.ts';
 	import { CURRENCIES, EXEMPTION_CODES, ITEM_TYPES, TAX_CATEGORIES, UNIT_CODES } from '#lib/types.ts';
 	import { emptyItem, hsDigits, type Item, type ItemData, type Tracking } from '#lib/items.ts';
@@ -261,8 +262,8 @@
 			<Field id="it-weight" label={t('lot.weight')} bind:value={d.weight} optional inputmode="decimal" dir="ltr" hint={t('lot.weight_hint')} error={errors.weight} />
 		{/if}
 		{#if ledgerAccounts.length}
-			<Field id="it-sales-account" label={t('dim.sales_account')} bind:value={() => d.sales_account ?? '', (v) => (d.sales_account = v || null)} options={[{ value: '', label: t('dim.account_default') }, ...ledgerAccounts.filter((a) => a.type === 'income' && a.code !== '4000').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))]} error={errors.sales_account} />
-			<Field id="it-purchase-account" label={t('dim.purchase_account')} bind:value={() => d.purchase_account ?? '', (v) => (d.purchase_account = v || null)} options={[{ value: '', label: t('dim.purchase_default') }, ...ledgerAccounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} · ${a.name}` }))]} hint={t('dim.accounts_hint')} error={errors.purchase_account} />
+			<Field id="it-sales-account" label={t('dim.sales_account')} bind:value={() => d.sales_account ?? '', (v) => (d.sales_account = v || null)} options={[{ value: '', label: t('dim.account_default') }, ...ledgerAccounts.filter((a) => a.type === 'income' && a.code !== '4000').map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))]} error={errors.sales_account} />
+			<Field id="it-purchase-account" label={t('dim.purchase_account')} bind:value={() => d.purchase_account ?? '', (v) => (d.purchase_account = v || null)} options={[{ value: '', label: t('dim.purchase_default') }, ...ledgerAccounts.filter((a) => a.type === 'expense').map((a) => ({ value: a.code, label: `${a.code} · ${accountName(a)}` }))]} hint={t('dim.accounts_hint')} error={errors.purchase_account} />
 		{/if}
 		<DimsPicker {cid} id="it-dims" bind:value={d.dims} error={errors.dims} />
 	</div>

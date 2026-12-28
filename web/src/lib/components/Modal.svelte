@@ -25,6 +25,7 @@
 		onclose?: () => void;
 	} = $props();
 
+	const uid = $props.id();
 	let el: HTMLDialogElement;
 	let edited = false;
 	/** Field errors of a refused form here, listed at the top (null: none shown). */
@@ -99,7 +100,7 @@
 <dialog
 	bind:this={el}
 	class:wide
-	aria-labelledby="modal-title"
+	aria-labelledby="{uid}-title"
 	oninput={(e) => (edited ||= isEdit(e))}
 	onchange={(e) => (edited ||= isEdit(e))}
 	onkeydown={(e) => {
@@ -127,7 +128,7 @@
 >
 	{#if open}
 		<header data-handle>
-			<h2 id="modal-title">{title}</h2>
+			<h2 id="{uid}-title">{title}</h2>
 			<button type="button" class="btn ghost icon" aria-label={t('common.close')} onclick={dismiss}>
 				<Icon name="x" />
 			</button>

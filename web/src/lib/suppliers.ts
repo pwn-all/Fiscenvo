@@ -325,7 +325,7 @@ export type SupplierOrder = {
 	answer: 'accepted' | 'rejected' | null;
 	version: string;
 };
-export type SupplierBill = { id: string; number: string | null; date: string; due_date: string | null; currency: string; amount: string; original_amount?: string; outstanding?: string; state: 'unpaid' | 'in_progress' | 'paid'; paid_at: string | null };
+export type SupplierBill = { id: string; number: string | null; date: string; due_date: string | null; currency: string; amount: string; original_amount?: string; outstanding?: string; state: 'unpaid' | 'partly_paid' | 'in_progress' | 'paid'; paid_at: string | null };
 export type Remittance = {
 	number: string;
 	reference: string;
@@ -345,6 +345,8 @@ export type SupplierPage = {
 	orders: SupplierOrder[];
 	bills: SupplierBill[];
 	remittances: Remittance[];
+	/** Paid outside a payment batch, the latest first; a cheque returned is negative. Pages made before them have none. */
+	payments?: { date: string; currency: string; amount: string; number: string | null; bill_date: string }[];
 };
 export type SupplierPortal = {
 	page: SupplierPage;

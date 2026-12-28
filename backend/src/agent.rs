@@ -1040,13 +1040,27 @@ fn shown(text: &str) -> String {
 /// nothing it does outside or for good is left out. The records and versions it names are written into the input, so the
 /// action runs on exactly those. The card is the only guard against a text in a document or a name that steers the model.
 pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input: &mut Value) -> AppResult<String> {
+    Ok(described(st, ctx, name, input).await?.0)
+}
+
+/// `describe`, and for what a plugin can ask (`issue_invoice`, `record_payment`, a loan's closing difference) the same
+/// facts by name, from the same read, for an app that words them in the reader's language; else `null`.
+pub(crate) async fn described(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    name: &str,
+    input: &mut Value,
+) -> AppResult<(String, Value)> {
     let card = Card::of(name).ok_or_else(|| {
         AppError::conflict("not_confirmable", "This action has no confirmation card: a person does it in the app")
     })?;
+    let mut facts = Value::Null;
     // Boxed: each arm's locals would grow the future of every tool call.
     let text = match card {
         Card::Invoice(_) | Card::CancelPayment | Card::RecordPayment | Card::EmailInvoice => {
-            Box::pin(describe_invoice(st, ctx, card, input)).await?
+            let (text, said) = Box::pin(describe_invoice(st, ctx, card, input)).await?;
+            facts = said;
+            text
         }
         Card::EmailQuote => Box::pin(crate::sales::describe_quote_email(st, ctx, input)).await?,
         Card::EmailOrder => Box::pin(crate::purchasing::describe_send(st, ctx, input)).await?,
@@ -1080,24 +1094,45 @@ pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input:
         Card::Settlement => Box::pin(crate::payroll::describe_settlement(st, ctx, input)).await?,
         Card::NewSchedule => Box::pin(crate::sales::describe_recurring(st, ctx, input)).await,
         Card::ResumeSchedule => Box::pin(crate::sales::describe_resume(st, ctx, input)).await?,
-        Card::LoanGap => Box::pin(crate::bank::describe_gap(st, ctx, input))
-            .await
-            .ok_or_else(|| AppError::bad_request("links: no loan difference to confirm"))?,
+        Card::LoanGap => {
+            let (text, said) = Box::pin(crate::bank::describe_gap(st, ctx, input))
+                .await
+                .ok_or_else(|| AppError::bad_request("links: no loan difference to confirm"))?;
+            facts = said;
+            text
+        }
     };
     let text = shown(&text);
     if text.chars().count() > MAX_CARD {
         return Err(AppError::field("message", "too_long"));
     }
-    Ok(text)
+    Ok((text, shown_facts(facts)))
 }
 
-async fn describe_invoice(st: &AppState, ctx: &CompanyCtx, card: Card, input: &mut Value) -> AppResult<String> {
+/// Every text of a card's facts as `shown`.
+fn shown_facts(v: Value) -> Value {
+    match v {
+        Value::String(s) => json!(shown(&s)),
+        Value::Array(a) => a.into_iter().map(shown_facts).collect(),
+        Value::Object(o) => Value::Object(o.into_iter().map(|(k, v)| (k, shown_facts(v))).collect()),
+        other => other,
+    }
+}
+
+async fn describe_invoice(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    card: Card,
+    input: &mut Value,
+) -> AppResult<(String, Value)> {
     let inv = find_invoice(st, ctx, &s(input, "invoice").unwrap_or_default()).await?;
     input["invoice"] = json!(inv.id);
     let customers = invoices::customer_map(st, ctx).await?;
     let (customer, currency) = (inv.customer_name(&customers), &inv.doc.input.currency);
     let label = format!("{}, {customer}", invoice_label(&inv));
-    Ok(match card {
+    let mut facts = json!({ "document": { "number": inv.number, "date": inv.doc.input.issue_date }, "currency": currency,
+                            "total": inv.doc.totals().tax_inclusive, "party": customer });
+    let text = match card {
         Card::Invoice(what) => {
             // The amount shown and the version that can be issued come from the same read.
             input["updated_at"] = json!(rfc3339(inv.updated_at));
@@ -1116,6 +1151,9 @@ async fn describe_invoice(st: &AppState, ctx: &CompanyCtx, card: Card, input: &m
             let date = s(input, "date").unwrap_or_else(|| invoices::today().to_string());
             let reference = s(input, "reference").map(|r| format!(", reference {r}")).unwrap_or_default();
             input["date"] = json!(date);
+            facts["amount"] = json!(amount);
+            facts["date"] = json!(date);
+            facts["reference"] = json!(s(input, "reference"));
             format!("Record payment: {currency} {amount} on {date} for {label}{reference}")
         }
         _ => {
@@ -1125,7 +1163,8 @@ async fn describe_invoice(st: &AppState, ctx: &CompanyCtx, card: Card, input: &m
             }
             format!("Send invoice email: {label},{}", letter(&to, crate::sales::text(input, "message")))
         }
-    })
+    };
+    Ok((text, facts))
 }
 
 /// Models sometimes send numbers where the API takes decimal strings.

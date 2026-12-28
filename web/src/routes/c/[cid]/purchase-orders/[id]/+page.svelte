@@ -669,7 +669,7 @@
 		border-block-start: 1px solid var(--border);
 	}
 	.qty {
-		width: 96px;
+		width: 112px;
 		text-align: end;
 	}
 	.receive-date {

@@ -1,8 +1,23 @@
 // CRM, contracts and bank-justification shapes (see docs/CRM.md).
 import { sumAmounts } from './calc.ts';
+import { bi, t, type Key } from './i18n/index.svelte.ts';
 
 export type StageKind = 'open' | 'won' | 'lost';
 export type Stage = { id: string; name: string; probability: number; kind: StageKind };
+
+type Named = Pick<Stage, 'id' | 'name'>;
+/** The text of a stage every company starts with: a deal's (`crm`) or an applicant's (`rcr`). */
+const startStage = (id: string, of: 'crm' | 'rcr') => `${of}.stage.${id}` as Key;
+/** A stage's name in the reader's language until somebody renames it; a renamed one as it was typed. */
+export const stageName = (s: Named, of: 'crm' | 'rcr' = 'crm') => (s.name === bi(startStage(s.id, of)).en ? t(startStage(s.id, of)) : s.name);
+/** The stage of a deal, by `stageName`. */
+export const dealStage = (d: Pick<Deal, 'stage' | 'stage_name'>) => stageName({ id: d.stage, name: d.stage_name });
+/** The name to save for a stage edited by its `stageName`: one left as it was keeps following the reader's language. */
+export function storedName(s: Named): string {
+	const start = bi(startStage(s.id, 'crm')).en;
+	return start && s.name.trim() === t(startStage(s.id, 'crm')) ? start : s.name;
+}
+
 export type CrmSettings = { stages: Stage[]; private_notes: boolean };
 
 export type Deal = {

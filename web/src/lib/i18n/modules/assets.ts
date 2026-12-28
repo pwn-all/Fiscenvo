@@ -84,7 +84,7 @@ export const en = {
 	'v.first_of_month': 'Use the first day of a month.',
 	'v.scope_reduction': 'The decrease exceeds the remaining asset. Review the reduction in scope.',
 	'lg.role.1520': 'Right-of-use assets',
-	'lg.role.1592': 'Accumulated right-of-use depreciation',
+	'lg.role.1592': 'Accumulated depreciation of right-of-use assets',
 	'lg.role.2630': 'Current lease liabilities',
 	'lg.role.2640': 'Non-current lease liabilities',
 	'lg.role.7160': 'Lease interest',

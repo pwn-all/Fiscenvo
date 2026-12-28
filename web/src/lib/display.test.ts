@@ -173,7 +173,7 @@ test('When a management pack is sent, in words', () => {
 });
 
 test('The ledger names its own accounts in the user’s language, and its CSV opens in a spreadsheet', async () => {
-	assert.equal(accountName({ code: '2310', name: 'x', role: '2310' }), 'Pension contributions payable');
+	assert.equal(accountName({ code: '2310', name: 'Pension contributions payable', role: '2310' }), 'Pension contributions payable');
 	assert.equal(accountName({ code: '7999', name: 'Our own account' }), 'Our own account');
 	const csv = toCsv([['Name', 'Net'], ['Acme, "LLC"', 5], ['line\nbreak', null]]);
 	const bytes = Buffer.from(await csv.arrayBuffer());

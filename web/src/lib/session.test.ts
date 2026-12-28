@@ -120,6 +120,25 @@ const refusedWith = async (answer: () => unknown, body: object = { amount: '300.
 	return { sent, e };
 };
 
+test('The words of the server’s parser are shown to nobody: a value that is no number marks its fields', async () => {
+	const refusal = (status: number, message: string, plain = false) =>
+		server(() => (plain ? new Response(message, { status }) : [status, { error: 'bad_request', message }]));
+	const told = async (body: unknown) => {
+		const e = await api.post('/api/companies/c1/x', body).then(() => assert.fail('refused'), (e) => e);
+		return [state.errorText(e), state.fieldErrors(e)];
+	};
+	const say = 'Enter a valid number.';
+	refusal(400, 'Invalid request: invalid value: string "\\u{2060}1,500", expected a Decimal type representing a fixed-point number');
+	assert.deepEqual(await told({ basic: '\u20601,500', pension: { salary: '100' }, lines: [{ amount: '5' }, { amount: '1,500' }] }), [say, { basic: 'invalid_decimal', 'lines.1.amount': 'invalid_decimal' }]);
+	refusal(422, 'Failed to deserialize the JSON body into the target type: links[0].amount: invalid value: string "abc", expected a Decimal type representing a fixed-point number at line 1 column 40', true);
+	assert.deepEqual(await told({ links: [{ id: 'e1', amount: ' abc ' }] }), [say, { 'links.0.amount': 'invalid_decimal' }]);
+	refusal(400, 'Invalid request: missing field `kind`');
+	assert.deepEqual(await told({}), ['The request was not understood.', {}]);
+	// What the server says for people stays.
+	refusal(400, 'Text cannot contain NUL characters');
+	assert.deepEqual(await told({}), ['Text cannot contain NUL characters', {}]);
+});
+
 test('An answer that is not the server’s is an error, never a success', async () => {
 	for (const answer of [html, cut, () => new Response('ok')]) {
 		server(answer);

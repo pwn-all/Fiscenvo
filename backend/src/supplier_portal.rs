@@ -11,13 +11,14 @@
 //! XML, the document inbox for a PDF), where it is checked and approved like any other: the supplier never
 //! writes the books.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post};
 use base64::Engine;
+use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sqlx::Row;
@@ -29,6 +30,7 @@ use crate::auth::ReqMeta;
 use crate::company::{CompanyCtx, CompanyProfile, Role};
 use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
+use crate::expenses::BillPayment;
 use crate::mail::Outgoing;
 use crate::portal::{private, proof};
 use crate::purchasing::{self, Po};
@@ -93,18 +95,49 @@ struct Books {
     orders: Vec<Po>,
     bills: Vec<BillRow>,
     batches: Vec<Batch>,
+    /// Which batch the payments bank lines recorded on `bills` belong to: its remittance advice tells of them.
+    batched: HashMap<Uuid, Uuid>,
 }
 
 async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
+    let at = sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?;
+    let bills = supplier_payments::linked_bills(st, ctx).await?;
+    let lines: Vec<Uuid> = bills.iter().flat_map(|r| r.e.data.paid()).filter_map(|p| p.by).collect();
     Ok(Books {
-        at: sqlx::query_scalar("SELECT now()").fetch_one(&st.db).await?,
+        at,
         seller: ctx.profile(&st.db).await?,
         logo: sales::company_logo(st, ctx).await?,
         suppliers: suppliers::load_all(st, ctx).await?,
         orders: purchasing::load_all(st, ctx).await?,
-        bills: supplier_payments::linked_bills(st, ctx).await?,
         batches: supplier_payments::load_batches(st, ctx).await?,
+        batched: crate::bank::batch_payments(st, ctx, &lines).await?,
+        bills,
     })
+}
+
+/// What was paid on `r` outside the batches whose remittance advice is shown (`told`): by hand, by a bank line or when it
+/// was bought, a cheque returned negative. Credit set against it and retention held back are no payments.
+fn payments(b: &Books, r: &BillRow, told: &[&Batch]) -> Vec<Value> {
+    let d = &r.e.data;
+    let row = |date: &str, amount: Decimal| json!({ "date": date, "currency": d.currency, "amount": amount, "number": d.document_number, "bill_date": d.date });
+    // Settled by a batch before bills had payments: whole, on the bill itself.
+    let whole = told.iter().any(|t| t.data.items.iter().any(|i| i.expense_id == r.e.id));
+    if !r.e.is_bill() {
+        let on = d.paid_date().filter(|_| !whole && r.state == "paid" && d.reversal.is_none());
+        return on.map(|on| row(&on.to_string(), r.original_amount())).into_iter().collect();
+    }
+    let in_batch = |p: &BillPayment| {
+        let line = b.batched.get(&p.id).is_some_and(|id| told.iter().any(|t| t.id == *id));
+        let cheque =
+            p.amount > Decimal::ZERO && told.iter().any(|t| p.cheque.is_some_and(|c| t.data.cheques.contains(&c)));
+        line || cheque || (whole && p.id == r.e.id)
+    };
+    d.paid().iter().filter(|p| money(p) && !in_batch(p)).map(|p| row(&p.date, p.amount)).collect()
+}
+
+/// A payment that moved money to the supplier.
+fn money(p: &BillPayment) -> bool {
+    p.applied_with.is_none() && p.method != "retention"
 }
 
 struct Snapshot {
@@ -150,15 +183,25 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
         .filter(|r| r.e.data.supplier_id == Some(p.id))
         .map(|r| {
             // A batch not sent, or a hold of our own, is not news to them.
-            let state = if matches!(r.state, "scheduled" | "on_hold") { "unpaid" } else { r.state };
+            let paid = r.e.data.paid().iter().filter(|p| money(p) || p.method == "advance");
+            let in_part = paid.map(|p| p.amount).sum::<Decimal>() > Decimal::ZERO;
+            let state = match r.state {
+                "scheduled" | "on_hold" | "unpaid" if in_part => "partly_paid",
+                "scheduled" | "on_hold" => "unpaid",
+                state => state,
+            };
             json!({ "id": r.e.id, "number": r.e.data.document_number, "date": r.e.data.date, "due_date": r.due,
                     "currency": r.e.data.currency, "amount": r.amount, "state": state,
                     "original_amount": r.original_amount(), "outstanding": r.outstanding(),
                     "paid_at": (state == "paid").then(|| r.e.settled_on().map(|d| d.to_string())).flatten() })
         })
         .collect();
+    let told: Vec<&Batch> = b.batches.iter().filter(|x| matches!(x.status.as_str(), "sent" | "paid")).collect();
+    let own = b.bills.iter().filter(|r| r.e.data.supplier_id == Some(p.id));
+    let mut paid: Vec<Value> = own.flat_map(|r| payments(b, r, &told)).collect();
+    paid.sort_by(|a, b| b["date"].as_str().cmp(&a["date"].as_str()));
     let mut remittances = Vec::new();
-    for batch in b.batches.iter().filter(|x| matches!(x.status.as_str(), "sent" | "paid")) {
+    for batch in &told {
         for t in supplier_payments::remittances(&batch.data.items) {
             let first = t.items[0];
             if first.supplier_id != Some(p.id) {
@@ -182,7 +225,7 @@ fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
         "buyer": { "name": s.display_name(), "legal_name_ar": s.legal_name_ar, "trn": s.trn, "email": s.email,
                    "phone": s.phone, "website": s.website, "brand_color": s.brand_color },
         "logo": b.logo, "supplier": { "name": d.name },
-        "orders": orders, "bills": bills, "remittances": remittances,
+        "orders": orders, "bills": bills, "remittances": remittances, "payments": paid,
     });
     let plain = Zeroizing::new(serde_json::to_vec(&page).expect("supplier portal snapshot serialises"));
     Snapshot { plain, open: Value::Array(open), billable: Value::Array(billable) }

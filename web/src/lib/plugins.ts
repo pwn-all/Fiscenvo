@@ -1,5 +1,7 @@
 // Plugins (docs/PLUGINS.md): API types and the pure logic of the consent dialog. Plain TypeScript so
 // self-checks can import it.
+import { date, isolated, money, num } from './format.ts';
+import { t } from './i18n/index.svelte.ts';
 
 export type Risk = 'low' | 'medium' | 'high' | 'critical';
 export type Label = { en: string; ar?: string };
@@ -131,6 +133,46 @@ export function concreteGrant(granted: string[], typed: Record<string, string>):
 
 /** A label in the reader's language, English when the plugin has none. */
 export const loc = (l: Label | string | undefined, locale: string) => (typeof l === 'string' ? l : (l && ((locale === 'ar' && l.ar) || l.en)) || '');
+
+/** What a critical step does, as the server read it off the records (docs/PLUGINS.md "Critical actions"). Texts are data:
+ * names come from customers and plugins. */
+type Step = {
+	plugin: string;
+	op: string;
+	document?: { number: string | null; date: string };
+	currency?: string;
+	total?: string;
+	party?: string;
+	amount?: string;
+	date?: string;
+	reference?: string | null;
+	line?: { date: string; amount: string } | null;
+	loans?: { name: string; amount: string }[];
+};
+
+/** The sentence a member agrees to, in the reader's language; for a step this app does not know, the server's in English. */
+export function stepText(answer: { summary?: unknown; step?: unknown }): string {
+	const x = answer.step as Step | undefined;
+	const doc = () => (x!.document!.number ? isolated(x!.document!.number) : t('plg.step.draft', { date: date(x!.document!.date) }));
+	const what = {
+		issue_invoice: () => t('plg.step.issue', { document: doc(), total: money(x!.total, x!.currency), party: isolated(x!.party!) }),
+		record_payment: () =>
+			t(x!.reference ? 'plg.step.payment_ref' : 'plg.step.payment', {
+				amount: money(x!.amount, x!.currency),
+				date: date(x!.date),
+				document: doc(),
+				total: money(x!.total, x!.currency),
+				party: isolated(x!.party!),
+				reference: isolated(x!.reference ?? '')
+			}),
+		reconcile_bank_transaction: () =>
+			[
+				x!.line ? t('plg.step.loan_line', { date: date(x!.line.date), amount: num(x!.line.amount, 2) }) : t('plg.step.loan'),
+				...x!.loans!.map((l) => t('plg.step.loan_gap', { loan: isolated(l.name), amount: money(l.amount) }))
+			].join(' ')
+	}[x?.op ?? ''];
+	return x && what ? `${isolated(x.plugin)}: ${what()}` : typeof answer.summary === 'string' ? answer.summary : '';
+}
 
 /** Catalogue facts for any permission id; sites are always high-risk internet access. */
 export function describe(id: string, catalog: CatalogEntry[]): Perm {

@@ -3,6 +3,7 @@
 	// typed in it. The backdrop hides the page meanwhile, and only signing in or leaving closes the dialog.
 	import { afterAuth, leavePage, pageOwner } from '#lib/auth.ts';
 	import { signedOut } from '#lib/dialog.svelte.ts';
+	import { giveFocusBack } from '#lib/focus.ts';
 	import { app, loadMe } from '#lib/state.svelte.ts';
 	import { discard, hasUnsaved } from '#lib/unsaved.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -24,6 +25,7 @@
 			await loadMe().catch(() => {}); // the page goes on with what it knew
 			el.close(); // while it is on the page: the focus goes back to the field it was in
 			signedOut.reason = null;
+			giveFocusBack();
 			return;
 		}
 		// Another person: nothing of this page is theirs.

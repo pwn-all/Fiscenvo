@@ -224,7 +224,7 @@
 									<span class="grow stack tight">
 										<span class="row wrap">
 											<span class="strong mono">{b.number ?? '—'}</span>
-											<span class="badge {b.state === 'paid' ? 'ok' : b.state === 'in_progress' ? 'info' : ''}">{t(`sp.bs.${b.state}` as 'sp.bs.paid')}</span>
+											<span class="badge {b.state === 'paid' ? 'ok' : b.state === 'unpaid' ? '' : 'info'}">{t(`sp.bs.${b.state}` as 'sp.bs.paid')}</span>
 										</span>
 										<span class="small muted">
 											{date(b.date)}{#if b.state === 'paid' && b.paid_at}{' · '}{t('sp.paid_on', { date: date(b.paid_at) })}{:else if b.due_date}{' · '}{t('sp.due_on', { date: date(b.due_date) })}{/if}
@@ -236,7 +236,7 @@
 						</ul>
 					</section>
 				{/if}
-			{:else if !p.remittances.length}
+			{:else if !p.remittances.length && !p.payments?.length}
 				<section class="card empty"><p>{t('sp.no_payments')}</p></section>
 			{:else}
 				{#each p.remittances as r}
@@ -257,6 +257,21 @@
 						</ul>
 					</section>
 				{/each}
+				{#if p.payments?.length}
+					<section class="card flush">
+						<ul class="list">
+							{#each p.payments as x, i (i)}
+								<li class="list-item">
+									<span class="grow stack tight">
+										<span class="strong">{t('sp.payment_on', { date: date(x.date) })}</span>
+										<span class="small muted">{t('sp.pays')}: <span class="mono">{x.number ?? date(x.bill_date)}</span></span>
+									</span>
+									<span class="num strong">{money(x.amount, x.currency)}</span>
+								</li>
+							{/each}
+						</ul>
+					</section>
+				{/if}
 			{/if}
 
 			<footer class="stack tight small muted foot">
