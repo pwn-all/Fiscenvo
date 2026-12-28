@@ -1,6 +1,7 @@
 // Purchase order and expense approval API types (backend/src/purchasing.rs).
 import { BLOCKED_CATEGORIES, type EmployeeBenefit, type Expense, type PurchaseLine, type TaxSettings } from './types.ts';
-import { decimalInput, parseDec, sumAmounts } from './calc.ts';
+import { decimalInput, parseDec, quantityLeft, sumAmounts } from './calc.ts';
+import type { LotLine } from './items.ts';
 
 /** For a purchase, by the date it counts in the return, and a sale at the till, by its day (backend `purchase_registration`).
  * The last day of registration ends it; without one the profile (`current`) decides, from the assigned first period on.
@@ -131,7 +132,16 @@ export type PoInput = {
 	/** Custom fields (docs/CUSTOMIZATION.md). */
 	custom_fields?: Record<string, unknown>;
 };
-export type PoReceipt = { date: string; lines: { line: number; quantity: string }[]; movements: string[]; by: string; at: string };
+export type PoReceipt = { date: string; lines: PoReceiptLine[]; movements: string[]; by: string; at: string };
+export type PoReceiptLine = { line: number; quantity: string; lots?: LotLine[] };
+
+/** What no bill covers of each line of receipt `at`: bills take the goods in the order they came in. */
+export const unbilledUnits = (po: Pick<PurchaseOrder, 'receipts' | 'lines'>, at: number): string[] =>
+	po.receipts[at]!.lines.map((r) => {
+		let billed = po.lines[r.line]?.billed ?? '0';
+		for (const before of po.receipts.slice(0, at)) for (const b of before.lines) if (b.line === r.line) billed = quantityLeft(billed, b.quantity);
+		return quantityLeft(r.quantity, billed);
+	});
 /** A difference between a bill and its order (docs/PURCHASING.md "Several bills and matching"). */
 export type Variance = { line: number | null; kind: 'quantity' | 'price' | 'unordered'; expected: string; actual: string };
 /** An approval request (invoices, credit notes, orders, journals, bills held by matching). */
@@ -174,6 +184,8 @@ export type PurchaseOrder = PoInput & {
 	status: PoStatus;
 	expense_id?: string | null;
 	receipts: PoReceipt[];
+	/** Goods entered as received that were not. */
+	taken_back?: { date: string; lines: PoReceiptLine[]; reason: string; by: string; at: string }[];
 	sent_at?: string | null;
 	sent_to: string[];
 	created_by?: string | null;

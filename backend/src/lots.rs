@@ -63,6 +63,36 @@ pub fn peak(val: &Valuation, lot: &str, date: Date) -> Decimal {
     top.unwrap_or(bal)
 }
 
+/// The least each batch or serial number holds at a place at the end of any day, below nothing only.
+fn shortfalls(val: &Valuation) -> BTreeMap<items::Place, Decimal> {
+    let (mut held, mut low) = (BTreeMap::<items::Place, Decimal>::new(), BTreeMap::new());
+    for (i, a) in val.history.iter().enumerate() {
+        for (bin, lot, q) in a.parts() {
+            let place = (a.location_id, bin.map(str::to_string), lot.map(str::to_string));
+            *held.entry(place).or_default() += q;
+        }
+        if val.history.get(i + 1).is_some_and(|next| next.date == a.date) {
+            continue;
+        }
+        for (place, q) in held.iter().filter(|(p, q)| p.2.is_some() && **q < Decimal::ZERO) {
+            let least = low.entry(place.clone()).or_insert(*q);
+            *least = (*least).min(*q);
+        }
+    }
+    low
+}
+
+/// The first of `lots`, units of a movement of `day` that is taken back, which other documents need: without it (`will`;
+/// `was`: with it) a place gave out more of a batch or serial than it had, or a serial that left is in stock twice.
+pub(crate) fn missing(was: &Valuation, will: &Valuation, lots: &[LotLine], serial: bool, day: Date) -> Option<String> {
+    let (before, after) = (shortfalls(was), shortfalls(will));
+    let worse = |lot: &str| {
+        after.iter().any(|(p, q)| p.2.as_deref() == Some(lot) && before.get(p).is_none_or(|b| q < b))
+            || serial && peak(will, lot, day) > Decimal::ONE
+    };
+    lots.iter().filter_map(|l| l.lot.as_deref()).find(|lot| worse(lot)).map(str::to_string)
+}
+
 /// Units of each lot the company holds now, transit included.
 pub fn totals(val: &Valuation) -> BTreeMap<String, Decimal> {
     let mut out: BTreeMap<String, Decimal> = BTreeMap::new();
@@ -296,8 +326,23 @@ pub async fn resolve(
     conn: &mut sqlx::PgConnection,
     location: Uuid,
     date: Date,
+    wants: Vec<Want<'_>>,
+    lenient: bool,
+) -> AppResult<()> {
+    resolve_with(st, ctx, conn, location, date, wants, lenient, None).await
+}
+
+/// `resolve` for units that come or go `instead` of those of a movement taken back in the same transaction.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn resolve_with(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    location: Uuid,
+    date: Date,
     mut wants: Vec<Want<'_>>,
     lenient: bool,
+    instead: Option<&items::StoredMovement>,
 ) -> AppResult<()> {
     let catalogue = items::load_items(st, ctx).await?;
     let find = |id: Uuid| catalogue.iter().find(|i| i.id == id && i.data.track_stock);
@@ -329,7 +374,8 @@ pub async fn resolve(
         lock(conn, ctx).await?;
     }
     let involved: Vec<Item> = catalogue.iter().filter(|i| wants.iter().any(|w| w.item_id == i.id)).cloned().collect();
-    let vals = items::valuations_at(st, ctx, &involved, None).await?;
+    let edits = instead.map_or(&[][..], std::slice::from_ref);
+    let vals = items::valuations_with(st, ctx, &involved, None, edits).await?;
     let mut avail: BTreeMap<Uuid, BTreeMap<Key, Decimal>> = BTreeMap::new();
     // What earlier inbound lines bring, per item: each line is checked against the stock before the document.
     let mut incoming: BTreeMap<Uuid, Vec<LotLine>> = BTreeMap::new();
@@ -986,6 +1032,26 @@ mod tests {
             dims: Default::default(),
             lots,
         }
+    }
+
+    #[test]
+    fn an_entry_is_missed_where_its_units_left_again() {
+        let here = Uuid::now_v7();
+        let came = |lots: &[&str]| {
+            let lots: Vec<LotLine> = lots.iter().map(|l| lot(l, "1", None)).collect();
+            ev(1, EventKind::Receipt, &lots.len().to_string(), lots, here)
+        };
+        let sold = ev(3, EventKind::Sale, "-1", vec![lot("A", "1", None)], here);
+        let books = |events: Vec<Event>| value(events, Decimal::ZERO);
+        let was = books(vec![came(&["A", "B"]), sold.clone()]);
+        let lots = [lot("A", "1", None), lot("B", "1", None)];
+        let without = |events: Vec<Event>| missing(&was, &books(events), &lots, true, day(1));
+        assert_eq!(without(vec![sold.clone()]).as_deref(), Some("A"), "sold and never received");
+        assert_eq!(without(vec![came(&["A"]), sold.clone()]), None, "B was still here");
+        // Entered again after its sale: nothing is short today, but it was on the day of the sale.
+        let mut late = came(&["A"]);
+        late.date = day(5);
+        assert_eq!(without(vec![late, sold]).as_deref(), Some("A"));
     }
 
     #[test]

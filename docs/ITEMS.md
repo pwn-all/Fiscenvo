@@ -52,9 +52,11 @@ All routes are under `/api/companies/:cid`. Reading needs any role; changes need
 | POST | `/items` | `ItemData` | `201 Item` |
 | POST | `/items/bulk` | `{ items: ItemData[] }` (1–200) | `Item[]`; errors as `items.<i>.<field>` |
 | POST | `/items/suggest` | `{ text?, file? }` | `{ suggestions: Suggestion[], notes }` |
-| GET | `/items/:id` | – | `Item & { movements: Movement[] }` (newest first) |
+| GET | `/items/:id` | – | `Item & { movements: Movement[], entries, taken_back }` (newest first; [Taking an entry back](#taking-an-entry-back)) |
 | PUT | `/items/:id` | `ItemData` | the item with movements |
 | POST | `/items/:id/movements` | `MovementData` | `201`, the item with movements |
+| DELETE | `/items/:id/movements/:movement` | `{ reason, replacement?: MovementData }` | the item: the entry is taken back, `replacement` recorded in its place ([Taking an entry back](#taking-an-entry-back)) |
+| POST | `/items/:id/movements/:movement/bill` | `{ expense_id }` | the item: the purchase pays this receipt ([Linking a purchase later](#linking-a-purchase-later)) |
 | GET | `/items/:id/movements?location=&format=` | – | `Movement[]` newest first, at one location when given; `format=csv\|xlsx\|pdf` downloads it |
 | GET | `/stock` | – | `{ items, low_stock, total_value }` for stock-tracked items (each with `locations` and `in_transit`) |
 
@@ -236,6 +238,42 @@ formula; the Inventory account always equals the valuation):
   posts the difference to cost of sales (IAS 2.34), so the value always stays quantity × average
   (nothing left on hand, nothing left in 1200). Units still short keep the average they were sold at.
 
+## Taking an entry back
+
+Opening stock, a receipt, an adjustment, a value change or a move between bins entered by mistake is taken back with
+`DELETE /items/:id/movements/:movement` and a `reason` (1–500 characters, accountant or above). Stock, its average cost,
+cost of sales and payables are then those of a company that never entered it, also for the sales, transfers, counts and
+assemblies after it: they are worked out from the movements that remain. Opening stock can be entered again.
+
+- **The right entry in one step.** With `replacement` the old entry goes and the new one comes in the same transaction,
+  checked like any movement (its field errors are those of `POST /items/:id/movements`).
+- **Later sales** may then stand at less than zero until the right entry is in, and take its cost, as when a receipt is
+  entered late. A batch or serial number is never short: when units the entry names were sold or moved since, taking it back
+  is refused (`409 stock_lot_used`), and a replacement names the same ones.
+- **What stays visible.** The item lists it under `taken_back: (Movement & { taken_back: { at, by, reason } })[]`, the
+  audit log has `stock.movement_taken_back` (ids and kind only). It is in no figure, list of movements or export.
+- **The books.** The entry leaves them. With [corrections by adjusting entries only](LEDGER.md#corrections-by-adjusting-entries)
+  on when it is taken back, they keep it with its reversal, both on its day.
+- **Refused** with the reason (`409`): `period_locked` (dated in or before a closed VAT or excise period or closed books:
+  adjust the stock today), `ct_return_approved`, `stock_landed` (cancel the landed cost first), `stock_written_down` (a later
+  write-down or its reversal was worked out on it: take that back first), `stock_stamps` (digital tax stamps are recorded for
+  the batch), `already_taken_back`, and `stock_document` for what belongs to a document, whose number the message ends with:
+  goods received on a purchase order are taken back there
+  ([PURCHASING.md](PURCHASING.md#taking-a-receipt-back)); sales, returns, deliveries, transfers, counts, assemblies and landed
+  costs are changed on their own documents.
+
+`entries` on the item gives, per stored movement id, `{ document: { kind: 'purchase_order' | 'stock_count', id, number } |
+null, bill: string | null, excise, permit_no, supplier_excise_declaration, dims }`: `bill` is the purchase that pays the
+receipt.
+
+### Linking a purchase later
+
+`POST /items/:id/movements/:movement/bill` links a purchase in the books to a receipt none pays: it was recorded without one, or
+its purchase was deleted, reversed or rejected, which leaves the goods owed. The receipt takes its own cost from it; a purchase of a single line that costs less, with
+nothing taken yet, gives the goods its cost (as a bill's price below). `422 expense_id: out_of_range` when the purchase
+has less cost left otherwise, `409 receipt_billed` when a purchase pays the receipt already, `409 period_locked` when an
+entry would land in a closed period.
+
 ## Ledger postings (`items::postings`)
 
 | Event | Debit | Credit |
@@ -293,9 +331,14 @@ in the first purchase line's account and dimensions. The server checks availabil
 A supplier bill for goods still due on an open purchase order reserves their cost.
 For example, after receiving 40 of 100 billed units at AED 10, AED 400 covers the receipt and AED 600
 stays reserved. Closing the short delivery releases the AED 600. Only actual receipts post to inventory.
-A receipt over that limit returns `422 expense_id: out_of_range`. A purchase edit that would leave existing
-allocations uncovered returns `409 landed_cost`; a bill that is already below what its receipts took can still be
-edited while the gap does not grow.
+A receipt over that limit returns `422 expense_id: out_of_range`.
+
+A correction of the purchase (an edit, or a corrected copy) changes the cost of the receipts linked to it, up or down, as it does for an order's
+bill (the `price` rows above), when a receipt took the whole of the line that changes: 10 received at 60 and billed 600, the bill
+corrected to 500, are worth 500. Several receipts of one item at one price share their line by units. When the lines do not
+say which receipt a change is for (one line paid for two items; the line covers other costs too; two lines cost the same), the receipts keep their
+price. A correction that would then leave them uncovered returns `409 landed_cost`: take the receipt back and enter it again at the
+right cost. A bill that is already below what its receipts took can still be edited while the gap does not grow.
 
 ## Locations
 
@@ -561,8 +604,8 @@ rounding when stock history is replayed.
 - The split is not stored: it is worked out again from the stock history whenever the stock is valued, and so
   stays the same only while the rule above does. A later change of the rule must keep the split of landed costs
   dated in closed periods (store it, or apply the new rule from a date on), or filed figures would move.
-- A purchase with posted landed costs keeps at least the cost they and the receipts it bills took: an edit that
-  lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`), and so is
+- A purchase with posted landed costs keeps at least the cost they and the receipts that keep their price took: an edit that
+  lowers it further, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`), and so is
   deleting or reversing it, also by undoing the bank line that created it; cancel the landed costs first.
 - Ledger: Dr 1200 Inventory / Cr 2000 Payables on its date, cleared Dr 2000 / Cr the purchase's account when the
   purchase posts (its date, or its payment date on the cash basis, never before the landed cost), like receipts a

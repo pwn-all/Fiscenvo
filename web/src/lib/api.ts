@@ -251,7 +251,7 @@ export const get = <T>(path: string) => api<T>('GET', path);
 export const poll = <T>(path: string) => api<T>('GET', path, undefined, true);
 export const post = <T = void>(path: string, body?: unknown) => api<T>('POST', path, body ?? {});
 export const put = <T = void>(path: string, body: unknown) => api<T>('PUT', path, body);
-export const del = <T = void>(path: string) => api<T>('DELETE', path);
+export const del = <T = void>(path: string, body?: unknown) => api<T>('DELETE', path, body);
 /** The query of a deletion that names the version the person saw: a change someone made since is not deleted unseen (`409`). */
 export const seen = (r: { updated_at?: string } | null | undefined) => (r?.updated_at ? `?updated_at=${encodeURIComponent(r.updated_at)}` : '');
 

@@ -1556,3 +1556,186 @@ async fn kits_come_back_from_any_invoice_of_the_note() {
         assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d(left.0), d(left.1)), "{first} first");
     }
 }
+
+/// 1200 Inventory, 2000 Payables, 3100 Retained earnings, 5000 Cost of sales and 5100 Stock adjustments at the end of
+/// 2026 (debits positive); 1200 is the stock valuation.
+async fn stock_books(ceo: &mut Browser, base: &str) -> [Decimal; 5] {
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+    let rows = tb["rows"].as_array().unwrap();
+    let balance = |code: &str| {
+        let row = rows.iter().find(|r| r["code"] == code);
+        row.map(|r| num(&r["debit"]) - num(&r["credit"])).unwrap_or_default()
+    };
+    let val = ceo.ok("GET", &format!("{base}/stock/valuation?date=2026-12-31"), None).await;
+    assert_eq!(balance("1200"), num(&val["total_value"]), "{val}");
+    ["1200", "2000", "3100", "5000", "5100"].map(balance)
+}
+
+fn aed(amounts: [&str; 5]) -> [Decimal; 5] {
+    amounts.map(d)
+}
+
+/// The latest movement of a kind on an item as it was answered.
+fn entry_of(item: &Value, kind: &str) -> String {
+    let list = item["movements"].as_array().unwrap();
+    list.iter().find(|m| m["kind"] == kind).unwrap()["source_id"].as_str().unwrap().to_string()
+}
+
+/// Opening stock of 100 lamps typed at 400 instead of 40, found after 10 were sold: taken back and entered again, the books
+/// are those of a company that was right at once (10 x 40 sold, 90 x 40 left). A write-down and an adjustment the same.
+/// The item keeps who took back what and why.
+#[tokio::test]
+async fn a_wrong_stock_entry_is_taken_back() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "takeback").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let lamp = stock_item(&mut ceo, &base, "Lamp").await;
+    let item = format!("{base}/items/{lamp}");
+    let moves = format!("{item}/movements");
+    let opening = |cost: &str| json!({ "kind": "opening", "date": "2026-12-01", "quantity": "100", "unit_cost": cost });
+    let wrong = entry_of(&ceo.ok("POST", &moves, Some(opening("400"))).await, "opening");
+    let sale = draft(&mut ceo, &base, &cust, "2026-12-05", &main, (&lamp, "10", json!([]))).await;
+    let number = ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await["number"].clone();
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["36000", "0", "-40000", "4000", "0"]));
+
+    let why = json!({ "reason": "40, not 400" });
+    let r = ceo.call("DELETE", &format!("{moves}/{wrong}"), Some(json!({ "reason": " " }))).await;
+    assert_eq!((r.0, r.1["fields"]["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+    let after = ceo.ok("DELETE", &format!("{moves}/{wrong}"), Some(why.clone())).await;
+    assert_eq!(num(&after["stock"]["on_hand"]), d("-10"), "sold and not there for the moment");
+    let kept = &after["taken_back"][0];
+    assert_eq!(
+        (num(&kept["quantity"]), num(&kept["value"]), &kept["taken_back"]["by"], &kept["taken_back"]["reason"]),
+        (d("100"), d("40000"), &json!("Aisha"), &why["reason"])
+    );
+    let r = ceo.call("DELETE", &format!("{moves}/{wrong}"), Some(why.clone())).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("already_taken_back")));
+    let right = entry_of(&ceo.ok("POST", &moves, Some(opening("40"))).await, "opening");
+    let books = aed(["3600", "0", "-4000", "400", "0"]);
+    assert_eq!(stock_books(&mut ceo, &base).await, books);
+    assert_eq!(num(&ceo.ok("GET", &item, None).await["stock"]["average"]), d("40"));
+
+    // A write-down of 90 was worked out on that stock: it goes first.
+    let down = json!({ "kind": "value", "date": "2026-12-10", "quantity": "0", "value": "-90", "reason": "NRV" });
+    let down = entry_of(&ceo.ok("POST", &moves, Some(down)).await, "value");
+    let r = ceo.call("DELETE", &format!("{moves}/{right}"), Some(why.clone())).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("stock_written_down")));
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["3510", "0", "-4000", "400", "90"]));
+    ceo.ok("DELETE", &format!("{moves}/{down}"), Some(why.clone())).await;
+    assert_eq!(stock_books(&mut ceo, &base).await, books);
+
+    // 5 broken instead of 3, put right in one step: 87 x 40 left, 3 x 40 lost.
+    let broken = |n: &str| json!({ "kind": "adjustment", "date": "2026-12-12", "quantity": n, "reason": "Broken" });
+    let five = entry_of(&ceo.ok("POST", &moves, Some(broken("-5"))).await, "adjustment");
+    let fix = json!({ "reason": "Counted again", "replacement": broken("-3") });
+    let after = ceo.ok("DELETE", &format!("{moves}/{five}"), Some(fix)).await;
+    assert_eq!((num(&after["stock"]["on_hand"]), after["taken_back"].as_array().unwrap().len()), (d("87"), 3));
+    let books = aed(["3480", "0", "-4000", "400", "120"]);
+    assert_eq!(stock_books(&mut ceo, &base).await, books);
+
+    // What the invoice sold is changed on the invoice.
+    let r = ceo.call("DELETE", &format!("{moves}/{sale}"), Some(why.clone())).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("stock_document")));
+    assert!(r.1["message"].as_str().unwrap().ends_with(number.as_str().unwrap()), "{}", r.1);
+
+    // With corrections by adjusting entries only, the books keep the entry and its reversal, on its day.
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
+    let receipt = json!({ "kind": "receipt", "date": "2026-12-15", "quantity": "10", "unit_cost": "60" });
+    let receipt = entry_of(&ceo.ok("POST", &moves, Some(receipt)).await, "receipt");
+    ceo.ok("DELETE", &format!("{moves}/{receipt}"), Some(why)).await;
+    assert_eq!(stock_books(&mut ceo, &base).await, books);
+    let posted = ceo.ok("GET", &format!("{base}/ledger/postings?from=2026-12-15&to=2026-12-15"), None).await;
+    let mine = posted.as_array().unwrap().iter().filter(|p| p["source_id"] == receipt.as_str());
+    let memos: Vec<&str> = mine.map(|p| p["memo"].as_str().unwrap()).collect();
+    assert_eq!(memos.len(), 2, "{posted}");
+    assert!(memos.iter().any(|m| m.starts_with("Reversal: ")), "{memos:?}");
+}
+
+/// A serial number sold keeps the entry it came in with; its cost is put right in one step, with the same numbers. One still
+/// in stock goes and can come in again. A landed cost on a receipt is cancelled first.
+#[tokio::test]
+async fn a_stock_entry_other_documents_need_stays() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "takelots").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let phone = json!({ "name": "Phone", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "851713",
+                        "track_stock": true, "tracking": "serial" });
+    let phone = ceo.ok("POST", &format!("{base}/items"), Some(phone)).await["id"].as_str().unwrap().to_string();
+    let moves = format!("{base}/items/{phone}/movements");
+    let receipt = |day: &str, cost: &str, serials: &[&str]| {
+        let lots: Vec<Value> = serials.iter().map(|s| json!({ "lot": s, "quantity": "1" })).collect();
+        json!({ "kind": "receipt", "date": day, "quantity": serials.len().to_string(), "unit_cost": cost, "lots": lots })
+    };
+    let two = entry_of(&ceo.ok("POST", &moves, Some(receipt("2026-12-01", "100", &["S1", "S2"]))).await, "receipt");
+    let sale =
+        draft(&mut ceo, &base, &cust, "2026-12-05", &main, (&phone, "1", json!([{ "lot": "S1", "quantity": "1" }])));
+    let sale = sale.await;
+    ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    let refused = async |ceo: &mut Browser, body: Value, code: &str| {
+        let r = ceo.call("DELETE", &format!("{moves}/{two}"), Some(body)).await;
+        assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some(code)), "{r:?}");
+    };
+    refused(&mut ceo, json!({ "reason": "Wrong cost" }), "stock_lot_used").await;
+    let other = receipt("2026-12-01", "90", &["S2", "S3"]);
+    refused(&mut ceo, json!({ "reason": "Wrong cost", "replacement": other }), "stock_lot_used").await;
+    let fix = json!({ "reason": "Wrong cost", "replacement": receipt("2026-12-01", "90", &["S1", "S2"]) });
+    ceo.ok("DELETE", &format!("{moves}/{two}"), Some(fix)).await;
+    // One phone at 90 sold, one held, two owed.
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["90", "-180", "0", "90", "0"]));
+    let third = entry_of(&ceo.ok("POST", &moves, Some(receipt("2026-12-07", "95", &["S3"]))).await, "receipt");
+    ceo.ok("DELETE", &format!("{moves}/{third}"), Some(json!({ "reason": "Never came" }))).await;
+    let third = entry_of(&ceo.ok("POST", &moves, Some(receipt("2026-12-08", "95", &["S3"]))).await, "receipt");
+
+    let freight = json!({ "date": "2026-12-09", "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                          "category": "other", "currency": "AED", "net_amount": "5", "vat_amount": "0", "treatment": "zero" });
+    let freight = ceo.ok("POST", &format!("{base}/expenses"), Some(freight)).await;
+    let landed = json!({ "expense_id": freight["id"], "charge": "freight", "method": "quantity", "movement_ids": [third], "date": "2026-12-09" });
+    let landed = ceo.ok("POST", &format!("{base}/stock/landed-costs"), Some(landed)).await;
+    let r = ceo.call("DELETE", &format!("{moves}/{third}"), Some(json!({ "reason": "Never came" }))).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("stock_landed")));
+    assert!(r.1["message"].as_str().unwrap().ends_with(landed["number"].as_str().unwrap()), "{}", r.1);
+}
+
+/// 10 lamps received and billed at 60 instead of 50, 4 of them sold. The bill corrected: 6 x 50 left, 4 x 50 sold. Deleted,
+/// the goods are owed at the receipt's 60 again; the right bill of 450 is linked to them: 6 x 45 and 4 x 45. Reversed with a
+/// copy at 400, the copy pays them: 6 x 40 and 4 x 40.
+#[tokio::test]
+async fn a_receipt_follows_its_bill_and_is_billed_again() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "rebill").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let lamp = stock_item(&mut ceo, &base, "Lamp").await;
+    let moves = format!("{base}/items/{lamp}/movements");
+    let expenses = format!("{base}/expenses");
+    let bill = |net: &str| {
+        json!({ "date": "2026-12-01", "supplier_name": "Lamps LLC", "supplier_country": "AE", "description": "Lamps",
+                "category": "cost_of_sales", "currency": "AED", "net_amount": net, "vat_amount": "0", "treatment": "zero" })
+    };
+    let first = ceo.ok("POST", &expenses, Some(bill("600"))).await["id"].as_str().unwrap().to_string();
+    let receipt =
+        json!({ "kind": "receipt", "date": "2026-12-01", "quantity": "10", "unit_cost": "60", "expense_id": first });
+    let receipt = entry_of(&ceo.ok("POST", &moves, Some(receipt)).await, "receipt");
+    let sale = draft(&mut ceo, &base, &cust, "2026-12-03", &main, (&lamp, "4", json!([]))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["360", "0", "0", "240", "0"]));
+
+    ceo.ok("PUT", &format!("{expenses}/{first}"), Some(bill("500"))).await;
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["300", "0", "0", "200", "0"]));
+    let link = format!("{moves}/{receipt}/bill");
+    let r = ceo.call("POST", &link, Some(json!({ "expense_id": first }))).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("receipt_billed")));
+
+    assert_eq!(ceo.call("DELETE", &format!("{expenses}/{first}"), None).await.0, StatusCode::NO_CONTENT);
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["360", "-600", "0", "240", "0"]));
+    let second = ceo.ok("POST", &expenses, Some(bill("450"))).await["id"].as_str().unwrap().to_string();
+    let item = ceo.ok("POST", &link, Some(json!({ "expense_id": second }))).await;
+    assert_eq!(item["entries"][&receipt]["bill"], second.as_str());
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["270", "0", "0", "180", "0"]));
+
+    ceo.ok("POST", &format!("{expenses}/{second}/reverse"), Some(json!({ "replacement": bill("400") }))).await;
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["240", "0", "0", "160", "0"]));
+}

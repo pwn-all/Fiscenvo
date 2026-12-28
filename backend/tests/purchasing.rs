@@ -2230,6 +2230,68 @@ async fn a_corrected_bill_takes_the_place_of_the_reversed_one() {
     assert_eq!(find(&due["bills"], "id", copy).unwrap()["state"], "on_hold");
 }
 
+/// 100 units entered as received when 10 came: the 90 are taken back on the order, also after the 10 were billed, and the
+/// books are those of an order that received 10 (10 x 10 and 5% VAT). The rest can still arrive; an order whose receipt is
+/// taken back whole can be cancelled.
+#[tokio::test]
+async fn a_receipt_that_never_came_is_taken_back() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "takeback").await;
+    let (po, item) = received(&mut ceo, &base).await;
+    let order = ceo.ok("GET", &po, None).await;
+    let movement = order["receipts"][0]["movements"][0].as_str().unwrap().to_string();
+    let r = ceo
+        .call(
+            "DELETE",
+            &format!("{base}/items/{}/movements/{movement}", item.as_str().unwrap()),
+            Some(json!({ "reason": "Never came" })),
+        )
+        .await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("stock_document")));
+    assert!(r.1["message"].as_str().unwrap().ends_with(order["number"].as_str().unwrap()), "{}", r.1);
+
+    let bill = json!({ "date": "2026-11-10", "document_number": "P-1", "lines": [{ "line": 0, "quantity": "10" }] });
+    ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "5", "-1005"]));
+    let url = format!("{po}/receipts/take-back");
+    let back = |order: &Value, lines: Value| json!({ "receipt": 0, "at": order["receipts"][0]["at"], "reason": "10 came, not 100", "lines": lines });
+    let r = ceo.call("POST", &url, Some(back(&order, json!([{ "line": 0, "quantity": "91" }])))).await;
+    assert_eq!(
+        (r.0, r.1["fields"]["lines.0.quantity"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range")),
+        "10 are billed"
+    );
+    let mut other = back(&order, json!([]));
+    other["at"] = json!("2026-11-05T00:00:00Z");
+    let r = ceo.call("POST", &url, Some(other)).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("purchase_order_changed")));
+    let order = ceo.ok("POST", &url, Some(back(&order, json!([])))).await;
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["100", "0", "5", "-105"]));
+    assert_eq!(
+        (num(&order["lines"][0]["received"]), &order["status"], &order["can_receive"]),
+        (Decimal::from(10), &json!("partially_billed"), &json!(true))
+    );
+    let gone = &order["taken_back"][0];
+    assert_eq!((num(&gone["lines"][0]["quantity"]), &gone["by"]), (Decimal::from(90), &json!("Aisha")));
+    let r = ceo.call("POST", &url, Some(back(&order, json!([])))).await;
+    assert_eq!((r.0, r.1["error"].as_str()), (StatusCode::CONFLICT, Some("receipt_billed")));
+    let rest = json!({ "date": "2026-11-20", "receive_all": true });
+    ceo.ok("POST", &format!("{po}/receive"), Some(rest)).await;
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "5", "-1005"]));
+
+    // A second order, nothing billed: 60 back, then the other 40.
+    let (po, _) = received(&mut ceo, &base).await;
+    let url = format!("{po}/receipts/take-back");
+    let order = ceo.ok("GET", &po, None).await;
+    let order = ceo.ok("POST", &url, Some(back(&order, json!([{ "line": 0, "quantity": "60" }])))).await;
+    assert_eq!(order["status"], "partially_received");
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1400", "0", "5", "-1405"]));
+    let order = ceo.ok("POST", &url, Some(back(&order, json!([])))).await;
+    assert_eq!((&order["status"], &order["receipts"]), (&json!("sent"), &json!([])));
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "5", "-1005"]));
+    assert_eq!(ceo.ok("POST", &format!("{po}/cancel"), None).await["status"], "cancelled");
+}
+
 /// Stock costs what the supplier charges, not the order's price: a cheaper bill lowers it and can still be edited, a
 /// dearer one is shared between the units held and those sold before it came.
 #[tokio::test]

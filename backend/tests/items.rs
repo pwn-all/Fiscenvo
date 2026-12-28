@@ -323,7 +323,7 @@ async fn stock_history_stays_and_filed_periods_hold() {
         ceo.ok("POST", &format!("{base}/items"), Some(item("Gadget", false))).await["id"].as_str().unwrap().to_string();
     let movements = format!("{base}/items/{widget}/movements");
     let receipt = |date: &str| json!({ "kind": "receipt", "date": date, "quantity": "10", "unit_cost": "20" });
-    ceo.ok("POST", &movements, Some(receipt("2026-03-02"))).await;
+    let first = ceo.ok("POST", &movements, Some(receipt("2026-03-02"))).await["movements"][0]["source_id"].clone();
     let customer = ceo
         .ok(
             "POST",
@@ -363,6 +363,11 @@ async fn stock_history_stays_and_filed_periods_hold() {
     let (status, err) = ceo.call("POST", &movements, Some(receipt("2026-02-20"))).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
     ceo.ok("POST", &movements, Some(receipt("2026-04-02"))).await;
+    // The receipt of March cannot be taken back any more: its sale was costed with it.
+    let taken = format!("{movements}/{}", first.as_str().unwrap());
+    let (status, err) = ceo.call("DELETE", &taken, Some(json!({ "reason": "Never came" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    assert!(err["message"].as_str().unwrap().contains("adjustment"), "it names the way left: {err}");
     // Tracking stays on while there is history: off, its stock and cost of sales would vanish.
     let mut w = ceo.ok("GET", &format!("{base}/items/{widget}"), None).await;
     w["track_stock"] = json!(false);

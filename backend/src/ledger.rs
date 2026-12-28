@@ -899,7 +899,7 @@ pub fn already_reversed(what: &str) -> AppError {
 
 /// A reversed record's entries followed by their reversal, dated as they were: a purchase stays in the VAT period of
 /// its tax invoice (an adjustment dated today would move it into another).
-fn with_reversal(posted: Vec<Posting>) -> Vec<Posting> {
+pub(crate) fn with_reversal(posted: Vec<Posting>) -> Vec<Posting> {
     let reversal: Vec<Posting> =
         posted.iter().cloned().map(|p| Posting { memo: format!("Reversal: {}", p.memo), ..flipped(p) }).collect();
     posted.into_iter().chain(reversal).collect()

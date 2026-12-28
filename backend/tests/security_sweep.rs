@@ -592,6 +592,7 @@ pub const KEYS: &[&str] = &[
     "invoices/{id}/retention/",
     "invoices/{id}/write-offs/",
     "items/",
+    "items/{id}/movements/",
     "opening-items/",
     "price-lists/",
     "ledger/accounts/",
@@ -755,10 +756,11 @@ pub async fn seed(w: &World, b: &mut Browser, cid: &str, marker: &str) -> Seeded
     );
     let paper = id_of(&item);
     ids.insert("items/".into(), paper.clone());
-    post!(
+    let opened = post!(
         format!("items/{paper}/movements"),
         json!({ "kind": "opening", "date": "2026-10-01", "quantity": "100", "unit_cost": "10" })
     );
+    ids.insert("items/{id}/movements/".into(), opened["movements"][0]["source_id"].as_str().unwrap().to_string());
     let shop = post!("stock/locations", json!({ "name": format!("{m} shop"), "code": "DXB" }));
     ids.insert("stock/locations/".into(), id_of(&shop));
     let main = b.ok("GET", &url("stock/locations"), None).await["default_location_id"].as_str().unwrap().to_string();

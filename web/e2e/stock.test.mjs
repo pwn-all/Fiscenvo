@@ -94,6 +94,21 @@ test('stock comes in, is corrected and written down; batches and serials are nam
 	await submit(p, dialog.locator('form').first());
 	const now = await co('GET', `items/${lamp.id}`);
 	assert.equal(Number(now.stock.on_hand), 78);
+	// 5 received by mistake: put right to 4, then taken back. The item keeps both with their reasons.
+	await press(p, 'Receive stock', dialog);
+	await fill(p, { '#mv-date': day(-5), '#mv-qty': '5', '#mv-cost': '90' });
+	await submit(p, dialog.locator('form').first());
+	await press(p, /^Take back$/, dialog);
+	await press(p, 'Correct it', dialog);
+	await fill(p, { '#mv-why': 'One was missing', '#mv-qty': '4' });
+	await submit(p, dialog.locator('form').first());
+	assert.equal(Number((await co('GET', `items/${lamp.id}`)).stock.on_hand), 82);
+	await press(p, /^Take back$/, dialog);
+	await fill(p, { '#mv-why': 'Meant for another shop' });
+	await submit(p, dialog.locator('form').first());
+	await sees(p, 'Meant for another shop');
+	const back = await co('GET', `items/${lamp.id}`);
+	assert.deepEqual([Number(back.stock.on_hand), back.stock.value, back.taken_back.length], [78, now.stock.value, 2]);
 	for (const f of ['CSV', 'XLSX', 'PDF']) await download(p, () => press(p, new RegExp(`^${f}$`), dialog));
 	const oil = await item('Olive oil');
 	await go(p, co.at(`/items?open=${oil.id}&tab=stock`));

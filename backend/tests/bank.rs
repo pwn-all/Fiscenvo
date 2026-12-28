@@ -1069,7 +1069,8 @@ async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
         let right = b.ok("POST", &format!("{base}/customers"), Some(right)).await;
         let (supplied, paid) = (ahead(-60), ahead(-40));
         if monthly {
-            let calendar = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+            let calendar =
+                json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
             b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
         }
         let csv = {

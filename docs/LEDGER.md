@@ -694,7 +694,8 @@ copy; the audit log has `expense.reversed`. Without `replacement` it is the reve
 was). A reversed purchase is never edited, deleted or reversed again (`409 already_reversed`). A reversed
 capital purchase leaves the register; its acquisition, depreciation and disposal stay in the ledger with their
 reversal, up to the day of the reversal (it is not depreciated after it). Manual fixed assets have the same action (`POST /fixed-assets/:id/reverse`). A journal is reversed and
-entered again ([Journals](#journals)). Every entry of the reversal must be in an open period
+entered again ([Journals](#journals)). A stock entry or an order's receipt taken back keeps its entry with its reversal the same
+way ([ITEMS.md](ITEMS.md#taking-an-entry-back)). Every entry of the reversal must be in an open period
 (`409 period_locked`): the entries up to the day of the reversal, which it reverses, and the later month-ends,
 whose depreciation it removes (a return can be filed before its period ends), and so must the capital assets scheme adjustments the reversal takes away; a closed period
 is corrected by an entry dated in an open one.

@@ -911,7 +911,7 @@ async fn transfer_action(
 // Stock counts
 // ---------------------------------------------------------------------------
 
-const COUNTS: &str = "stock_counts";
+pub(crate) const COUNTS: &str = "stock_counts";
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]

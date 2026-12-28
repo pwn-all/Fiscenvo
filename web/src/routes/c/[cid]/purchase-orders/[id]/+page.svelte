@@ -11,7 +11,7 @@
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import { IMPORT_CUSTOMS } from '#lib/types.ts';
-	import { PO_TONE, supplierCategory, receiptQuantities, type PurchaseOrder } from '#lib/purchasing.ts';
+	import { PO_TONE, supplierCategory, receiptQuantities, unbilledUnits, type PoReceiptLine, type PurchaseOrder } from '#lib/purchasing.ts';
 	import { orderProfiles, type Supplier as Profile } from '#lib/suppliers.ts';
 	import { countryName } from '#lib/countries.ts';
 	import { i18n } from '#lib/i18n/index.svelte.ts';
@@ -173,6 +173,59 @@
 				})
 			);
 			toastError(err);
+		} finally {
+			busy = '';
+		}
+	}
+
+	// --- Take a receipt back -------------------------------------------------------------------------
+	let backOpen = $state(false);
+	// Per line of the receipt: how many units never came, or how many of each batch and serial number of several.
+	let undo = $state({ at: 0, reason: '', qty: [] as string[], lots: [] as string[][] });
+	let undoErrs = $state<Record<string, string>>({});
+	const undoReceipt = $derived(po?.receipts[undo.at]);
+	const byLot = (x: PoReceiptLine) => (x.lots?.length ?? 0) > 1 && x.lots!.some((l) => l.lot);
+	function openBack(at: number) {
+		const free = unbilledUnits(po!, at);
+		const lines = po!.receipts[at]!.lines;
+		undo = { at, reason: '', qty: free, lots: lines.map((x, i) => (byLot(x) ? x.lots!.map((l) => (free[i] === quantityLeft(x.quantity, '0') ? l.quantity : '')) : [])) };
+		undoErrs = {};
+		backOpen = true;
+	}
+	async function takeBack(e: SubmitEvent) {
+		e.preventDefault();
+		const r = undoReceipt!;
+		if (!undo.reason.trim()) {
+			undoErrs = { reason: 'required' };
+			return;
+		}
+		const lines = r.lines
+			.map((x, i) => {
+				const lots = byLot(x) ? x.lots!.map((l, k) => ({ lot: l.lot, bin: l.bin, quantity: decimalInput(undo.lots[i]![k]!).trim() || '0' })).filter((l) => Number(l.quantity) !== 0) : [];
+				// What the lots add up to: the received units less those left of each.
+				const quantity = byLot(x) ? quantityLeft(x.quantity, lots.reduce((left, l) => quantityLeft(left, l.quantity), x.quantity)) : decimalInput(undo.qty[i]!).trim() || '0';
+				return { i, line: x.line, quantity, lots };
+			})
+			.filter((x) => Number(x.quantity) !== 0);
+		if (!lines.length) {
+			undoErrs = { lines: 'required' };
+			return;
+		}
+		busy = 'back';
+		undoErrs = {};
+		try {
+			po = await post<PurchaseOrder>(`${base}/receipts/take-back`, { receipt: undo.at, at: r.at, reason: undo.reason.trim(), lines: lines.map(({ i: _, ...x }) => x) });
+			backOpen = false;
+			toast(t('po.back_done'));
+		} catch (err) {
+			undoErrs = Object.fromEntries(
+				Object.entries(fieldErrors(err)).map(([k, v]) => {
+					const m = /^lines\.(\d+)\./.exec(k);
+					return [m ? `qty.${lines[Number(m[1])]?.i}` : k, v];
+				})
+			);
+			if (err instanceof ApiError && err.error === 'period_locked') toast(t('po.back_locked'), 'err');
+			else toastError(err);
 		} finally {
 			busy = '';
 		}
@@ -420,7 +473,7 @@
 					{#if po.notes}<p class="small pre">{po.notes}</p>{/if}
 				</section>
 
-				{#if po.receipts.length || po.bills?.length}
+				{#if po.receipts.length || po.bills?.length || po.taken_back?.length}
 					<aside class="stack">
 						{#if po.bills?.length}
 							<section class="card stack">
@@ -459,14 +512,23 @@
 								</ul>
 							</section>
 						{/if}
-						{#if po.receipts.length}
+						{#if po.receipts.length || po.taken_back?.length}
 					<section class="card stack">
 						<h2>{t('po.receipts')}</h2>
 						<ul class="stack tight receipts">
 							{#each po.receipts as r, i (i)}
 								<li class="stack tight">
-									<span class="small muted">{t('po.receipt_by', { date: date(r.date), name: r.by })}</span>
+									<div class="row between">
+										<span class="small muted">{t('po.receipt_by', { date: date(r.date), name: r.by })}</span>
+										{#if canWrite()}<button type="button" class="btn sm ghost" onclick={() => openBack(i)} disabled={!!busy}>{t('po.back')}</button>{/if}
+									</div>
 									{#each r.lines as x (x.line)}<span>{num(x.quantity)} × {po.lines[x.line]?.description}</span>{/each}
+								</li>
+							{/each}
+							{#each po.taken_back ?? [] as r (r.at)}
+								<li class="stack tight">
+									{#each r.lines as x (x.line)}<span class="struck">{date(r.date)} · {num(x.quantity)} × {po.lines[x.line]?.description}</span>{/each}
+									<span class="small muted">{t('items.back_by', { date: dateTime(r.at), name: r.by, reason: r.reason })}</span>
 								</li>
 							{/each}
 						</ul>
@@ -554,6 +616,49 @@
 	{/if}
 </Modal>
 
+<Modal bind:open={backOpen} title={t('po.back_title')}>
+	{#if po && undoReceipt}
+		<form class="stack" onsubmit={takeBack} novalidate>
+			<p class="small muted">{t('po.back_hint')}</p>
+			<div class="table-wrap">
+				<table class="table quantities">
+					<thead>
+						<tr><th>{t('po.description')}</th><th class="num">{t('po.received')}</th><th class="num">{t('po.back_units')}</th></tr>
+					</thead>
+					<tbody>
+						{#each undoReceipt.lines as x, i (x.line)}
+							{@const name = po.lines[x.line]?.description ?? ''}
+							<tr>
+								<td>{name}</td>
+								<td class="num">{num(x.quantity)}</td>
+								<td class="num">
+									{#if !byLot(x)}<input class="qty" aria-label="{t('po.back_units')}: {name}" inputmode="decimal" dir="ltr" bind:value={undo.qty[i]} aria-invalid={!!undoErrs[`qty.${i}`]} />{/if}
+									{#if undoErrs[`qty.${i}`]}<span class="err small" role="alert">{tc('v', undoErrs[`qty.${i}`]!)}</span>{/if}
+								</td>
+							</tr>
+							{#if byLot(x)}
+								{#each x.lots! as l, k (k)}
+									<tr>
+										<td class="small mono" dir="ltr">{[l.lot, l.bin].filter(Boolean).join(' · ')}</td>
+										<td class="num">{num(l.quantity)}</td>
+										<td class="num"><input class="qty" aria-label="{t('po.back_units')}: {l.lot ?? name}" inputmode="decimal" dir="ltr" bind:value={undo.lots[i]![k]} /></td>
+									</tr>
+								{/each}
+							{/if}
+						{/each}
+					</tbody>
+				</table>
+			</div>
+			<Field id="po-back-reason" field="reason" label={t('items.back_reason')} bind:value={undo.reason} maxlength={500} error={undoErrs.reason} />
+			{#if undoErrs.lines}<div class="alert danger" role="alert">{t('po.back_none')}</div>{/if}
+			<div class="row end">
+				<button type="button" class="btn ghost" onclick={() => (backOpen = false)}>{t('common.cancel')}</button>
+				<button class="btn danger" type="submit" disabled={busy === 'back'}>{busy === 'back' ? t('common.loading') : t('po.back')}</button>
+			</div>
+		</form>
+	{/if}
+</Modal>
+
 <Modal bind:open={billOpen} title={t('po.bill_title')} wide>
 	<form class="stack" onsubmit={makeBill} novalidate>
 		<p class="small muted">{t('po.bill_hint')}</p>
@@ -617,6 +722,9 @@
 </Modal>
 
 <style>
+	.struck {
+		text-decoration: line-through;
+	}
 	.lots-row td {
 		padding-block-start: 0;
 	}

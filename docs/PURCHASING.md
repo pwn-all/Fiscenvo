@@ -8,7 +8,7 @@ the order is billed (turned into a purchase).
 - **Statuses:** draft → sent → partially received → received → partially billed → billed, or cancelled.
   - Only drafts can be edited.
   - Drafts and cancelled orders can be deleted.
-  - An order can be cancelled while nothing has been received.
+  - An order can be cancelled while nothing has been received, also once its receipts were [taken back](#taking-a-receipt-back).
   - An order is partly billed while some of it is billed and billed once every line is billed in full; a partly billed
     order still receives goods and takes more bills. **Close** (`POST …/close`) ends a partly billed order whose rest
     will not come (a short delivery): it becomes billed.
@@ -122,6 +122,16 @@ the order is billed (turned into a purchase).
   item's barcode, else when the seller's item identifier (BT-155, `SellersItemIdentification`) is its SKU (case aside),
   and only one item matches; the e-invoice's detail names it under the line (`line_items`). The purchase is the
   e-invoice as the supplier issued it.
+
+## Taking a receipt back
+
+Goods entered as received that did not come are taken back on the order, whole or in part (`POST …/receipts/take-back`, with a
+reason), as far as no bill covers them: of 100 received and 10 billed, 90. The units leave stock and payables as if they had
+never been entered ([ITEMS.md](ITEMS.md#taking-an-entry-back) says what is refused and what the books show), the order counts
+them as outstanding again and returns to its earlier status (sent, partially received); one that was closed stays closed. The
+order lists them under `taken_back: { date, lines, reason, by, at }[]`; the audit log has
+`purchase_order.receipt_taken_back`. Goods a bill covers stay (`409 receipt_billed`, `422 lines.N.quantity: out_of_range`): reverse
+or delete that bill first.
 
 ## Several bills and matching
 
@@ -290,6 +300,7 @@ or folder resets the read position. Each message and its read position are saved
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |
 | POST | `/api/companies/:cid/purchase-orders/:id/receive` | accountant | `{ date?, lines?: [{ line, quantity, lots? }], receive_all?, location_id? }`. Send positive lines or `receive_all: true` alone. Empty or all-zero quantities return `422 lines: required`. Order detail exposes `can_receive`, including for fully billed orders awaiting delivery |
+| POST | `/api/companies/:cid/purchase-orders/:id/receipts/take-back` | accountant | `{ receipt, at, reason, lines?: [{ line, quantity, lots? }] }` → the order. `receipt` is the place in `receipts` and `at` its `at` (`409 purchase_order_changed` when they no longer agree); without `lines`, everything of it that is not billed. `lots` names the batches or serial numbers when only some of several go (`422 lines.N.lots: required \| mismatch`) |
 | POST | `/api/companies/:cid/purchase-orders/:id/bill` | accountant | `{ date?, supply_date?, permit_no?, customs?, document_number?, category?, allow_duplicate?, lines?: [{ line, quantity, unit_price?, customs?, import_value? }] }` → `{ purchase_order, expense }` |
 | POST | `/api/companies/:cid/purchase-orders/:id/close` | accountant | An order whose rest will not come (partly billed, or billed in full with goods still to arrive): billed, `closed_at` set, receives no more |
 | POST | `/api/companies/:cid/purchase-orders/:id/bills/:bill/approve` | admin | `{ comment?, updated_at }`: releases a bill held by matching |

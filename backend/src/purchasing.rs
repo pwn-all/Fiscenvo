@@ -237,6 +237,20 @@ pub struct PoDoc {
     /// When it was closed with goods still to arrive (`close`): nothing more is received.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub closed_at: Option<String>,
+    /// Goods entered as received that were not, taken back from `receipts` (`take_back_receipt`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub taken_back: Vec<ReceiptTakenBack>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+pub struct ReceiptTakenBack {
+    /// The receipt's date.
+    pub date: String,
+    pub lines: Vec<ReceivedLine>,
+    pub reason: String,
+    pub by: String,
+    pub at: String,
 }
 
 /// One supplier bill against the order: what it billed of each line and how that matched (B089).
@@ -552,6 +566,19 @@ impl PoDoc {
             net,
             regrouped: false,
         })
+    }
+
+    /// The stock movement of each line of `receipt` (`item`: the item of one), and whether every movement found its line.
+    /// Only tracked lines have movements, in the order received: the item and position together tell them, including
+    /// repeated items at different prices.
+    fn line_movements(&self, receipt: &Receipt, item: impl Fn(Uuid) -> Option<Uuid>) -> (Vec<Option<Uuid>>, bool) {
+        let mut moves = receipt.movements.iter().copied().peekable();
+        let mut lines = Vec::new();
+        for r in &receipt.lines {
+            let wanted = self.input.lines[r.line].item_id;
+            lines.push(moves.next_if(|id| item(*id).is_some_and(|i| Some(i) == wanted)));
+        }
+        (lines, moves.next().is_none())
     }
 
     /// The bills that count (`PoBill::out`), oldest first.
@@ -1374,6 +1401,212 @@ async fn receive(
     Ok(Json(receive_po(&st, &ctx, id, req).await?.to_json()))
 }
 
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TakeBackLine {
+    line: usize,
+    quantity: Decimal,
+    /// Which batches or serial numbers never came; needed when only some of several are taken back.
+    lots: Vec<items::LotLine>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TakeBackIn {
+    /// The receipt: its place on the order and when it was entered (`receipts[].at`).
+    receipt: usize,
+    at: String,
+    /// Default: everything of it that is not billed.
+    lines: Vec<TakeBackLine>,
+    reason: String,
+}
+
+/// Takes a receipt of the order back, whole or in part, as far as no bill covers it: the units leave stock as if they
+/// had never been entered (`items::store_taken_back`), and the order waits for them again.
+async fn take_back_receipt(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: TakeBackIn) -> AppResult<Po> {
+    ctx.require(Role::Accountant)?;
+    let reason = items::taken_back_reason(&req.reason)?;
+    let mut po = load(st, ctx, id).await?;
+    let changed =
+        || AppError::conflict("purchase_order_changed", "This purchase order was changed meanwhile; reload it");
+    let receipt = po.doc.receipts.get(req.receipt).filter(|r| r.at == req.at).cloned().ok_or_else(changed)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::lots::lock(&mut tx, ctx).await?;
+    // The order before its movements, as billing it takes them; read again under the lock.
+    let at: Option<OffsetDateTime> =
+        sqlx::query_scalar("SELECT updated_at FROM purchase_orders WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?;
+    if at != Some(po.updated_at) {
+        return Err(changed());
+    }
+    let old = items::lock_movements(&mut tx, ctx, &receipt.movements).await?;
+    let (moves, all) = po.doc.line_movements(&receipt, |m| old.iter().find(|o| o.id == m).map(|o| o.item_id));
+    if !all {
+        return Err(changed());
+    }
+    let stored = |line: usize| moves[line].and_then(|m| old.iter().find(|o| o.id == m));
+    // What no bill covers of each line of the receipt.
+    let free = |i: usize| {
+        let (r, l) = (&receipt.lines[i], &po.doc.input.lines[receipt.lines[i].line]);
+        let linked: Decimal = stored(i).map(|m| m.data.shares().iter().map(|b| b.quantity).sum()).unwrap_or_default();
+        (r.quantity - linked).min(l.received - l.billed).max(Decimal::ZERO)
+    };
+    let mut wanted = req.lines;
+    if wanted.is_empty() {
+        let all = receipt.lines.iter().enumerate().map(|(i, r)| (r.line, free(i)));
+        wanted = all.map(|(line, quantity)| TakeBackLine { line, quantity, lots: Vec::new() }).collect();
+    }
+    wanted.retain(|w| !w.quantity.is_zero());
+    if wanted.is_empty() {
+        return Err(AppError::conflict(
+            "receipt_billed",
+            "A bill covers all of this receipt: reverse or delete that bill first",
+        ));
+    }
+    let mut e = Errors::default();
+    // The receipt's lines after it, and the movements as they are stored from now on.
+    let (mut left, mut edits, mut seen) = (receipt.clone(), Vec::new(), BTreeSet::new());
+    let mut gone = Vec::new();
+    let back = items::TakenBack::now(st, ctx, reason.clone()).await?;
+    for (k, w) in wanted.iter_mut().enumerate() {
+        let at = receipt.lines.iter().position(|r| r.line == w.line).filter(|i| seen.insert(*i));
+        let Some(i) = at else {
+            e.add(format!("lines.{k}.line"), "invalid");
+            continue;
+        };
+        if w.quantity < Decimal::ZERO || w.quantity > free(i) {
+            e.add(format!("lines.{k}.quantity"), "out_of_range");
+            continue;
+        }
+        let kept = receipt.lines[i].quantity - w.quantity;
+        if let Some(m) = stored(i) {
+            let units = match taken_lots(&m.data.lots, w, kept) {
+                Ok(units) => units,
+                Err(code) => {
+                    e.add(format!("lines.{k}.lots"), code);
+                    continue;
+                }
+            };
+            left.lines[i].lots = items::LotLine::minus(&m.data.lots, &units);
+            // Its share of the line's amount in the order's currency, as if only these had come in.
+            let line = &po.doc.input.lines[w.line];
+            let before: Decimal = po.doc.receipts[..req.receipt]
+                .iter()
+                .flat_map(|r| r.lines.iter().filter(|r| r.line == w.line))
+                .map(|r| r.quantity)
+                .sum();
+            let foreign = m.data.foreign.map(|_| line.net(before + kept) - line.net(before));
+            edits.extend(split_receipt(m, kept, units, foreign, &back));
+        }
+        left.lines[i].quantity = kept;
+        gone.push(ReceivedLine { line: w.line, quantity: w.quantity, lots: w.lots.clone(), ..Default::default() });
+    }
+    e.finish()?;
+    items::ensure_takeable(st, ctx, &old).await?;
+    let touched: Vec<_> = old.iter().filter(|o| edits.iter().any(|x| x.id == o.id)).cloned().collect();
+    items::store_taken_back(st, ctx, &mut tx, &touched, &mut edits).await?;
+    left.movements.retain(|m| !edits.iter().any(|x| x.id == *m && x.data.taken_back.is_some()));
+    left.lines.retain(|l| !l.quantity.is_zero());
+    let progress = po.doc.progress();
+    if po.status == "billed" && progress != "billed" {
+        po.doc.closed_at.get_or_insert_with(now); // closed by an earlier version, which left no mark
+    }
+    for g in &gone {
+        po.doc.input.lines[g.line].received -= g.quantity;
+    }
+    if left.lines.is_empty() {
+        po.doc.receipts.remove(req.receipt);
+    } else {
+        po.doc.receipts[req.receipt] = left;
+    }
+    let by = ctx.auth.name.clone();
+    po.doc.taken_back.push(ReceiptTakenBack { date: receipt.date, lines: gone, reason, by, at: now() });
+    if po.doc.closed_at.is_none() {
+        po.status = po.doc.progress().into();
+    }
+    save_in(&mut tx, ctx, &mut po).await?;
+    let details = json!({ "purchase_order_id": id, "status": po.status });
+    ctx.audit_tx(&mut tx, "purchase_order.receipt_taken_back", details).await?;
+    tx.commit().await?;
+    Ok(po)
+}
+
+/// The batches, serials and bins (of `lots`, a receipt's) of the units `w` takes back, `kept` staying: those named, or all.
+/// Which of several batches never came nobody else can say.
+fn taken_lots(
+    lots: &[items::LotLine],
+    w: &mut TakeBackLine,
+    kept: Decimal,
+) -> Result<Vec<items::LotLine>, &'static str> {
+    items::LotLine::normalize(&mut w.lots);
+    if w.lots.is_empty() {
+        let named: BTreeSet<_> = lots.iter().filter_map(|l| l.lot.as_ref()).collect();
+        if !kept.is_zero() && named.len() > 1 {
+            return Err("required");
+        }
+        w.lots = items::LotLine::first(lots, w.quantity);
+        return Ok(w.lots.clone());
+    }
+    if w.lots.iter().any(|l| l.quantity <= Decimal::ZERO) {
+        return Err("invalid");
+    }
+    let (named, all) = (items::LotLine::total(&w.lots), items::LotLine::total(lots));
+    if named != w.quantity || items::LotLine::total(&items::LotLine::minus(lots, &w.lots)) != all - named {
+        return Err("mismatch");
+    }
+    Ok(w.lots.clone())
+}
+
+/// Receipt movement `m` once all but `kept` of its units are taken back, `lots` among them: itself, marked, when nothing
+/// stays; else itself with what stays, `foreign` its amount in the order's currency, and a new one that holds the rest.
+fn split_receipt(
+    m: &items::StoredMovement,
+    kept: Decimal,
+    lots: Vec<items::LotLine>,
+    foreign: Option<Decimal>,
+    back: &items::TakenBack,
+) -> Vec<items::StoredMovement> {
+    let mut gone = m.clone();
+    gone.data.taken_back = Some(back.clone());
+    if kept.is_zero() {
+        return vec![gone];
+    }
+    let mut stays = m.clone();
+    stays.data.quantity = kept;
+    stays.data.lots = items::LotLine::minus(&m.data.lots, &lots);
+    stays.data.foreign = foreign;
+    if foreign.is_some() {
+        // Its bills' shares add up to what it is worth now.
+        let (price, mut used, mut cost) = (stays.data.unit_worth().unwrap_or_default(), Decimal::ZERO, Decimal::ZERO);
+        for b in &mut stays.data.receipt_bills {
+            used += b.quantity;
+            b.amount = round2(used * price) - cost;
+            cost += b.amount;
+        }
+    }
+    gone.id = Uuid::now_v7();
+    gone.data.quantity = m.data.quantity - kept;
+    gone.data.lots = lots;
+    gone.data.foreign = m.data.foreign.zip(foreign).map(|(all, stays)| all - stays);
+    gone.data.receipt_bills.clear();
+    // The units that stay keep the supplier's proof.
+    gone.data.supplier_excise_declaration = None;
+    vec![stays, gone]
+}
+
+async fn take_back(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<TakeBackIn>,
+) -> AppResult<Json<Value>> {
+    let po = take_back_receipt(&st, &ctx, id, req).await?;
+    Ok(Json(with_holds(&st, &ctx, &po).await?))
+}
+
 /// What a bill charges for one order line.
 #[derive(Deserialize, Default)]
 #[serde(default)]
@@ -1666,7 +1899,7 @@ async fn submit_bill(
 
 /// The order purchase `id` bills, or billed before it left it. Only its last bill has a plaintext link, so check the sealed
 /// lists of every order that went out. Start with the known parent or last bill. Do not truncate to the most recent orders.
-async fn order_for_bill(
+pub(crate) async fn order_for_bill(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
@@ -2005,18 +2238,11 @@ async fn link_stock(
     // Every received line with its movement: (receipt, order line, quantity, movement).
     let mut received = Vec::new();
     for (i, receipt) in receipts.iter().enumerate() {
-        // Only tracked lines have movements, in the order received. Use the
-        // item and position together, including repeated items at different prices.
-        let mut moves = receipt.movements.iter().peekable();
-        for r in &receipt.lines {
-            let item = po.doc.input.lines[r.line].item_id;
-            let here = moves.peek().and_then(|id| stock.get(*id)).is_some_and(|(id, _)| Some(*id) == item);
-            let movement = if here { moves.next().copied() } else { None };
-            received.push((i, r.line, r.quantity, movement));
-        }
-        if i >= first && moves.next().is_some() {
+        let (moves, all) = po.doc.line_movements(receipt, |id| stock.get(&id).map(|(item, _)| *item));
+        if i >= first && !all {
             return Err(changed());
         }
+        received.extend(receipt.lines.iter().zip(moves).map(|(r, movement)| (i, r.line, r.quantity, movement)));
     }
     let mut dropped = BTreeSet::new();
     for (i, line, quantity, movement) in &received {
@@ -2815,6 +3041,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/purchase-orders/{id}/pdf", get(download_pdf))
         .route("/api/companies/{cid}/purchase-orders/{id}/mark-sent", post(mark_sent))
         .route("/api/companies/{cid}/purchase-orders/{id}/receive", post(receive))
+        .route("/api/companies/{cid}/purchase-orders/{id}/receipts/take-back", post(take_back))
         .route("/api/companies/{cid}/purchase-orders/{id}/bill", post(bill))
         .route("/api/companies/{cid}/purchase-orders/{id}/cancel", post(cancel))
         .route("/api/companies/{cid}/purchase-orders/{id}/close", post(close))
@@ -3126,6 +3353,52 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         }
+    }
+
+    /// 3 units for EUR 10.00 at 4.00, one billed: 2 taken back leave one for EUR 3.33, AED 13.32, all of it billed.
+    #[test]
+    fn a_receipt_split_keeps_every_fils() {
+        let bill = items::ReceiptBill {
+            expense_id: Uuid::nil(),
+            quantity: d("1"),
+            amount: d("13.33"),
+            part: 0,
+            billed: None,
+            rate: Some(d("4")),
+            legacy_cash: false,
+        };
+        let lot = |code: &str| items::LotLine { lot: Some(code.into()), quantity: d("1"), ..Default::default() };
+        let data = items::MovementData {
+            quantity: d("3"),
+            unit_cost: Some(d("13.3333")),
+            exchange_rate: Some(d("4")),
+            foreign: Some(d("10.00")),
+            receipt_bills: vec![bill],
+            lots: vec![lot("A"), lot("B"), lot("C")],
+            ..Default::default()
+        };
+        let m = items::StoredMovement { id: Uuid::now_v7(), item_id: Uuid::nil(), data };
+        let mut two = TakeBackLine { line: 0, quantity: d("2"), lots: Vec::new() };
+        assert_eq!(taken_lots(&m.data.lots, &mut two, d("1")), Err("required"), "which two?");
+        two.lots = vec![lot("A"), lot("D")];
+        assert_eq!(taken_lots(&m.data.lots, &mut two, d("1")), Err("mismatch"));
+        two.lots = vec![lot("A"), lot(" C ")];
+        let units = taken_lots(&m.data.lots, &mut two, d("1")).unwrap();
+        let back = items::TakenBack {
+            at: String::new(),
+            by: String::new(),
+            reason: String::new(),
+            value: d("0"),
+            reversed: false,
+        };
+        let parts = split_receipt(&m, d("1"), units, Some(d("3.33")), &back);
+        let [stays, gone] = &parts[..] else { panic!("two parts") };
+        assert_eq!((stays.id, stays.data.worth(), stays.data.receipt_bills[0].amount), (m.id, d("13.32"), d("13.32")));
+        assert_eq!((&stays.data.lots, stays.data.taken_back.is_none()), (&vec![lot("B")], true));
+        assert_eq!((gone.data.quantity, gone.data.foreign, gone.data.worth()), (d("2"), Some(d("6.67")), d("26.68")));
+        assert!(gone.data.taken_back.is_some() && gone.data.receipt_bills.is_empty());
+        let whole = split_receipt(&m, d("0"), m.data.lots.clone(), Some(d("0")), &back);
+        assert_eq!((whole.len(), whole[0].id, whole[0].data.quantity), (1, m.id, d("3")));
     }
 
     #[test]

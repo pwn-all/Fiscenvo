@@ -1826,6 +1826,8 @@ reimbursed or in an approved pay run, undo that first.
 3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
    **Receive goods** needs at least one quantity. Stock items go into stock. For excise goods from a supplier abroad,
    choose whether you import them (you owe the excise) or their excise is already paid.
+   If you entered more than came, choose **Take back** at the receipt on the order, enter what did not arrive and why. It
+   leaves stock and is outstanding again. Goods a bill covers stay until that bill is reversed or deleted.
 4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
    Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
    customs treatment, enter the permit and clearance date and check the import value (5.7). On a standard-rated
@@ -2200,6 +2202,13 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   negative AED change for a loss. Reverse only the amount still carried on remaining units. A supplier's bill that comes
   later at another price changes that loss, not the value you wrote the units down to, also when its date is earlier. The
   close checklist shows write-downs whose value changed all the same.
+- **An entry typed wrongly.** In the item's Stock tab choose **Take back** at the opening stock, receipt, adjustment or
+  value change and say why, or **Correct it** there to enter the right figures in the same step. Stock, average cost, cost of sales
+  and what you owe follow as if you had been right at once. The item keeps it under **Taken back** with your name and the
+  reason. If units were sold in the meantime, stock may show less than zero until you enter the right figures. An entry in a
+  closed period stays: correct the stock with an adjustment dated today.
+- **The bill of a receipt.** Correct a bill, and a receipt that took a whole line of it takes the new cost. If you delete or
+  reverse the bill, the goods are owed again: choose **Link a purchase** at the receipt and pick the right one.
 - **Planning purchases.** Enter lead and safety days on the item. **Inventory → Reorder** uses 90 days
   of demand and incoming orders to show when to order. Review quantities before creating draft orders.
 - **Duty-paid purchases.** Save the supplier declaration in Files. Select it on the receipt (or on opening stock)
