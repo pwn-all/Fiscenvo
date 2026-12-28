@@ -1218,4 +1218,17 @@ async fn companies_of_one_name_and_their_instructions_stay_as_they_were() {
         assert_eq!((one["notes"].as_str(), two["notes"].as_str()), (Some(text), Some("Two\nlines")));
         assert!(by(&deals, "title", "Deal 3")["customer_id"].is_null(), "which of the two is not said");
     }
+    // One without a TRN is the first of two rows with one; the second is a company of its own, in the check as in the
+    // import.
+    let pearl = |trn: Option<&str>| {
+        json!({ "kind": "business", "name": "Pearl", "trn": trn,
+                "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
+    };
+    ceo.ok("POST", &format!("{base}/customers"), Some(pearl(None))).await;
+    let rows = [pearl(Some("100123456900003")), pearl(Some("100123457000003"))];
+    for dry_run in [true, false] {
+        let body = json!({ "rows": rows, "dry_run": dry_run });
+        let done = ceo.ok("POST", &format!("{base}/import/customers"), Some(body)).await;
+        assert_eq!((&done["created"]["customers"], &done["skipped"]), (&json!(1), &json!(1)), "{done}");
+    }
 }

@@ -1,7 +1,6 @@
 //! Companies: profile, logo, e-invoicing settings and the per-request company key context.
 
 use std::collections::HashMap;
-use std::sync::{Arc, OnceLock};
 
 use axum::extract::{FromRequestParts, Path, State};
 use axum::http::request::Parts;
@@ -123,19 +122,6 @@ pub struct CompanyCtx {
     pub(crate) turns: crate::db::Turns,
 }
 
-/// The company and key version a request works with, which `CompanyCtx` notes here (`auth::require_session`).
-#[derive(Clone, Default)]
-pub(crate) struct KeyInUse(Arc<OnceLock<(Uuid, i32)>>);
-
-impl KeyInUse {
-    /// Whether the company has another key by now.
-    pub(crate) async fn replaced(&self, db: &PgPool) -> bool {
-        let Some((company, version)) = self.0.get() else { return false };
-        let now = sqlx::query_scalar::<_, i32>("SELECT key_version FROM companies WHERE id = $1").bind(company);
-        now.fetch_optional(db).await.is_ok_and(|now| now.is_some_and(|now| now != *version))
-    }
-}
-
 impl FromRequestParts<AppState> for CompanyCtx {
     type Rejection = AppError;
 
@@ -145,9 +131,6 @@ impl FromRequestParts<AppState> for CompanyCtx {
             Path::<HashMap<String, String>>::from_request_parts(parts, st).await.map_err(|_| AppError::not_found())?;
         let id: Uuid = params.get("cid").and_then(|s| s.parse().ok()).ok_or_else(AppError::not_found)?;
         let ctx = Self::open(st, auth, id).await?;
-        if let Some(key) = parts.extensions.get::<KeyInUse>() {
-            let _ = key.0.set((ctx.id, ctx.key_version));
-        }
         if ctx.auditor {
             // Read-only (B161): no write of any kind, and each read in the audit log.
             if !crate::access::reads_only(&parts.method, parts.uri.path()) {
@@ -260,6 +243,7 @@ impl CompanyCtx {
             AppError::new(StatusCode::FORBIDDEN, "no_key_access", "Ask an owner or admin to restore your access")
         })?;
         let dek = crypto::open_sealed_key(&auth.secret, &session_aad(&auth, id, key_version), &wrapped)?;
+        auth.keys.lock().expect("not poisoned").entry(id).or_insert(key_version);
         let role = Role::parse(row.get("role")).ok_or_else(|| AppError::internal("unknown role"))?;
         if role < Role::Viewer && token.is_some() {
             // Employees and cashiers get no API tokens, so no connector reaches them (nor a token granted

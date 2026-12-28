@@ -362,6 +362,7 @@ async fn opening(st: &AppState, ctx: &CompanyCtx, account: &str, cutover: Date) 
 struct Plan {
     cutover: Date,
     customers: Vec<(Uuid, CustomerData)>,
+    index: io::CustomerIndex,
     invoices: Vec<(Uuid, String, String, InvoiceDoc)>,
     expenses: Vec<(Uuid, Date, ExpenseData)>,
     report: Value,
@@ -401,8 +402,14 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
     }
     let profile = ctx.profile(&st.db).await?;
     let now = rfc3339(OffsetDateTime::now_utc());
-    let mut p =
-        Plan { cutover, customers: Vec::new(), invoices: Vec::new(), expenses: Vec::new(), report: Value::Null };
+    let mut p = Plan {
+        cutover,
+        customers: Vec::new(),
+        index: Default::default(),
+        invoices: Vec::new(),
+        expenses: Vec::new(),
+        report: Value::Null,
+    };
     // What the open items already here and the rows to bring in add to the control account, in AED.
     let (mut already, mut brought, mut new) = (0usize, round2(Decimal::ZERO), round2(Decimal::ZERO));
     let mut problems = Errors::default();
@@ -473,7 +480,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
             brought += round2(crate::statements::invoice_open(x, cutover) * x.doc.fx());
         }
         let existing = crate::customers::load_all(&st.db, ctx).await?;
-        let mut index = io::CustomerIndex::new(&existing);
+        p.index = io::CustomerIndex::new(&existing);
         let mut snapshots: HashMap<Uuid, CustomerData> = existing.into_iter().map(|c| (c.id, c.data)).collect();
         let numbers: HashMap<&str, &invoices::Stored> =
             all.iter().filter_map(|x| Some((x.number.as_deref()?, x))).collect();
@@ -486,14 +493,14 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
                 ..Default::default()
             };
             c.normalize();
-            let customer = match index.find(&c) {
+            let customer = match p.index.find(&c) {
                 Err(_) => {
                     problems.add(format!("rows.{i}.contact"), "several_customers");
                     continue;
                 }
                 Ok(Some(id)) => {
                     // Found by its TRN under another name: shown, so a person sees whose it becomes.
-                    if index.renamed(id, &c.name) && !matched.iter().any(|m: &Value| m["contact"] == c.name) {
+                    if p.index.renamed(id, &c.name) && !matched.iter().any(|m: &Value| m["contact"] == c.name) {
                         let name = snapshots.get(&id).map(|s| &s.name);
                         matched.push(json!({ "contact": c.name, "customer": name }));
                     }
@@ -501,7 +508,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
                 }
                 Ok(None) => {
                     let id = Uuid::now_v7();
-                    index.add(&c, id);
+                    p.index.add(&c, id);
                     snapshots.insert(id, c.clone());
                     p.customers.push((id, c));
                     id
@@ -586,7 +593,7 @@ async fn import(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<I
     let taken_back = p.expenses.iter().flat_map(|(_, _, d)| expenses::vat_change_dates(d, p.cutover));
     filings::ensure_unlocked_all(&st.db, ctx.id, taken_back.collect::<Vec<_>>()).await?;
     let profile = ctx.profile(&st.db).await?;
-    io::insert_customers(&st, &ctx, &p.customers, &mut tx).await?;
+    io::insert_customers(&st, &ctx, &p.customers, &p.index, &mut tx).await?;
     for (id, kind, number, doc) in &p.invoices {
         crate::review::consider_in(&mut tx, &ctx, "invoice", *id, Some("import")).await?;
         let inserted = sqlx::query(

@@ -1870,6 +1870,7 @@ struct Plan {
     new_accounts: Vec<CustomAccount>,
     journals: Vec<(Uuid, JournalData)>,
     customers: Vec<(Uuid, CustomerData)>,
+    index: io::CustomerIndex,
     items: Vec<(Uuid, ItemData)>,
     invoices: Vec<(Uuid, String, String, InvoiceDoc)>,
     expenses: Vec<(Uuid, Date, ExpenseData)>,
@@ -2564,6 +2565,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         new_accounts,
         journals,
         customers: new_customers,
+        index,
         items: new_items,
         invoices: invoices_out,
         expenses: expenses_out,
@@ -2680,7 +2682,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, done: &Move, p: Plan) -> AppResu
             .execute(&mut *tx)
             .await?;
     }
-    io::insert_customers(st, ctx, &p.customers, &mut tx).await?;
+    io::insert_customers(st, ctx, &p.customers, &p.index, &mut tx).await?;
     for (id, d) in &p.items {
         sqlx::query("INSERT INTO items (id, company_id, data) VALUES ($1, $2, $3)")
             .bind(id)

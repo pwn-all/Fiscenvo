@@ -4582,7 +4582,7 @@ pub(crate) async fn reverse_tx(
     match copy {
         Some(c) => {
             crate::aml::follow(&mut *tx, ctx, e.id, c.id).await?;
-            movements(tx, ctx, c.id, None, Some(&c.data)).await?;
+            movements(tx, ctx, c.id, Some(&e.data), Some(&c.data)).await?;
         }
         None => movements(tx, ctx, e.id, Some(&e.data), None).await?,
     }

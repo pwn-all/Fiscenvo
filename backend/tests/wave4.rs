@@ -2069,6 +2069,14 @@ async fn aml_movements_follow_every_purchase_and_deal() {
     assert_eq!((count(&mut owner).await, loose().await), (2, 3));
     owner.ok("POST", &expenses, Some(bought("Seller", "S-3", "1"))).await;
     assert_eq!((count(&mut owner).await, loose().await), (3, 1), "55,000 together");
+    // Entered again as an unpaid bill, a cash purchase moved nothing.
+    let paid = owner.ok("POST", &expenses, Some(bought("Unpaid", "U-1", "30000"))).await;
+    assert_eq!(loose().await, 2);
+    let mut bill = bought("Unpaid", "U-1", "30000");
+    (bill["payment_method"], bill["pay_later"]) = (Value::Null, json!(true));
+    let reverse = format!("{expenses}/{}/reverse", paid["id"].as_str().unwrap());
+    owner.ok("POST", &reverse, Some(json!({ "replacement": bill }))).await;
+    assert_eq!(loose().await, 1, "nothing was paid");
 
     // A customer's cheque in the register counts as one entered on the invoice: 55,000 needs the customer's
     // identification first, then opens the case.
@@ -2106,6 +2114,28 @@ async fn aml_movements_follow_every_purchase_and_deal() {
     assert_eq!((count(&mut owner).await, loose().await), (4, 2), "the cash is gone, the virtual assets count");
     owner.ok("DELETE", &path, None).await;
     assert_eq!((count(&mut owner).await, loose().await), (4, 1), "a deleted deal moved nothing");
+    // Two deals of 25,000 on the two days before; today the first is corrected to 30,000: 55,000 since yesterday.
+    let mut first = None;
+    for days in [2, 1] {
+        let made = owner.ok("POST", &format!("{base}/crm/deals"), Some(deal("25000", "0"))).await;
+        let id = made["id"].as_str().unwrap().to_string();
+        sqlx::query("UPDATE aml_events SET occurred_on = occurred_on - $2 WHERE source_id = $1::uuid")
+            .bind(&id)
+            .bind(days)
+            .execute(&db)
+            .await
+            .unwrap();
+        first.get_or_insert(id);
+    }
+    owner.ok("PUT", &format!("{base}/crm/deals/{}", first.unwrap()), Some(deal("30000", "0"))).await;
+    assert_eq!((count(&mut owner).await, loose().await), (5, 1));
+    let due: time::Date =
+        sqlx::query_scalar("SELECT due_on FROM aml_cases WHERE company_id = $1::uuid AND report_kind = 'rear'")
+            .bind(&cid)
+            .fetch_one(&db)
+            .await
+            .unwrap();
+    assert_eq!(due, fiscenvo::invoices::today() + time::Duration::days(13));
 }
 
 /// A reviewed purchase needs review again when its amount changes, by an accountant too, and keeps its notes; another

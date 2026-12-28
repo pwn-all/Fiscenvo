@@ -1005,16 +1005,20 @@ fn expense_key(d: &ExpenseData) -> ExpenseKey {
     )
 }
 
-/// Inserts the customers an import found missing. One that is here by now (another import, or entered by hand since the
-/// rows were matched) would be doubled: `409 conflict`, and importing again finds it.
+/// Inserts the customers an import found missing from those of `index`. One that came since (another import, or entered
+/// by hand) would be doubled: `409 conflict`, and importing again finds it.
 pub(crate) async fn insert_customers(
     st: &AppState,
     ctx: &CompanyCtx,
     rows: &[(Uuid, CustomerData)],
+    index: &CustomerIndex,
     tx: &mut sqlx::PgConnection,
 ) -> AppResult<()> {
     if !rows.is_empty() {
-        let mut here = CustomerIndex::new(&customers::lock_all(&mut *tx, ctx).await?);
+        let known: HashSet<Uuid> = index.0.iter().filter(|c| !c.new).map(|c| c.id).collect();
+        let mut added = customers::lock_all(&mut *tx, ctx).await?;
+        added.retain(|c| !known.contains(&c.id));
+        let mut here = CustomerIndex::new(&added);
         if rows.iter().any(|(_, d)| !matches!(here.find(d), Ok(None))) {
             return Err(AppError::conflict("conflict", "Customers were added meanwhile: check the import again"));
         }
@@ -1123,7 +1127,7 @@ async fn import_customers(
         valid.push((id, d));
     }
     if let Some(mut tx) = write.filter(|_| !valid.is_empty()) {
-        insert_customers(&st, &ctx, &valid, &mut tx).await?;
+        insert_customers(&st, &ctx, &valid, &index, &mut tx).await?;
         ctx.audit_tx(&mut tx, "data.imported", json!({ "customers": valid.len() })).await?;
         tx.commit().await?;
     }
@@ -1744,7 +1748,7 @@ async fn import_backup(
 
     if let Some(mut tx) = write {
         let profile = ctx.profile(&st.db).await?;
-        insert_customers(&st, &ctx, &new_customers, &mut tx).await?;
+        insert_customers(&st, &ctx, &new_customers, &index, &mut tx).await?;
         // The submitter is not in the backup: any admin may decide on restored pending expenses.
         let inserted = insert_expenses(&ctx, &new_expenses, None, &mut tx).await?;
         for (old, id) in new_sources.into_iter().zip(inserted) {

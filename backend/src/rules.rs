@@ -360,6 +360,7 @@ fn as_member(
         ip: "automation".into(),
         token: None,
         mfa: true,
+        keys: Default::default(),
     }));
     CompanyCtx { role, limits, payroll_totals, auth, ..run.clone() }
 }

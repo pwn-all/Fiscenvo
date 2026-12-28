@@ -8,9 +8,10 @@
 //! The user's private key is stored in the session row encrypted with the session key that lives
 //! only in the cookie, so a database dump contains no usable key material.
 
+use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use axum::body::Body;
 use axum::extract::{ConnectInfo, FromRequestParts, Path, Request, State};
@@ -161,6 +162,25 @@ pub struct Session {
     pub token: Option<crate::integrations::TokenInfo>,
     /// A second factor was proven or enrolled in this session. Without it only `MFA_SETUP_PATHS` answer.
     pub mfa: bool,
+    /// The companies this request opened and the version of the key it read first (`CompanyCtx::open`).
+    pub(crate) keys: Mutex<HashMap<Uuid, i32>>,
+}
+
+impl Session {
+    /// Whether a company this request opened has another key by now.
+    async fn key_replaced(&self, db: &sqlx::PgPool) -> bool {
+        let (ids, versions): (Vec<Uuid>, Vec<i32>) =
+            self.keys.lock().expect("not poisoned").iter().map(|(id, v)| (*id, *v)).unzip();
+        sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM unnest($1::uuid[], $2::int[]) k(id, version) \
+             JOIN companies c ON c.id = k.id WHERE c.key_version <> k.version)",
+        )
+        .bind(ids)
+        .bind(versions)
+        .fetch_one(db)
+        .await
+        .unwrap_or(false)
+    }
 }
 
 /// Everything a session of a user who must change their password may reach (`users.password_change_required`).
@@ -271,12 +291,11 @@ pub async fn require_session(State(st): State<AppState>, req: Request, next: Nex
     let (state, limit) = (st.clone(), (st.time_limit)(req.uri().path()));
     let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let run = async move {
-        let mut req = match authenticate(&st, req).await {
+        let req = match authenticate(&st, req).await {
             Ok(req) => req,
             Err(e) => return e.into_response(),
         };
-        let key = crate::company::KeyInUse::default();
-        req.extensions_mut().insert(key.clone());
+        let auth = req.extensions().get::<Auth>().expect("authenticated").clone();
         let work = async {
             match read {
                 true => next.run(req).await,
@@ -287,7 +306,7 @@ pub async fn require_session(State(st): State<AppState>, req: Request, next: Nex
         // The records were sealed anew after this request read the key: nothing is wrong with them. A write that saved
         // something is not to be sent again.
         let failed = res.status() == StatusCode::INTERNAL_SERVER_ERROR;
-        if failed && (read || !wrote) && key.replaced(&st.db).await {
+        if failed && (read || !wrote) && auth.key_replaced(&st.db).await {
             tracing::info!("the company key was rotated during this request");
             return AppError::conflict("key_rotated", "The company key was rotated, please retry").into_response();
         }
@@ -460,6 +479,7 @@ async fn authenticate(st: &AppState, req: Request) -> AppResult<Request> {
         ip,
         token: None,
         mfa,
+        keys: Mutex::default(),
     })));
     Ok(Request::from_parts(parts, Body::from(bytes)))
 }

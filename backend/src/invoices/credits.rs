@@ -281,7 +281,7 @@ fn settle_net(note: &mut Stored, docs: &[Stored], balances: &Balances, debits: &
             .filter(|v| **v > Decimal::ZERO)
             .sum();
         let over = b.taxable - left;
-        if over.is_zero() || left.is_zero() || held.values().any(|q| !q.is_zero()) {
+        if left.is_zero() || held.values().any(|q| !q.is_zero()) {
             continue;
         }
         if over > Decimal::new(5, 3) * Decimal::from(rounded) {
@@ -920,7 +920,8 @@ mod tests {
         assert_eq!(credit(&mut docs, less(one(3), "0.02")).unwrap().0, d("9.98"));
         assert_eq!((docs[2].doc.input.adjustments.len(), left(&docs)), (1, d("0.02")));
 
-        for (agreed, net) in [("0.02", "9.71"), ("5.00", "4.73")] {
+        // 0.01: the allowance and the rounding are the same amount, and both count.
+        for (agreed, net) in [("0.01", "9.72"), ("0.02", "9.71"), ("5.00", "4.73")] {
             let mut docs = vec![doc(1, None, vec![mugs(d("3"), d("10.25"), d("5"))])];
             let one = |id: u128| doc(id, Some(1), vec![mugs(d("1"), d("10.25"), d("5"))]);
             for id in 2..4 {

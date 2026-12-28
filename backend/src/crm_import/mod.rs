@@ -697,6 +697,7 @@ struct Plan {
     adopt: Option<String>,
     report: Value,
     customers: Vec<(Uuid, CustomerData)>,
+    index: io::CustomerIndex,
     deals: Vec<(Uuid, DealData, OffsetDateTime)>,
     notes: Vec<(Uuid, NoteData, OffsetDateTime)>,
     /// (id, data, assignee, due date, due time, done)
@@ -1615,6 +1616,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
         adopt: scope.adopt.clone(),
         report,
         customers: x.customers,
+        index: x.index,
         deals,
         notes,
         tasks,
@@ -1656,7 +1658,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, p: &Plan, job: Option<&Job>) -> 
             return Err(AppError::conflict("import_not_ready", "The data is not ready to import"));
         }
     }
-    io::insert_customers(st, ctx, &p.customers, &mut tx).await?;
+    io::insert_customers(st, ctx, &p.customers, &p.index, &mut tx).await?;
     for (id, d, created) in &p.deals {
         sqlx::query("INSERT INTO crm_deals (id, company_id, data, created_at, updated_at) VALUES ($1, $2, $3, $4, $4)")
             .bind(id)

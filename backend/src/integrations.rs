@@ -329,6 +329,7 @@ pub(crate) async fn open_token(st: &AppState, id: Uuid, secret: &[u8], ip: &str,
         token: Some(TokenInfo { id, name: row.get("name"), companies, scope }),
         // Tokens are created only from multi-factor sessions.
         mfa: true,
+        keys: Default::default(),
     })
 }
 

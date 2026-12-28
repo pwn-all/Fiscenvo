@@ -234,8 +234,8 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let id = if inserted == 1 {
-        id
+    let (id, on) = if inserted == 1 {
+        (id, ev.on)
     } else {
         let Some(existing) = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL FOR UPDATE",
@@ -249,24 +249,25 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
             return Ok(()); // already in a case
         };
         // A deal names no day of its money: its movement stays on the day it was first entered.
-        sqlx::query(
+        let on: Date = sqlx::query_scalar(
             "UPDATE aml_events SET contact_id = $2, method = $3, data = $4, \
-             occurred_on = CASE WHEN source_kind LIKE 'deal%' THEN occurred_on ELSE $5 END WHERE id = $1",
+             occurred_on = CASE WHEN source_kind LIKE 'deal%' THEN occurred_on ELSE $5 END WHERE id = $1 \
+             RETURNING occurred_on",
         )
         .bind(existing)
         .bind(ev.contact_id)
         .bind(&ev.method)
         .bind(seal_doc(&ctx.dek, "aml_events", existing, &Amount { amount: ev.amount }))
         .bind(ev.on)
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
-        existing
+        (existing, on)
     };
     let window = Duration::days(i64::from(s.window_days));
     // The first and the last window holding this movement that reach the threshold: each ends on this movement or on a
     // later one already recorded (a movement recorded late completes the windows of those dated after it).
     let reached = match ev.contact_id {
-        None => (ev.amount >= threshold()).then_some((ev.on, ev.on)),
+        None => (ev.amount >= threshold()).then_some((on, on)),
         Some(contact) => {
             let rows = sqlx::query(
                 "SELECT id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
@@ -274,8 +275,8 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
             )
             .bind(ctx.id)
             .bind(contact)
-            .bind(ev.on - window)
-            .bind(ev.on + window)
+            .bind(on - window)
+            .bind(on + window)
             .fetch_all(&mut *tx)
             .await?;
             let mut moves = Vec::with_capacity(rows.len());
@@ -285,7 +286,7 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
                     open_doc::<Amount>(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?.amount;
                 moves.push((r.get::<Date, _>("occurred_on"), amount));
             }
-            let mut ends: Vec<Date> = moves.iter().map(|m| m.0).filter(|d| *d >= ev.on).collect();
+            let mut ends: Vec<Date> = moves.iter().map(|m| m.0).filter(|d| *d >= on).collect();
             ends.sort();
             ends.retain(|t| {
                 moves.iter().filter(|(d, _)| *d >= *t - window && d <= t).map(|m| m.1).sum::<Decimal>() >= threshold()

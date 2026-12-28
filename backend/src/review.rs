@@ -111,6 +111,9 @@ const MATERIAL: &[&str] = &[
     "unit_price",
     "discount_percent",
     "percent",
+    "charge",
+    "on_behalf",
+    "retention",
     "advance_recovery",
     "margin_cost",
     "currency",
@@ -406,5 +409,7 @@ mod tests {
         assert!(
             material(&invoice("10", "a"), &invoice("11", "a")) && !material(&invoice("10", "a"), &invoice("10", "b"))
         );
+        let less = |charge: bool| json!({ "input": { "adjustments": [{ "amount": "100", "charge": charge }] } });
+        assert!(material(&less(false), &less(true)), "an allowance that became a charge");
     }
 }
