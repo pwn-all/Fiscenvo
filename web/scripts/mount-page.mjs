@@ -1,13 +1,19 @@
-// Focused component checks use the same optional PLAYWRIGHT_MODULE and CHROMIUM_PATH
-// as scripts/fta-screens.mjs. Run from web with node --test scripts/<name>.test.mjs.
+// Focused checks of one component on a page of its own, answered by the test instead of a server. They run with
+// `npm run test:browser` (in its Chromium, counted by its coverage), or alone with CHROMIUM_PATH set:
+// node --test scripts/<name>.test.mjs.
 import { resolve } from 'node:path';
+import { chromium } from 'playwright-core';
 import { createServer } from 'vite';
 import { svelte } from '@sveltejs/vite-plugin-svelte';
 
 export async function mountPage(t, entry, stub = () => false) {
-	const { chromium } = await import(process.env.PLAYWRIGHT_MODULE || 'playwright');
-	const browser = await chromium.launch({ executablePath: process.env.CHROMIUM_PATH || undefined });
-	t.after(() => browser.close());
+	const { E2E_BROWSER, E2E_COVERAGE, CHROMIUM_PATH } = process.env;
+	const browser = E2E_BROWSER ? await chromium.connect(E2E_BROWSER) : await chromium.launch({ executablePath: CHROMIUM_PATH || undefined });
+	let count = () => {};
+	t.after(async () => {
+		await count();
+		await browser.close();
+	});
 	const server = await createServer({
 		configFile: false,
 		resolve: { alias: { '#lib': resolve('src/lib') } },
@@ -25,12 +31,23 @@ export async function mountPage(t, entry, stub = () => false) {
 				if (id === '/mount.svelte.js') return "import { mount } from 'svelte';\n" + entry;
 			}
 		}],
+		// Nothing is bundled ahead: servers side by side would rewrite the one cache under each other.
+		optimizeDeps: { noDiscovery: true },
 		server: { host: '127.0.0.1', port: 0, hmr: false }
 	});
 	t.after(() => server.close());
 	await server.listen();
 	const page = await browser.newPage();
 	page.setDefaultTimeout(10000);
+	if (E2E_COVERAGE) {
+		await page.coverage.startJSCoverage({ resetOnNavigation: false });
+		count = async () => {
+			const coverage = await import('../e2e/coverage.mjs');
+			const ran = await page.coverage.stopJSCoverage();
+			coverage.add(ran, (url) => ran.find((r) => r.url === url)?.source);
+			coverage.save(E2E_COVERAGE);
+		};
+	}
 	const errors = [];
 	page.on('pageerror', (err) => errors.push(err.message));
 	const url = server.resolvedUrls.local[0] + 'test.html';

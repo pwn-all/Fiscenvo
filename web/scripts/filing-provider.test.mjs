@@ -1,5 +1,4 @@
-// Run from web with node --test scripts/filing-provider.test.mjs. Uses the same optional
-// PLAYWRIGHT_MODULE and CHROMIUM_PATH as scripts/fta-screens.mjs.
+// Run from web with node --test scripts/filing-provider.test.mjs; CHROMIUM_PATH picks another browser.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mountPage } from './mount-page.mjs';

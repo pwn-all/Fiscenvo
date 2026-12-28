@@ -120,7 +120,7 @@
 	{:else if !data}
 		<div class="skeleton" style="height: 60px"></div>
 	{:else}
-		<p class="row wrap"><span class="badge {tone(data.state)}">{statusText(data.state)}</span></p>
+		<p class="row wrap"><span class="badge state {tone(data.state)}">{statusText(data.state)}</span></p>
 		<p class="small">{t(`vf.req.${data.state.requirement}`)}</p>
 		<p class="small muted">{t('vf.volumes', { v1: money(data.state.previous_12m), v2: money(data.state.next_12m) })}</p>
 		{#if data.changes.address > 2 || data.changes.staff > 2}
@@ -235,6 +235,9 @@
 </Modal>
 
 <style>
+	.state {
+		white-space: normal; /* a sentence, not a word */
+	}
 	.title {
 		display: flex;
 		align-items: center;

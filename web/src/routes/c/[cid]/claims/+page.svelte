@@ -70,6 +70,7 @@
 		const i = all.findIndex((x) => x.id === c.id);
 		list = i >= 0 ? all.with(i, c) : [c, ...all];
 		current = c;
+		if (isAdmin() && c.status === 'approved' && !runs) loadRuns(); // approved just now: how it can be paid
 	}
 	async function run(fn: () => Promise<Claim | void>, message?: string) {
 		busy = true;

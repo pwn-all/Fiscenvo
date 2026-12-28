@@ -44,6 +44,7 @@ cd ../web
 npm run check
 npm run coverage # npm test with a table per file of src/lib; fails under 90% of its lines
 npm run build
+npm run test:browser   # see "Browser tests"
 
 # If you touched invoice generation:
 ./scripts/validate-pint-ae.sh
@@ -65,6 +66,41 @@ HR and payroll, special VAT schemes, a backup round trip, concurrent edits) and 
 invariants after every phase: the trial balance balances, stock equals 1200, open invoices and bills equal
 1100 and 2000, advances equal 2400, the VAT return agrees with the ledger and the FAF, the bank with its
 statement, and nothing answers 5xx. A change that breaks one of them breaks the books somewhere.
+
+## Browser tests
+
+`npm run test:browser` (in `web/`) drives the built web app in Chromium against a real server, the way a person does:
+each suite of `web/e2e/*.test.mjs` signs up its own user and company, fills in the forms, presses the buttons and checks
+the figures that appear, then opens its pages in Arabic and at 390 px. A console error, a page error, a 5xx answer or a
+page wider than the screen fails the test. The component checks of `web/scripts/*.test.mjs` run with them.
+
+```bash
+docker run -d -p 1025:1025 -p 8025:8025 axllent/mailpit   # the letters of the tests
+cd backend && cargo build && cd ../web
+npm ci && npx playwright-core install chromium
+npm run build
+npm run test:browser                            # all suites
+npm run test:browser -- e2e/sales.test.mjs      # one of them
+npm run coverage:browser                        # a build with source maps, all suites, lines covered per folder
+```
+
+The runner drops and creates its own database, starts the server and stand-ins for every outside service (AI, Stripe, a bank
+bridge, an e-invoicing provider, Telegram: `web/e2e/services.mjs`), and stops them at the end. It needs `psql`. Environment:
+
+| Variable | Default |
+| --- | --- |
+| `E2E_SERVER` | `../backend/target/debug/fiscenvo` |
+| `E2E_DATABASE_URL` | `postgres://einv:einv@localhost/einv_e2e` (dropped and created again by every run; the role must be allowed to) |
+| `E2E_PORT` | `18210` |
+| `E2E_SMTP_URL`, `E2E_MAIL_URL` | `smtp://127.0.0.1:1025`, `http://127.0.0.1:8025` (Mailpit) |
+| `E2E_WORKERS` | up to 4 suites at once |
+| `E2E_SHOTS` | a folder for a picture and a note of every failure |
+| `E2E_TRACE` | set: names every control the "nothing breaks when pressed" tests press |
+| `E2E_TIMEOUT` | `30000`: how long one step may take, in ms |
+| `CHROMIUM_PATH` | the Chromium of Playwright |
+
+`npm run coverage:browser` counts a line when code on it can run (types, comments, plain markup and styles hold none) and
+covers it when any code on it ran; `build/coverage.json` lists the lines left out, file by file.
 
 ## Live checks (optional, they cost money)
 

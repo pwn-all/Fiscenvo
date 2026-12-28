@@ -776,4 +776,10 @@ mod tests {
         // An invoice's payment names its means by code: 10 cash, 20 cheque, 30 credit transfer, 55 debit card.
         assert_eq!(["10", "20", "30", "55"].map(money_method), ["cash", "cheque", "wire", "card"]);
     }
+
+    #[test]
+    fn the_code_of_an_invoice_payment_is_its_method() {
+        let of = |code: &str| money_method(code);
+        assert_eq!([of("10"), of("20"), of("54"), of("30")], ["cash", "cheque", "card", "wire"]);
+    }
 }

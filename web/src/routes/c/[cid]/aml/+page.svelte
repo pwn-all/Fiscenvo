@@ -50,7 +50,7 @@
 		busy = true;
 		try {
 			settings = await put<Settings>(`${base}/settings`, { profile, enabled_on: enabled || null });
-			toast(t('aml.save'));
+			toast(t('common.saved'));
 		} catch (err) {
 			toastError(err);
 		} finally {

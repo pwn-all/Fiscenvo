@@ -348,7 +348,7 @@
 	.two {
 		display: grid;
 		gap: var(--s2);
-		grid-template-columns: 1fr;
+		grid-template-columns: minmax(0, 1fr);
 		align-items: start;
 		margin-block-end: var(--s2);
 	}
@@ -359,7 +359,7 @@
 	}
 	@media (min-width: 900px) {
 		.two {
-			grid-template-columns: 1fr 1fr;
+			grid-template-columns: minmax(0, 1fr) minmax(0, 1fr);
 		}
 	}
 	@media (min-width: 520px) {

@@ -1,5 +1,4 @@
-// Run from web with node --test scripts/faf-selection.test.mjs. Uses the same optional
-// PLAYWRIGHT_MODULE and CHROMIUM_PATH as scripts/fta-screens.mjs.
+// Run from web with node --test scripts/faf-selection.test.mjs; CHROMIUM_PATH picks another browser.
 import assert from 'node:assert/strict';
 import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
@@ -39,7 +38,7 @@ test('VAT checks show a posting difference even when the file totals agree', asy
 	} }));
 	await page.goto(url);
 	await page.getByRole('button', { name: 'Check', exact: true }).click({ timeout: 10000 });
-	await page.waitForLoadState('networkidle');
+	await page.getByText('Unexplained difference').first().waitFor();
 	assert.deepEqual(errors, []);
 	assert.match(await page.locator('body').innerText(), /Unexplained difference/);
 	assert.match(await page.locator('tbody tr').last().innerText(), /500\.00/);

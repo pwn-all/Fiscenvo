@@ -140,7 +140,7 @@ export function normalizeProfile(p: CompanyProfile): CompanyProfile {
 		legal_id_authority: p.legal_id_type === 'TL' ? trimOrUndef(p.legal_id_authority) : undefined,
 		passport_country: p.legal_id_type === 'PAS' ? trimOrUndef(p.passport_country)?.toUpperCase() : undefined,
 		licence_expiry: trimOrUndef(p.licence_expiry),
-		vat_expected_on: trimOrUndef(p.vat_expected_on),
+		vat_expected_on: p.vat_registered ? undefined : trimOrUndef(p.vat_expected_on),
 		trn,
 		tin: trimOrUndef(p.tin) ?? trn?.slice(0, 10),
 		ct_trn: trimOrUndef(p.ct_trn),
