@@ -219,6 +219,10 @@ pub struct BasisFigures {
     /// Those of a participation: in `participation`, and on the accounts of the election (`participation_lines`).
     #[serde(skip)]
     pub unrealised_exempt: Decimal,
+    /// Participations with an impairment or exchange difference those accounts may hold too (`participations::Line::unclear`):
+    /// the user is asked.
+    #[serde(skip)]
+    pub unclear: Vec<uuid::Uuid>,
     /// What transfers between members of a Tax Group left out of its income, taken in when one of the two leaves it
     /// (Art. 42(9)-(10); `tax_group::Transfer`).
     #[serde(skip)]
@@ -2581,12 +2585,12 @@ pub(crate) fn participation_lines(
     let mut lines = participations::lines_with_holdings(&profile.participations, income, start, end, other_holdings);
     if let Some(r) = profile.realisation_on(start).filter(|_| !lines.is_empty()) {
         // Account → its result in the period and the entries that make it, gains positive.
-        let mut held: BTreeMap<String, (Decimal, Vec<Decimal>)> = BTreeMap::new();
+        let mut held: BTreeMap<String, (Decimal, Vec<Entry>)> = BTreeMap::new();
         for p in books.postings(ledger::Basis::Accrual).iter().filter(|p| (start..=end).contains(&p.date)) {
             for l in p.lines.iter().filter(|l| covers(r, &books.account(&l.account))) {
                 let account = held.entry(l.account.clone()).or_default();
                 account.0 += l.credit - l.debit;
-                account.1.push(l.credit - l.debit);
+                account.1.push((p.source_id.map(|id| books.reverses(id).unwrap_or(id)), l.credit - l.debit));
             }
         }
         mark_elected(&mut lines, held.into_values().collect());
@@ -2596,10 +2600,13 @@ pub(crate) fn participation_lines(
     (lines, both)
 }
 
+/// The document or journal an entry is of, for a reversal the one it reverses, and its amount.
+type Entry = (Option<uuid::Uuid>, Decimal);
+
 /// Marks the impairments and exchange differences the accounts `held` (result and entries of each) hold too, each amount
 /// once: an entry of that amount, whatever else the account nets it with, or all that is left of an account. Those that
 /// other entries may hold are `unmatched`.
-fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<Decimal>)>) {
+fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<Entry>)>) {
     let same_sign = |a: Decimal, b: Decimal| !b.is_zero() && a.is_sign_negative() == b.is_sign_negative();
     let counted = |l: &participations::Line| {
         !l.election
@@ -2609,14 +2616,14 @@ fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<
     };
     // Gains and losses the accounts hold, before anything is matched.
     let of_sign = |sign: Decimal| -> Decimal {
-        held.iter().flat_map(|(_, entries)| entries).filter(|x| same_sign(sign, **x)).sum()
+        held.iter().flat_map(|(_, entries)| entries).map(|x| x.1).filter(|x| same_sign(sign, *x)).sum()
     };
     let (mut gains, mut losses) = (of_sign(Decimal::ONE), of_sign(Decimal::NEGATIVE_ONE));
-    // An entry reversed in the period leaves nothing to take out.
+    // An entry reversed in the period leaves nothing to take out. Another of the same amount is no reversal.
     for (_, entries) in &mut held {
-        let mut kept: Vec<Decimal> = Vec::new();
+        let mut kept: Vec<Entry> = Vec::new();
         for x in entries.drain(..) {
-            match kept.iter().position(|y| *y == -x) {
+            match kept.iter().position(|y| x.0.is_some() && *y == (x.0, -x.1)) {
                 Some(i) => drop(kept.swap_remove(i)),
                 None => kept.push(x),
             }
@@ -2625,12 +2632,13 @@ fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<
     }
     for whole in [false, true] {
         for l in lines.iter_mut().filter(|l| counted(l)) {
-            let on = held
-                .iter_mut()
-                .find(|(left, entries)| if whole { *left == l.amount } else { entries.contains(&l.amount) });
+            let on =
+                held.iter_mut().find(
+                    |(left, entries)| if whole { *left == l.amount } else { entries.iter().any(|x| x.1 == l.amount) },
+                );
             if let Some((left, entries)) = on {
                 *left -= l.amount;
-                if let Some(i) = entries.iter().position(|x| *x == l.amount) {
+                if let Some(i) = entries.iter().position(|x| x.1 == l.amount) {
                     entries.remove(i);
                 }
                 l.election = true;
@@ -2770,6 +2778,7 @@ pub fn period_input(
     let accrual_figures = BasisFigures {
         unrealised: unrealised(books, &accrual, election, start) - both,
         unrealised_exempt: both,
+        unclear: participation.iter().filter(|l| l.unclear()).map(|l| l.participation).collect(),
         ..figures(&accrual, elected)
     };
     // CTGDTI1 §4.9.2. Only a historical approval can retain a single uncategorised claim.
@@ -3977,16 +3986,26 @@ mod tests {
             election: false,
             unmatched: false,
         };
+        // Of documents 1, 2, 3; `R` before the amount: the reversal of document 1.
         let marked = |entries: &[&str], rows: usize| {
-            let entries: Vec<Decimal> = entries.iter().map(|x| d(x)).collect();
+            let entry = |(k, x): (usize, &&str)| match x.strip_prefix('R') {
+                Some(x) => (Some(uuid::Uuid::from_u128(1)), d(x)),
+                None => (Some(uuid::Uuid::from_u128(k as u128 + 1)), d(x)),
+            };
+            let entries: Vec<Entry> = entries.iter().enumerate().map(entry).collect();
             let mut lines = vec![line(); rows];
-            mark_elected(&mut lines, vec![(entries.iter().sum(), entries)]);
+            mark_elected(&mut lines, vec![(entries.iter().map(|x| x.1).sum(), entries)]);
             lines.iter().map(|l| (l.election, l.unmatched)).collect::<Vec<_>>()
         };
         assert_eq!(marked(&["-100000", "40000"], 1), [(true, false)]);
-        assert_eq!(marked(&["-100000", "100000", "-100000"], 1), [(true, false)], "entered again");
+        assert_eq!(marked(&["-100000", "R100000", "-100000"], 1), [(true, false)], "entered again");
         assert_eq!(marked(&["-60000", "-40000"], 1), [(true, false)], "all of the account");
-        assert_eq!(marked(&["-100000", "100000"], 1), [(false, true)]);
+        assert_eq!(marked(&["-100000", "R100000"], 1), [(false, true)]);
+        assert_eq!(
+            marked(&["-100000", "100000"], 1),
+            [(true, false)],
+            "a gain of the same amount on another investment"
+        );
         assert_eq!(marked(&["-60000", "-60000", "40000"], 1), [(false, true)]);
         assert_eq!(marked(&["-50000"], 1), [(false, false)]);
         assert_eq!(marked(&["-100000", "40000"], 2), [(true, false), (false, false)], "each amount once");

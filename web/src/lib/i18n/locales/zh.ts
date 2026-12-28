@@ -12524,6 +12524,7 @@ export const zh: Record<string, string> = {
   "chk.ct_loss_period_unknown": "从税务集团带出且不知产生于哪个纳税期间的亏损不得转让给其他公司（第38条第1款(d)项）",
   "v.loss_period_unknown": "这些亏损来自税务集团，其产生的纳税期间不明，无法证明自那时起的共同所有权：不得转让（第38条第1款(d)项）",
   "chk.ct_participation_unrealised": "某项参股的减值或汇兑差额可能也以其他金额记在实现制所涉科目中：请按入账金额填写，使其只从应税收入中扣除一次",
+  "tg.participation_unrealised": "本期或以前期间的减值或汇兑差额可能也记在实现制所涉科目中。请按入账金额填写，删除已冲销分录对应的行，并在选择中保留已提交申报表所用的科目，使其只从应税收入中扣除一次",
   "chk.ct_filed_return_impairment": "这些已批准或已提交的申报表免除了某项参股的收入，但在其符合条件前已扣除的减值额度内应予征税（第23条第6款(b)项）：请逐一通过自愿披露更正；税额不超过 AED 10,000 时可在下一份申报表中更正",
   "ctx.part_fail.impairment_deducted": "在该持股符合条件前已扣除减值（第23条第6款(b)项）",
   "ctx.part_recaptured": "{amount} 仍需纳税，以该持股符合条件前已扣除的减值为限（第23条第6款(b)项）。",

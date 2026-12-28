@@ -1438,14 +1438,16 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     let lines: Vec<(Uuid, &str)> = run.data.lines.iter().map(|l| (l.employee_id, l.iban.as_str())).collect();
     j["iban_warnings"] = json!(crate::verification::iban_warnings(st, ctx, "employee", &lines).await?);
     j["bank_file"] = bank::for_run(st, ctx, run).await?;
-    if run.status == "approved" && (j["bank_file"].is_null() || j["bank_file"]["status"] == "rejected") {
-        let employees = load_employees(st, ctx).await?;
-        let stale = stale_details(run, &employees).into_iter();
-        j["details_changed"] = json!(stale.map(|(_, e)| e.id).collect::<Vec<_>>());
-    }
     if run.status == "approved" {
+        let employees = load_employees(st, ctx).await?;
+        if j["bank_file"].is_null() || j["bank_file"]["status"] == "rejected" {
+            let stale = stale_details(run, &employees).into_iter();
+            j["details_changed"] = json!(stale.map(|(_, e)| e.id).collect::<Vec<_>>());
+        }
         // What stands in the way of taking the approval back, and the first day the bank may pay it.
-        j["later_run"] = json!(reopen::counted_on_by(run, &load_runs(st, ctx).await?).map(Run::summary));
+        let runs = load_runs(st, ctx).await?;
+        let later = reopen::counted_on_by(run, &runs, &pension::rehired(&employees));
+        j["later_run"] = json!(later.map(Run::summary));
         j["payable_from"] = json!(loans::payable_from(st, ctx, run).await?.map(|d| d.to_string()));
     }
     if run.status == "draft" && run.kind == "regular" {

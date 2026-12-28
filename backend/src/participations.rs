@@ -113,6 +113,14 @@ pub struct Line {
     pub unmatched: bool,
 }
 
+impl Line {
+    /// The realisation basis may leave it out too, or an impairment the holding's later income would be taxed for: the user
+    /// is asked.
+    pub(crate) fn unclear(&self) -> bool {
+        self.unmatched && (self.exempt || self.kind == "impairment")
+    }
+}
+
 /// The first day of its 12 months, that of the first exchange of a continuous series (MD 302/2024 Art. 4).
 fn first_day(p: &Participation) -> Option<Date> {
     v::parse_date(p.exchange_on.as_deref().unwrap_or(&p.acquired_on))

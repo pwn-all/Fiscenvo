@@ -5051,6 +5051,10 @@ impl Books {
     pub fn expenses(&self) -> &[StoredExpense] {
         &self.src.expenses
     }
+    /// The journal the journal `id` reverses.
+    pub(crate) fn reverses(&self, id: Uuid) -> Option<Uuid> {
+        self.src.journals.iter().find(|j| j.id == id)?.data.reverses
+    }
     /// Reversed purchases (their entries and the reversal are in `postings`).
     pub fn reversed(&self) -> &[StoredExpense] {
         &self.src.reversed

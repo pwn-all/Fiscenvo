@@ -334,7 +334,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
         for l in &mut f.lines {
             l.pre_grouping_continuity.get_or_insert(!lost);
         }
-        (f.result, f.schedule, f.held_back) = Default::default();
+        (f.result, f.schedule, f.held_back, f.election_accounts) = Default::default();
         f.prior_disclosures.clear();
         f.prior_filings = None;
         f.balances.retain(|c, _| *c == company);
@@ -2154,6 +2154,10 @@ pub struct GroupFiling {
     /// out of reach by then ([`Transfer`]). None on returns filed before it was kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub held_back: Option<Vec<Transfer>>,
+    /// The accounts the realisation basis named in it: they may change later without a new election, and the years after it
+    /// read what it left out (`filings::impairments_into`). None on returns filed before they were kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub election_accounts: Option<Vec<String>>,
     /// Its voluntary disclosures as submitted, oldest first; later periods replay from the last one (`latest`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disclosures: Vec<GroupDisclosure>,
@@ -2523,6 +2527,9 @@ pub struct MemberOut {
     /// left out.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub transfers_unknown: bool,
+    /// Holdings whose impairment or exchange difference the user is asked about (`BasisFigures::unclear`).
+    #[serde(skip)]
+    pub unclear: Vec<Uuid>,
 }
 
 /// What the transfers bring into the group's income.
@@ -2688,6 +2695,7 @@ pub fn compute(
                 tp_across: m.tp_across.clone(),
                 transfers: m.transfers.clone(),
                 transfers_unknown: m.transfers_unknown,
+                unclear: f.unclear.clone(),
             }
         })
         .collect();
@@ -2715,6 +2723,7 @@ pub fn compute(
         tp_downward: members.iter().map(|m| round2(m.figures.tp_downward.max(Decimal::ZERO))).sum(),
         tp_revenue: members.iter().map(|m| m.figures.tp_revenue).sum(),
         unrealised_exempt: Decimal::ZERO,
+        unclear: Vec::new(),
         group_transfers: members.iter().map(|m| taken_in(&m.transfers)).sum(),
     };
     // MD 126/2023 Art. 12(5). Exclude the entire post-elimination income of banks
@@ -3427,6 +3436,18 @@ struct OpenEnv<'a> {
     cached_left: HashMap<Date, (Vec<Transfer>, bool)>,
 }
 
+impl TaxGroup {
+    /// The realisation basis in force in `p`, with the accounts its return was filed with (`GroupFiling::election_accounts`).
+    fn election_in(&self, p: &Period) -> Option<corporate_tax::Realisation> {
+        let mut all = self.realisation_history.iter().chain(self.realisation.as_ref()).rev();
+        let mut election = all.find(|r| v::parse_date(&r.from).is_some_and(|from| from <= p.start))?.clone();
+        if let Some(accounts) = filed_at(self, p).and_then(|f| f.election_accounts.as_ref()) {
+            election.accounts.clone_from(accounts);
+        }
+        Some(election)
+    }
+}
+
 /// The transfers `held` between the members `ms`, by company.
 fn transfers(ms: &[&Member], held: Vec<consolidation::Held>) -> Vec<Transfer> {
     held.into_iter()
@@ -3508,6 +3529,19 @@ impl<'a> OpenEnv<'a> {
             origins: HashMap::new(),
             cached_left: HashMap::new(),
         })
+    }
+
+    /// The accounts the realisation basis names now do not leave out what the return of `p` did, filed before it kept them.
+    fn accounts_changed(&self, p: &Period) -> bool {
+        let Some(f) = filed_at(self.tg, p).filter(|f| f.election_accounts.is_none()) else { return false };
+        let election = self.tg.election_in(p);
+        let members = self.members_of(p);
+        let now = self.all_ms.iter().zip(&self.books).zip(&self.postings).filter(|((m, _), _)| members.contains(&m.id));
+        let left_out = now.map(|((_, books), postings)| {
+            let pl = books.pl(postings, p.start, p.end, Basis::Accrual);
+            round2(corporate_tax::unrealised(books, &pl, election.as_ref(), p.start))
+        });
+        left_out.sum::<Decimal>() != f.result.unrealised_excluded
     }
 
     /// The members of the group in `p`, those that left since included.
@@ -3633,12 +3667,7 @@ impl<'a> OpenEnv<'a> {
         let active = |i: usize| stays_now[i].is_some();
         let ic = &group.links;
         let sides: Vec<Side> = self.postings.iter().enumerate().map(|(i, p)| group.side(i, p)).collect();
-        let election_on = |day: Date| {
-            let all = self.tg.realisation_history.iter().chain(self.tg.realisation.as_ref()).rev();
-            all.into_iter().find(|r| v::parse_date(&r.from).is_some_and(|from| from <= day))
-        };
-        let election = election_on(p.start);
-        if election.is_some_and(|r| r.option == "fair_value")
+        if self.tg.election_in(&p).is_some_and(|r| r.option == "fair_value")
             && self.all_ms.iter().enumerate().any(|(i, x)| active(i) && x.profile.bank_or_insurer)
         {
             return Err(AppError::conflict(
@@ -3692,7 +3721,7 @@ impl<'a> OpenEnv<'a> {
             // CTGTGR1 §8.4.5. Even the decision not to elect binds every joining member.
             let in_group = |q: &Period| {
                 let mut profile = m.profile.clone();
-                profile.realisation = election_on(q.start).cloned();
+                profile.realisation = self.tg.election_in(q);
                 profile.realisation_history.clear();
                 let others = self.all_ms.iter().filter(|other| {
                     other.id != m.id && self.tg.stay_of(other.id, self.companies, q.start, q.end).is_some()
@@ -3700,9 +3729,17 @@ impl<'a> OpenEnv<'a> {
                 let holdings = others.flat_map(|other| &other.profile.participations);
                 (profile, holdings.filter(|x| x.issuer_ref.is_some()).cloned().collect::<Vec<_>>())
             };
-            let deducted =
-                filings::impairments_into(st, &m.ctx, &self.books[i], &m.profile, in_group, stay_start, p.start)
-                    .await?;
+            let (deducted, asked) = filings::impairments_into(
+                st,
+                &m.ctx,
+                &self.books[i],
+                &m.profile,
+                in_group,
+                |q| self.accounts_changed(q),
+                stay_start,
+                p.start,
+            )
+            .await?;
             let (profile, other_holdings) = in_group(&p);
             let other_holdings: Vec<_> = other_holdings.iter().collect();
             let (mut input, _) = corporate_tax::period_input(
@@ -3721,6 +3758,7 @@ impl<'a> OpenEnv<'a> {
                 vec![],
                 vec![],
             );
+            input.accrual.unclear.extend(asked);
             // The group and each member use external interest only. Netting the
             // two sides is insufficient when allocating a cap or excluding a bank.
             let internal: Vec<_> = self.postings[i]
@@ -4628,6 +4666,14 @@ async fn report(
             clawbacks.push(json!({ "company": m.id, "holding": holding }));
         }
     }
+    // Impairments or exchange differences that the accounts of the realisation basis may hold too (Art. 20(3)).
+    let mut unclear = Vec::new();
+    for l in &c.lines {
+        let register = period_ms.iter().filter(|m| m.id == l.company).flat_map(|m| &m.profile.participations);
+        for x in register.filter(|x| l.unclear.contains(&x.id)) {
+            unclear.push(json!({ "company": l.company, "holding": x.name }));
+        }
+    }
     let mut disclosures = Vec::new();
     if let Some(f) = &c.filed {
         for (i, d) in f.disclosures.iter().enumerate() {
@@ -4668,6 +4714,7 @@ async fn report(
         "interest_trued_up": trued_up,
         "transfers_due": transfers_due,
         "participation_clawbacks": clawbacks,
+        "participation_unrealised": unclear,
         "revision": revision,
     }))
     .into_response())
@@ -4814,6 +4861,7 @@ async fn file_period(
         prior_filings: Some(prior_filing_fingerprints(&l.tg, p.start)),
         tp_by_document: true,
         held_back: Some(held_back),
+        election_accounts: Some(l.tg.election_in(&p).map(|r| r.accounts).unwrap_or_default()),
         disclosures: Vec::new(),
     };
     let mut tg_after = l.tg.clone();

@@ -693,9 +693,11 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 if let Some(equity) = equity.filter(|_| payable(a) && owing * drew > Decimal::ZERO)
                     && owing * money < Decimal::ZERO
                 {
-                    let (open, _, from) = declared.entry(a.code.clone()).or_default();
+                    let (open, paid, from) = declared.entry(a.code.clone()).or_default();
                     distributed[i] = (-owing).min(*open);
                     *open -= distributed[i];
+                    // Taken back after it was paid: what was paid is no distribution any more.
+                    *paid = (*paid + owing + distributed[i]).max(Decimal::ZERO);
                     from.clone_from(&equity.code);
                 } else if let Some((open, paid, _)) = declared.get_mut(&a.code) {
                     distributed[i] = (l.debit - l.credit).min(*open).max(-*paid);
@@ -1922,6 +1924,14 @@ mod tests {
         assert_eq!(of(&parts, "2026-12-01", "2026-12-31"), ["0", "0", "-4000", "-4000"].map(d));
         assert_eq!(of(&parts, "2027-01-01", "2027-01-31"), ["0", "0", "-5000", "-5000"].map(d));
         assert_eq!(of(&parts, "2026-12-01", "2027-01-31"), ["0", "0", "-9000", "-9000"].map(d));
+        // Both taken back, in either order: 9,000 comes back into financing, and nothing of it is left anywhere.
+        let undone = post("2027-02-01", "journal", &[("1010", "4000"), ("2700", "5000"), ("3200", "-9000")]);
+        let repaid = post("2027-02-01", "journal", &[("1010", "5000"), ("2700", "-5000")]);
+        for back in [[undone.clone(), repaid.clone()], [repaid, undone]] {
+            let all = [&parts[..], &back].concat();
+            assert_eq!(of(&all, "2027-02-01", "2027-02-28"), ["0", "0", "9000", "9000"].map(d));
+            assert_eq!(of(&all, "2026-12-01", "2027-02-28"), ["0", "0", "0", "0"].map(d));
+        }
         parts[2] = post("2027-01-20", "journal", &[("1010", "4000"), ("2700", "5000"), ("3200", "-9000")]);
         assert_eq!(of(&parts, "2027-01-01", "2027-01-31"), ["0", "0", "4000", "4000"].map(d));
         let error = vec![

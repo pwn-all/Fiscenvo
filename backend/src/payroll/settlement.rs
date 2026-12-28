@@ -183,7 +183,7 @@ impl Settlement {
         if let Some(l) = run.filter(|l| l.period().1 > last) {
             let from = l.period().0;
             let insurance = terms.pension(employee)?;
-            return l.pension.as_ref()?.not_owed(insurance, &employee.data.over(from, last), from, last);
+            return l.pension.as_ref()?.not_owed(insurance, &employee.data.paid_as(l), from, last);
         }
         let (start, last) = self.insured_period(employee, run).filter(|_| self.salary_days > 0 || sick > 0)?;
         terms.pension(employee)?.for_salary(&employee.data, start, last, last)
@@ -572,7 +572,8 @@ async fn draft(
                     // Earlier months' unpaid days are in the line's own only where it was made so (`by_month`).
                     .filter(|x| a.timesheets.contains(&x.id) && (x.month == first || !a.by_month))
                     .flat_map(|x| &x.data.days)
-                    .filter(|d| unpaid(d) && v::parse_date(&d.date).is_some_and(|d| d <= last))
+                    .filter(|d| d.absent || counted_pay(a, d) == Some(calc::Pay::Unpaid))
+                    .filter(|d| v::parse_date(&d.date).is_some_and(|d| d <= last))
                     .count();
                 let dated = u32::try_from(dated).unwrap_or(u32::MAX);
                 // Lowered below the timesheets', which of their days stay unpaid is unknown: only those that cannot all
@@ -611,15 +612,20 @@ async fn draft(
     Ok((line, s))
 }
 
+/// The pay of a leave day as the run that took its timesheet counted it (`Applied::recounted`).
+fn counted_pay(a: &super::Applied, d: &calc::DayLine) -> Option<calc::Pay> {
+    let recounted = a.recounted.iter().find(|(day, _)| *day == d.date);
+    recounted.map(|(_, pay)| *pay).or(d.leave_pay)
+}
+
 /// What the month's run `l` took off for the half-pay days after `last`, as it counted them in the timesheets it took.
 fn half_withheld(l: &RunLine, sheets: &[Sheet], last: Date) -> Decimal {
     let Some(a) = &l.attendance else { return Decimal::ZERO };
     let month = month_bounds(last).0;
     let days = sheets.iter().filter(|s| s.month == month && a.timesheets.contains(&s.id)).flat_map(|s| &s.data.days);
-    let after = days.filter(|d| v::parse_date(&d.date).is_some_and(|d| d > last)).filter(|d| {
-        let recounted = a.recounted.iter().find(|(day, _)| *day == d.date);
-        recounted.map(|(_, pay)| *pay).or(d.leave_pay) == Some(calc::Pay::Half)
-    });
+    let after = days
+        .filter(|d| v::parse_date(&d.date).is_some_and(|d| d > last))
+        .filter(|d| counted_pay(a, d) == Some(calc::Pay::Half));
     round2(l.pay().fixed() * Decimal::from(after.count()) / Decimal::from(60)).min(a.deductions)
 }
 

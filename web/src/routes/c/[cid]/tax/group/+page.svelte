@@ -636,6 +636,9 @@
 					{#each report.participation_clawbacks ?? [] as x (x.company + x.holding)}
 						<div class="alert warn" role="status">{companyName(x.company)}, {x.holding}: {t('chk.ct_participation_clawback')}</div>
 					{/each}
+					{#each report.participation_unrealised ?? [] as x (x.company + x.holding)}
+						<div class="alert warn" role="status">{companyName(x.company)}, {x.holding}: {t('tg.participation_unrealised')}</div>
+					{/each}
 				{/if}
 
 				<section class="card flush" class:dim={loading} aria-busy={loading}>

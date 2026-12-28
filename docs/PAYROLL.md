@@ -167,7 +167,8 @@ The books, provisions, slips, loans, claims and time are then those of a run tha
 - **What stands in the way** has its own answer, each `409`: the run is marked as paid (`run_paid`) or a bank line is matched to
   it (`paid_by_bank`: undo the match there); the bank has, or may have, its file (`run_with_bank`; after a rejection it can go);
   a run or settlement approved later counts on it (`later_run` names it, and the run's `later_run`): it pays one of the same
-  people, left out the leaver the settlement paid off, or shared out provisions brought in, so approvals are taken back in the
+  people, or the same month of their other record when they were hired again in it (the records owe one pension contribution),
+  left out the leaver the settlement paid off, or shared out provisions brought in, so approvals are taken back in the
   reverse order; the month is in a filed VAT period or closed books (`period_locked`); an approved or filed Corporate Tax
   return counted it (`ct_return_approved`); the leaver was hired again as a new employee (`hired_again`).
 - **A WPS file that was downloaded** may be paid by the bank: the request needs `confirm: true`, the word that the bank did not
@@ -299,12 +300,15 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   days makes no second deduction. Where the month's run was approved for more days than the leaver served, the settlement
   takes back what is not owed of its contributions: on 10,000 with a last day of 20 November, everything under Law 7/1999 (500
   to the employee, 1,250 of the employer's cost), nothing under Decree-Law 57/2023, ten of thirty days for the other funds
-  (test `a_settlement_takes_back_contributions_not_owed`). Where pension details changed, approval asks to [make the draft again](#a-draft-made-again).
+  (test `a_settlement_takes_back_contributions_not_owed`). Those funds count the pay of the days served: raised from 10,000 to
+  16,000 on 16 November, the 20 days are owed on 11,500, unless the contribution salary was typed (test
+  `contributions_of_an_early_departure_follow_the_pay_of_its_days`). Where pension details changed, approval asks to [make the draft again](#a-draft-made-again).
 - **Hired again within the month they left** (two records of one person): the GPSSA month counts in full, once (Decree-Law 57/2023
   Art. 11(3): one insured person, one month), on the first record that has pay for it. All ten days of the first record unpaid,
   the new one's line has the whole contribution; typed as paid again, it goes back. A contribution on an approved run stays there,
   and other lines and settlements of the month take only what it leaves (test
-  `a_month_hired_again_in_owes_its_pension_on_the_paid_record`).
+  `a_month_hired_again_in_owes_its_pension_on_the_paid_record`), also of a share the first one has at a rate of zero: no
+  government support after a contribution on AED 20,000.
   Under Law 7/1999 the partial final month is left out and the new record's joining month counts; other funds count the days of
   each.
 - **A share larger than half the pay** (a national who joins in the last days of a month, a month mostly on unpaid
@@ -425,7 +429,8 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   Of days after the last one that the run paid at half, only that half comes back: sick 1 to 25 November on 9,000, last day the
   20th: ten days, 3,000, less the 750 withheld for five of them (test
   `a_settlement_takes_back_what_the_days_after_it_were_paid`).
-  The days earned are those to the last day less the run's unpaid days before it. Approved timesheets date theirs.
+  The days earned are those to the last day less the run's unpaid days before it. Approved timesheets date theirs, as the run
+  counted them when sickness recorded later moved them (test `a_settlement_takes_the_days_as_the_run_counted_them`).
   Unpaid days typed on the run, alone or beyond those of the timesheets applied to it, have no date, so only what is
   overpaid wherever they fell comes off: a deduction from a leaver's pay needs its basis (Art. 25). What more was
   overpaid had they fallen before the last day is shown on the settlement (`settlement.undated_overpayment`); add it
