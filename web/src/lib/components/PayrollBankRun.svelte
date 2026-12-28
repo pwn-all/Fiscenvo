@@ -48,13 +48,15 @@
 	let confirming = $state(false);
 	let checked = $state(false);
 	let valueDate = $state(uaeToday());
+	// Not before the books take the payment: a loan it recovers may be lent on a later day.
+	const firstDay = $derived([uaeToday(), run.payable_from ?? ''].sort().at(-1)!);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state('');
 
 	function ask() {
 		confirmed = resend && file ? { file_id: file.id, connection: null, account: null } : { file_id: null, connection: bank.settings.connection ?? null, account: bank.settings.account ?? null };
 		checked = false;
-		valueDate = uaeToday();
+		valueDate = firstDay;
 		errs = {};
 		confirming = true;
 	}
@@ -157,7 +159,7 @@
 		{#if resend && file}
 			<p class="small">{t('pbk.value_date')}: {date(file.value_date)}</p>
 		{:else}
-			<Field id="pbk-date" label={t('pbk.value_date')} type="date" bind:value={valueDate} min={uaeToday()} hint={t('pbk.value_date_hint')} error={errs.value_date} />
+			<Field id="pbk-date" label={t('pbk.value_date')} type="date" bind:value={valueDate} min={firstDay} hint={firstDay > uaeToday() ? t('pbk.payable_from', { date: date(firstDay) }) : t('pbk.value_date_hint')} error={errs.value_date} />
 		{/if}
 		<label class="row tight check"><input type="checkbox" bind:checked />{t('pbk.confirm_check')}</label>
 		<div class="row end wrap">

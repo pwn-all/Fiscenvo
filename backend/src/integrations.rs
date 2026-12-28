@@ -1427,6 +1427,7 @@ mod tests {
         assert!(ok(Scope::Write, Method::POST, &p("/invoices")));
         assert!(!ok(Scope::Write, Method::POST, &p("/invoices/x/issue")));
         assert!(!ok(Scope::Write, Method::DELETE, &p("/expenses/x")));
+        assert!(!ok(Scope::Write, Method::DELETE, &p("/payroll/runs/x/paid")), "a payment taken back");
         assert!(!ok(Scope::Write, Method::PUT, &p("")));
         assert!(ok(Scope::Write, Method::PUT, &p("/customers/x")));
         assert!(ok(Scope::Full, Method::POST, &p("/invoices/x/issue")));
@@ -1437,6 +1438,7 @@ mod tests {
             "/payroll/runs/x/paid",
             "/payroll/runs/x/payslips/send",
             "/payroll/runs/x/bank-details",
+            "/payroll/runs/x/reopen",
         ] {
             assert!(!ok(Scope::Write, Method::POST, &p(tail)), "{tail}");
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");

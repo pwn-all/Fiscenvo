@@ -10,7 +10,7 @@
 //! ledger, Corporate Tax and dashboards (`expenses::load_range` returns approved expenses only).
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post, routing::put};
@@ -828,6 +828,7 @@ async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let po = load(&st, &ctx, id).await?;
@@ -838,7 +839,7 @@ async fn remove(
     let gone = sqlx::query("DELETE FROM purchase_orders WHERE id = $1 AND company_id = $2 AND updated_at = $3")
         .bind(id)
         .bind(ctx.id)
-        .bind(po.updated_at)
+        .bind(v::version(&shown.updated_at)?.unwrap_or(po.updated_at))
         .execute(&mut *tx)
         .await?;
     if gone.rows_affected() == 0 {

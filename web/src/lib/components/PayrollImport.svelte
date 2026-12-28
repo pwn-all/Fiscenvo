@@ -4,8 +4,9 @@
 	import { toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, today } from '#lib/format.ts';
-	import { autoMap, mapPayroll, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
+	import { autoMap, columnCells, dateOrder, mapPayroll, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
 	import type { ImportPreset, PayrollImportReport, PayrollSettings, Run } from '#lib/payroll.ts';
+	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
@@ -18,7 +19,8 @@
 	const CREATE = ['person_id', 'routing_code', 'nationality', 'joining_date', 'monthly_gross'] as const;
 
 	let month = $state(today().slice(0, 7));
-	let dateFmt = $state<DateFormat>('DMY');
+	// The order of the dates a person chose, where no date in the file proves it.
+	let dateAnswer = $state<DateFormat | ''>('');
 	let presets = $state<ImportPreset[]>([]);
 	let presetIndex = $state(-1);
 	let presetName = $state('');
@@ -43,7 +45,6 @@
 		const p = presets[presetIndex];
 		if (!p) return void (mapping = autoMap(file.headers, 'payroll'));
 		mapping = Object.fromEntries(fields.map((f) => [f, p.columns[f] ? file!.headers.indexOf(p.columns[f]!) : -1]));
-		if (p.date_format) dateFmt = p.date_format as DateFormat;
 	}
 
 	async function pick(e: Event) {
@@ -60,6 +61,7 @@
 			const parsed = xlsx ? await readXlsx(await picked.arrayBuffer()) : parseCsv(await readText(picked));
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error('empty');
 			file = { ...parsed, name: picked.name };
+			dateAnswer = '';
 			applyPreset();
 		} catch (err) {
 			file = null;
@@ -67,10 +69,12 @@
 		}
 	}
 
+	const order = $derived(dateOrder(file ? columnCells(file.rows, ['start', 'end', 'joining_date'].map((f) => mapping[f] ?? -1)) : []));
+	const dateFmt = $derived(order.proven ?? dateAnswer);
+	const undated = $derived(!!order.sample && !dateFmt);
 	const rows = $derived(file ? file.rows.map((r, i) => ({ ...mapPayroll(r.cells, mapping, dateFmt), ...(fixes[i] ?? {}) })) : []);
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(file?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
 	const presetOpts = $derived([{ value: -1, label: t('pim.preset_auto') }, ...presets.map((p, i) => ({ value: i, label: p.name }))]);
-	const dateFmts = $derived((['DMY', 'MDY', 'YMD'] as const).map((f) => ({ value: f, label: tc('io.date', f) })));
 	const lineOf = (row: number) => file?.rows[row]?.line ?? row + 2;
 	const locked = $derived(!!report?.existing_run && !report.replaces_draft);
 	const ready = $derived(!!report && report.problems === 0 && !locked && (report.new_employees === 0 || createUnknown));
@@ -137,7 +141,6 @@
 		<div class="grid c3">
 			<Field id="pim-month" label={t('prl.month')} type="month" bind:value={month} oninput={() => (report = null)} />
 			<Field id="pim-preset" label={t('pim.preset')} bind:value={presetIndex} options={presetOpts} oninput={() => (applyPreset(), (report = null))} />
-			<Field id="pim-date" label={t('io.date_format')} bind:value={dateFmt} options={dateFmts} oninput={() => (report = null)} />
 		</div>
 		<div class="row">
 			<label class="btn">
@@ -155,6 +158,7 @@
 					<Field id="pim-map-{f}" label={fieldLabel(f)} bind:value={mapping[f]} options={columnOpts} oninput={() => (report = null)} />
 				{/each}
 			</div>
+			<DateOrder id="pim-date" {order} bind:value={dateAnswer} app={presets[presetIndex]?.name} usual={(presets[presetIndex]?.date_format || undefined) as DateFormat | undefined} oninput={() => (report = null)} />
 			<div class="row end-items">
 				<div class="grow"><Field id="pim-preset-name" label={t('pim.preset_name')} bind:value={presetName} maxlength={60} optional /></div>
 				<button type="button" class="btn" onclick={savePreset} disabled={!presetName.trim()}>{t('pim.save_preset')}</button>
@@ -214,9 +218,9 @@
 			{/if}
 
 			<div class="row end">
-				<button type="button" class="btn" onclick={check} disabled={busy || !month}>{t('io.check')}</button>
+				<button type="button" class="btn" onclick={check} disabled={busy || !month || undated}>{t('io.check')}</button>
 				{#if report}
-					<button type="button" class="btn primary" onclick={run} disabled={busy || !ready}>{t('pim.import_n', { n: report.totals.employees })}</button>
+					<button type="button" class="btn primary" onclick={run} disabled={busy || !ready || undated}>{t('pim.import_n', { n: report.totals.employees })}</button>
 				{/if}
 			</div>
 		{/if}

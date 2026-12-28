@@ -3046,8 +3046,13 @@ async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
-    remove_shown(&st, &ctx, id, None).await
+    let read = v::version(&shown.updated_at)?;
+    if read.is_some() && read != Some(load_any(&st, &ctx, id, true).await?.updated_at) {
+        return Err(changed());
+    }
+    remove_shown(&st, &ctx, id, shown.updated_at).await
 }
 
 /// Moves a draft to the trash; `shown`: the version a person confirmed, `409` if it is another one by now.

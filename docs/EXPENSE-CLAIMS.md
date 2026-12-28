@@ -239,7 +239,7 @@ All under `/api/companies/:cid/claims`. A claim not visible to the member answer
 | GET | `/claims` | any | `Claim[]`, newest first (own claims; every claim for approvers) |
 | GET | `/claims/count` | any | `{ to_decide, rejected }` for the navigation badge |
 | POST | `/claims` | any | `{ title? }` → `201 Claim` (draft) |
-| GET / PUT / DELETE | `/claims/:id` | any / claimant | `PUT { title }`; `DELETE` a draft or rejected claim → `204` |
+| GET / PUT / DELETE | `/claims/:id` | any / claimant | `PUT { title }`; `DELETE ?updated_at=` a draft or rejected claim → `204` (`409 claim_changed` when it changed since that version) |
 | POST | `/claims/:id/receipts` | claimant | `ReceiptInput & { file?: dataUrl }` → `201 Claim` |
 | PUT / DELETE | `/claims/:id/receipts/:rid` | claimant | `ReceiptInput & { file? }` (without `file` the photo stays) → `Claim` |
 | GET | `/claims/:id/receipts/:rid/file` | any | The receipt photo or PDF (after approval, the expense's attachment) |

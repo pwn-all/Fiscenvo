@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { del, downloadBlob, get, getBlob, post, postBlob, put } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post, postBlob, put, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
@@ -205,7 +205,7 @@
 		busy = kind;
 		try {
 			if (kind === 'delete') {
-				await del(`${base}/payroll/runs/${run.id}`);
+				await del(`${base}/payroll/runs/${run.id}${seen(reviewed)}`);
 				runOpen = false;
 				toast(t('prl.run_deleted'));
 			} else {
@@ -218,6 +218,11 @@
 			runs = null;
 			load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
 		} catch (e) {
+			if (e instanceof ApiError && e.error === 'draft_outdated') {
+				await openRun(reviewed.id); // names who
+				approvalError = t('prl.outdated_refused');
+				return;
+			}
 			// UAE nationals below the minimum wage: name them, and ask for the reason to approve anyway.
 			const fields = fieldErrors(e);
 			const below = Object.entries(fields).filter(([, code]) => code === 'below_emirati_minimum_wage').map(([k]) => run?.lines[Number(k.split('.')[1])]?.name ?? '');
@@ -263,6 +268,73 @@
 		try {
 			showRun(await post<Run>(`${base}/payroll/runs/${run.id}/bank-details`, { updated_at: run.updated_at }));
 			toast(t('prl.renewed'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
+	const refreshRuns = () => {
+		runs = null;
+		load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
+	};
+
+	// The staff, their insurance or their pay changed since the draft was made.
+	const outdated = $derived(run?.outdated ?? []);
+	const refusing = $derived(outdated.some((x) => x.why !== 'pay'));
+	async function redraft() {
+		if (!run || dirty) return;
+		busy = 'redraft';
+		try {
+			showRun(await post<Run>(`${base}/payroll/runs/${run.id}/redraft`, { updated_at: run.updated_at }));
+			toast(t('prl.redrafted'));
+			refreshRuns();
+		} catch (e) {
+			lineErrors = fieldErrors(e);
+			approvalError = errorText(e);
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
+	// An approval or a payment made by mistake (docs/PAYROLL.md "Taking a run back").
+	const runName = (r: Pick<RunSummary, 'kind' | 'month' | 'name'>) => (r.kind === 'settlement' ? `${t('stl.title')} · ${r.name ?? ''}` : `${t('prl.title')} · ${monthLabel(r.month)} ${r.month.slice(0, 4)}`);
+	async function reopen() {
+		if (!run) return;
+		const r = run;
+		const reason = await ask({ title: t('prl.reopen_title'), body: t(r.settlement ? 'prl.reopen_body_stl' : 'prl.reopen_body'), reason: t('prl.reopen_reason'), confirm: t('prl.reopen') });
+		if (typeof reason !== 'string') return;
+		busy = 'reopen';
+		try {
+			const send = (confirm: boolean) => post<Run>(`${base}/payroll/runs/${r.id}/reopen`, { updated_at: r.updated_at, reason, confirm });
+			let back: Run;
+			try {
+				back = await send(false);
+			} catch (e) {
+				// Downloaded: the bank may pay with the file.
+				if (!(e instanceof ApiError) || e.error !== 'file_downloaded') throw e;
+				if (!(await ask({ title: t('prl.reopen_file_title'), body: t('prl.reopen_file_body'), confirm: t('prl.reopen_file_confirm'), danger: true }))) return;
+				back = await send(true);
+			}
+			showRun(back);
+			toast(t('prl.reopened'));
+			if (r.settlement) employees = null; // the last working day it set is gone
+			refreshRuns();
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+	async function unpay() {
+		if (!run || !(await ask({ title: t('prl.unpay_title'), body: t('prl.unpay_body'), confirm: t('prl.unpay') }))) return;
+		busy = 'unpay';
+		try {
+			showRun(await del<Run>(`${base}/payroll/runs/${run.id}/paid`));
+			toast(t('prl.unpaid'));
+			refreshRuns();
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -869,10 +941,11 @@
 							{@const s = run.attendance?.find((a) => a.employee_id === l.employee_id)?.suggested ?? l.attendance!}
 							<li class="row between">
 								<span class="stack tight">
-									<span class="strong">{l.name} · {s.months.map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ')}</span>
+									<span class="strong">{[l.name, s.months.map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ')].filter(Boolean).join(' · ')}</span>
 									<span class="small muted">{t('att.prl.line', { hours: hm(s.overtime_minutes), overtime: amt(s.overtime), days: s.unpaid_days, half: s.half_pay_days, deduction: amt(s.deductions) })}</span>
 									{#if s.overpaid}<span class="small muted">{t('att.prl.overpaid', { amount: amt(s.overpaid), days: s.overpaid_days ?? 0 })}</span>{/if}
 									{#if s.unrecovered}<span class="small">{t('att.prl.unrecovered', { amount: amt(s.unrecovered) })}</span>{/if}
+									{#if s.recounted?.length}<span class="small muted">{t('att.prl.recounted', { days: s.recounted.length })}{#if s.owed}{' '}{t('att.prl.owed', { amount: amt(s.owed) })}{/if}</span>{/if}
 								</span>
 								<span class="row">
 									{#if l.attendance}<span class="badge ok">{t('att.prl.in_run')}</span>{/if}
@@ -908,6 +981,13 @@
 			{/if}
 			{#if run.left_out?.length}
 				<div class="alert warn" role="status">{t('prl.left_out', { names: run.left_out.map((x) => t('prl.left_out_name', { name: x.name, date: date(x.last_day) })).join(', ') })}</div>
+			{/if}
+			{#if outdated.length}
+				<div class="alert warn stack tight" role="status">
+					<span>{t(refusing ? 'prl.outdated' : 'prl.outdated_pay')}</span>
+					{#each outdated as x (x.employee_id)}<span class="small">{t(`prl.out_${x.why}`, { name: x.name })}</span>{/each}
+					<div class="row"><button class="btn sm" onclick={redraft} disabled={!!busy || dirty}><Icon name="refresh" size={16} />{t('prl.redraft')}</button></div>
+				</div>
 			{/if}
 			{#if run.taken_over}<div class="alert" role="status">{t('prl.taken_over', { amounts: provisions(run.taken_over) })}</div>{/if}
 			{#if run.left_over}<div class="alert warn" role="status">{t('prl.left_over', { amounts: provisions(run.left_over) })}</div>{/if}
@@ -985,9 +1065,33 @@
 						<div class="grow"><Field id="prl-paid" label={t('pay.date')} type="date" bind:value={paidOn} /></div>
 						<button class="btn" onclick={() => act('paid')} disabled={!!busy}>{t('prl.mark_paid')}</button>
 					</div>
+					{#if run.later_run}
+						{@const later = run.later_run}
+						<p class="small muted">{t('prl.reopen_later', { run: runName(later) })} <button type="button" class="link" onclick={() => openRun(later.id)}>{t('prl.open_run')}</button></p>
+					{:else if !run.bank_file || run.bank_file.status === 'rejected'}
+						<div class="row"><button class="btn ghost danger" onclick={reopen} disabled={!!busy}><Icon name="refresh" size={18} />{t('prl.reopen')}</button></div>
+					{/if}
 				{:else if run.paid_on}
 					<p class="small">{t('prl.paid_on', { date: date(run.paid_on) })}</p>
+					{#if run.bank_line}
+						<p class="small muted">{t('prl.unpay_bank')}</p>
+					{:else}
+						<div class="row"><button class="btn ghost danger" onclick={unpay} disabled={!!busy}><Icon name="refresh" size={18} />{t('prl.unpay')}</button></div>
+					{/if}
 				{/if}
+			{/if}
+			{#if run.taken_back?.length}
+				<section class="stack tight" aria-labelledby="prl-back">
+					<span id="prl-back" class="section-title">{t('prl.taken_back_title')}</span>
+					<ul class="list">
+						{#each run.taken_back as b (b.at)}
+							<li class="stack tight">
+								<span>{t('prl.taken_back', { by: b.by, at: dateTime(b.at), reason: b.reason })}</span>
+								<span class="small muted">{t('prl.approved_by', { name: b.approved_by ?? '', date: dateTime(b.approved_at ?? undefined) })} · {t('prl.net')}: {money(b.net)}{#if b.sif_at}{' · '}{t('prl.taken_back_file', { at: dateTime(b.sif_at) })}{/if}{#if b.slips_at}{' · '}{t('prl.taken_back_slips', { at: dateTime(b.slips_at) })}{/if}</span>
+							</li>
+						{/each}
+					</ul>
+				</section>
 			{/if}
 			{#key run.id}<LinkedFiles {cid} kind="payroll_run" id={run.id} />{/key}
 			{#key run}<History {cid} kind="payroll_runs" id={run.id} />{/key}

@@ -6,8 +6,9 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
-	import { LEAVE_KINDS, type Balances, type LeaveRequest } from '#lib/attendance.ts';
+	import { LEAVE_KINDS, type Balances, type LeaveRequest, type Moved } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
+	import LeaveMoved from './LeaveMoved.svelte';
 	import Picker from './Picker.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
@@ -35,6 +36,7 @@
 	let open = $state(false);
 	let form = $state({ employee_id: '', kind: 'sick', from: '', to: '', paid: true, note: '' });
 	let errors = $state<Record<string, string>>({});
+	let moved = $state<Moved[]>([]);
 	const people = $derived((data?.balances ?? []).map((b) => ({ value: b.employee_id, label: b.name })));
 	const kinds = $derived(LEAVE_KINDS.map((k) => ({ value: k, label: t(`att.leave.${k}`), hint: t(`att.leave_hint.${k}`) })));
 
@@ -43,7 +45,8 @@
 		busy = true;
 		errors = {};
 		try {
-			await post(base, { ...form, to: form.to || form.from, note: form.note.trim() || null });
+			const saved = await post<{ moved?: Moved[] }>(base, { ...form, to: form.to || form.from, note: form.note.trim() || null });
+			moved = saved.moved ?? [];
 			open = false;
 			toast(t('att.leave_recorded'));
 			load();
@@ -72,6 +75,7 @@
 {:else}
 	<div class="stack loose">
 		{#if !data.annual_leave_days}<div class="alert warn" role="status">{t('att.choose_counting')}</div>{/if}
+		<LeaveMoved {moved} />
 		<section class="card flush" aria-labelledby="att-bal">
 			<div class="row between pad">
 				<h2 id="att-bal" class="card-title">{t('att.balances')}</h2>

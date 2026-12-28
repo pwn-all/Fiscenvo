@@ -3867,8 +3867,9 @@ async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
-    remove_shown(&st, &ctx, id, None).await
+    remove_shown(&st, &ctx, id, shown.updated_at).await
 }
 
 /// Moves a purchase to the trash; `shown`: the version a person confirmed, `409` if it is another one by now.

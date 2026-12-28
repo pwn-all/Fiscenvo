@@ -2610,3 +2610,58 @@ async fn a_corrected_bill_is_held_from_who_entered_it() {
     layla.ok("POST", &approve, Some(release)).await;
     assert_eq!(ceo.ok("GET", &po, None).await["bills"][0]["hold"], "approved");
 }
+
+/// A deletion names the version the person saw, like an edit: of a draft someone else changed since, nothing is deleted.
+#[tokio::test]
+async fn a_draft_changed_since_it_was_read_is_not_deleted() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("stale-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let customer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                           "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = b.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let order = |quantity: &str| {
+        json!({ "supplier": { "name": "Office Mart" }, "issue_date": "2026-01-05", "currency": "AED",
+                "lines": [{ "description": "A4 paper, box", "quantity": quantity, "unit_code": "C62", "unit_price": "10",
+                            "tax_category": "S" }] })
+    };
+    let bill = |text: &str| {
+        json!({ "date": "2026-01-05", "supplier_name": "Office Mart", "supplier_country": "AE", "document_number": "OM-1",
+                "description": text, "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+                "treatment": "standard", "recoverable_percent": "100" })
+    };
+    let invoice = |quantity: &str| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-01-05", "due_date": "2026-02-05",
+                "currency": "AED", "payment_means": "10", "transaction_flags": "00000000",
+                "lines": [{ "description": "Work", "item_type": "S", "quantity": quantity, "unit_code": "C62",
+                            "unit_price": "1000", "tax_category": "S" }] })
+    };
+    for (path, read, change, code) in [
+        ("purchase-orders", order("1"), order("2"), "purchase_order_changed"),
+        ("expenses", bill("Paper"), bill("Paper and toner"), "expense_changed"),
+        ("invoices", invoice("1"), invoice("2"), "invoice_changed"),
+        ("claims", json!({ "title": "Taxi" }), json!({ "title": "Taxis in May" }), "claim_changed"),
+    ] {
+        let seen = b.ok("POST", &format!("{base}/{path}"), Some(read)).await;
+        let one = format!("{base}/{path}/{}", seen["id"].as_str().unwrap());
+        let now = b.ok("PUT", &one, Some(change)).await;
+        let delete = |v: &Value| format!("{one}?updated_at={}", v["updated_at"].as_str().unwrap());
+        let (status, err) = b.call("DELETE", &delete(&seen), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some(code)), "{path}: {err}");
+        assert!(b.call("DELETE", &delete(&now), None).await.0.is_success(), "{path}");
+    }
+}

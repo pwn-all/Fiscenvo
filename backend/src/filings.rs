@@ -593,6 +593,28 @@ pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIte
     Ok(())
 }
 
+/// `409 ct_return_approved` when an approved or filed Corporate Tax return, the company's or its Tax Group's, counted the
+/// books of `day`. Such a return locks no period (docs/CORPORATE-TAX.md "Filing"): this is for taking back an entry it was
+/// approved with.
+pub(crate) async fn ensure_ct_open(st: &AppState, ctx: &CompanyCtx, day: Date) -> AppResult<()> {
+    let own: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'ct' \
+         AND status IN ('approved', 'submitted', 'filed') AND period_start <= $2 AND period_end >= $2)",
+    )
+    .bind(ctx.id)
+    .bind(day)
+    .fetch_one(&st.db)
+    .await?;
+    let groups = crate::tax_group::memberships(st, ctx).await?;
+    if own || groups.iter().any(|g| g.filed_intervals().iter().any(|(s, e)| *s <= day && day <= *e)) {
+        return Err(AppError::conflict(
+            "ct_return_approved",
+            "The Corporate Tax return of this period is approved or filed with it: reopen that return first",
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Figures
 // ---------------------------------------------------------------------------

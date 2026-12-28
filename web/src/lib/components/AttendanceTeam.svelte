@@ -8,6 +8,7 @@
 	import { date } from '#lib/format.ts';
 	import { hm, uaeTime, type Punch, type Team } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
+	import LeaveMoved from './LeaveMoved.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
 
@@ -72,6 +73,7 @@
 	<div class="skeleton" style="height: 220px"></div>
 {:else}
 	<div class="stack loose">
+		<LeaveMoved moved={team.moved} />
 		<section class="card flush" aria-labelledby="att-who">
 			<div class="row between pad">
 				<h2 id="att-who" class="card-title">{t('att.who_in')}</h2>

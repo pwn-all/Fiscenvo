@@ -72,7 +72,8 @@ joining day); saved without a day, the pay counts from there.
   today. The same pay saved with another day moves the change. The pay before it, saved from the same day, withdraws it.
   Another pay from a later day follows it; from an earlier day it replaces it.
 - **Approved runs keep their pay.** A change from a day in a month already approved pays nothing back: add the difference as
-  variable pay. A draft keeps the pay it was made with: delete it and create it again.
+  variable pay, or [take the run back](#taking-a-run-back). A draft keeps the pay it was made with until it is
+  [made again](#a-draft-made-again).
 - The pays before the present one stay on the employee (`pay_before`), taken from the version each change replaced. Who made
   the change and when is in the amendment history.
 
@@ -104,7 +105,9 @@ joining day); saved without a day, the pay counts from there.
 4. **Mark as paid** with the payment date, or match the WPS transfer on the bank statement to the run
    ([BANK.md](BANK.md#payroll-runs-and-returned-salaries)).
 
-Only draft runs can be edited or deleted; of an approved one only the bank details can be renewed. Employees with any run, loan, advance, attendance or leave
+Only draft runs can be edited or deleted; of an approved one only the bank details can be renewed, unless its approval is
+[taken back](#taking-a-run-back). A deletion names the version the person saw (`DELETE …/runs/:id?updated_at=`): a draft someone
+changed since is not deleted (`409 run_changed`). Employees with any run, loan, advance, attendance or leave
 record cannot be deleted. Set their last working day instead.
 
 **Attendance.** A draft run lists what each employee's approved attendance timesheets suggest: overtime
@@ -114,6 +117,12 @@ admin adds them per employee with **Add to the run**; nothing is added silently,
 again never counts twice, and **Take out** reverses them. Rules and legal sources:
 [ATTENDANCE.md → Payroll](ATTENDANCE.md#payroll). A run changed by someone else since it was opened (edited, approved, paid or
 replaced by an import) is not saved, approved or deleted: `409 run_changed`, reload it.
+
+**An unpaid day is taken off once**, whichever run is approved first. A timesheet added to a later run gives back only the days
+the month's approved run did not leave unpaid. The other way round, when an approved later run took unpaid days of the month
+back, days typed on the month's draft are refused (`422 lines.N.leave_days: taken_by_later_run`): set them to 0, and enter a
+day the timesheet does not have as an absence deduction. September's one day on 9,000, taken back by October: 9,000 + 8,700
+(test `an_absence_is_taken_off_once_whichever_run_is_approved_first`).
 
 **Timesheets are paid at the figures reviewed.** When an earlier month's run is approved at another pay after its
 timesheet was added to a draft, or the overtime rates change, the draft's figures are out of date: its `attendance` marks
@@ -126,6 +135,48 @@ and the payment on its date. A run for a month that ends in a closed period (a f
 or before the date the books are closed up to, [LEDGER.md → Closing the books](LEDGER.md#closing-the-books))
 cannot be created, imported or approved, and a run cannot be marked paid on a date in a closed period
 (`409 period_locked`).
+
+### A draft made again
+
+A draft is made from the staff of the day. Approval compares it with who is employed in the month now and with their pension
+and savings scheme, and refuses it with the names when they differ (`409 draft_outdated`): someone who joined since, a last
+working day set or moved, an insurance or a scheme registered or changed. Otherwise the WPS file would leave out a worker and
+the books a contribution. The draft shows them before (`outdated`), and **Make the draft again** (`POST …/runs/:id/redraft`)
+makes its lines from the staff, pay, insurance and loans of now. What was typed for those who stay is kept: variable pay,
+unpaid days, deductions (a skipped instalment stays skipped), encashed leave, tickets; their timesheets are added again at the
+new pay, and the claims of those who stay are still paid with it. A new pay alone is shown and does not stop the approval.
+An imported register pays whom the other system paid and is not compared (test
+`a_draft_the_staff_outgrew_is_not_approved`).
+
+### Taking a run back
+
+An approved pay run or final settlement that turns out wrong is taken back with **Take back the approval**
+(`POST …/runs/:id/reopen` with a `reason`; owners and admins, API tokens with the `full` scope). It is a draft again and has
+done nothing: its entries, provisions and provisions taken over, loan instalments, encashed leave and pension shares carried
+leave the books and balances, its timesheets and claims can be taken out or changed, and a claim paid by its own transfer
+meanwhile is no longer the run's. A settlement also gives back the last working day it set; one entered before it stays. Then
+correct what was wrong, [make the draft again](#a-draft-made-again) (a settlement: delete it and create it again) and approve.
+The books, provisions, slips, loans, claims and time are then those of a run that was right at once (tests
+`an_approval_taken_back_leaves_what_the_right_one_would_have`,
+`a_settlement_taken_back_leaves_what_the_right_one_would_have`).
+
+- **A change of pay** saved while the run was approved counts from the month after it: set its first day to the run's month, or
+  save the change after taking the run back.
+- **What stands in the way** has its own answer, each `409`: the run is marked as paid (`run_paid`) or a bank line is matched to
+  it (`paid_by_bank`: undo the match there); the bank has, or may have, its file (`run_with_bank`; after a rejection it can go);
+  a run or settlement approved later counts on it (`later_run` names it, and the run's `later_run`): it pays one of the same
+  people, left out the leaver the settlement paid off, or shared out provisions brought in, so approvals are taken back in the
+  reverse order; the month is in a filed VAT period or closed books (`period_locked`); an approved or filed Corporate Tax
+  return counted it (`ct_return_approved`); the leaver was hired again as a new employee (`hired_again`).
+- **A WPS file that was downloaded** may be paid by the bank: the request needs `confirm: true`, the word that the bank did not
+  get it (`409 file_downloaded` before). The run approved again may then go through the bank or give a new file.
+- **What it had given out stays on record** (`taken_back`): who approved it and when, its net, when the WPS file was downloaded
+  and the salary slips were emailed, who took it back and why. The files stay in the archive, and the slips' links go on
+  showing the old figures until they expire. The record goes with the draft when the draft is deleted; the audit log
+  (`payroll.run_reopened`: the run, its month and kind, whether a file was downloaded) and the amendment history stay.
+- **A payment marked by hand** is taken back with **Take back the payment** (`DELETE …/runs/:id/paid`): the run is approved and
+  owed again, with the claims it paid. Refused in a closed period or one an approved Corporate Tax return counted, while a bank
+  line is matched (`paid_by_bank`) and while the bank returned one of its salaries (`salary_returned`).
 
 ## Deductions
 
@@ -225,7 +276,7 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   contribution salary, and review typed salaries each January: they stay until changed.
 - **A draft keeps the pay it was made with.** Saved again or given its timesheets after the employee's pay changed, a line's
   pension and savings-scheme contributions still count its own basic pay and allowances, and a typed contribution salary
-  as it was when the line was made. To take the new pay, delete the draft and create it again. November drafted on a
+  as it was when the line was made. To take the new pay, [make the draft again](#a-draft-made-again). November drafted on a
   basic of 20,000 and saved after a raise to 24,000: a DEWS contribution of 1,666.00 (test
   `a_drafts_contributions_keep_the_pay_it_was_made_with`). Changed rates and a salary typed for the first time count at
   the next save. Lines made before the allowances were kept on them follow the employee.
@@ -236,7 +287,7 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   contribution (Decree-Law 33/2021 Art. 33). An insured person who asks the fund to continue during unpaid leave bears
   the contributions: they are paid outside the run. If the settlement pays the last salary days, it carries their
   share of the contribution. Earlier days on the regular run carry the remainder. A settlement without salary
-  days makes no second deduction. Where pension details changed, recreate the draft before approval.
+  days makes no second deduction. Where pension details changed, approval asks to [make the draft again](#a-draft-made-again).
 - **Hired again within the month they left** (two records of one person): the GPSSA month counts in full on the first record,
   so the new one's line has no contribution for that month (Decree-Law 57/2023 Art. 11(3): one insured person, one month).
   Under Law 7/1999 the partial final month is left out and the new record's joining month counts; other funds count the days of
@@ -338,7 +389,7 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   The new run excludes the final days already covered. For a leaver earning AED 6,000 through 15 April,
   a settlement covering 15 days pays AED 3,000 and leaves the employee off April payroll. A settlement
   covering only five days leaves the earlier ten on payroll. Approval also checks service dates across
-  months. Recreate a draft if an employee left earlier or their joining date moved past the start of the line.
+  months. [Make the draft again](#a-draft-made-again) if an employee left earlier or their joining date moved.
   A settlement cannot precede a later month of approved salary.
 - **Salary paid past the last day is recovered.** When the month's approved run paid more days than the leaver
   worked (a run approved around the 25th for the whole month, then a last day of the 15th) and the settlement pays
@@ -612,6 +663,9 @@ connection changed meanwhile, nothing is sent (`409 bank_mode_changed`).
 - What goes: the run's SIF exactly as **Download WPS file** builds it, with the account, the payment date and the
   purpose (`salary`, or `end_of_service` for a final settlement). Each line's IBAN (or a 14 to 16 digit salary card)
   and amounts are checked first; the bridge checks the file again (count and total of the `SCR` record, AED).
+- **Not before the books take it.** The payment is booked on the payment date, so a day before a loan or advance the run
+  recovers was paid out, or in a closed period, is refused before anything is sent (`409 pays_too_early`, naming the first day
+  that works; the run's `payable_from`).
 - **Once only.** The file is stored (sealed, `payroll_bank_files`) before it leaves; its id is the idempotency key
   from which the bridge derives the bank's reference. One file per run is with the bank at a time: pressing again
   returns it. When the bank did not answer (`unknown`), **Send again** asks the bank first and takes its answer when
@@ -675,7 +729,8 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
 2. **Map the columns.** Headers are matched automatically. You can change the mapping and save it
    as a **preset** for the company, for example one per payroll provider. Presets are stored
    encrypted with the payroll settings. No provider formats are built in; "Detect from headers" is
-   the generic preset.
+   the generic preset. Dates are read in the order one of them proves (the 25th is no month) for the whole file; when none
+   does, choose it before checking. The order a preset was saved with is only said.
 
    | Field | Notes |
    | ----- | ----- |
@@ -931,15 +986,17 @@ All routes require Owner or Admin.
 | GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?, off_payroll?` (`422 person_id \| emirates_id: taken` when a current employee has it; with `off_payroll: true` the pay and bank details are optional; read only: `payroll_ready`, `fixed_monthly` (today's), `coming_pay: { from, fixed_monthly }`, `next_pay_from`, `pay_before: [{ from?, basic, housing, transport, other_allowances }]`) |
 | GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | PUT: also `pay_from` (`YYYY-MM-DD`, the first day of a changed pay; left out, `next_pay_from`; `422 pay_from: invalid_date`), `409 employee_settled` when the dates put service after an approved final settlement. DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
-| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay, `409 all_settled` when final settlements ended everybody's service; those `off_payroll` are left out). A draft regular run's `GET` has `left_out: [{ employee_id, name, last_day }]` |
-| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }], preview? }` (drafts only; `409 run_changed` when changed meanwhile; `preview: true` answers the run as it would be and saves nothing) |
-| POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
+| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay, `409 all_settled` when final settlements ended everybody's service; those `off_payroll` are left out). A draft regular run's `GET` has `left_out: [{ employee_id, name, last_day }]` and `outdated: [{ employee_id, name, why: added \| left \| coverage \| pay }]` |
+| GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }], preview? }` (drafts only; `409 run_changed` when changed meanwhile; `preview: true` answers the run as it would be and saves nothing). `DELETE ?updated_at=` (a draft; `409 run_changed` when changed since that version) |
+| POST | `/api/companies/:cid/payroll/runs/:id/redraft` | `{ updated_at? }`: makes a regular draft again from the staff of now, keeping what was typed → the run; `409 not_draft \| settlement_run \| imported_run \| run_changed \| payroll_details_missing`, `422 lines.N.leave_days: out_of_range`, `422 lines.N.deductions: exceeds_pay` |
+| POST | `/api/companies/:cid/payroll/runs/:id/reopen` | `{ reason, updated_at?, confirm? }`, approved → draft ([Taking a run back](#taking-a-run-back)); `409 not_approved \| run_paid \| paid_by_bank \| run_with_bank \| later_run \| period_locked \| ct_return_approved \| file_downloaded \| hired_again \| run_changed \| bank_file_busy`; tokens need `full`. An approved run's `GET` has `later_run` and `payable_from`, every run's `taken_back` |
+| POST, DELETE | `/api/companies/:cid/payroll/runs/:id/paid` | POST `{ date }`, approved → paid; DELETE takes back a payment marked by hand, paid → approved (`409 not_paid \| paid_by_bank \| salary_returned \| period_locked \| ct_return_approved`); tokens need `full` |
 | POST | `/api/companies/:cid/payroll/runs/:id/bank-details` | `{ updated_at }`: an approved run, nothing of it paid or with the bank, takes its employees' routing codes, IBANs and labour card numbers of today → the run; `409 not_approved \| details_with_bank \| run_changed \| bank_file_busy`, `422 lines.N.iban \| routing_code \| person_id: invalid`; tokens need `full`. An approved run's `GET` lists who has other details now: `details_changed: [employee_id]` |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |
 | POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested, changed }]` (`changed`: the line does not have these figures) |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision; `pension` (the scheme) and `settlement_id` (settled) |
 | PUT | `/api/companies/:cid/payroll/runs/:id` | also `lines[].deduction_items: [{ kind, amount, loan_id?, note? }]` (every typed deduction; without it `deductions` is one `other` deduction) |
-| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| run_under_85, employee_id? }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice), `409 settlement_changed` (what a draft settlement was worked out from changed), `409 attendance_changed` (the figures of a line's timesheets did), `409 same_person` (two lines pay one person for the same days) |
+| POST | `/api/companies/:cid/payroll/runs/:id/approve` | `{ updated_at, minimum_wage_override? }`. Send the exact `updated_at` returned with the reviewed draft. Missing revision gives `422` and stale revision gives `409 run_changed`; answers the run with `warnings: [{ code: under_85 \| run_under_85, employee_id? }]`; `422 lines.N: below_emirati_minimum_wage`, `422 lines.N.deductions: exceeds_legal_limit`, `422 lines.N.deduction_items.K.loan_id: consent_required`, `…amount: exceeds_balance`; `409 salary_paid_by_run \| salary_paid_by_settlement` (a leaver's last month paid twice), `409 settlement_changed` (what a draft settlement was worked out from changed), `409 attendance_changed` (the figures of a line's timesheets did), `409 same_person` (two lines pay one person for the same days), `409 draft_outdated` (who is employed, or how they are insured, changed since the draft was made), `422 lines.N.leave_days: taken_by_later_run` |
 | GET | `/api/companies/:cid/payroll/runs/:id/pension` | CSV of the run's pension contributions by scheme |
 | GET, POST | `/api/companies/:cid/payroll/loans?employee_id=` | Loan: `{ employee_id, kind: loan \| advance, date, amount, instalment, start_month: "YYYY-MM", paid_from?, consent_file?, note? }` → with `balance`, `recovered`, `recoveries` |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/loans/:id` | `409 loan_recovered`, `409 loan_in_run` |
@@ -949,7 +1006,7 @@ All routes require Owner or Admin.
 | GET | `/api/companies/:cid/payroll/bank` | `{ settings: { connection?, account?, registration_number?, emirates_id? }, connections: [{ id, provider, name, sandbox, features, accounts: [{ id, name, currency }] }], features, sandbox?, error?, wps_status?: { checked_at, months: [{ month, status, date? }] }, wage_check?: { checked_at, items: [{ kind: missing \| extra \| wage, … }] } }`; `features` lists what the chosen connection offers of `payroll_files`, `wps_status`, `wage_verification` |
 | PUT | `/api/companies/:cid/payroll/bank/settings` | `{ connection: id \| null, account?, registration_number?, emirates_id? }` → as `GET`; `422 connection: invalid \| not_supported`, `account: invalid \| other_currency`, `registration_number`, `emirates_id: invalid`; tokens need `full` |
 | POST | `/api/companies/:cid/payroll/bank/wps-status`, `/api/companies/:cid/payroll/bank/employees` | asks the bank for the ministry's WPS status or worker list → as `GET`; `409 bank_not_configured`, `409 not_supported`, `bank_*` errors ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#protocol-v1)); `429` after 20 an hour; tokens need `full` |
-| POST | `/api/companies/:cid/payroll/runs/:id/bank/submit` | `{ mode: sandbox \| live, value_date?, file_id?, connection?, account? }` (`file_id`: the `unknown` file the confirmation sends again, required to send one again; `connection`, `account`: the connection and account a new file's confirmation named; any of them changed meanwhile, or a new file confirmed while the run has an `unknown` one: `409 bank_file_changed`, nothing sent) → the file `{ id, status, reference?, code?, sandbox, provider, account, value_date, by, sent_at, checked_at?, records: [{ row, status, code?, employee_id?, name? }] }`; a run with a file not rejected gets it back (an `unknown` one: the bank is asked, and it goes again under its key only after `not_found`, else `409 bank_file_unconfirmed`); `409 not_approved`, `409 bank_not_configured`, `409 not_supported`, `409 bank_mode_changed`, `409 bank_file_busy`, `409 nothing_to_pay`, `409 payroll_settings_missing`, `422 value_date: out_of_range`, `422 lines.N.iban: invalid_iban`; tokens need `full` |
+| POST | `/api/companies/:cid/payroll/runs/:id/bank/submit` | `{ mode: sandbox \| live, value_date?, file_id?, connection?, account? }` (`file_id`: the `unknown` file the confirmation sends again, required to send one again; `connection`, `account`: the connection and account a new file's confirmation named; any of them changed meanwhile, or a new file confirmed while the run has an `unknown` one: `409 bank_file_changed`, nothing sent) → the file `{ id, status, reference?, code?, sandbox, provider, account, value_date, by, sent_at, checked_at?, records: [{ row, status, code?, employee_id?, name? }] }`; a run with a file not rejected gets it back (an `unknown` one: the bank is asked, and it goes again under its key only after `not_found`, else `409 bank_file_unconfirmed`); `409 not_approved`, `409 bank_not_configured`, `409 not_supported`, `409 bank_mode_changed`, `409 bank_file_busy`, `409 nothing_to_pay`, `409 payroll_settings_missing`, `409 pays_too_early`, `422 value_date: out_of_range`, `422 lines.N.iban: invalid_iban`; tokens need `full` |
 | POST | `/api/companies/:cid/payroll/runs/:id/bank/status` | asks the bank about the run's file when it is not final → the file (with `error` when the bank did not answer); tokens need `full` |
 | GET, POST | `/api/companies/:cid/people/:id/certificates` | POST `{ kind: experience \| salary, addressee?, request_id? }` → PDF; GET → `[{ id, kind, status: requested \| issued \| rejected, number, addressee, note, requested_at, issued_at, issued_by, downloadable }]`; Payroll and People access; `409 no_settlement`, `409 employee_left`, `409 not_requested` |
 | POST | `/api/companies/:cid/people/:id/certificates/:cert/reject` | `{ note? }`: refuses an employee's request (`409 not_requested`) |

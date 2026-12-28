@@ -1,0 +1,305 @@
+//! A regular draft against the staff as they are now (docs/PAYROLL.md "A draft made again"): its lines are made from the
+//! employees of the day, so someone hired, a last working day set or an insurance registered since would be left out of
+//! the pay, the WPS file and the contributions. Approval refuses such a draft (`outdated`), and `redraft` makes it again
+//! with what was typed for those who stay on it.
+use axum::Json;
+use axum::extract::{Path, State};
+use rust_decimal::Decimal;
+use serde::Deserialize;
+use serde_json::{Value, json};
+use time::Date;
+use uuid::Uuid;
+
+use super::{
+    Employee, Run, RunLine, imported, keep_employees, left_out_settled, load_employees, load_run, load_runs, loans,
+    month_bounds, new_line, pension, pension_owed, provisions, salary_period, save_run_in, set_pension, settled,
+    settlement,
+};
+use crate::AppState;
+use crate::company::{CompanyCtx, Role};
+use crate::error::{AppError, AppResult};
+use crate::validate::{Errors, Input};
+
+/// The lines of a regular run for the month from `start`, with the employees and the terms they were made from. `runs`:
+/// the others.
+pub(super) async fn lines(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    runs: &[Run],
+    start: Date,
+) -> AppResult<(Vec<RunLine>, Vec<Employee>, provisions::Terms)> {
+    let end = month_bounds(start).1;
+    // Those not on payroll (partners, contractors) were marked so on purpose and are never in a run.
+    let employees: Vec<Employee> = load_employees(st, ctx).await?.into_iter().filter(|e| !e.data.off_payroll).collect();
+    // People (HR) adds employees before their pay is set (docs/PEOPLE.md): nobody employed in the month is left
+    // out unseen, paid zero, or paid without a labour card number and bank details. All of them are named.
+    let missing: Vec<&str> = employees
+        .iter()
+        .filter(|e| e.data.active_in(start, end).is_some() && e.data.validate().is_err())
+        .map(|e| e.data.name.as_str())
+        .collect();
+    if !missing.is_empty() {
+        let more = if missing.len() > 20 { format!(" and {} more", missing.len() - 20) } else { String::new() };
+        return Err(AppError::conflict(
+            "payroll_details_missing",
+            format!(
+                "Not paid in a run until their salary and bank details are set in Payroll → Employees, or they are \
+                 marked not on payroll: {}{more}",
+                missing[..missing.len().min(20)].join(", ")
+            ),
+        ));
+    }
+    let loans = loans::load(st, ctx, None).await?;
+    let mut terms = provisions::Terms::load(st, ctx).await?;
+    terms.bases = pension::bases(st, ctx, &employees, runs, start).await?;
+    let mut lines: Vec<RunLine> = employees
+        .iter()
+        .filter_map(|e| {
+            let (from, to, leave_days) = salary_period(e, runs, start, end)?;
+            Some(RunLine { leave_days, ..new_line(e, from, to, &terms) })
+        })
+        .collect();
+    if lines.is_empty() {
+        let names: Vec<&str> = left_out_settled(&employees, runs, start, end).into_iter().map(|x| x.1).collect();
+        if !names.is_empty() {
+            return Err(AppError::conflict(
+                "all_settled",
+                format!(
+                    "Nobody to pay: a final settlement already ended the service of {}. If they stay or came back, set \
+                     their last working day to the one settled and add them as new employees",
+                    names.join(", ")
+                ),
+            ));
+        }
+        return Err(AppError::conflict("no_employees", "No employees are employed in this month"));
+    }
+    for l in &mut lines {
+        // The instalments due, suggested: an admin removes one to skip the month, which extends the schedule.
+        l.deduction_items = loans::due(&loans, runs, l.employee_id, start);
+        l.allocate(pension_owed(runs, l.employee_id, end), Decimal::ZERO);
+    }
+    Ok((lines, employees, terms))
+}
+
+/// Whom a regular draft no longer fits, and why: `added` (employed in the month and not on it), `left` (not employed on
+/// all its days, or for others too), `coverage` (another pension or savings scheme) or `pay`. Approval refuses all but
+/// `pay`: a draft keeps the pay it was made with. A register pays whom the other payroll system paid.
+pub(super) async fn outdated<'a>(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    run: &Run,
+    runs: &[Run],
+    employees: &'a [Employee],
+) -> AppResult<Vec<(&'a Employee, &'static str)>> {
+    if run.kind != "regular" || imported(run) {
+        return Ok(Vec::new());
+    }
+    let mut terms = provisions::Terms::load(st, ctx).await?;
+    // With the draft among the runs: in the year's base month its own pay is the base.
+    terms.bases = pension::bases(st, ctx, employees, runs, run.month).await?;
+    Ok(employees.iter().filter_map(|e| Some((e, differs(run, runs, e, &terms)?))).collect())
+}
+
+fn differs(run: &Run, runs: &[Run], e: &Employee, terms: &provisions::Terms) -> Option<&'static str> {
+    let (start, end) = month_bounds(run.month);
+    let due = salary_period(e, runs, start, end).filter(|_| !e.data.off_payroll);
+    let Some(l) = run.data.lines.iter().find(|l| l.employee_id == e.id) else { return due.map(|_| "added") };
+    let (from, to) = l.period();
+    // The days a settlement of the month pays are checked against the line's own (`overlaps_salary`).
+    let fits = match settled(runs, e.id) {
+        Some(s) => to <= s.booked_on() && e.data.active_in(from, to) == Some((from, to)),
+        None => due.is_some_and(|(a, b, _)| (a, b) == (from, to)),
+    };
+    if !fits {
+        return Some("left");
+    }
+    let mut now = l.clone();
+    set_pension(&mut now, e, terms);
+    let share = |l: &RunLine| l.pension.clone().map(|c| pension::Contribution { typed: false, ..c });
+    if share(&now) != share(l) || now.scheme != l.scheme {
+        return Some("coverage");
+    }
+    let made = new_line(e, from, to, terms);
+    ((made.basic, made.fixed, &made.pay_parts) != (l.basic, l.fixed, &l.pay_parts)).then_some("pay")
+}
+
+/// Takes what was typed on `was` into the line made again: variable pay, deductions (instalments skipped included),
+/// unpaid days, encashed leave and the ticket. Its timesheets are added again by the caller.
+fn keep_typed(l: &mut RunLine, was: &RunLine) {
+    let mut was = was.clone();
+    was.itemise();
+    was.take_attendance();
+    l.variable = was.variable;
+    l.deduction_items = was.deduction_items;
+    l.leave_days = l.leave_days.max(was.leave_days);
+    l.air_ticket = was.air_ticket;
+    // At the wage of now, as saving the days would.
+    l.leave_encashment = was
+        .leave_encashment
+        .map(|x| provisions::Encashment { days: x.days, amount: settlement::days_of(l.fixed, x.days) });
+}
+
+#[derive(Deserialize)]
+pub(super) struct RedraftIn {
+    updated_at: Option<String>,
+}
+
+/// POST /payroll/runs/:id/redraft: makes a regular draft again from the employees, their pay, insurance and loans as they
+/// are now. The run stays the same one, with its claims and what was typed for those who are still on it.
+pub(super) async fn redraft(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    Input(req): Input<RedraftIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    let mut run = load_run(&st, &ctx, id).await?;
+    if run.status != "draft" {
+        return Err(AppError::conflict("not_draft", "Only a draft run can be changed"));
+    }
+    if let Some(revision) = &req.updated_at {
+        run.check_revision(revision)?;
+    }
+    if run.kind != "regular" {
+        return Err(AppError::conflict(
+            "settlement_run",
+            "Delete the draft settlement and create it again to change it",
+        ));
+    }
+    if imported(&run) {
+        return Err(AppError::conflict(
+            "imported_run",
+            "An imported run pays what its register says: import the register again",
+        ));
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    // Every run locked, as `post_attendance` does: the timesheets taken again are taken by this run alone.
+    sqlx::query("SELECT id FROM payroll_runs WHERE company_id = $1 ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .execute(&mut *tx)
+        .await?;
+    let mut runs = load_runs(&st, &ctx).await?;
+    runs.retain(|r| r.id != id);
+    let (lines, employees, terms) = lines(&st, &ctx, &runs, run.month).await?;
+    let old = std::mem::replace(&mut run.data.lines, lines);
+    let before = |id: Uuid| old.iter().find(|l| l.employee_id == id);
+    for l in &mut run.data.lines {
+        if let Some(was) = before(l.employee_id) {
+            keep_typed(l, was);
+        }
+    }
+    let suggested = super::attendance_suggestions(&st, &ctx, &run, &runs).await?;
+    let booked_on = run.booked_on();
+    let mut e = Errors::default();
+    for (i, l) in run.data.lines.iter_mut().enumerate() {
+        let Some(was) = before(l.employee_id) else { continue };
+        if was.attendance.is_some()
+            && let Some((_, a)) = suggested.iter().find(|(id, _)| *id == l.employee_id)
+        {
+            l.add_attendance(a.clone());
+        }
+        // The unpaid days decide whether the month is contribution time.
+        if let Some(emp) = employees.iter().find(|x| x.id == l.employee_id) {
+            set_pension(l, emp, &terms);
+        }
+        l.allocate(pension_owed(&runs, l.employee_id, booked_on), Decimal::ZERO);
+        if l.leave_days > l.days() {
+            e.add(format!("lines.{i}.leave_days"), "out_of_range");
+        } else if l.net() < Decimal::ZERO {
+            e.add(format!("lines.{i}.deductions"), "exceeds_pay");
+        }
+    }
+    e.finish()?;
+    let staff: Vec<Uuid> = run.data.lines.iter().map(|l| l.employee_id).collect();
+    keep_employees(&mut tx, &ctx, &staff).await?;
+    crate::revisions::track(&mut tx, &ctx, "payroll_runs", id, &run.data).await?;
+    run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
+    // Nobody left on the run has a claim paid with it.
+    crate::claims::leave_run(&mut tx, &ctx, id, |_, employee| employee.is_none_or(|e| staff.contains(&e))).await?;
+    ctx.audit_tx(&mut tx, "payroll.run_updated", json!({ "run_id": id, "made_again": true })).await?;
+    tx.commit().await?;
+    Ok(Json(super::run_json(&st, &ctx, &run).await?))
+}
+
+#[cfg(test)]
+mod tests {
+    use time::OffsetDateTime;
+    use time::macros::date;
+
+    use super::*;
+    use crate::payroll::{Applied, Deduction, EmployeeData, RunData};
+
+    fn staff(id: u128, joined: &str) -> Employee {
+        let data = EmployeeData {
+            name: format!("Employee {id}"),
+            joining_date: joined.into(),
+            nationality: "IN".into(),
+            basic: Decimal::from(12_000),
+            ..Default::default()
+        };
+        Employee { id: Uuid::from_u128(id), data }
+    }
+
+    /// November's draft of one employee against the staff as it is changed after: who joined, who left, a savings scheme
+    /// registered (12,000 × 5.83% = 699.60 the draft lacks), and a new pay, which alone the draft may keep.
+    #[test]
+    fn a_draft_is_compared_with_the_staff_of_now() {
+        let terms = provisions::Terms::default();
+        let made = staff(1, "2024-01-01");
+        let (from, to) = (date!(2026 - 11 - 01), date!(2026 - 11 - 30));
+        let run = Run {
+            id: Uuid::from_u128(9),
+            month: from,
+            status: "draft".into(),
+            kind: "regular".into(),
+            data: RunData { lines: vec![new_line(&made, from, to, &terms)], ..Default::default() },
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let why = |e: &Employee| differs(&run, &[], e, &terms);
+        assert_eq!(why(&made), None);
+        assert_eq!(why(&staff(2, "2026-11-16")), Some("added"));
+        assert_eq!(why(&staff(2, "2026-12-01")), None, "joins after the month");
+        let mut partner = staff(2, "2020-01-01");
+        partner.data.off_payroll = true;
+        assert_eq!(why(&partner), None);
+        let changed = |f: fn(&mut EmployeeData)| {
+            let mut e = staff(1, "2024-01-01");
+            f(&mut e.data);
+            e
+        };
+        assert_eq!(why(&changed(|d| d.end_date = Some("2026-11-20".into()))), Some("left"));
+        assert_eq!(why(&changed(|d| d.joining_date = "2026-11-05".into())), Some("left"));
+        assert_eq!(why(&changed(|d| d.off_payroll = true)), Some("left"));
+        let insured = changed(|d| {
+            d.eos = Some(provisions::Eos { scheme: "savings".into(), from: "2026-11-01".into(), basic: None });
+        });
+        assert_eq!(why(&insured), Some("coverage"));
+        let owed = new_line(&insured, from, to, &terms).scheme.map(|c| c.amount);
+        assert_eq!(owed, Some(Decimal::new(69_960, 2)));
+        assert_eq!(why(&changed(|d| d.basic = Decimal::from(13_000))), Some("pay"));
+    }
+
+    /// Made again at 15,000: the 500 of commission without the 200 of overtime its timesheet brought, the 2 unpaid days
+    /// typed beside the timesheet's one, the deduction and the ticket stay; two days of leave are worth 15,000 × 2 / 30.
+    #[test]
+    fn a_draft_made_again_keeps_what_was_typed() {
+        let terms = provisions::Terms::default();
+        let (from, to) = (date!(2026 - 11 - 01), date!(2026 - 11 - 30));
+        let mut was = new_line(&staff(1, "2024-01-01"), from, to, &terms);
+        let hundred = Decimal::ONE_HUNDRED;
+        was.deduction_items = vec![Deduction { kind: "other".into(), amount: hundred, ..Default::default() }];
+        (was.variable, was.leave_days, was.air_ticket) = (Decimal::from(500), 2, hundred);
+        was.leave_encashment =
+            Some(provisions::Encashment { days: Decimal::TWO, amount: settlement::days_of(was.fixed, Decimal::TWO) });
+        was.add_attendance(Applied { overtime: Decimal::from(200), unpaid_days: 1, ..Default::default() });
+        was.recompute();
+        let mut raised = staff(1, "2024-01-01");
+        raised.data.basic = Decimal::from(15_000);
+        let mut l = new_line(&raised, from, to, &terms);
+        keep_typed(&mut l, &was);
+        assert_eq!((l.fixed, l.variable, l.leave_days), (Decimal::from(15_000), Decimal::from(500), 2));
+        assert_eq!((&l.deduction_items, l.air_ticket), (&was.deduction_items, hundred));
+        assert_eq!(l.leave_encashment.map(|x| (x.days, x.amount)), Some((Decimal::TWO, Decimal::from(1000))));
+        assert!(l.attendance.is_none(), "its timesheets are added again");
+    }
+}

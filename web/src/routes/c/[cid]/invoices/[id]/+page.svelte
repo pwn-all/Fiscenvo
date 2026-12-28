@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { returnedRefunds } from '#lib/sales.ts';
 	import { askDuplicate } from '#lib/duplicate.ts';
@@ -166,9 +166,10 @@
 	}
 
 	async function remove() {
+		const version = seen(inv);
 		const ok = await ask({ title: t('view.delete_title'), body: t('view.delete_body'), confirm: t('trash.move'), danger: true });
 		if (!ok) return;
-		if (await act('delete', () => del(`${base}`), t('view.deleted'))) await goto(`/c/${cid}/invoices`);
+		if (await act('delete', () => del(`${base}${version}`), t('view.deleted'))) await goto(`/c/${cid}/invoices`);
 	}
 
 	/** Starts a credit or debit note draft from this invoice and opens it for editing. */

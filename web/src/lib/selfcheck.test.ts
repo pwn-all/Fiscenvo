@@ -488,6 +488,16 @@ test('the order of a file’s dates is the one a date proves, for every row; wit
 	assert.deepEqual(dateOrder(['2026-11-05', '05/05/2026', '46000', '', 'total']), { proven: null, sample: '' }, 'no doubt');
 });
 
+test('a payroll register is read in the order its own dates prove', () => {
+	// The 16th is no month, so the leaver's first day is 1 November, not 11 January.
+	const rows = [['Ravi', '01/11/2026', '16/11/2026'], ['Lena', '05/11/2026', '30/11/2026']].map((cells, i) => ({ line: i + 2, cells }));
+	const map = { name: 0, start: 1, end: 2, joining_date: -1 };
+	const order = dateOrder(columnCells(rows, [map.start, map.end, map.joining_date]));
+	assert.deepEqual(order, { proven: 'DMY', sample: '16/11/2026' });
+	assert.deepEqual(rows.map((r) => mapPayroll(r.cells, map, order.proven ?? '')).map((r) => [r.start, r.end]), [['2026-11-01', '2026-11-16'], ['2026-11-05', '2026-11-30']]);
+	assert.equal(mapPayroll(['Ravi', '01/11/2026'], map, '').start, '01/11/2026', 'not read before the answer');
+});
+
 test('purchase CSV maps the customs base independently of supplier cost', () => {
 	const map = autoMap(['date','supplier_name','supplier_country','net_amount','vat_amount','treatment','customs','import_value','permit_no','supply_date'], 'expenses');
 	const row = mapExpense(['2026-04-02','Parts Ltd','CN','400','45','import_goods','reverse_charge','900','101-26-1234567','31/03/2026'], map, 'DMY');

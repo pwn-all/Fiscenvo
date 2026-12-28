@@ -311,7 +311,7 @@ export function excelDate(s: string): string | null {
 export type PayrollRow = Record<string, string | number | undefined>;
 
 /** One register line for POST /payroll/import; the server matches the employee and checks everything. */
-export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): PayrollRow {
+export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat | ''): PayrollRow {
 	const get = cellOf(cells, map);
 	const amount = (f: string) => get(f) ? (normDecimal(get(f)) ?? INVALID_CELL) : undefined;
 	const days = amount('leave_days');

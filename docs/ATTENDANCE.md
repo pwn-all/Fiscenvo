@@ -308,6 +308,14 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
 - **Figures that changed are reviewed again.** When the earlier month's run is approved at another pay, or the overtime
   rates change, after a timesheet was added, the run is not approved (`409 attendance_changed`) until **Update** takes the
   new figures.
+- <a id="leave-recorded-late"></a>**Leave recorded late moves later days on.** Sick days are paid by their order in the service
+  year, and maternity days by their order in one leave. Leave recorded for days before a month that is approved already
+  makes that month's later days later ones: 15 sick days of October were paid in full, and are the 16th to 30th, at half pay,
+  once 15 of September are recorded. Recording or approving such leave says how many days of which months it moves (`moved`),
+  and the next run proposes the difference like other days of paid months, at the pay of their month: 9,000 × 15 / 60 =
+  2,250 (`recounted` lists the days; test `sickness_recorded_late_is_settled_by_the_next_run`). Leave cancelled later gives
+  back what was taken (`owed`, variable pay). A timesheet no run took yet is suggested at the pay of now. The approved
+  timesheet itself does not change.
 - **A leaver's timesheets** no run took are taken by the [final settlement](PAYROLL.md#final-settlement).
 - **Applying twice counts once.** The amounts added are kept on the line (`attendance`), so applying again
   replaces them instead of adding twice, and **Take out** reverses them exactly.
@@ -394,8 +402,8 @@ months `YYYY-MM`.
 | POST | `shifts` | `{ employee_id, date, punches, reason }` → `201`. `422 punches: overlap` |
 | PUT | `shifts/:id` | `{ punches, reason }`; `punches: []` deletes. `422 punches: overlap` |
 | POST | `shifts/:id/approve`, `shifts/:id/reject` | `{ request_at, comment? }` (copy `request.at` from `team`, comment required to reject) → as `team`. `409 no_request` or `changed` for old proposals. Approving: `422 punches: overlap` |
-| GET, POST | `leave` | GET: `{ requests, balances, annual_leave_days }`; POST `{ employee_id, kind, from, to?, paid?, note? }` records approved leave |
-| POST | `leave/:id/approve`, `leave/:id/reject` | `{ comment? }` |
+| GET, POST | `leave` | GET: `{ requests, balances, annual_leave_days }`; POST `{ employee_id, kind, from, to?, paid?, note? }` records approved leave → it, with `moved: [{ month, days }]`: days of approved months paid otherwise since |
+| POST | `leave/:id/approve`, `leave/:id/reject` | `{ comment? }` → as `team`; approving adds `moved` as above |
 | DELETE | `leave/:id` | Cancels pending or approved leave |
 | GET | `timesheets?month=` | `{ month, closed, employees: [{ employee_id, name, department, totals, status }] }` |
 | GET | `timesheets/approved` | `{ timesheets: [{ id, employee_id, name, month }] }`: the latest 200 approved, newest first (the rule tester's list) |

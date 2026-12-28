@@ -163,18 +163,23 @@ pub(super) fn days_of(monthly: Decimal, days: Decimal) -> Decimal {
     round2(monthly * days / Decimal::from(30))
 }
 
-/// The leaver's approved timesheets no pay run took, up to the month of the last day.
+/// The leaver's approved timesheets up to the month of the last day: those no pay run took, and those one did.
 async fn timesheets(
     st: &AppState,
     ctx: &CompanyCtx,
     employee: Uuid,
     runs: &[Run],
     last: Date,
-) -> AppResult<(Vec<Sheet>, calc::Rates)> {
+) -> AppResult<(Vec<Sheet>, Vec<Sheet>, calc::Rates)> {
     let (sheets, rates) = crate::attendance::approved_until(st, ctx, month_bounds(last).0).await?;
     // A draft settlement is of this employee: its sheets are the ones asked about.
-    let others = runs.iter().filter(|r| r.data.settlement.as_ref().is_none_or(|s| s.employee_id != employee));
-    Ok((super::unclaimed(sheets, others).into_iter().filter(|s| s.employee_id == employee).collect(), rates))
+    let (free, theirs) = super::unclaimed(sheets, others(runs, employee));
+    Ok((free.into_iter().filter(|s| s.employee_id == employee).collect(), theirs, rates))
+}
+
+/// The runs but the employee's own settlement.
+fn others(runs: &[Run], employee: Uuid) -> impl Iterator<Item = &Run> + Clone {
+    runs.iter().filter(move |r| r.data.settlement.as_ref().is_none_or(|s| s.employee_id != employee))
 }
 
 pub(super) fn unpaid(d: &calc::DayLine) -> bool {
@@ -312,7 +317,7 @@ async fn draft(
     // The month's approved run counted its unpaid days out of the service, also when it paid nothing.
     let run = super::paid_line(runs, id, first);
     let paid = run.filter(|l| !l.fixed_paid().is_zero());
-    let (mut sheets, rates) = match req.without_timesheets {
+    let (mut sheets, theirs, rates) = match req.without_timesheets {
         true => Default::default(),
         false => timesheets(st, ctx, id, runs, last).await?,
     };
@@ -332,6 +337,7 @@ async fn draft(
         }
     }
     let mut applied = super::suggest(&line, &sheets.iter().collect::<Vec<_>>(), &rates, runs);
+    super::recount(&mut applied, &line, &theirs, others(runs, id), runs);
     // Days of the month its run left unpaid are out of the service through it.
     let mut by_run = run.map_or(0, |l| l.leave_days);
     let own_month = |d: &String| v::parse_date(d).is_some_and(|d| d >= first);
@@ -348,7 +354,7 @@ async fn draft(
     let at_end = Employee { id, data: e.data.on(last) };
     let mut s = compute(&at_end, runs, req, last, leave_days, &not_service, &terms);
     s.leave_balance = balance;
-    s.overtime = applied.overtime;
+    s.overtime = applied.overtime + applied.owed;
     s.unpaid_on = unpaid_on;
     if let Some((from, to)) = s.salary_period() {
         let (sum, days) = weigh(&e.data.pays_in(from, to), to, Pay::fixed);
@@ -398,7 +404,7 @@ async fn draft(
     }
     let earlier = std::mem::take(&mut applied.overpaid);
     take(&mut line, &mut s, item("overpayment", earlier, "Unpaid and half-pay days of earlier months"));
-    if !applied.timesheets.is_empty() {
+    if !applied.timesheets.is_empty() || !applied.recounted.is_empty() {
         line.attendance = Some(applied);
     }
     // Wages the month's approved run paid beyond the days earned to the last day are overpaid (Art. 25(1)(b)) and come

@@ -526,6 +526,10 @@ pub(crate) struct Approved {
     pub overtime_exempt: bool,
     pub approved_by: String,
     pub approved_at: String,
+    /// Worked out when read for payroll (`approved_until`), never stored: the sick and maternity days, each with its pay as
+    /// the leave stands now.
+    #[serde(skip)]
+    pub recounted: Vec<(String, Pay)>,
 }
 
 pub(crate) struct Sheet {
@@ -533,6 +537,22 @@ pub(crate) struct Sheet {
     pub employee_id: Uuid,
     pub month: Date,
     pub data: Approved,
+}
+
+impl Sheet {
+    /// The month with its leave days at their pay of now, for the first run that takes it; `recounted` keeps those whose
+    /// pay is another than approved.
+    pub(crate) fn current(mut self) -> Self {
+        let a = &mut self.data;
+        a.recounted.retain(|(day, pay)| {
+            let d = a.days.iter_mut().find(|d| d.date == *day);
+            d.is_some_and(|d| d.leave_pay.replace(*pay) != Some(*pay))
+        });
+        if !a.recounted.is_empty() {
+            a.totals = calc::totals(&a.days, a.totals.daily_normal);
+        }
+        self
+    }
 }
 
 async fn load_sheets(
@@ -569,7 +589,41 @@ async fn load_sheets(
 pub(crate) async fn approved_until(st: &AppState, ctx: &CompanyCtx, until: Date) -> AppResult<(Vec<Sheet>, Rates)> {
     let mut sheets = load_sheets(st, ctx, None, None).await?;
     sheets.retain(|s| s.month <= until);
-    Ok((sheets, load_settings(st, ctx).await?.0.policy.rates))
+    // Sick and maternity days are paid by their order, which leave recorded since for earlier days changes.
+    let ordered = |d: &DayLine| matches!(d.leave.as_deref(), Some("sick" | "maternity"));
+    let settings = effective_settings(st, ctx, None).await?;
+    if sheets.iter().any(|s| s.data.days.iter().any(ordered)) {
+        let leaves = load_leave(st, ctx, None).await?;
+        for e in employees(st, ctx).await? {
+            let paid = leave_by_day(&leaves, &e, &settings.person(e.id));
+            for s in sheets.iter_mut().filter(|s| s.employee_id == e.id) {
+                let days = s.data.days.iter().filter(|d| ordered(d));
+                let now = days.filter_map(|d| {
+                    let now = paid.get(&v::parse_date(&d.date)?).filter(|l| d.leave.as_ref() == Some(&l.kind))?;
+                    Some((d.date.clone(), now.pay))
+                });
+                s.data.recounted = now.collect();
+            }
+        }
+    }
+    Ok((sheets, settings.policy.rates))
+}
+
+/// The days of approved months whose pay the approved `leave` changed by moving them on in the order they are paid
+/// (`leave_by_day`), as `{ month, days }`: the next pay run proposes the difference (`payroll::recount`).
+async fn moved_days(st: &AppState, ctx: &CompanyCtx, e: &Employee, leave: Uuid) -> AppResult<Vec<Value>> {
+    let person = effective_settings(st, ctx, Some(e.id)).await?.person(e.id);
+    let mut leaves = load_leave(st, ctx, Some(e.id)).await?;
+    let now = leave_by_day(&leaves, e, &person);
+    leaves.retain(|l| l.id != leave);
+    let before = leave_by_day(&leaves, e, &person);
+    let moved = |d: &DayLine| {
+        let day = v::parse_date(&d.date)?;
+        Some(before.get(&day)?.pay != now.get(&day)?.pay)
+    };
+    let sheets = load_sheets(st, ctx, Some(e.id), None).await?;
+    let months = sheets.iter().map(|s| (s.month, s.data.days.iter().filter(|d| moved(d) == Some(true)).count()));
+    Ok(months.filter(|(_, n)| *n > 0).map(|(m, n)| json!({ "month": month_key(m), "days": n })).collect())
 }
 
 /// Shifts and leave are locked in a month whose timesheet was approved: reopen it to change them. Takes the
@@ -1804,7 +1858,9 @@ async fn post_leave(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
     let e = crate::payroll::load_employee(&st, &ctx, employee).await?;
     let l = insert_leave(&st, &ctx, &e, req, true).await?;
     let (s, _) = load_settings(&st, &ctx).await?;
-    Ok((StatusCode::CREATED, Json(l.to_json(&s))).into_response())
+    let mut out = l.to_json(&s);
+    out["moved"] = json!(moved_days(&st, &ctx, &e, l.id).await?);
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
 async fn decide_leave(
@@ -1845,10 +1901,13 @@ async fn decide_leave(
     tx.commit().await?;
     ctx.audit(&st.db, &format!("attendance.leave_{status}"), json!({ "leave_id": id, "employee_id": l.employee_id }))
         .await;
+    let mut out = team_json(st, ctx).await?;
     if approve {
         crate::rules::emit(st, ctx.id, "leave", id, "approved", &[], &[]).await;
+        let e = crate::payroll::load_employee(st, ctx, l.employee_id).await?;
+        out["moved"] = json!(moved_days(st, ctx, &e, id).await?);
     }
-    team_json(st, ctx).await
+    Ok(out)
 }
 
 /// The automation rule event of leave stored with this status (docs/CUSTOMIZATION.md).
@@ -2017,6 +2076,7 @@ async fn approve_timesheet(
         overtime_exempt: m.exempt,
         approved_by: ctx.auth.name.clone(),
         approved_at: rfc3339(OffsetDateTime::now_utc()),
+        recounted: Vec::new(),
     };
     let sheet = Uuid::now_v7();
     let inserted = sqlx::query(
