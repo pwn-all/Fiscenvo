@@ -1174,6 +1174,59 @@ async fn without_the_network_the_till_sells_as_the_server_does() {
     assert_eq!((z["difference"].as_str(), z["conflicts"].as_u64()), (Some("0.00"), Some(2)));
 }
 
+/// Tea at 100 sells at 90 from the register's list of -10%. Its price goes up to 120 while the till is without the
+/// network: the sale it made at 90 is taken, though the list now makes 108 of it; one below 90 is not.
+#[tokio::test]
+async fn an_item_dearer_since_does_not_stop_the_offline_sales_at_its_list_price() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let pw = "correct horse battery staple";
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pos-dearer-{run}@falcon.ae"), pw).await;
+    let profile = json!({ "legal_name": "Falcon Tea LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+        "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"].clone();
+    let base = format!("/api/companies/{}", company.as_str().unwrap());
+    let pos = format!("{base}/pos");
+    let tea = json!({ "name": "Tea", "item_type": "S", "unit_code": "C62", "price": "100", "currency": "AED",
+        "tax_category": "S" });
+    let mut tea = ceo.ok("POST", &format!("{base}/items"), Some(tea)).await;
+    let item = tea["id"].clone();
+    let list = json!({ "name": "Shop", "currency": "AED", "percent": "-10", "items": [] });
+    let list = ceo.ok("POST", &format!("{base}/price-lists"), Some(list)).await["id"].clone();
+    let settings =
+        json!({ "prefix": "POS-", "cashier_max_discount": "0", "cashier_refunds": false, "price_list_id": list });
+    ceo.ok("PUT", &format!("{pos}/settings"), Some(settings)).await;
+    let email = format!("till-dearer-{run}@falcon.ae");
+    let invite = json!({ "email": email, "role": "cashier" });
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(invite)).await;
+    let mut till = Browser::new(&app);
+    till.register("Tariq", &email, pw).await;
+    till.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    till.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "t9" }))).await;
+    tea["price"] = json!("120");
+    ceo.ok("PUT", &format!("{base}/items/{}", item.as_str().unwrap()), Some(tea)).await;
+    let offline = |price: &str| {
+        json!({ "lines": [{ "item_id": item, "quantity": "1", "unit_price": price }],
+                "payments": [{ "method": "cash", "amount": "100" }], "device": "t9",
+                "offline": { "seq": 1, "sold_at": fiscenvo::rfc3339(time::OffsetDateTime::now_utc()) },
+                "client_id": "00000000-0000-4000-8000-000000001101" })
+    };
+    let (status, err) = till.call("POST", &format!("{pos}/sales"), Some(offline("89.99"))).await;
+    let got = (status, err["fields"]["lines.0.unit_price"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("discount_limit")), "{err}");
+    let sold = till.ok("POST", &format!("{pos}/sales"), Some(offline("90"))).await;
+    assert_eq!(sold["document"]["totals"]["tax_inclusive"], "94.50");
+    assert_eq!(sold["conflicts"], json!(["Tea: sold at 90, catalogue now 108"]));
+}
+
 /// What a cashier may not do through the back door: an "offline" sale priced below any price the item had in
 /// the session (beyond the discount limit), a till payment removed from the invoice alone; and a sale whose
 /// issue commits while the register closes is counted, never also listed as void.

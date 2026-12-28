@@ -2155,11 +2155,14 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
             {
                 let net = charged * (Decimal::ONE_HUNDRED - discount.unwrap_or_default());
                 let mut had = std::iter::once(&item.data).chain(earlier.get(&item.id).into_iter().flatten());
-                // Its price list's price counts as a catalogue price (the till priced it so).
+                // Its price list's price counts as a catalogue price (the till priced it so), each time on the
+                // catalogue price it had.
                 let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
-                if !had.any(|d| !d.archived && price_in(d.price, &d.currency, &currency, rate).is_some_and(at))
-                    && !(!item.data.archived && price.is_sign_positive() && at(price))
-                {
+                let sold = |d: &items::ItemData| {
+                    price_in(d.price, &d.currency, &currency, rate).is_some_and(at)
+                        || listed(&items::Item { data: d.clone(), ..item.clone() }).is_some_and(at)
+                };
+                if !had.any(|d| !d.archived && sold(d)) {
                     e.add(format!("lines.{i}.unit_price"), "discount_limit");
                 }
             }

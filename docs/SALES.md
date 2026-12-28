@@ -221,10 +221,15 @@ of a month): its start (new), each change of plan and its cancellation.
     all of them; invoices at different exchange rates get one each (`more_credits` in the plan's log). When they hold less
     than the credit, nothing is changed (`409 credit_exceeds_period`): issue the last change's invoice first.
     If some categories increase and others decrease, review both drafts in the plan history.
+    The drafts carry what the schedule's own invoices do: emirate, purchase order, buyer reference, contract, custom
+    fields, delivery, location and exclusion from e-invoicing (a credit note, those of the invoice it credits), and on their
+    lines the income account, project and dimensions of the plan's lines, shared by how much each line changed where they
+    differ. An invoice credited and re-issued is its last issued copy.
     `prorated_document_id` identifies the single draft or the invoice of a pair. `prorated_credit_id`
     identifies the second draft when both are needed.
   - Enter changes in date order. Proration cannot precede the latest recorded plan change or go beyond
-    the next run's period. A backdated change adjusts only the selected period. Review subsequent invoices
+    the next run's period. Without proration a change starts on the next run's day at the latest, as that invoice bills
+    the new prices whole. A later one is refused (`422 date: beyond_next_period`): enter it once that invoice is made. A backdated change adjusts only the selected period. Review subsequent invoices
     already created at the old price separately. Editing prices directly records MRR from today without proration.
   - The plan, its pending adjustments and any prorated drafts are saved together, under the schedule's lock.
     A simultaneous repeat of the same price change sees the updated price and adds no second draft or allowance.

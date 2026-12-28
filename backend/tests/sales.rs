@@ -1232,7 +1232,8 @@ async fn a_raised_order_is_within_the_credit_limit() {
     );
 }
 
-/// An order invoiced in full holds no credit any more, even when all of it came back and was credited.
+/// An order invoiced in full holds no credit any more; work credited is billed again, so it is on order until the order is
+/// closed.
 #[tokio::test]
 async fn a_credited_order_is_not_on_order_again() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("returned").await else { return };
@@ -1250,10 +1251,13 @@ async fn a_credited_order_is_not_on_order_again() {
     let inv = ceo.ok("POST", &format!("{order}/invoice"), Some(json!({"percent":"100"}))).await;
     let inv = format!("{base}/invoices/{}", inv["invoice_id"].as_str().unwrap());
     ceo.ok("POST", &format!("{inv}/issue"), None).await;
+    assert_eq!(dec(&credit(&mut ceo).await["orders"]), dec(&json!("0")));
     let note = ceo.ok("POST", &format!("{inv}/credit-note"), None).await;
     ceo.ok("POST", &format!("{base}/invoices/{}/issue", note["id"].as_str().unwrap()), None).await;
     let now = credit(&mut ceo).await;
-    assert_eq!((dec(&now["owed"]), dec(&now["orders"])), (dec(&json!("0")), dec(&json!("0"))), "{now}");
+    assert_eq!((dec(&now["owed"]), dec(&now["orders"])), (dec(&json!("0")), dec(&json!("4200"))), "{now}");
+    ceo.ok("POST", &format!("{order}/status"), Some(json!({"status":"closed"}))).await;
+    assert_eq!(dec(&credit(&mut ceo).await["orders"]), dec(&json!("0")));
     // 1,050 against 5,000.
     invoice(&mut ceo, &base, &c, &day(0), &day(30), "1000", false).await;
 }
@@ -2900,4 +2904,109 @@ async fn tool_line_amounts_that_are_not_numbers_are_refused() {
     let quote =
         co.owner.get(&co.p(&format!("quotes/{}", r["structuredContent"]["created"]["id"].as_str().unwrap()))).await;
     assert_eq!(quote["totals"]["tax_exclusive"], "3601.50", "{quote}");
+}
+
+/// The next invoice bills the whole period at the template's prices, so a new price without proration starts on its day at
+/// the latest: one announced for later is refused until that invoice is made.
+#[tokio::test]
+async fn a_price_announced_for_later_is_not_billed_before_it() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("sublater").await else { return };
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), month_start(0), None).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let path = format!("{base}/recurring/{id}");
+    let next = ceo.ok("GET", &path, None).await["next_run"].as_str().unwrap().to_string();
+    let next = time::Date::parse(&next, time::macros::format_description!("[year]-[month]-[day]")).unwrap();
+    let to = |from: time::Date| Some(json!({ "lines": [plan_line("1500", "S")], "date": from.to_string() }));
+    for later in [next + Duration::DAY, next + Duration::days(40)] {
+        let (status, err) = ceo.call("POST", &format!("{path}/change"), to(later)).await;
+        let got = (status, err["fields"]["date"].as_str());
+        assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("beyond_next_period")), "{err}");
+    }
+    let kept = ceo.ok("GET", &path, None).await;
+    assert_eq!(kept["template"]["lines"][0]["unit_price"], "1000");
+    let changed = ceo.ok("POST", &format!("{path}/change"), to(next)).await;
+    assert_eq!(changed["template"]["lines"][0]["unit_price"], "1500");
+}
+
+/// A Dubai company bills a plan of its Abu Dhabi branch under PO-77, to an account and a project of its own. From
+/// 16 October (16 of 31 days) 1,000 becomes 3,000: 1,032.26 with VAT of 51.61 for the same emirate, order, account and
+/// project. Back to 1,000 from the same day, the credit note takes it off there again.
+#[tokio::test]
+async fn a_plan_change_is_billed_as_its_schedule_bills() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subhead").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let monthly = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(monthly)).await;
+    let account = json!({ "code": "4055", "name": "Subscriptions", "type": "income" });
+    ceo.ok("POST", &format!("{base}/ledger/accounts"), Some(account)).await;
+    let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let project = json!({ "name": "Portal", "customer_id": cust, "billing": "project_rate", "hourly_rate": "100" });
+    let project = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].clone();
+    let line = |price: &str| {
+        let mut l = plan_line(price, "S");
+        (l["account"], l["project_id"]) = (json!("4055"), project.clone());
+        l
+    };
+    let template = json!({ "kind": "invoice", "customer_id": cust, "issue_date": "2026-10-01", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "emirate": "AUH", "purchase_order": "PO-77",
+        "buyer_reference": "Marketing", "lines": [line("1000")] });
+    let sub = json!({ "template": template, "frequency": "monthly", "start_date": "2026-10-01", "max_runs": 1,
+                      "subscription": { "plan": "Analytics" } });
+    let id = ceo.ok("POST", &format!("{base}/recurring"), Some(sub)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let own = run_invoice(&mut ceo, &base, &id, time::macros::date!(2026 - 10 - 01)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", own["id"].as_str().unwrap()), None).await;
+    let month = today().replace_day(1).unwrap().to_string();
+    let change = async |ceo: &mut Browser, price: &str| {
+        let body = json!({ "lines": [line(price)], "date": "2026-10-16", "prorate": true });
+        let out = ceo.ok("POST", &format!("{base}/recurring/{id}/change"), Some(body)).await;
+        let doc = out["prorated_document_id"].as_str().unwrap().to_string();
+        let doc = ceo.ok("POST", &format!("{base}/invoices/{doc}/issue"), None).await;
+        assert_eq!((doc["lines"][0]["account"].as_str(), &doc["lines"][0]["project_id"]), (Some("4055"), &project));
+        assert_eq!(
+            (dec(&doc["totals"]["tax_exclusive"]), doc["emirate"].as_str()),
+            (dec(&json!("1032.26")), Some("AUH"))
+        );
+        let f = ceo.ok("GET", &format!("{base}/filings/vat/{month}"), None).await;
+        let boxed = |k: &str| {
+            let b = f["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == k).unwrap().clone();
+            (dec(&b["amount"]), dec(&b["vat"]))
+        };
+        let (accounts, now) = (["4000", "4055"], (today() + Duration::days(1)).to_string());
+        let booked = [control(ceo, &base, accounts[0], &now).await, control(ceo, &base, accounts[1], &now).await];
+        (doc, boxed("1a"), boxed("1b"), booked)
+    };
+    let d = |s: &str| dec(&json!(s));
+    let none = (d("0"), d("0"));
+    let (up, auh, dxb, booked) = change(&mut ceo, "3000").await;
+    assert_eq!((up["purchase_order"].as_str(), up["buyer_reference"].as_str()), (Some("PO-77"), Some("Marketing")));
+    assert_eq!((auh, dxb, booked), ((d("1032.26"), d("51.61")), none, [d("0"), d("-2032.26")]));
+    let (down, auh, dxb, booked) = change(&mut ceo, "1000").await;
+    assert_eq!(down["kind"], "credit_note");
+    assert_eq!((auh, dxb, booked), (none, none, [d("0"), d("-1000")]));
+}
+
+/// October's invoice of 1,000 is credited and re-issued. From the 16th the plan costs 500: the credit note of 258.06
+/// (16 of 31 days of 500) is of the copy, the invoice that stands.
+#[tokio::test]
+async fn a_downgrade_credits_the_re_issued_invoice() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subagain").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let start = time::macros::date!(2026 - 10 - 01);
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), start, Some(1)).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let own = run_invoice(&mut ceo, &base, &id, start).await;
+    let own = format!("{base}/invoices/{}", own["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{own}/issue"), None).await;
+    let copy = ceo.ok("POST", &format!("{own}/reissue"), Some(json!({}))).await["draft"]["id"].clone();
+    let path = format!("{base}/recurring/{id}/change");
+    let down = json!({ "lines": [plan_line("500", "S")], "date": "2026-10-16", "prorate": true });
+    // Nothing of the period is billed until the copy is issued.
+    let (status, err) = ceo.call("POST", &path, Some(down.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_period")), "{err}");
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", copy.as_str().unwrap()), None).await;
+    let note = ceo.ok("POST", &path, Some(down)).await["prorated_document_id"].as_str().unwrap().to_string();
+    let note = ceo.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    assert_eq!((note["kind"].as_str(), &note["credit_note"]["original_invoice_id"]), (Some("credit_note"), &copy));
+    assert_eq!(dec(&note["totals"]["tax_exclusive"]), dec(&json!("258.06")));
 }

@@ -451,7 +451,7 @@
 							<span class="grow stack tight">
 								<span class="strong">{c.title}</span>
 								<span class="small muted">
-									{c.party === 'customer' ? (c.customer_name ?? '') : (c.supplier_name ?? '')} · {tc('ctr.party', c.party)}{#if c.end_date}{' · '}{t('ctr.until', { date: date(c.end_date) })}{/if}
+									{c.party === 'customer' ? (c.customer_name ?? '') : (c.supplier_name ?? '')} · {tc('ctr.party', c.party)}{#if c.term_end}{' · '}{t('ctr.until', { date: date(c.term_end) })}{/if}
 								</span>
 							</span>
 							{#if c.suggestion}<span class="badge info">AI</span>{/if}

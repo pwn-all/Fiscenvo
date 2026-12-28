@@ -44,7 +44,7 @@ hear `sales_order.confirmed`, `delivery_note.delivered` and `delivery_note.invoi
 `days` or fewer away).
 
 Delivery notes can also be made **on their own** (Deliveries → New): customer, location and lines (catalogue
-items or free text). **Create invoice** bills their lines in AED at the customer's price list, else at catalogue prices
+items or free text). **Create invoice** bills their lines in AED at the customer's price list as on the delivery date, else at catalogue prices
 (an item priced in another currency comes without a price, as in the invoice editor); a reverse-charge (`AE`) item takes the editor's
 goods type (electronic devices) and its barcode as the GTIN, to check before issuing.
 
@@ -56,7 +56,23 @@ goods type (electronic devices) and its barcode as the GTIN, to check before iss
 | `cancelled` | nothing was delivered or invoiced |
 
 `delivered` (goods: `none`, `partial`, `full`, or `null` with services only) and `invoiced` (on issued invoices)
-show how far an order is. Credit notes and returns are handled on the invoice; the order stays fulfilled.
+show how far an order is.
+
+**Credit notes.** What a credit note takes off an order's invoice goes back to the order to be billed again:
+
+- a **service** by the amount credited, whatever the reason: 10,000 of a certificate at 60% of 100,000 leaves 50% billed
+  and 50,000 to bill. The quantity given back has four decimals, so credit a large lump sum by quantity rather than by an
+  amount it cannot state;
+- **goods that stay with the customer** (any reason but A and D) at the price they were invoiced at, or with the whole
+  invoice. A lower price agreed for them stands and gives nothing back;
+- **goods that came back** (reasons A and D) do not: the order stays fulfilled. Nor does a sale charged again with its VAT
+  ([TAX-FILING.md](TAX-FILING.md)).
+
+The order's *invoiced* status, its contract, certificates, retention cap, deadlines, *Deliveries not invoiced* and what it
+holds of the customer's credit all follow. Bill it again with **Invoice delivered** or **Bill progress**, or use
+[credit and re-issue](E-INVOICING.md#credit-and-re-issue) on the invoice, whose copy takes the order over. Delivered goods
+billed again come first, name their own batches and serials, move no stock and are taxed on the new invoice's own day, as
+the credit note was: their first invoice was in the return of the delivery. Close the order when the rest will not be billed.
 
 ## Stock: moved once, at delivery
 
@@ -86,7 +102,7 @@ leaves those quantities available. The note's PDF prints each line's batches or 
 
 A delivery is refused on or before a closed period (a filed VAT period or closed books: `409 period_locked`)
 and in the future. Cancelling a delivered note undoes its movement, so it needs the same: and nothing it
-delivered may be invoiced or on a draft invoice (`409 invoiced`; issue a credit note for returns instead).
+delivered may still be invoiced or on a draft invoice (`409 invoiced`; issue a credit note for returns instead).
 Invoices bill the earliest deliveries that wait when they are issued and take their batches and serials: of two
 deliveries with one invoiced, the other can be cancelled. Its batches and serials come back under the
 lot lock; a serial in stock again meanwhile is refused (`422 lines.N.lots.M.lot: duplicate`).

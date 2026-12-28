@@ -862,9 +862,9 @@ that **failed** while its delivery to the buyer or its report to the FTA is stil
 provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
 **Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
-credit note cancels it and a copy opens as a new draft to correct and issue. For invoices linked to sales
-orders or fixed assets, handle the credit separately and check the delivery or asset register before
-invoicing again. Automatic reissue is unavailable for those invoices.
+credit note cancels it and a copy opens as a new draft to correct and issue. The copy of a sales order's invoice bills
+the order in its place, without moving stock. For invoices that sell a fixed asset, handle the credit separately and check
+the asset register before invoicing again. Automatic reissue is unavailable for those invoices.
 
 **Deadlines.** Each e-invoice must be issued and sent within 14 days of its date of supply (a credit note:
 within 14 days of the event it records, which you enter as **Date of the event**; if you are not VAT
@@ -1221,7 +1221,8 @@ AED excluding VAT). On the schedule's page:
   before VAT. If that invoice already exists, review the separate AED 258.06 draft instead. A downgrade credits
   the issued invoice for that period. Check both drafts in the plan history if some categories go up and others
   go down. While a change waits for the next invoice, the schedule keeps its currency and start.
-  Enter changes in date order, up to the next billing period. For a backdated change, review any
+  Enter changes in date order, up to the next billing period. Without that tick the next invoice bills the new prices
+  for its whole period, so the change starts on its day at the latest: enter a later one once that invoice is made. For a backdated change, review any
   later invoices separately.
 - **Cancel subscription** stops invoices from the date you enter and keeps the reason. Reload the schedule
   if another editor changed it. Revenue and the customer portal reflect the last service period, including
@@ -1305,7 +1306,12 @@ read-only REST API key and the customer to bill in the plugin's settings
    the remaining advance. Check it and issue it, then repeat for each later delivery day. Its goods do not leave stock
    again; it names the batches and serial numbers that left, and a credit note for returned goods takes the
    same ones back. An issued invoice keeps the deliveries it billed, also when an earlier one is recorded afterwards.
-5. **Cancel order** ends an order with nothing delivered or invoiced. Its draft invoices are named and go to the trash
+5. **Credit notes.** What you credit of a service, and goods credited at their price that stay with the customer (a refused
+   invoice, a wrong order number), can be billed again: the order shows it as still to invoice, with the deadline. Use
+   **Invoice delivered**, **Bill progress** or **Credit and re-issue** on the invoice. Stock does not move, and the new
+   invoice is taxed on its own day, as the credit note was. Goods that came back and a lower price you agreed leave the
+   order as it is. Close the order if nothing more will be billed.
+6. **Cancel order** ends an order with nothing delivered or invoiced. Its draft invoices are named and go to the trash
    with it: an advance of a cancelled order cannot be issued.
 
 A delivery is a supply for VAT: the tax invoice is due within **14 days** (Art. 67(1); on the day itself for

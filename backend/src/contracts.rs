@@ -182,10 +182,40 @@ async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u
     Ok(crypto::decrypt(&ctx.dek, format!("contracts-file:{id}").as_bytes(), &enc)?.to_vec())
 }
 
-/// "expired" once the end date has passed, whatever was stored.
+/// An active contract that goes on by itself until someone ends it.
+fn renews(d: &ContractData) -> bool {
+    d.status == "active" && d.renewal.as_deref() == Some("auto")
+}
+
+/// "expired" once the end date has passed, whatever was stored; one that renews by itself stays active.
 fn state(d: &ContractData, today: Date) -> &str {
     let ended = d.end_date.as_deref().and_then(v::parse_date).is_some_and(|e| e < today);
-    if d.status == "active" && ended { "expired" } else { &d.status }
+    if d.status == "active" && ended && !renews(d) { "expired" } else { &d.status }
+}
+
+/// The end of the term running on `today`: the end date, moved on by the contract's own length while it renews by itself
+/// (in calendar months when it runs whole months, else in days). Without a start date the length is not known.
+fn term_end(d: &ContractData, today: Date) -> Option<Date> {
+    let date = |x: &Option<String>| x.as_deref().and_then(v::parse_date);
+    let end = date(&d.end_date)?;
+    let Some(start) = date(&d.start_date).filter(|s| *s <= end && end < today && renews(d)) else { return Some(end) };
+    let next = end.next_day()?;
+    let months =
+        (next.year() - start.year()) * 12 + i32::from(u8::from(next.month())) - i32::from(u8::from(start.month()));
+    let months = u32::try_from(months).ok().filter(|m| *m > 0);
+    // From 1 January to 31 December, or to the 1 January after it.
+    let last = |n: u32, inclusive: bool| {
+        let day = crate::sales::add_months(start, n)?;
+        if inclusive { day.previous_day() } else { Some(day) }
+    };
+    for (months, inclusive) in months.into_iter().flat_map(|m| [(m, true), (m, false)]) {
+        if last(months, inclusive) == Some(end) {
+            return (2u32..).map_while(|k| last(months.checked_mul(k)?, inclusive)).find(|e| *e >= today);
+        }
+    }
+    let days = (next - start).whole_days();
+    let terms = ((today - end).whole_days() + days - 1) / days;
+    end.checked_add(Duration::days(terms * days))
 }
 
 fn out(c: &Contract, customers: &std::collections::HashMap<Uuid, String>, today: Date) -> Value {
@@ -195,6 +225,9 @@ fn out(c: &Contract, customers: &std::collections::HashMap<Uuid, String>, today:
     m.insert("mime".into(), json!(c.mime));
     m.insert("size".into(), json!(c.size));
     m.insert("state".into(), json!(state(&c.data, today)));
+    let (end, notice) = dates(&c.data, today);
+    m.insert("term_end".into(), json!(end.map(|d| d.to_string())));
+    m.insert("notice_date".into(), json!(notice.map(|d| d.to_string())));
     m.insert("customer_name".into(), json!(c.data.customer_id.and_then(|id| customers.get(&id).cloned())));
     m.insert("created_at".into(), json!(rfc3339(c.created_at)));
     o
@@ -252,7 +285,7 @@ fn blank(o: Option<String>) -> Option<String> {
 
 /// Applies the terms on top of `d` and validates the whole.
 async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn) -> AppResult<()> {
-    let linked = d.invoice_ids.clone();
+    let (linked, linked_expenses) = (d.invoice_ids.clone(), d.expense_ids.clone());
     if let Some(x) = t.title {
         d.title = x.trim().to_string();
     }
@@ -338,12 +371,12 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
         e.add("invoice_ids", "too_many");
     }
     // A contract and its invoices are one customer's: a link made now is refused otherwise, one from before the contract
-    // became another customer's goes.
+    // became another customer's, or to a document deleted since, goes.
     let mut kept = Vec::new();
     for id in d.invoice_ids.iter().take(200) {
         match invoices::load(st, ctx, *id).await {
             Ok(s) if d.customers(s.doc.input.customer_id) => kept.push(*id),
-            Ok(_) if linked.contains(id) => {}
+            Ok(_) | Err(AppError::Api { code: "not_found", .. }) if linked.contains(id) => {}
             Ok(_) => {
                 e.add("invoice_ids", "other_customer");
                 break;
@@ -359,6 +392,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
     } else {
         expenses::load_range_all(st, ctx, None, None).await?.into_iter().map(|x| x.id).collect()
     };
+    d.expense_ids.retain(|id| all_expenses.contains(id) || !linked_expenses.contains(id));
     if d.expense_ids.iter().any(|id| !all_expenses.contains(id)) {
         e.add("expense_ids", "invalid");
     }
@@ -367,11 +401,43 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
     Ok(())
 }
 
-/// Plaintext dates the reminders read without a key.
-fn dates(d: &ContractData) -> (Option<Date>, Option<Date>) {
-    let end = d.end_date.as_deref().and_then(v::parse_date);
+/// Plaintext dates the reminders read without a key, of the term running on `today`.
+fn dates(d: &ContractData, today: Date) -> (Option<Date>, Option<Date>) {
+    let end = term_end(d, today);
     let notice = end.zip(d.notice_days).map(|(e, n)| e - Duration::days(n.into()));
     (end, notice)
+}
+
+/// Moves the stored end and notice date of contracts that renewed by themselves on to their running term, so its reminders
+/// go out too (the reminders have no key to read the terms with).
+pub(crate) async fn renew(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
+    let today = invoices::today();
+    let rows: Vec<(Uuid, Date, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, end_date, data FROM contracts WHERE company_id = $1 AND deleted_at IS NULL AND end_date < $2",
+    )
+    .bind(ctx.id)
+    .bind(today)
+    .fetch_all(&st.db)
+    .await?;
+    for (id, stored, data) in rows {
+        let (end, notice) = dates(&open_doc::<ContractData>(&ctx.dek, "contracts", id, &data)?, today);
+        if end == Some(stored) {
+            continue;
+        }
+        // A contract saved meanwhile has its dates already.
+        sqlx::query(
+            "UPDATE contracts SET end_date = $3, notice_date = $4, reminded_on = NULL \
+             WHERE id = $1 AND company_id = $2 AND data = $5",
+        )
+        .bind(id)
+        .bind(ctx.id)
+        .bind(end)
+        .bind(notice)
+        .bind(data)
+        .execute(&st.db)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Input<TermsIn>) -> AppResult<Response> {
@@ -390,7 +456,7 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
     }
     apply(&st, &ctx, &mut d, req).await?;
     let id = Uuid::now_v7();
-    let (end, notice) = dates(&d);
+    let (end, notice) = dates(&d, invoices::today());
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
         "INSERT INTO contracts (id, company_id, mime, size, file_enc, data, end_date, notice_date) \
@@ -464,7 +530,7 @@ async fn update(
 }
 
 async fn save(st: &AppState, ctx: &CompanyCtx, c: &Contract) -> AppResult<()> {
-    let (end, notice) = dates(&c.data);
+    let (end, notice) = dates(&c.data, invoices::today());
     let mut tx = ctx.begin(&st.db).await?;
     // New dates get a fresh reminder.
     sqlx::query(
@@ -1311,8 +1377,51 @@ mod tests {
     #[test]
     fn notice_date_is_counted_back_from_the_end() {
         let d = ContractData { end_date: Some("2027-03-31".into()), notice_days: Some(30), ..Default::default() };
-        let (end, notice) = dates(&d);
+        let (end, notice) = dates(&d, day("2027-04-15"));
         assert_eq!(end.map(|x| x.to_string()).as_deref(), Some("2027-03-31"));
         assert_eq!(notice.map(|x| x.to_string()).as_deref(), Some("2027-03-01"));
+        assert_eq!(state(&ContractData { status: "active".into(), ..d }, day("2027-04-15")), "expired");
+    }
+
+    fn day(s: &str) -> Date {
+        v::parse_date(s).unwrap()
+    }
+
+    #[test]
+    fn a_contract_that_renews_by_itself_runs_on_by_its_own_length() {
+        let contract = |start: &str, end: &str| ContractData {
+            start_date: Some(start.into()),
+            end_date: Some(end.into()),
+            renewal: Some("auto".into()),
+            notice_days: Some(60),
+            status: "active".into(),
+            ..Default::default()
+        };
+        let year = contract("2026-01-01", "2026-12-31");
+        for (on, end, notice) in [
+            ("2026-12-31", "2026-12-31", "2026-11-01"),
+            ("2027-01-02", "2027-12-31", "2027-11-01"),
+            ("2028-01-01", "2028-12-31", "2028-11-01"),
+        ] {
+            assert_eq!(dates(&year, day(on)), (Some(day(end)), Some(day(notice))), "{on}");
+            assert_eq!(state(&year, day(on)), "active");
+        }
+        // To the day itself, whole months that end short, and a length in days.
+        for (start, end, on, runs_to) in [
+            ("2026-01-01", "2027-01-01", "2027-01-02", "2028-01-01"),
+            ("2026-09-01", "2027-02-28", "2027-03-01", "2027-08-31"),
+            ("2026-01-01", "2026-01-10", "2026-01-21", "2026-01-30"),
+            ("2026-01-01", "2026-01-10", "2026-01-20", "2026-01-20"),
+        ] {
+            assert_eq!(term_end(&contract(start, end), day(on)), Some(day(runs_to)), "{start} to {end} on {on}");
+        }
+        // Ended by hand, renewed by agreement, or of unknown length: the end stays.
+        let on = day("2027-06-01");
+        let ended = ContractData { status: "terminated".into(), ..year.clone() };
+        assert_eq!((term_end(&ended, on), state(&ended, on)), (Some(day("2026-12-31")), "terminated"));
+        let agreed = ContractData { renewal: Some("manual".into()), ..year.clone() };
+        assert_eq!((term_end(&agreed, on), state(&agreed, on)), (Some(day("2026-12-31")), "expired"));
+        let unknown = ContractData { start_date: None, ..year };
+        assert_eq!((term_end(&unknown, on), state(&unknown, on)), (Some(day("2026-12-31")), "active"));
     }
 }

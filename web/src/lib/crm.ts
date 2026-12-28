@@ -76,6 +76,9 @@ export type ContractTerms = {
 	end_date: string | null;
 	renewal: string | null;
 	notice_days: number | null;
+	/** The end and the notice date of the running term: a contract that renews by itself moves on by its own length. */
+	term_end: string | null;
+	notice_date: string | null;
 };
 
 export type Contract = ContractTerms & {

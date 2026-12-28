@@ -1673,8 +1673,12 @@ impl Stock {
                 }
             }
             if !delivered.is_empty() {
+                let whole = delivered.clone();
                 for (sale, note, item, units) in crate::orders::billed_deliveries(st, ctx, books.invoices()).await? {
-                    let Some(cost) = delivered.get_mut(&(note, item)).and_then(|d| d.take(units)) else { continue };
+                    let cost = delivered.get_mut(&(note, item)).and_then(|d| d.take(units));
+                    // Billed again after a credit note: they cost the same.
+                    let again = || whole.get(&(note, item)).copied()?.take(units);
+                    let Some(cost) = cost.or_else(again) else { continue };
                     if let Some(&link) = ic.get(&sale) {
                         ic.insert(note, link);
                         stock.sold.entry(sale).or_default().entry(item).or_default().add(units, cost);

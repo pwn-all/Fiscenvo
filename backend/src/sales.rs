@@ -2345,14 +2345,15 @@ pub(crate) async fn recurring_json(st: &AppState, ctx: &CompanyCtx, id: Uuid) ->
 }
 
 /// VAT Executive Regulation Art. 60(1)(g). Identify the supply by the
-/// scheduled period, even when a late invoice has a different issue date.
+/// scheduled period, even when a late invoice has a different issue date. One credited and re-issued is its last
+/// issued copy.
 pub(crate) async fn period_invoice(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     start: Date,
 ) -> AppResult<Option<Uuid>> {
-    Ok(sqlx::query_scalar(
+    let made: Option<Uuid> = sqlx::query_scalar(
         "SELECT r.invoice_id FROM recurring_runs r JOIN invoices i ON i.id = r.invoice_id \
          WHERE r.recurring_id = $1 AND i.company_id = $2 AND r.run_date = $3 \
          AND i.status IN ('draft', 'issued') AND i.deleted_at IS NULL FOR UPDATE OF i",
@@ -2360,8 +2361,10 @@ pub(crate) async fn period_invoice(
     .bind(id)
     .bind(ctx.id)
     .bind(start)
-    .fetch_optional(tx)
-    .await?)
+    .fetch_optional(&mut *tx)
+    .await?;
+    let Some(made) = made else { return Ok(None) };
+    Ok(Some(crate::einvoices::last_issued(&invoices::load_kinds(tx, ctx, false).await?, made)))
 }
 
 /// The log used for reporting includes the end of a fixed term, without recording a cancellation

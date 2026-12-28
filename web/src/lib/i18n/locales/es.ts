@@ -11457,7 +11457,7 @@ export const es: Record<string, string> = {
   "sub.cancelled_toast": "Suscripción cancelada",
   "err.nothing_to_credit": "Emita la factura correspondiente a este periodo antes de abonarla.",
   "sub.two_drafts": "Revise ambos borradores en el historial del plan, una factura y una nota de crédito.",
-  "v.beyond_next_period": "Elija una fecha que no sea posterior al final del próximo periodo de facturación.",
+  "v.beyond_next_period": "La próxima factura ya se emitiría con los precios nuevos. Registre este cambio cuando se haya creado esa factura o elija una fecha anterior.",
   "sub.report_title": "Suscripciones",
   "sub.report_intro": "Ingresos mensuales recurrentes (MRR, en AED sin IVA) al final de cada mes, y los factores que han influido en ellos.",
   "sub.from_month": "Desde",
