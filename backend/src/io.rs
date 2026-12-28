@@ -1832,6 +1832,10 @@ async fn import_backup(
                 && ct_start.is_some() == ct_end.is_some()
                 && filings::valid_ct_calendar(c as i32, ct_start.zip(ct_end), &changes, natural)
             {
+                let old = filings::calendar_in(&mut tx, ctx.id).await?;
+                if old != (c as i32, ct_start.zip(ct_end), changes.clone()) {
+                    crate::ledger::keep_closed_years(&st, &ctx, &mut tx, old).await?;
+                }
                 sqlx::query("UPDATE companies SET vat_period_months = $2, vat_first_period_start = $3, ct_year_end_month = $4, vat_first_period_end = $5, vat_final_period_end = $6, ct_first_period_start=$7, ct_first_period_end=$8, ct_transitions=$9, ct_uae_formation=$10, vat_changes=$11 WHERE id=$1 AND vat_period_months IS NULL")
                     .bind(ctx.id)
                     .bind(m as i32)

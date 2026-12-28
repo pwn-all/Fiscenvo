@@ -360,10 +360,7 @@ pub fn period_range(key: &str, today: Date, years: &ledger::Years) -> Option<(Da
         "this_quarter" => Some(span(quarter, 3)),
         "last_quarter" => Some(span(add_months(quarter, -3), 3)),
         "year_to_date" => Some((year, today)),
-        "last_year" => {
-            let end = year - Duration::days(1);
-            Some((years.start(end), end))
-        }
+        "last_year" => Some(years.before(today)),
         _ => None,
     }
 }

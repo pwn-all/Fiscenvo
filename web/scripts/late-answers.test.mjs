@@ -42,7 +42,7 @@ test('an error of the postings stays with them', async (t) => {
 		import { app } from '/src/lib/state.svelte.ts';
 		import Journal from '/src/lib/components/ledger/Journal.svelte';
 		app.company = { id: 'demo', role: 'owner', profile: {} };
-		mount(Journal, { target: document.body, props: { cid: 'demo', accounts: [] } });
+		mount(Journal, { target: document.body, props: { cid: 'demo', accounts: [], yearStart: '2026-01-01' } });
 	`);
 	let release;
 	const held = new Promise((done) => (release = done));

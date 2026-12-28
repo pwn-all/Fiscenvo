@@ -217,7 +217,8 @@ type GroupIn = {
   name: string; companies: string[]; year_end_month?: number; revision?: string; // 2–20 companies
   left_on?: Record<string, string>; // PUT: company taken out of a Tax Group -> its first day outside it
 };
-type Group = GroupIn & { id: string; year_end_month: number; tax_group: TaxGroup | null; revision: string };
+type Group = GroupIn & { id: string; year_end_month: number; year_start: string; // of the group's financial year today is in
+  tax_group: TaxGroup | null; revision: string };
 type Cells = { amounts: string[]; elimination: string; total: string }; // amounts per member column
 type GroupReport = {
   group: Group; kind: 'pl' | 'bs' | 'tb'; basis: 'accrual' | 'cash';

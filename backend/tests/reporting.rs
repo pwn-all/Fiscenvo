@@ -434,3 +434,46 @@ async fn budgets_and_group_consolidation() {
     ceo.ok("DELETE", &format!("/api/groups/{gid}"), None).await;
     assert_eq!(ceo.ok("GET", "/api/groups", None).await, json!([]));
 }
+
+/// The first financial year runs from September of last year to this December: the server gives the web app its start and
+/// the days a budget may begin on. A budget for its last twelve months is still edited once a change of the year end to
+/// June is recorded.
+#[tokio::test]
+async fn budgets_follow_a_long_first_year_and_a_new_year_end() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("long-budget-{run}@falcon.ae"), PW).await;
+    let base = format!("/api/companies/{}", company(&mut b, "Falcon Trading LLC", "100123456700003").await);
+    let y = fiscenvo::invoices::today().year();
+    let mut calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12,
+        "ct_first_period_start": format!("{}-09-01", y - 1), "ct_first_period_end": format!("{y}-12-31") });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar.clone())).await;
+    let settings = b.ok("GET", &format!("{base}/ledger/settings"), None).await;
+    let year = json!({ "start": format!("{}-09-01", y - 1), "end": format!("{y}-12-31") });
+    assert_eq!(settings["financial_year"], year);
+    let starts =
+        [format!("{}-01-01", y - 1), format!("{}-09-01", y - 1), format!("{y}-01-01"), format!("{}-01-01", y + 1)];
+    assert_eq!(settings["budget_starts"], json!(starts));
+    let to = fiscenvo::invoices::today();
+    let report = b.ok("GET", &format!("{base}/ledger/reports/general-ledger?account=1010&to={to}"), None).await;
+    assert_eq!(report["from"], year["start"], "a drill-down without a start");
+
+    let budgets = format!("{base}/budgets");
+    let plan = |name: &str| json!({ "name": name, "start": format!("{y}-01-01"), "is_default": true, "lines": {} });
+    let made = b.ok("POST", &budgets, Some(plan("Second"))).await;
+    assert_eq!(b.ok("GET", &budgets, None).await[0]["current"], true);
+    calendar["ct_year_end_month"] = json!(6);
+    calendar["ct_transition_period_start"] = json!(format!("{}-01-01", y + 1));
+    calendar["ct_transition_period_end"] = json!(format!("{}-06-30", y + 1));
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let id = made["id"].as_str().unwrap();
+    let edited = b.ok("PUT", &format!("{budgets}/{id}"), Some(plan("Second, edited"))).await;
+    assert_eq!((&edited["name"], &edited["start"]), (&json!("Second, edited"), &json!(format!("{y}-01-01"))));
+}

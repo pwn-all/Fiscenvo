@@ -986,6 +986,8 @@ struct Notifier {
     queue: Vec<Value>,
     /// What the statements call answers.
     lines: Vec<Value>,
+    /// Lines of a page past the 200 one sync reads (`lines` are on the first one); empty: one page only.
+    later: Vec<Value>,
     /// Every events call: the ids it acknowledged.
     acks: Vec<Vec<String>>,
     /// Acknowledgements are lost: everything comes again.
@@ -1017,9 +1019,16 @@ async fn notify_bridge() -> (String, Notifications) {
         )
         .route(
             "/v1/statements",
-            post(move |Json(_): Json<Value>| {
-                let lines = f1.lock().unwrap().lines.clone();
-                async move { Json(json!({ "lines": lines })) }
+            post(move |Json(b): Json<Value>| {
+                let f = f1.lock().unwrap();
+                let page: usize = b["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
+                let next = Some((page + 1).to_string()).filter(|_| !f.later.is_empty() && page < 200);
+                let lines = match page {
+                    0 => f.lines.clone(),
+                    200 => f.later.clone(),
+                    _ => Vec::new(),
+                };
+                async move { Json(json!({ "lines": lines, "next_cursor": next })) }
             }),
         )
         .route(
@@ -1672,18 +1681,51 @@ async fn a_bank_connected_again_brings_its_late_lines_once() {
     assert_eq!(sync(&mut b, &id).await, 4);
 
     // Its last line came from a file: the feed takes over the day after it.
+    let file = async |b: &mut Browser, acc: &str, ago: i64| {
+        let d = today - time::Duration::days(ago);
+        let csv = format!(
+            "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n{:02}/{:02}/{};FROM A STATEMENT;R1;;200.00;1200.00\n",
+            d.day(),
+            d.month() as u8,
+            d.year()
+        );
+        b.ok("POST", &format!("{base}/bank/accounts/{acc}/import"), Some(json!({ "content": csv }))).await;
+    };
     let filed = account(&mut b, "From a file").await;
-    let d = today - time::Duration::days(1);
-    let csv = format!(
-        "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n{:02}/{:02}/{};FROM A STATEMENT;R1;;200.00;1200.00\n",
-        d.day(),
-        d.month() as u8,
-        d.year()
-    );
-    b.ok("POST", &format!("{base}/bank/accounts/{filed}/import"), Some(json!({ "content": csv }))).await;
+    file(&mut b, &filed, 1).await;
     let id = connect(&mut b, &filed).await;
     assert_eq!(sync(&mut b, &id).await, 0);
     assert_eq!(amounts(&mut b, &filed).await, ["200.00"]);
+
+    // A file, then the feed, then the bank connected again: the file's day stays the file's.
+    let mixed = account(&mut b, "A file, then the feed").await;
+    file(&mut b, &mixed, 3).await;
+    let new = booked("n", &day(1), "70.00", "RN");
+    fake.lock().unwrap().lines = vec![booked("f", &day(3), "200.00", "RF"), new.clone()];
+    let id = connect(&mut b, &mixed).await;
+    assert_eq!(sync(&mut b, &id).await, 1);
+    let late_too = booked("l", &day(2), "-5.00", "RL");
+    fake.lock().unwrap().lines = vec![booked("f", &day(3), "200.00", "RF"), late_too, new];
+    let id = connect(&mut b, &mixed).await;
+    assert_eq!((sync(&mut b, &id).await, sync(&mut b, &id).await), (1, 0));
+    assert_eq!(amounts(&mut b, &mixed).await, ["-5.00", "200.00", "70.00"]);
+
+    // The line the account ended with is on a page of the second sync: the late one of the first page still arrives, once.
+    let paged = account(&mut b, "Many pages").await;
+    fake.lock().unwrap().lines = vec![a.clone(), z.clone()];
+    let id = connect(&mut b, &paged).await;
+    assert_eq!(sync(&mut b, &id).await, 2);
+    let id = connect(&mut b, &paged).await;
+    {
+        let mut f = fake.lock().unwrap();
+        (f.lines, f.later) = (vec![late], vec![z]);
+    }
+    let mut taken = Vec::new();
+    for _ in 0..5 {
+        taken.push(sync(&mut b, &id).await);
+    }
+    assert_eq!(taken, [0, 0, 1, 0, 0]);
+    assert_eq!(amounts(&mut b, &paged).await, ["-40.00", "100.00", "200.00"]);
 }
 
 /// A statement's ids are the bank's postings, whatever order notifications and statements come in: two postings of the

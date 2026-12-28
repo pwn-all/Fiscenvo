@@ -3390,7 +3390,12 @@ async fn money_moved_to_a_foreign_account_stays_in_the_total() {
     // What each account holds, and the bank total here and in the books.
     let held = async |u: &mut support::User| {
         let got = u.get(&balances).await;
-        let rows: Vec<_> = got["accounts"].as_array().unwrap().iter().map(|a| support::d(&a["balance"])).collect();
+        let of = |v: &Value| -> Vec<rust_decimal::Decimal> {
+            v["accounts"].as_array().unwrap().iter().map(|a| support::d(&a["balance"])).collect()
+        };
+        let rows = of(&got);
+        // The list of accounts, which the assistant reads too, has the figures of the dashboard.
+        assert_eq!(of(&u.get(&format!("{bank}/accounts")).await), rows);
         (rows, support::d(&got["totals"]["bank"]), support::d(&got["books"]["bank"]))
     };
     let dollars = json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.6725" });
@@ -3416,16 +3421,20 @@ async fn money_moved_to_a_foreign_account_stays_in_the_total() {
     let run = u.post(&format!("{base}/ledger/fx-revaluations"), run).await;
     assert_eq!(support::d(&run["effect"]["EUR"]), dec("126.25"), "{run}");
 
-    // The bank began with 10,000, the ledger with 9,500: a cheque of 500 not presented is the only difference.
-    let opened = json!({ "name": "Savings", "opening_balance": "10000", "opening_date": "2026-01-01" });
-    let (savings, code) = account(u, opened).await;
-    journal(u, "Opening balances", "2026-01-01", &code, "9500").await;
-    assert_eq!(held(u).await.0[3], dec("10000"));
-    let signed = format!("{bank}/accounts/{savings}/reconciliation?date={day}&statement_balance=10000");
-    let signed = u.get(&signed).await;
-    assert_eq!(support::d(&signed["difference"]), dec("0"), "{signed}");
-    let outstanding = signed["outstanding"].as_array().unwrap();
-    assert_eq!(outstanding.iter().map(|i| support::d(&i["amount"])).collect::<Vec<_>>(), [dec("-500")]);
+    // The bank began with 10,000, the ledger with 9,500, on the same day or the day before: a cheque of 500 not presented
+    // is the only difference, and the statement is signed as it is.
+    for (i, (name, date)) in [("Savings", "2026-01-01"), ("Reserve", "2025-12-31")].into_iter().enumerate() {
+        let opened = json!({ "name": name, "opening_balance": "10000", "opening_date": "2026-01-01" });
+        let (savings, code) = account(u, opened).await;
+        journal(u, "Opening balances", date, &code, "9500").await;
+        assert_eq!(held(u).await.0[3 + i], dec("10000"));
+        let savings = format!("{bank}/accounts/{savings}");
+        let signed = u.get(&format!("{savings}/reconciliation?date={day}&statement_balance=10000")).await;
+        assert_eq!(support::d(&signed["difference"]), dec("0"), "{signed}");
+        let outstanding = signed["outstanding"].as_array().unwrap();
+        assert_eq!(outstanding.iter().map(|i| support::d(&i["amount"])).collect::<Vec<_>>(), [dec("-500")]);
+        u.post(&format!("{savings}/reconciliations"), json!({ "date": day, "statement_balance": "10000" })).await;
+    }
 
     // The only account is in dollars, on 1010: 5,000 less a purchase of 100 paid at once, and AED 1,050 received
     // without naming an account, 285.91 at 3.6725. In the books 18,362.50 - 367.25 + 1,050.
@@ -3453,6 +3462,42 @@ async fn money_moved_to_a_foreign_account_stays_in_the_total() {
     let got = u.get(&format!("{base}/bank/balances")).await;
     let figures = [&got["accounts"][0]["balance"], &got["totals"]["bank"], &got["books"]["bank"]].map(support::d);
     assert_eq!(figures, ["5185.91", "19045.25", "19045.25"].map(dec), "{got}");
+}
+
+/// EUR 10,000 at 4.00 and 1,000 of it spent on 30 November at 4.00: revalued at 4.10 that day, 9,000 gain 900. November is
+/// closed; the bank shows the purchase on 2 December. Its match, and the undo of it, leave November as it was closed, and
+/// from the line on the money is gone once.
+#[tokio::test]
+async fn a_match_leaves_the_closed_revaluation_alone() {
+    let profile = support::profile("Euro Only LLC", "يورو فقط", "100123456700003");
+    let Some(mut co) = support::Co::start("Sara", profile).await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let opened = json!({ "name": "Euros", "currency": "EUR", "exchange_rate": "4", "opening_balance": "10000",
+        "opening_date": "2026-11-01" });
+    let a = u.post(&format!("{base}/bank/accounts"), opened).await;
+    let (acc, code) = (support::id(&a), a["ledger_code"].as_str().unwrap().to_string());
+    assert_eq!(code, "1010", "a purchase paid without naming an account is on it");
+    let opening = json!({ "date": "2026-11-01", "memo": "Opening balances",
+        "lines": [{ "account": code, "debit": "40000" }, { "account": "3000", "credit": "40000" }] });
+    u.post(&format!("{base}/ledger/journals"), opening).await;
+    let hotel = json!({ "date": "2026-11-30", "supplier_name": "Hotel", "supplier_country": "FR", "category": "travel",
+        "description": "Paris stay", "currency": "EUR", "exchange_rate": "4", "net_amount": "1000", "vat_amount": "0",
+        "treatment": "out_of_scope", "payment_method": "bank_transfer" });
+    let hotel = support::id(&u.post(&format!("{base}/expenses"), hotel).await);
+    let runs = format!("{base}/ledger/fx-revaluations");
+    let run = u.post(&runs, json!({ "date": "2026-11-30", "rates": { "EUR": "4.1" } })).await;
+    assert_eq!(support::d(&run["effect"]["EUR"]), dec("900"), "{run}");
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let lines = import_lines(u, &base, &acc, "02/12/2026;HOTEL PARIS;H;1000.00;\n").await;
+    let line = format!("{base}/bank/transactions/{}", lines["H"]);
+    u.post(&format!("{line}/match"), json!({ "links": [{ "kind": "expense", "id": hotel }] })).await;
+    // 36,000 dirhams carried and 900 of gain.
+    assert_eq!(balance(&mut u.b, &base, "2026-11-30", &code).await, dec("36900"));
+    let run = u.post(&runs, json!({ "date": "2026-12-02", "rates": { "EUR": "4.1" } })).await;
+    assert_eq!(support::d(&run["effect"]["EUR"]), dec("900"), "{run}");
+    u.post(&format!("{line}/reset"), json!({})).await;
+    assert_eq!(balance(&mut u.b, &base, "2026-11-30", &code).await, dec("36900"));
 }
 
 /// An account no statement was imported into: an accountant without payroll totals sees what their own books hold on it, the

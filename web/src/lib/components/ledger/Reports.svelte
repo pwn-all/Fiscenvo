@@ -18,7 +18,8 @@
 	import { dimensionsOf, type Dimension } from '#lib/dimensions.ts';
 	import DimensionReport from '#lib/components/ledger/DimensionReport.svelte';
 
-	let { cid, accounts, basis: defaultBasis }: { cid: string; accounts: Account[]; basis: Basis } = $props();
+	// `yearStart`: of the financial year today is in, as the server has it.
+	let { cid, accounts, basis: defaultBasis, yearStart }: { cid: string; accounts: Account[]; basis: Basis; yearStart: string } = $props();
 
 	type View = 'pl' | 'bs' | 'cf' | 'eq' | 'tb' | 'gl' | 'fx' | 'ar' | 'ap';
 	const VIEWS: View[] = ['pl', 'bs', 'cf', 'eq', 'tb', 'gl', 'fx', 'ar', 'ap'];
@@ -28,9 +29,9 @@
 	const MODES: Mode[] = ['one', 'month', 'quarter', 'year', 'previous_period', 'previous_year'];
 	let view = $state<View>('pl');
 	const now = today();
-	let from = $state(`${now.slice(0, 4)}-01-01`);
+	let from = $state(untrack(() => yearStart));
 	let to = $state(now);
-	let glFrom = $state(`${now.slice(0, 4)}-01-01`);
+	let glFrom = $state(untrack(() => yearStart)); // empty: from the start of `glTo`'s financial year, which the answer names
 	let glTo = $state(now);
 	let basis = $state<Basis>(untrack(() => defaultBasis));
 	let mode = $state<Mode>('one');
@@ -65,17 +66,20 @@
 		(kind
 			? `statement?kind=${kind}${ranged ? `&from=${from}` : ''}&to=${to}${shape}`
 			: {
-					gl: `general-ledger?account=${account}&from=${glFrom}&to=${glTo}`,
+					gl: `general-ledger?account=${account}${glFrom ? `&from=${glFrom}` : ''}&to=${glTo}`,
 					fx: `fx?from=${from}&to=${to}`,
 					ar: `aged-receivables?as_of=${to}&by=${by}&buckets=${buckets.replace(/\s/g, '')}`,
 					ap: `aged-payables?as_of=${to}&by=${by}&buckets=${buckets.replace(/\s/g, '')}`
 				}[view as 'gl' | 'fx' | 'ar' | 'ap']) + `&basis=${basis}${dimQuery}`
 	);
 
+	let shown = ''; // the address of the ledger just shown, once its start is filled in: not asked again
 	$effect(() => {
 		const p = path;
 		const v = view;
-		if (!columns) untrack(() => load(p, v));
+		const known = p === shown;
+		shown = '';
+		if (!columns && !known) untrack(() => load(p, v));
 	});
 
 	let seq = 0;
@@ -83,7 +87,7 @@
 		const n = ++seq;
 		const day = /^\d{4}-\d{2}-\d{2}$/;
 		const [f, end] = v === 'gl' ? [glFrom, glTo] : [from, to];
-		if (!day.test(end) || ((ranged || v === 'gl') && !day.test(f)) || (mode.startsWith('previous') && shaped && !/^\d{1,2}$/.test(count))) {
+		if (!day.test(end) || ((ranged || (v === 'gl' && f)) && !day.test(f)) || (mode.startsWith('previous') && shaped && !/^\d{1,2}$/.test(count))) {
 			loading = false;
 			return;
 		}
@@ -94,6 +98,10 @@
 			if (n === seq) {
 				result = { view: v, value }; // a slower, older request must not win, even one for the same report
 				cell = null;
+				if (v === 'gl' && !f) {
+					glFrom = (value as GeneralLedger).from;
+					shown = path;
+				}
 			}
 		} catch (e) {
 			if (n === seq) error = errorText(e);
@@ -107,7 +115,7 @@
 		dimValue = value;
 		account = code;
 		glTo = c.to ?? to;
-		glFrom = c.from ?? `${glTo.slice(0, 4)}-01-01`;
+		glFrom = c.from ?? '';
 		view = 'gl';
 	}
 	function show(v: View) {

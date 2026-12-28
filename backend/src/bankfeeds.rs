@@ -130,9 +130,13 @@ struct FeedData {
     /// Bank account id at the bank → latest booking date received.
     synced_to: BTreeMap<String, String>,
     /// Bank account id at the bank → first booking date the feed brings: the day after the last line the
-    /// mapped account already had (from statement files), so the feed never repeats them; a few days before that line
-    /// once the first sync finds that this feed brought it.
+    /// mapped account already had, so the feed never repeats them; a few days before that line (`Overlap::from`) once
+    /// the first fetch finds that this feed brought it.
     handover: BTreeMap<String, String>,
+    /// Bank account id at the bank → the days the feed may read again, until its first fetch since the mapping says
+    /// whether it brought the account's last line.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    overlap: BTreeMap<String, Overlap>,
     /// Bank account id at the bank → an unfinished fetch (page cap reached): resumed by the next sync
     /// before the checkpoint moves.
     resume: BTreeMap<String, Resume>,
@@ -157,6 +161,14 @@ struct FeedData {
 pub struct Answer {
     pub at: String,
     pub value: Value,
+}
+
+#[derive(Serialize, Deserialize, Clone)]
+struct Overlap {
+    /// The day of the account's last line when it was mapped.
+    last: String,
+    /// `OVERLAP_DAYS` before it, never a day a statement file or another feed reached.
+    from: String,
 }
 
 #[derive(Serialize, Deserialize, Clone)]
@@ -655,10 +667,19 @@ async fn save_mapping(
         f.data.synced_to.remove(&ext);
         f.data.resume.remove(&ext);
         f.data.handover.remove(&ext);
+        f.data.overlap.remove(&ext);
         match app {
             Some(app) => {
-                if let Some(last) = bank::last_line_date(st, ctx, app).await? {
-                    f.data.handover.insert(ext.clone(), (last + time::Duration::days(1)).to_string());
+                let source = format!("{}:{ext}", f.provider);
+                let (last, elsewhere) = bank::last_line_dates(st, ctx, app, &source).await?;
+                if let Some(last) = last {
+                    let after = |d: Date| d + time::Duration::days(1);
+                    f.data.handover.insert(ext.clone(), after(last).to_string());
+                    let from = (last - time::Duration::days(OVERLAP_DAYS)).max(elsewhere.map_or(Date::MIN, after));
+                    if from <= last {
+                        let days = Overlap { last: last.to_string(), from: from.to_string() };
+                        f.data.overlap.insert(ext.clone(), days);
+                    }
                 }
                 f.data.mapping.insert(ext, app);
             }
@@ -750,17 +771,14 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         let mut handover = f.data.handover.get(&ext).and_then(|d| date(d));
         let resume = f.data.resume.get(&ext).cloned();
         let synced = f.data.synced_to.get(&ext).and_then(|d| date(d));
-        // Not synced since it was mapped: the day of the last line the account had then.
-        let last_had = handover
-            .filter(|_| synced.is_none() && resume.is_none())
-            .map(|h| h.saturating_sub(time::Duration::days(1)));
+        let overlap = f.data.overlap.get(&ext).and_then(|o| Some((date(&o.last)?, date(&o.from)?)));
         let (from, to, mut cursor) = match resume.as_ref().and_then(|r| Some((date(&r.from)?, date(&r.to)?, &r.cursor)))
         {
             Some((from, to, c)) => (from, to, Some(c.clone())),
             None => {
                 let from = synced
                     .map_or(today - time::Duration::days(FIRST_SYNC_DAYS), |d| d - time::Duration::days(OVERLAP_DAYS));
-                let start = last_had.map(|d| d.saturating_sub(time::Duration::days(OVERLAP_DAYS))).or(handover);
+                let start = overlap.map(|(_, from)| from).or(handover);
                 (start.map_or(from, |h| from.max(h)), today, None)
             }
         };
@@ -795,15 +813,22 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
             }
         }
         // The last line the account had is this feed's (its bank connected again): what the bank booked late around that
-        // day is taken, and the lines already here are known by their keys.
+        // day is taken, and the lines already here are known by their keys. That line may be on any page of the fetch:
+        // earlier pages, read by a sync before this one, left those days out, so the next sync reads them all again.
         let source = format!("{}:{ext}", f.provider);
-        if let Some(last) = last_had
-            && bank::fed_on(st, ctx, app, &source, &lines, last).await?
-        {
-            handover = Some(from);
-            f.data.handover.insert(ext.clone(), from.to_string());
+        let mut again = false;
+        if let Some((last, start)) = overlap {
+            let ours = bank::fed_on(st, ctx, app, &source, &lines, last).await?;
+            if ours {
+                handover = Some(start);
+                f.data.handover.insert(ext.clone(), start.to_string());
+                again = resume.is_some();
+            }
+            if ours || cursor.is_none() {
+                f.data.overlap.remove(&ext);
+            }
         }
-        // Lines the account already had from statement files stay with them.
+        // Lines the account already had from elsewhere stay with it.
         lines.retain(|l| handover.is_none_or(|h| l.line.date >= h));
         let (imported, duplicates, skipped, mut issues) =
             bank::feed_import(st, ctx, app, &source, &lines, false).await?;
@@ -814,8 +839,11 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
         // Never advance beyond an unresolved booking, even when it came on an earlier page.
         let retry = issues.iter().filter(|i| i.code != "date_kept").filter_map(|i| date(&i.booking_date)).min();
         // The checkpoint moves only once the whole range was read; otherwise the next sync resumes it.
-        let incomplete = cursor.is_some();
+        let incomplete = again || cursor.is_some();
         match cursor.take() {
+            _ if again => {
+                f.data.resume.remove(&ext);
+            }
             Some(c) => {
                 f.data.resume.insert(
                     ext.clone(),

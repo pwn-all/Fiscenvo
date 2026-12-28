@@ -134,6 +134,7 @@ pub(crate) async fn load_group(st: &AppState, auth: &Auth, id: Uuid) -> AppResul
 
 pub(crate) fn group_json(id: Uuid, g: &GroupData) -> Value {
     json!({ "id": id, "name": g.name, "companies": g.companies, "year_end_month": g.year_end_month,
+        "year_start": ledger::year_start(invoices::today(), g.year_end_month).to_string(),
             "tax_group": g.tax_group, "revision": version(g) })
 }
 

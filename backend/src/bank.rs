@@ -993,6 +993,8 @@ pub(crate) struct FxAccount {
 
 struct FxMovement {
     day: Date,
+    /// It counts before this day only: from then on the bank line it was matched to, or the transfer's own line, does.
+    until: Option<Date>,
     amount: Decimal,
     at_account_rate: Decimal,
     posted: Decimal,
@@ -1020,6 +1022,7 @@ impl FxAccount {
             .into_iter()
             .map(|(day, amount, posted)| FxMovement {
                 day,
+                until: None,
                 amount,
                 at_account_rate: posted,
                 posted,
@@ -1044,6 +1047,7 @@ impl FxAccount {
                 Some(Direct::Cheque) => rules.is_none_or(|r| r.cheques),
                 Some(Direct::Moved) => rules.is_none_or(|r| r.moved),
             }) && m.day <= day
+                && m.until.is_none_or(|until| day < until)
                 && self.since.is_none_or(|s| m.day >= s)
         });
         moved.fold(self.opening, |(fcy, aed), m| {
@@ -1133,7 +1137,8 @@ async fn ensure_runs_kept(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
 }
 
-/// A line moving money to or from another own account whose own line is not entered yet, signed as it moves that account:
+/// A line moving money to or from another own account whose own line is not entered yet, or sending it some days before
+/// that line (the books hold it there from the sender's day, `build_postings`), signed as it moves that account:
 /// in the line's currency and in AED as posted.
 struct Transfer {
     day: Date,
@@ -1141,9 +1146,11 @@ struct Transfer {
     amount: Decimal,
     aed: Decimal,
     to_rate: Option<Decimal>,
+    /// The day that account's own line is dated, later than the sender's.
+    until: Option<Date>,
 }
 
-/// Those transfers, each with the ledger code of the account still without its line.
+/// Those transfers, each with the ledger code of the account still without its line, or without it until a later day.
 async fn one_sided_transfers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(String, Transfer)>> {
     let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
     Ok(one_sided(&accounts, &load_txs(st, ctx, None, Some("categorised")).await?))
@@ -1153,8 +1160,11 @@ fn one_sided(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<(String, 
     let pairs = transfer_pairs(accounts, txs);
     let codes: HashSet<&str> = accounts.values().map(|a| a.ledger_code.as_str()).collect();
     txs.iter()
-        .filter(|t| !pairs.contains_key(&t.id))
         .filter_map(|t| {
+            let until = pairs.get(&t.id).map(|own| own.date);
+            if until.is_some_and(|day| t.data.amount > Decimal::ZERO || day <= t.date) {
+                return None;
+            }
             let code = t.data.account.as_deref().filter(|c| codes.contains(c))?;
             let from = accounts.get(&t.account_id)?;
             let transfer = Transfer {
@@ -1163,6 +1173,7 @@ fn one_sided(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<(String, 
                 amount: -t.data.amount,
                 aed: -round2(t.data.amount * t.rate(from)),
                 to_rate: t.data.to_rate,
+                until,
             };
             Some((code.to_string(), transfer))
         })
@@ -1186,7 +1197,7 @@ async fn fx_accounts_of(
             }
         }
         let values = amounts.as_ref();
-        let mut matched = HashSet::new();
+        let mut matched: HashMap<Uuid, Date> = HashMap::new();
         let mut lines: Vec<_> = load_txs(st, ctx, Some(id), None)
             .await?
             .into_iter()
@@ -1194,8 +1205,8 @@ async fn fx_accounts_of(
             .map(|t| {
                 // A link without a payment id paid an imported bill before bills had payments (its payment has the
                 // bill's id, `ExpenseData::upgrade`), or its match was interrupted (its payment names the line).
-                matched.insert(t.id);
-                matched.extend(t.data.links.iter().map(|l| l.payment_id.unwrap_or(l.id)));
+                matched.insert(t.id, t.date);
+                matched.extend(t.data.links.iter().map(|l| (l.payment_id.unwrap_or(l.id), t.date)));
                 let at_account_rate = round2(t.data.amount * t.rate(&a));
                 let posted = |legacy| {
                     values
@@ -1205,6 +1216,7 @@ async fn fx_accounts_of(
                 };
                 FxMovement {
                     day: t.date,
+                    until: None,
                     amount: t.data.amount,
                     at_account_rate,
                     posted: posted(false),
@@ -1215,8 +1227,9 @@ async fn fx_accounts_of(
             .collect();
         // A matched receipt or bill payment contributes through its bank line exactly once.
         if let Some(v) = values {
-            let direct = |direct, day, amount, posted| FxMovement {
+            let direct = |direct, (day, until), amount, posted| FxMovement {
                 day,
+                until,
                 amount,
                 posted,
                 direct: Some(direct),
@@ -1231,9 +1244,13 @@ async fn fx_accounts_of(
             ] {
                 let Some(payments) = amounts.get(&a.ledger_code) else { continue };
                 for &(pid, by, ref currency, day, amount, posted) in payments {
-                    if matched.contains(&pid) || by.is_some_and(|line| matched.contains(&line)) {
+                    // A purchase paid at once keeps its own day in the books when a later line is matched to it, so it
+                    // counts up to that line: a match moves no earlier day. The match dates every other payment.
+                    let line = matched.get(&pid).or_else(|| matched.get(&by?)).copied();
+                    if line.is_some_and(|line| !matches!(kind, Direct::Moved) || line <= day) {
                         continue;
                     }
+                    let day = (day, line);
                     lines.push(if currency == &a.currency {
                         direct(kind, day, amount, posted)
                     } else {
@@ -1246,7 +1263,7 @@ async fn fx_accounts_of(
             for (_, t) in transfers.iter().flatten().filter(|(code, _)| *code == a.ledger_code) {
                 let native = (t.currency == a.currency).then_some(t.amount);
                 let amount = native.unwrap_or_else(|| t.aed / t.to_rate.unwrap_or_else(|| a.first_rate()));
-                lines.push(direct(Direct::Moved, t.day, amount, t.aed));
+                lines.push(direct(Direct::Moved, (t.day, t.until), amount, t.aed));
             }
         }
         let opening = (a.opening_balance, a.opening_aed());
@@ -1708,18 +1725,26 @@ fn code_balances(postings: &[Posting], codes: &[String], day: Date) -> HashMap<S
 
 /// What the books moved on an account up to `to` on top of its opening balance, in AED: from its opening day on, without
 /// the journals that brought the opening balance itself. An account opened with nothing holds all the books have on it. Of
-/// one in another currency, not what only restates its dirhams: revaluation runs and journals of exchange differences.
+/// one in another currency, not what only restates its dirhams: revaluation runs and journals of exchange differences that
+/// take no money from, or give none to, another cash, bank or card account.
 fn moved_in_books(postings: &[Posting], a: &AccountData, to: Date) -> Decimal {
     let since = a.opening_date.as_deref().and_then(v::parse_date).filter(|_| !a.opening_balance.is_zero());
-    let restates = |p: &Posting| {
+    let restates = |p: &Posting, x: Decimal| {
         let fx = |l: &PostLine| [acct::FX_DIFFERENCES, acct::FX_UNREALISED].contains(&l.account.as_str());
-        a.currency != AED && (p.source == "fx_revaluation" || p.source == "journal" && p.lines.iter().any(fx))
+        let other_side = |l: &PostLine| {
+            l.account != a.ledger_code
+                && (bank_code_ok(&l.account) || ledger::in_hand(&l.account))
+                && (l.debit - l.credit) * x < Decimal::ZERO
+        };
+        a.currency != AED
+            && (p.source == "fx_revaluation"
+                || p.source == "journal" && p.lines.iter().any(fx) && !p.lines.iter().any(other_side))
     };
     let entries: Vec<(&Posting, Decimal)> = postings
         .iter()
-        .filter(|p| p.date <= to && !restates(p))
+        .filter(|p| p.date <= to)
         .map(|p| (p, p.lines.iter().filter(|l| l.account == a.ledger_code).map(|l| l.debit - l.credit).sum()))
-        .filter(|(_, x): &(_, Decimal)| !x.is_zero())
+        .filter(|&(p, x): &(_, Decimal)| !x.is_zero() && !restates(p, x))
         .collect();
     let opened = openers(a, &entries, since);
     let moved = entries.iter().zip(opened).filter(|((p, _), opened)| !opened && since.is_none_or(|s| p.date >= s));
@@ -1796,12 +1821,25 @@ pub(crate) async fn stripe_comparison(st: &AppState, ctx: &CompanyCtx, day: Opti
     ))
 }
 
+/// Nothing was imported into the account: what it holds is what the books moved on it (`balances_of`). An entry by hand is
+/// no statement: it is in the books beside whatever else was recorded on the account.
+fn idle(id: Uuid, a: &AccountData, txs: &[Tx]) -> bool {
+    !a.cash() && txs.iter().all(|t| t.account_id != id || t.data.manual)
+}
+
 async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let accounts = load_accounts(st, ctx).await?;
     let custom = ledger::settings(st, ctx).await?.accounts;
     let txs = load_txs(st, ctx, None, None).await?;
-    let floats: Vec<String> = accounts.iter().filter(|(_, a)| a.cash()).map(|(_, a)| a.ledger_code.clone()).collect();
-    let books = float_balances(st, ctx, &floats, crate::filings::today()).await?;
+    // The books are read only when an account's balance is theirs, not its statement's.
+    let mut books: HashMap<Uuid, Decimal> = HashMap::new();
+    if accounts.iter().any(|(id, a)| a.cash() || idle(*id, a, &txs)) {
+        let held = Box::pin(balances_of(st, ctx, true)).await?;
+        for row in held["accounts"].as_array().into_iter().flatten().filter(|r| r["from_books"] == true) {
+            let id = row["id"].as_str().and_then(|x| x.parse::<Uuid>().ok());
+            books.extend(id.zip(row["balance"].as_str().and_then(|x| x.parse::<Decimal>().ok())));
+        }
+    }
     let comparison = if accounts.iter().any(|(_, a)| a.provider.as_deref() == Some("stripe")) {
         stripe_comparison(st, ctx, None).await?
     } else {
@@ -1811,7 +1849,7 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         .iter()
         .map(|(id, a)| {
             let lines = txs.iter().filter(|t| t.account_id == *id).collect::<Vec<_>>();
-            let mut row = account_json(*id, a, &lines, books.get(&a.ledger_code).copied());
+            let mut row = account_json(*id, a, &lines, books.get(id).copied());
             if let Some(c) = comparison.as_ref().filter(|c| c["account_id"] == json!(id)) {
                 row["comparison"] = c.clone();
             }
@@ -1824,20 +1862,32 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
     }))
 }
 
+/// Account `id` as `accounts_overview` lists it.
+async fn account_row(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
+    let mut all = accounts_overview(st, ctx).await?;
+    let mut rows = all["accounts"].as_array_mut().into_iter().flatten();
+    rows.find(|a| a["id"] == json!(id)).map(Value::take).ok_or_else(AppError::not_found)
+}
+
 /// What each account in use holds and the totals in AED, for the dashboard and the Bank page (docs/BANK.md "Balances and
 /// totals"). Money in another currency is worth today's rate (IAS 21.23(a)), the account's own rate when none was
 /// published. `books`, the ledger balance of the account's code, is for members who read the whole ledger: without
 /// payroll totals the salaries paid would be missing from it. An account without a statement shows such a member what their
 /// own books hold, like the other figures of the dashboard, whose notice says that payroll is left out.
 async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(balances_of(&st, &ctx, false).await?))
+}
+
+/// `balances`, with the `archived` accounts too for the list of accounts.
+async fn balances_of(st: &AppState, ctx: &CompanyCtx, archived: bool) -> AppResult<Value> {
     let today = crate::filings::today();
-    let mut accounts = load_accounts(&st, &ctx).await?;
+    let mut accounts = load_accounts(st, ctx).await?;
     // Payments recorded without an account post to 1010: an account's own, also of an archived one, or nobody's.
     let owned = accounts.iter().any(|(_, a)| a.ledger_code == acct::BANK);
-    accounts.retain(|(_, a)| !a.archived);
-    let txs = load_txs(&st, &ctx, None, None).await?;
+    accounts.retain(|(_, a)| archived || !a.archived);
+    let txs = load_txs(st, ctx, None, None).await?;
     let reads = ctx.reaches(Area::Accounting, false);
-    let whole = reads && !crate::payroll::hidden(&st, &ctx).await?;
+    let whole = reads && !crate::payroll::hidden(st, ctx).await?;
     let unassigned = whole && !owned;
     let codes: Vec<String> = accounts
         .iter()
@@ -1846,19 +1896,15 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         .chain(unassigned.then(|| acct::BANK.into()))
         .collect();
     // Only the floats when the member's books are not whole. Salaries paid count for everyone, as in `float_balances`.
-    let basis = ledger::settings(&st, &ctx).await?.basis;
+    let basis = ledger::settings(st, ctx).await?.basis;
     let full = CompanyCtx { payroll_totals: true, ..ctx.clone() };
-    let src = if codes.is_empty() { None } else { Some(ledger::sources(&st, &full).await?) };
+    let src = if codes.is_empty() { None } else { Some(ledger::sources(st, &full).await?) };
     let postings = src.as_ref().map_or_else(Vec::new, |s| ledger::derive(s, basis));
     let books = code_balances(&postings, &codes, today);
-    // Accounts nothing was imported into show what the books moved: the member's own books. An entry by hand is no
-    // statement: it is in the books beside whatever else was recorded on the account.
-    let idle: Vec<&AccountData> = accounts
-        .iter()
-        .filter(|(id, a)| reads && !a.cash() && txs.iter().all(|t| t.account_id != *id || t.data.manual))
-        .map(|(_, a)| a)
-        .collect();
-    let own = if whole || idle.is_empty() { None } else { Some(ledger::sources(&st, &ctx).await?) };
+    // Accounts nothing was imported into show what the books moved: the member's own books.
+    let idle: Vec<&AccountData> =
+        accounts.iter().filter(|(id, a)| reads && idle(*id, a, &txs)).map(|(_, a)| a).collect();
+    let own = if whole || idle.is_empty() { None } else { Some(ledger::sources(st, ctx).await?) };
     let own_postings = own.as_ref().map(|s| ledger::derive(s, basis));
     let entries = own_postings.as_ref().unwrap_or(&postings);
     let moved: HashSet<&str> = (entries.iter().filter(|p| p.date <= today))
@@ -1866,7 +1912,7 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         .filter(|code| idle.iter().any(|a| a.ledger_code == *code))
         .collect();
     let foreign = match own.as_ref().or(src.as_ref()) {
-        Some(s) if idle.iter().any(|a| a.currency != AED) => fx_accounts(&st, &ctx, Some(s)).await?,
+        Some(s) if idle.iter().any(|a| a.currency != AED) => fx_accounts(st, ctx, Some(s)).await?,
         _ => Vec::new(),
     };
     // One rate per currency: today's, else the first account's own.
@@ -1877,7 +1923,7 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     let mut rows = Vec::with_capacity(accounts.len());
     for (id, a) in &accounts {
         if a.currency != AED && !rates.contains_key(a.currency.as_str()) {
-            let rate = crate::fx::settlement_rate(&st, &ctx, &a.currency, today).await;
+            let rate = crate::fx::settlement_rate(st, ctx, &a.currency, today).await;
             rates.insert(&a.currency, rate.unwrap_or_else(|| a.rate()));
         }
         let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
@@ -1907,10 +1953,10 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     }
     let unassigned = books.get(acct::BANK).copied().filter(|b| unassigned && !b.is_zero());
     *in_books.entry("bank").or_default() += unassigned.unwrap_or_default();
-    Ok(Json(json!({
+    Ok(json!({
         "as_of": today.to_string(), "accounts": rows, "totals": totals,
         "books": whole.then_some(in_books), "unassigned": unassigned,
-    })))
+    }))
 }
 
 /// A payment plugin's reported settlements as statement rows of its clearing account: each charge, its fee, and one
@@ -2023,7 +2069,7 @@ async fn create_account(
         .await?;
     ctx.audit_tx(&mut tx, "bank.account_created", json!({ "account_id": id })).await?;
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(account_json(id, &a, &[], None))).into_response())
+    Ok((StatusCode::CREATED, Json(account_row(&st, &ctx, id).await?)).into_response())
 }
 
 async fn update_account(
@@ -2070,7 +2116,7 @@ async fn update_account(
     save_account(&mut tx, &ctx, id, &a).await?;
     ctx.audit_tx(&mut tx, "bank.account_updated", json!({ "account_id": id })).await?;
     tx.commit().await?;
-    Ok(Json(account_json(id, &a, &lines.iter().collect::<Vec<_>>(), None)))
+    Ok(Json(account_row(&st, &ctx, id).await?))
 }
 
 async fn delete_account(
@@ -2181,8 +2227,7 @@ async fn archive_account(
     let action = if req.archived { "bank.account_archived" } else { "bank.account_unarchived" };
     ctx.audit_tx(&mut tx, action, json!({ "account_id": id })).await?;
     tx.commit().await?;
-    let lines = load_txs(&st, &ctx, Some(id), None).await?;
-    Ok(Json(account_json(id, &a, &lines.iter().collect::<Vec<_>>(), None)))
+    Ok(Json(account_row(&st, &ctx, id).await?))
 }
 
 // ---------------------------------------------------------------------------
@@ -2838,7 +2883,7 @@ pub(crate) async fn feed_import(
     if !fresh.is_empty() {
         let format = if notified { "notification" } else { "feed" };
         let batch = json!({
-            "filename": null, "format": format, "lines": fresh.len(), "duplicates": duplicates,
+            "filename": null, "format": format, "source": source, "lines": fresh.len(), "duplicates": duplicates,
             "from": fresh.iter().map(|(l, _)| l.date).min().map(|d| d.to_string()),
             "to": fresh.iter().map(|(l, _)| l.date).max().map(|d| d.to_string()),
         });
@@ -2976,13 +3021,36 @@ fn feed_key(salt: &str, source: &str, id: &str) -> Vec<u8> {
     crypto::sha256(format!("{salt}|feed|{source}|{id}").as_bytes()).to_vec()
 }
 
-/// The date of the newest statement line on a bank account up to today, if any: where a live feed takes over. A notified
-/// line does not count (its statement still has to bring it, and the postings the bank did not notify), nor does one
-/// entered by hand or dated ahead: the statement brings those days whole.
-pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Date>> {
+/// The date of the newest statement line on a bank account up to today, if any, and of the newest one that came from
+/// elsewhere than feed `source` (a statement file, another feed): where a live feed takes over. A notified line does not
+/// count (its statement still has to bring it, and the postings the bank did not notify), nor does one entered by hand or
+/// dated ahead: the statement brings those days whole.
+// shortcut: a line of a feed that did not keep its source counts as this one's until the feed's keys say otherwise.
+pub(crate) async fn last_line_dates(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    source: &str,
+) -> AppResult<(Option<Date>, Option<Date>)> {
+    let rows = sqlx::query("SELECT id, data FROM bank_imports WHERE company_id = $1 AND account_id = $2")
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_all(&st.db)
+        .await?;
+    let mut elsewhere = HashSet::new();
+    for r in &rows {
+        let import: Uuid = r.get("id");
+        let batch: Value = open_doc(&ctx.dek, "bank_imports", import, r.get::<Vec<u8>, _>("data").as_slice())?;
+        let fed = matches!(batch["format"].as_str(), Some("feed" | "notification"));
+        if !fed || batch["source"].as_str().is_some_and(|s| s != source) {
+            elsewhere.insert(import);
+        }
+    }
     let today = crate::filings::today();
-    let txs = load_txs(st, ctx, Some(id), None).await?;
-    Ok(txs.iter().filter(|t| !t.provisional && !t.data.manual && t.date <= today).map(|t| t.date).max())
+    let mut txs = load_txs(st, ctx, Some(id), None).await?;
+    txs.retain(|t| !t.provisional && !t.data.manual && t.date <= today);
+    let other = txs.iter().filter(|t| t.import_id.is_some_and(|i| elsewhere.contains(&i))).map(|t| t.date).max();
+    Ok((txs.iter().map(|t| t.date).max(), other))
 }
 
 /// Whether one of the feed's `lines` is a line the account already has on `day`: the feed that brought it, read again
@@ -3210,6 +3278,7 @@ async fn list_imports(
         .map(|r| {
             let id: Uuid = r.get("id");
             let mut data: Value = open_doc(&ctx.dek, "bank_imports", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            data.as_object_mut().expect("object").remove("source"); // the bank's own id of the account
             data["id"] = json!(id);
             data["account_id"] = json!(r.get::<Uuid, _>("account_id"));
             data["created_at"] = json!(crate::rfc3339(r.get("created_at")));
@@ -7417,7 +7486,7 @@ fn obj(props: Value, required: &[&str]) -> Value {
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "list_bank_accounts",
-        description: "Bank accounts with balances, the latest statement balance and how many lines still need reconciling.",
+        description: "Bank accounts with the balances the dashboard shows, the latest statement balance and how many lines still need reconciling.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({}), &[]),
@@ -7749,6 +7818,13 @@ mod tests {
             ]
         );
         assert_eq!(way(&[sent(), tx(12, usd, "10000", "1010", None)]), []);
+        // The dollar line dated four days later: the money is there from the day it was sent, until that line.
+        let later = Tx { date: day("2026-12-24"), ..tx(12, usd, "10000", "1010", None) };
+        let sent_before = one_sided(&accounts, &[sent(), later]);
+        assert_eq!(
+            sent_before.iter().map(|(_, t)| (t.day, t.until)).collect::<Vec<_>>(),
+            [(day("2026-12-20"), Some(day("2026-12-24")))]
+        );
         let mut held =
             FxAccount::of("1011", "USD", Default::default(), vec![(day("2026-12-20"), d("10000"), d("36725"))]);
         held.lines[0].direct = Some(Direct::Moved);
@@ -7756,6 +7832,8 @@ mod tests {
         assert_eq!(held.at(day("2026-12-31"), Some(&run(false))), (d("0"), d("0")));
         assert_eq!(held.at(day("2026-12-31"), Some(&run(true))), (d("10000"), d("36725")));
         assert_eq!((held.balance(day("2026-12-31")), held.moved(day("2026-12-31"))), (d("10000"), d("36725")));
+        held.lines[0].until = Some(day("2026-12-24"));
+        assert_eq!((held.balance(day("2026-12-23")), held.balance(day("2026-12-24"))), (d("10000"), d("0")));
     }
 
     #[test]
@@ -8346,6 +8424,29 @@ mod tests {
         let again = [less(named("2026-01-01", "Opening balances")), undone, named("2026-01-02", "Opening balances")];
         assert_eq!(moved(&again), Decimal::ZERO);
         assert_eq!(moved(&[less(journal("2025-12-31", "3000"))]), d("95000"));
+    }
+
+    /// AED 3,700 from the dirham account to the dollar one, 3,672.50 there and 27.50 lost on exchange, is money moved. A
+    /// journal that only restates the dollars, alone or with a receivable, moves none.
+    #[test]
+    fn a_journal_with_an_exchange_difference_still_moves_its_money() {
+        let a = AccountData { ledger_code: "1011".into(), currency: "USD".into(), ..Default::default() };
+        let moved = |lines: Vec<PostLine>| {
+            let p = Posting {
+                date: day("2026-12-05"),
+                source: "journal",
+                source_id: None,
+                reference: String::new(),
+                memo: String::new(),
+                lines,
+            };
+            moved_in_books(&[p], &a, day("2026-12-31"))
+        };
+        let (dr, cr) = (|c: &str, x: &str| PostLine::debit(c, d(x)), |c: &str, x: &str| PostLine::credit(c, d(x)));
+        assert_eq!(moved(vec![dr("1011", "3672.50"), dr("7300", "27.50"), cr("1010", "3700")]), d("3672.50"));
+        assert_eq!(moved(vec![cr("1011", "3700"), dr("1000", "3672.50"), dr("7300", "27.50")]), d("-3700"));
+        assert_eq!(moved(vec![dr("1011", "50"), cr("7300", "50")]), d("0"));
+        assert_eq!(moved(vec![dr("1011", "50"), dr("1100", "20"), cr("7310", "70")]), d("0"));
     }
 
     /// B077: a split line posts one balanced entry, each account its share (the last taking the rounding); a match's

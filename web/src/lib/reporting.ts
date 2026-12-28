@@ -10,6 +10,8 @@ export type Budget = {
 	/** First day of the financial year. */
 	start: string;
 	is_default: boolean;
+	/** The one to show when none is chosen: the list of budgets names it. */
+	current?: boolean;
 	/** Account code → 12 monthly amounts, positive for income and for costs. */
 	lines: Record<string, string[]>;
 	income: string;
@@ -44,6 +46,8 @@ export type Group = {
 	name: string;
 	companies: string[];
 	year_end_month: number;
+	/** First day of the group's financial year today is in. */
+	year_start: string;
 	tax_group?: TaxGroupDef | null;
 	/** The version stored: sent back with a change (`409 group_changed` once the group changed). */
 	revision: string;

@@ -43,6 +43,10 @@
 		untrack(loadGroups);
 	});
 
+	// A group's report starts with its own financial year.
+	$effect(() => {
+		if (group) from = group.year_start;
+	});
 	const path = $derived(selected ? `/api/groups/${selected}/report?kind=${kind}&to=${to}&basis=${basis}${kind === 'pl' ? `&from=${from}` : ''}` : '');
 	$effect(() => {
 		const p = path;

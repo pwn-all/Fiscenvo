@@ -10,13 +10,16 @@ Code: `backend/src/budgets.rs`, migration `0017_reporting.sql`, UI `Accounting â
 ## Rules
 
 - **Year.** A budget starts on the first day of a financial year, which follows the Corporate Tax year
-  end in Tax settings. Months are counted from that day, so a year from April has April as month 1.
+  end in Tax settings, or with the last twelve months of a year longer than that
+  ([LEDGER.md](LEDGER.md#financial-years)). Months are counted from that day, so a year from April has April as month 1.
+  A budget keeps its start, and can be edited, when the financial years change after it.
 - **Amounts.** Amounts are positive for income and for costs, like the P&L. Only income and expense
   accounts can be budgeted. Accounts left at zero in every month are dropped.
   Enter a year total such as `12,000.01` to spread it across twelve months. The final month
   takes the remaining fils. Invalid totals leave the existing monthly amounts intact.
 - **Several budgets per year.** One per year is the default (the first one, until another is made
-  default). The Budgets tab and the AI assistant open the default budget of the current year.
+  default). The Budgets tab and the AI assistant open the default budget of the current year while its twelve months
+  last, then the latest default whose twelve months include today (`current` in the list).
 - **Draft from last year.** Every account's monthly actual figures for the previous financial year,
   changed by one percentage (for example +10).
 - **Variance.** Variance is actual minus budget, and the percentage is of the budget. A line is
@@ -58,7 +61,8 @@ type BudgetIn = {
   from_actuals_percent?: string;      // -100 to 1000: fill from last year's actuals (ignores lines)
 };
 type Budget = BudgetIn & { id: string; start: string; is_default: boolean;
-  income: string; costs: string; profit: string; updated_at: string };
+  income: string; costs: string; profit: string; updated_at: string;
+  current?: boolean };                // in the list: the budget to show when none is chosen
 type Variance = { budget: string; actual: string; variance: string;
   variance_pct: string | null; adverse: boolean };
 type BudgetReport = {

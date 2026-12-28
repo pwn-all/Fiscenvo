@@ -20,7 +20,7 @@
 
 	// `adjusting`: corrections by adjusting entries only (docs/LEDGER.md): a posted asset keeps its acquisition and
 	// depreciation, a disposal is recorded once, and a manual asset is corrected by reversing it and entering it again.
-	let { cid, accounts, adjusting = false }: { cid: string; accounts: Account[]; adjusting?: boolean } = $props();
+	let { cid, accounts, adjusting = false, yearStart }: { cid: string; accounts: Account[]; adjusting?: boolean; yearStart: string } = $props();
 	const base = $derived(`/api/companies/${cid}/ledger/fixed-assets`);
 
 	let classes = $state<AssetClass[]>([]);
@@ -39,7 +39,7 @@
 	}
 	const columns = ['opening', 'additions', 'disposals', 'depreciation', 'impairment', 'closing'] as const;
 	let rows = $state<Record<string, string>[] | null>(null);
-	let from = $state(today().slice(0, 4) + '-01-01');
+	let from = $state(untrack(() => yearStart));
 	let to = $state(today());
 	const last = latest();
 	async function report(format = 'json') {

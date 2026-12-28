@@ -1382,6 +1382,24 @@ async fn a_variable_rate_that_fell_leaves_no_interest_accrued() {
     assert_eq!(books(&mut ceo, "2026-03-01").await, (dec("0"), dec("170")));
 }
 
+/// A first instalment of interest alone: 150 by the schedule, 100 debited. The year's interest is the bank's 100 on both
+/// bases, and nothing stays accrued.
+#[tokio::test]
+async fn an_interest_only_instalment_costs_what_the_bank_charged_on_both_bases() {
+    let Some((_, _, mut ceo, base, acc)) = setup("interest-only-fell").await else { return };
+    let rows = [["2026-02-01", "0", "150"], ["2026-03-01", "30000", "100"]];
+    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, true).await;
+    let lines = statement(&mut ceo, &base, &acc, "01/02/2026;LOAN INTEREST;I1;100.00;\n").await;
+    let (status, t) = repay(&mut ceo, &base, &lines["I1"], &loan, Some("100"), false).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(splits(&t), [("2620".into(), dec("150")), ("7150".into(), dec("-50"))].into());
+    for basis in ["accrual", "cash"] {
+        let on = format!("2026-02-01&basis={basis}");
+        let books = (balance(&mut ceo, &base, &on, "2620").await, balance(&mut ceo, &base, &on, "7150").await);
+        assert_eq!(books, (dec("0"), dec("100")), "{basis}");
+    }
+}
+
 /// Anything but the instalment the schedule asks next needs the bank's interest, on a fixed rate too: 452,500 on a
 /// variable-rate loan of 500,000 is its 252,500 instalment and 200,000 paid ahead, all of it principal but the 2,500 of
 /// interest; on a fixed-rate 10,100 with a small last instalment (10,000 + 200, then 100 + 1), 10,250 and 10,150 against
