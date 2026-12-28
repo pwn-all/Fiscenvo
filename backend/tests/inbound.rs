@@ -934,11 +934,11 @@ async fn a_document_is_over_only_when_the_provider_or_a_member_says_so() {
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("over-{run}@inbound.ae"), "correct horse battery staple").await;
     let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
-    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
-    let fetch = format!("{buyer}/inbound/fetch");
     fake.lock().unwrap().receipt = Some("2026-03-31T12:00:00Z".into());
     // The third time the provider lists the document that was uploaded in error by itself, before the one it stood in for.
     for (provider, by_itself) in [("acube", false), ("http", false), ("http", true)] {
+        let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+        let fetch = format!("{buyer}/inbound/fetch");
         let xml = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Steel", "1000", "S")]).await;
         let other = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Copper", "700", "S")]).await;
         let (a, b) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());

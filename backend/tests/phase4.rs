@@ -1187,7 +1187,7 @@ async fn a_hold_stops_money_in_and_out() {
         ("cheques".to_string(), cheque("000103", &invoices[1])),
         (format!("cheques/{}/deposit", held[1]), json!({ "account_id": bank })),
         (format!("invoices/{note}/refunds"), refund.clone()),
-        (format!("invoices/{}/payment-link", invoices[1]), Value::Null),
+        (format!("invoices/{}/payment-link", invoices[3]), Value::Null),
         (format!("invoices/{}/payments", invoices[1]), money),
         ("pos/sales".into(), sale(customer["id"].clone())),
     ] {

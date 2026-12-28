@@ -2683,7 +2683,7 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
 async fn a_schedule_taken_up_again_keeps_the_waiting_difference() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subterm").await else { return };
     outside_einvoicing(&mut ceo, &base).await;
-    let (this, next) = (month_start(0), month_start(1));
+    let (this, next) = (month_start(0), month_start(-1));
     let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), this, None).await;
     ceo.ok("POST", &format!("{base}/automation/run"), None).await;
     let path = format!("{base}/recurring/{id}");

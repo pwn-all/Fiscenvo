@@ -1105,7 +1105,12 @@ async fn a_payment_follows_the_invoice_that_replaces_a_wrong_one() {
         let new = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
         b.ok("PUT", &new, Some(draft.clone())).await;
         let issued = b.ok("POST", &format!("{new}/issue"), None).await;
-        assert!(issued["supply_dropped"].is_null() && issued["issued_late_days"].is_null(), "{issued}");
+        let stated = day.filter(|_| closed || months != Some(12));
+        assert_eq!(
+            (issued["supply_dropped"].as_str(), &issued["issued_late_days"]),
+            (stated, &Value::Null),
+            "{issued}"
+        );
         b.ok("POST", &format!("{line}/reset"), None).await;
         b.ok("POST", &format!("{line}/match"), Some(link(&draft["id"]))).await;
         let settled = b.ok("GET", &new, None).await;
