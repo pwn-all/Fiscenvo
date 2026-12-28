@@ -169,12 +169,13 @@ export function rateOf(cat: TaxCategory): string | null {
 const ZERO: Dec = { v: 0n, s: 0 };
 
 /** Line net amount in cents (gross − discount). Invalid input counts as zero. */
-export function lineNet(line: Pick<Line, 'quantity' | 'unit_price' | 'discount_percent'>): bigint {
+export function lineNet(line: Pick<Line, 'quantity' | 'unit_price' | 'discount_percent' | 'rounding'>): bigint {
 	const gross = round2(mul(parseDec(line.quantity) ?? ZERO, parseDec(line.unit_price) ?? ZERO));
 	const pct = parseDec(line.discount_percent) ?? ZERO;
 	// gross × pct / 100: dividing by 100 is two more decimal places of scale
 	const discount = round2({ v: gross * pct.v, s: 2 + pct.s + 2 });
-	return gross - discount;
+	// The fils of a progress certificate's line (docs/SALES-ORDERS.md "Progress billing").
+	return gross - discount + round2(parseDec(line.rounding) ?? ZERO);
 }
 
 /** VAT actually charged on the document: S at 5%, everything else (incl. reverse charge) 0. */

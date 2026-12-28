@@ -31,10 +31,11 @@ export function progressStep(p: Pick<Progress, 'ordered' | 'invoiced' | 'drafted
 	};
 	const divisor = 100n * 10n ** BigInt(pct.s);
 	const target = (units(p.ordered) * pct.v + divisor / 2n) / divisor;
-	const increment = target - units(p.invoiced) - units(p.drafted);
-	if (increment <= 0n) return null;
-	const quantity = `${increment / 10000n}.${String(increment % 10000n).padStart(4, '0')}`;
-	return { percent, cents: lineNet({ ...line, quantity }) };
+	const billed = units(p.invoiced) + units(p.drafted);
+	if (target <= billed) return null;
+	// The work to date less what was billed of it, so the certificates add up to the contract.
+	const net = (n: bigint) => lineNet({ ...line, quantity: `${n / 10000n}.${String(n % 10000n).padStart(4, '0')}` });
+	return { percent, cents: net(target) - net(billed) };
 }
 
 export type OrderSummary = {

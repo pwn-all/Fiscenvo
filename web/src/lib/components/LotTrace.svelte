@@ -79,7 +79,7 @@
 									{#if href}<a class="small mono nw" {href}>{m.reference || '—'}</a>{:else if m.reference}<span class="small muted">{m.reference}</span>{/if}
 								</span>
 							</td>
-							<td>{where(m.location_id)}{#if m.lots?.[0]?.bin}{' · '}<span class="small muted" dir="ltr">{m.lots[0].bin}</span>{/if}</td>
+							<td>{where(m.location_id)}{#if m.bin}{' · '}<span class="small muted" dir="ltr">{m.bin}</span>{/if}</td>
 							<td class="num" dir="ltr">{Number(m.quantity) > 0 ? '+' : ''}{num(m.quantity)}</td>
 							<td class="num wide">{money(m.unit_cost)}</td>
 						</tr>

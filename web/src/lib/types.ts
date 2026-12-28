@@ -343,6 +343,8 @@ export type Line = {
 	retention?: boolean;
 	/** Bills the retention released of this earlier invoice (no revenue again). */
 	retention_of?: string | null;
+	/** The fils a progress certificate's line is away from its quantity at its price, so certificates add up to the contract; set by the server. */
+	rounding?: string;
 	/** The income account its revenue is booked to (B116); none: sales 4000, or its item's sales account. */
 	account?: string | null;
 	/** Tracking dimension values (B115): value id → percent. */
@@ -634,7 +636,7 @@ export type Invoice = InvoiceInput & {
 	retention_events?: RetentionEvent[];
 	/** What it asks for on each later day a release of retention falls due (`directdebits.ts` `dueOn`). */
 	due_later?: Record<string, string>;
-	retention_totals?: { withheld: string; held: string; releasable?: boolean };
+	retention_totals?: { withheld: string; held: string; being_invoiced?: string; releasable?: boolean };
 	/** Bad debts: write-offs, the day VAT relief may start, and the write-offs and recoveries with their VAT in AED. */
 	write_offs?: WriteOff[];
 	relief_from?: string | null;

@@ -453,7 +453,7 @@ number. The invoice and receipt forms and the point of sale add the item with th
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET | `/stock/lots?item_id=&q=` | viewer | `{ lots: [{ item_id, name, sku, unit_code, tracking, lot, expiry, received, on_hand, in_transit, places: [{ location_id, bin, quantity }] }] }` |
-| GET | `/stock/lots/trace?item_id=&lot=` | viewer | `{ item_id, name, tracking, lot, expiry, on_hand, places, movements: [{ date, kind, quantity, location_id, bin, source_id, reference }] }` newest first: where a batch or serial is and its history |
+| GET | `/stock/lots/trace?item_id=&lot=` | viewer | `{ item_id, name, tracking, lot, expiry, on_hand, places, movements: [{ date, kind, quantity, location_id, bin, source_id, reference }] }` newest first, a row for each bin the lot moved in: where a batch or serial is and its history |
 | GET | `/stock/fefo?item_id=&location_id=&quantity=&date=` | viewer | `{ lots: LotLine[], unallocated }`: the first-expiry-first-out suggestion for an outbound line |
 | GET | `/stock/lookup?code=` | viewer | `{ matches: [{ item_id, name, sku, tracking, lot, expiry }] }` |
 | GET | `/stock/expiry?days=&location=&format=csv\|xlsx\|pdf` | viewer | `{ days, today, rows: [{ item_id, name, sku, unit_code, lot, expiry, days_left, location_id, bin, quantity, value }] }` |

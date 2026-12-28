@@ -1119,6 +1119,19 @@ pub fn advance_aed(l: &crate::invoices::Line, lt: &crate::calc::LineTotals) -> D
     l.deposit_aed.unwrap_or_else(|| l.deposit_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
 }
 
+/// What a release line takes out of 1105 in AED, signed as its net: the amount set on issue, else its net at the rate the
+/// retention came in at (in AED, the document's).
+pub(crate) fn released_aed(l: &crate::invoices::Line, lt: &crate::calc::LineTotals) -> Decimal {
+    l.retention_aed.unwrap_or_else(|| l.retention_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
+}
+
+/// What write-offs took out of 1105 of an on-release invoice's retention, in AED (`retention_events`).
+pub(crate) fn retention_written_off_aed(s: &Stored) -> Decimal {
+    let account = acct::RETENTION_RECEIVABLE;
+    let lines = retention_events(s, account, "", "").into_iter().flat_map(|p| p.lines);
+    lines.filter(|l| l.account == account).map(|l| l.credit - l.debit).sum()
+}
+
 pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     invoice_postings_since(s, basis, Rules::default(), &HashMap::new())
 }
@@ -1647,10 +1660,8 @@ impl<'a> Retained<'a> {
         let lines = || i.lines.iter().zip(&t.lines);
         let left_off: Decimal = -lines().filter(|(l, _)| l.retention).map(|(_, lt)| lt.net_aed).sum::<Decimal>();
         let released: Decimal = lines().filter(|(l, _)| l.retention_of.is_some()).map(|(_, lt)| lt.net_aed).sum();
-        let released_at: Decimal = lines()
-            .filter(|(l, _)| l.retention_of.is_some())
-            .map(|(l, lt)| l.retention_rate.map_or(lt.net_aed, |r| round2(lt.net * r)))
-            .sum();
+        let released_at: Decimal =
+            lines().filter(|(l, _)| l.retention_of.is_some()).map(|(l, lt)| released_aed(l, lt)).sum();
         Retained {
             account: s.doc.retention_account.as_deref().unwrap_or(acct::RETENTION_RECEIVABLE),
             upfront: round2(upfront_fcy * fx),
@@ -1688,7 +1699,8 @@ fn retention_events(s: &Stored, account: &str, who: &str, reference: &str) -> Ve
         .into_iter()
         .enumerate()
         .filter_map(|(k, e)| {
-            let aed = if all_settled && k + 1 == n { left } else { round2(e.amount * fx) };
+            let rest = || if all_settled && k + 1 == n { left } else { round2(e.amount * fx) };
+            let aed = e.aed.unwrap_or_else(rest);
             left -= aed;
             let (to, memo) = match e.kind.as_str() {
                 "write_off" => (e.account.as_deref().unwrap_or(acct::BAD_DEBTS), "Retention written off"),
@@ -6616,6 +6628,8 @@ mod tests {
             retention: false,
             retention_of: None,
             retention_rate: None,
+            retention_aed: None,
+            rounding: None,
             account: None,
             dims: Default::default(),
         };

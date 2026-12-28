@@ -1821,6 +1821,10 @@ test('Progress certificates leave untouched quantities alone and preview the rou
 	assert.equal(progressStep(prior, terms, '66.6667'), null);
 	assert.deepEqual(progressStep(prior, terms, '٧٥'), { percent: '75', cents: 2500000n });
 	assert.deepEqual(progressStep({ ...prior, ordered: '1', invoiced: '0' }, { ...terms, unit_price: '1000000' }, '33.3333'), { percent: '33.3333', cents: 33330000n });
+	// Two units at 10.005: 10.01, then 10.00 of the 20.01.
+	const fine = line({ quantity: '2', unit_price: '10.005', discount_percent: undefined });
+	assert.equal(progressStep({ ordered: '2', invoiced: '0', drafted: '0' }, fine, '50')!.cents, 1001n);
+	assert.equal(progressStep({ ordered: '2', invoiced: '1', drafted: '0' }, fine, '100')!.cents, 1000n);
 });
 import { toInvoiceNotice } from './notices.ts';
 

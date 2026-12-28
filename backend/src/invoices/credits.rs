@@ -110,7 +110,11 @@ pub(crate) fn restored_values(doc: &InvoiceDoc) -> AppResult<()> {
     if let Some(vat) = doc.credited_vat {
         let own = calc::compute_doc(&i.lines, &i.adjustments, &[], doc.fx());
         let standard = own.breakdown.iter().any(|b| b.category == "S");
-        if !i.credit() || !standard || !money(vat) || (vat - own.tax_total).abs() > ROUNDING {
+        if !(i.credit() || i.certificate.is_some())
+            || !standard
+            || !money(vat)
+            || (vat - own.tax_total).abs() > ROUNDING
+        {
             return Err(AppError::field("credited_vat", "invalid"));
         }
     }
@@ -188,7 +192,7 @@ pub(crate) fn references(s: &Stored) -> Vec<Uuid> {
 type Balances = HashMap<Uuid, Balance>;
 
 /// How far a note's VAT may be from 5% of its net: the rounding PINT AE accepts (aligned-ibrp-s-09).
-pub(super) const ROUNDING: Decimal = Decimal::from_parts(2, 0, 0, false, 2);
+pub(crate) const ROUNDING: Decimal = Decimal::from_parts(2, 0, 0, false, 2);
 
 /// The VAT a note takes of the VAT `left` on what it credits: its `own` 5%, unless the VAT then left would be more than
 /// a fils away from `after`, the 5% of the net it leaves. The note that leaves no net (`last`) takes all of it.

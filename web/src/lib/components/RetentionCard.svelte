@@ -72,6 +72,7 @@
 	<dl class="facts">
 		<dt class="muted">{t('ret.withheld')}</dt><dd class="num">{money(withheld, inv.currency)}</dd>
 		{#if upfront || inv.retention_totals?.releasable !== undefined}<dt class="muted">{t('ret.held')}</dt><dd class="num strong">{money(inv.retention_totals?.held ?? '0', inv.currency)}</dd>{/if}
+		{#if Number(inv.retention_totals?.being_invoiced ?? 0) > 0}<dt class="muted">{t('ret.being_invoiced')}</dt><dd class="num">{money(inv.retention_totals!.being_invoiced!, inv.currency)}</dd>{/if}
 		{#each r.schedule ?? [] as d}
 			<dt class="muted">{t('ret.due_on', { date: date(d.date) })}</dt><dd class="num">{num(d.percent, 2)}%</dd>
 		{/each}

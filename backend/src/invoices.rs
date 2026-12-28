@@ -158,6 +158,14 @@ pub struct Line {
     /// The exchange rate of that invoice, set on issue: the retention leaves 1105 at the rate it came in at.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_rate: Option<Decimal>,
+    /// What the line takes out of 1105 in AED (as its net is signed) when not its net at `retention_rate`, set on issue:
+    /// the release that leaves nothing of a foreign retention takes the AED left there.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retention_aed: Option<Decimal>,
+    /// The fils a line of a progress certificate is more (or less) than its quantity at its price, so the certificates
+    /// of a contract add up to it (`orders::certified_rounding`); a credit note of it copies them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rounding: Option<Decimal>,
     /// The income account its revenue is booked to (B116, docs/LEDGER.md "Income accounts"): an income account of the
     /// chart, from its item's sales account when left out; none: sales (4000). Lines that book no revenue (a deposit
     /// deducted, an asset sold, retention) have none.
@@ -210,6 +218,16 @@ impl Line {
 pub struct OrderLine {
     pub id: Uuid,
     pub line: u32,
+}
+
+/// Units an issued invoice bills of one line of a delivery note (`InvoiceDoc::billed_deliveries`).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq)]
+pub struct BilledDelivery {
+    pub order_line: OrderLine,
+    pub note: Uuid,
+    /// The index of the note's line.
+    pub line: u32,
+    pub quantity: Decimal,
 }
 
 /// A custom field printed on a document (docs/CUSTOMIZATION.md): its English and Arabic label and the value.
@@ -421,6 +439,9 @@ pub struct RetentionEvent {
     pub account: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// A write-off that leaves nothing of a foreign retention other invoices released a part of: the AED left in 1105.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub aed: Option<Decimal>,
 }
 
 /// The editable part of an invoice (`InvoiceInput` in docs/API.md).
@@ -1077,9 +1098,13 @@ pub struct InvoiceDoc {
     /// `ledger::role_code`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retention_account: Option<String>,
+    /// Set on issue: the deliveries its order lines bill. One recorded later with an earlier date does not change them.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub billed_deliveries: Vec<BilledDelivery>,
     /// Set on issue of a credit note whose VAT is not 5% of its net to the fils: what it takes of the VAT left on the
     /// invoices it credits (`credits::settle_vat`), or what the buyer that raised it states, so notes crediting an invoice
-    /// in parts add up to its VAT.
+    /// in parts add up to its VAT. Of a progress certificate, what it takes of the contract's VAT
+    /// (`orders::settle_certificate`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credited_vat: Option<Decimal>,
     /// Set on issue of a credit note: it settled the invoices it corrects (or found nothing to settle) in the
@@ -1309,8 +1334,8 @@ impl InvoiceDoc {
         days.map(|d| (d.to_string(), self.totals_on(d).due)).collect()
     }
 
-    /// [`InvoiceDoc::totals`] with the retention released by the end of `day` due.
-    pub fn totals_on(&self, day: Date) -> Totals {
+    /// Its lines, adjustments and payments with the VAT it was issued with (`credited_vat`).
+    fn computed(&self) -> Totals {
         let mut t = calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx());
         if let Some(vat) = self.credited_vat {
             t.vat_rounding = vat - t.tax_total;
@@ -1321,6 +1346,12 @@ impl InvoiceDoc {
             t.tax_total_aed = round2(t.tax_total * self.fx());
             t.tax_inclusive_aed = round2(t.tax_inclusive * self.fx());
         }
+        t
+    }
+
+    /// [`InvoiceDoc::totals`] with the retention released by the end of `day` due.
+    pub fn totals_on(&self, day: Date) -> Totals {
+        let mut t = self.computed();
         // A cheque return can reopen the debt after an excess receipt was paid back. Recompute
         // from the net receipts because compute_doc already clamped the original due to zero.
         t.paid -= self.overpayment_refunds().map(|r| r.amount).sum::<Decimal>();
@@ -1428,8 +1459,7 @@ impl InvoiceDoc {
         if self.write_offs.is_empty() {
             return out;
         }
-        let (fx, t) =
-            (self.fx(), calc::compute_doc(&self.input.lines, &self.input.adjustments, &self.payments, self.fx()));
+        let (fx, t) = (self.fx(), self.computed());
         let vat = if self.input.agent() { Decimal::ZERO } else { t.tax_total_aed + t.margin_vat_aed };
         let gross = t.tax_inclusive_aed;
         let share = |remaining: Option<(Decimal, Decimal)>, amount: Decimal, aed: Decimal| {
@@ -2102,6 +2132,9 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
         let original = c.original_invoice_id;
         c.references.retain(|r| r.invoice_id.is_none() || r.invoice_id != original);
     }
+    // Fils of its own only on a progress certificate's lines and on the notes crediting it.
+    let billing = input.certificate.is_some() && input.lines.iter().any(|l| l.order_line.is_some());
+    let certified = billing || input.kind == "credit_note";
     for l in &mut input.lines {
         l.tax_category = l.tax_category.to_ascii_uppercase();
         // A margin-scheme invoice has every line in `N` (ibr-116-ae); only those lines carry a purchase price.
@@ -2140,7 +2173,10 @@ pub(crate) fn normalize_document(input: &mut InvoiceInput, issued: bool) {
         crate::items::LotLine::normalize(&mut l.lots);
         l.components.clear(); // the server's, frozen on issue
         l.kit_deliveries.clear();
-        l.retention_rate = None; // the app's, set on issue
+        (l.retention_rate, l.retention_aed) = (None, None); // the app's, set on issue
+        if !issued && !certified {
+            l.rounding = None;
+        }
     }
     // Retention (B151): an invoice's (or an order's), never an advance's, a debit note's, a margin-scheme, agent or
     // deemed sale's, or a release's; on-release retention becomes the invoice's retention lines. A credit note keeps the
@@ -2460,6 +2496,9 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             e.add(f(if l.retention { "retention" } else { "retention_of" }), "invalid");
         }
         e.decimal(&f("unit_price"), l.unit_price, Decimal::ZERO, max, 4);
+        if l.rounding.is_some_and(|r| r.scale() > 2 || r.abs() > credits::ROUNDING) {
+            e.add(f("rounding"), "out_of_range");
+        }
         if let Some(d) = l.discount_percent {
             e.decimal(&f("discount_percent"), d, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
         }
@@ -3104,6 +3143,7 @@ pub(crate) async fn issue_or_submit(st: &AppState, ctx: &CompanyCtx, id: Uuid, r
     if !draft.issued() && draft.kind != "self_billed" {
         reprice(st, ctx, &mut draft, false).await?;
         credits::preview(st, ctx, &mut draft).await?;
+        crate::orders::preview(st, ctx, &mut draft).await?;
         seen = Some(draft.doc.totals().tax_inclusive_aed);
     }
     let reason = req.credit_override_reason.as_deref();

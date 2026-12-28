@@ -12461,4 +12461,8 @@ export const zh: Record<string, string> = {
   "fc.src.booked": "已预先录入",
   "vacc.opening": "期初结转",
   "vacc.opening_hint": "期初结转：期初分录计入这些账户的以前期间增值税。此处的任何申报表均不包含该金额，账簿一栏也不计入。",
+  "ret.being_invoiced": "正在开票",
+  "so.cancel_drafts_body": "该订单停止预留库存。其发票草稿将随订单一起移入回收站，因为它们不能再开具：{drafts}。",
+  "err.open_drafts": "该订单有发票草稿：取消订单时会一并删除。",
+  "err.order_cancelled": "这笔预付款所属的销售订单已取消，因此不能开具。请删除此草稿。",
 };

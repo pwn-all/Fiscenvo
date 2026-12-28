@@ -2,7 +2,8 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, put } from '#lib/api.ts';
-	import { errorText, toast } from '#lib/state.svelte.ts';
+	import { errorText, isAdmin, toast } from '#lib/state.svelte.ts';
+	import { overCredit } from '#lib/overcredit.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { Invoice, InvoiceInput } from '#lib/types.ts';
 	import type { Order } from '#lib/orders.ts';
@@ -30,7 +31,10 @@
 	);
 
 	async function save(input: InvoiceInput) {
-		await put<Order>(`/api/companies/${cid}/sales-orders/${id}`, input);
+		// A confirmed order raised past the customer's credit limit or hold: an owner or admin may go ahead with a reason.
+		const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('common.confirm') };
+		const path = `/api/companies/${cid}/sales-orders/${id}`;
+		if (!(await overCredit((reason) => put<Order>(path, { ...input, credit_override_reason: reason }), isAdmin(), prompt))) return undefined;
 		toast(t('so.saved'));
 		return `/c/${cid}/orders/${id}`;
 	}

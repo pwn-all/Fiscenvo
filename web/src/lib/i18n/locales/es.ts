@@ -13033,4 +13033,8 @@ export const es: Record<string, string> = {
   "fc.src.booked": "Registrado por adelantado",
   "vacc.opening": "Traspasado",
   "vacc.opening_hint": "Traspasado: IVA de periodos anteriores que un asiento de apertura llevó a estas cuentas. Ninguna declaración de aquí lo incluye y la columna de los libros no lo cuenta.",
+  "ret.being_invoiced": "En facturación",
+  "so.cancel_drafts_body": "El pedido deja de reservar existencias. Sus borradores de factura van a la papelera con él, porque ya no se podrían emitir: {drafts}.",
+  "err.open_drafts": "Este pedido tiene borradores de factura: se eliminan con él al cancelarlo.",
+  "err.order_cancelled": "El pedido de venta de este anticipo está cancelado, por lo que no se puede emitir. Elimine este borrador.",
 };

@@ -67,19 +67,25 @@
 		}
 	}
 
+	// Confirming or raising an order past the customer's credit limit or hold: an owner or admin may go ahead with a reason
+	// (docs/STATEMENTS.md).
+	const creditPrompt = () => ({ title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('common.confirm') });
+
 	async function setStatus(status: OrderStatus) {
+		// Its draft invoices could never be issued: they go to the trash with a cancelled order.
+		const drafts = (status === 'cancelled' && order?.invoices.filter((i) => i.status === 'draft' && i.kind === 'invoice')) || [];
 		if (status === 'cancelled' || status === 'closed') {
+			const named = drafts.map((d) => `${date(d.issue_date)}: ${money(d.total, d.currency)}`).join(', ');
 			const ok = await ask({
 				title: t(status === 'cancelled' ? 'so.cancel_title' : 'so.close_title'),
-				body: t(status === 'cancelled' ? 'so.cancel_body' : 'so.close_body'),
+				body: status !== 'cancelled' ? t('so.close_body') : drafts.length ? t('so.cancel_drafts_body', { drafts: named }) : t('so.cancel_body'),
 				confirm: t(status === 'cancelled' ? 'so.cancel' : 'so.close'),
 				danger: status === 'cancelled'
 			});
 			if (!ok) return;
 		}
-		// Confirming past the customer's credit limit or hold: an owner or admin may go ahead with a reason (docs/STATEMENTS.md).
-		const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('common.confirm') };
-		const o = await run(status, () => overCredit((reason) => post<Order>(`${base}/status`, { status, credit_override_reason: reason }), isAdmin(), prompt));
+		const body = { status, delete_drafts: drafts.length ? true : undefined };
+		const o = await run(status, () => overCredit((reason) => post<Order>(`${base}/status`, { ...body, credit_override_reason: reason }), isAdmin(), creditPrompt()));
 		if (o) {
 			order = o;
 			toast(t('so.updated'));
@@ -143,7 +149,9 @@
 		busy = 'variation';
 		try {
 			const line = { ...vr, item_type: 'S', unit_price: decimalInput(vr.unit_price).trim(), quantity: decimalInput(vr.quantity).trim(), exemption_code: vr.tax_category === 'E' ? vr.exemption_code : undefined };
-			order = await post<Order>(`${base}/variation`, { lines: [line] });
+			const varied = await overCredit((reason) => post<Order>(`${base}/variation`, { lines: [line], credit_override_reason: reason }), isAdmin(), creditPrompt());
+			if (!varied) return;
+			order = varied;
 			variationOpen = false;
 			vr = { description: '', quantity: '1', unit_code: 'C62', unit_price: '', tax_category: 'S', exemption_code: 'DL8.46.1' };
 			toast(t('var.added_toast'));
@@ -230,6 +238,7 @@
 
 	const live = $derived(!!order && (order.status === 'draft' || order.status === 'confirmed'));
 	const untouched = $derived(!!order && !order.deliveries.some((d) => d.status !== 'cancelled') && !order.invoices.some((i) => !i.deposit));
+	const cancellable = $derived(live && !order!.deliveries.some((d) => d.status !== 'cancelled') && !order!.invoices.some((i) => i.status === 'issued' && !i.deposit));
 	const editable = $derived(!!order && (order.status === 'draft' || (order.status === 'confirmed' && untouched)));
 	const canDeliver = $derived(order?.status === 'confirmed' && goodsLines.length > 0);
 	const deadline = $derived(order ? deadlineState(order.deadline, order.overdue, today()) : null);
@@ -303,7 +312,7 @@
 					{#if order.status === 'closed'}
 						<button class="btn ghost" onclick={() => setStatus('confirmed')} disabled={!!busy}>{t('so.reopen')}</button>
 					{/if}
-					{#if live && untouched}
+					{#if cancellable}
 						<button class="btn ghost danger" onclick={() => setStatus('cancelled')} disabled={!!busy}>{t('so.cancel')}</button>
 					{/if}
 				{/if}

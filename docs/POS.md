@@ -131,13 +131,17 @@ The limit applies to the **combined discount of each line**. Line and order disc
   `DL8.61.1.D` means goods returned (Decree-Law Art. 61(1)). A returned quantity can never exceed what was
   sold less earlier refunds. This is checked under a lock on the sale. Stock comes back and cost of sales
   reverses, as with any credit note ([ITEMS.md](ITEMS.md)).
+- **Discounts come back with the goods.** A refund takes back the share of each line's discount its goods carried, apart
+  from rounding: once everything is returned, in any number of parts, the session's discounts of the sale are zero (AED
+  101 off two units comes back as 50.50 twice). Goods given free (a 100% discount) come back for nothing, before or
+  after what was paid for.
 - **Refunds add up to the sale (rounding).** VAT is worked out per document and category, so returning a
   sale's units one by one would round each time: two units of AED 0.10 sold for 0.21 (0.20 + 0.01 VAT) would
   pay back 0.11 twice. So, per VAT category, a refund that returns the rest of the category takes exactly the
   net that is left, and with it the VAT that is left; a partial refund moves its net by a few fils at most,
   toward less, so that what is left still carries the VAT that is left (here 0.09, then 0.12). The fils go on
   the category's line with the largest net, stated as its net unit price. When a four-decimal unit price
-  cannot express that amount, the receipt shows a separate rounding charge or allowance in the same VAT
+  cannot express that amount, or the line was sold at a discount (which it keeps), the receipt shows a separate rounding charge or allowance in the same VAT
   category. If no split can preserve both the sale's net and its rounded VAT, the till stops before payment
   (`422 lines: refund_together`). For example, AED 0.10 at 5% carries one fil of VAT, but two credits of
   AED 0.05 would carry none (VAT Executive Regulation Art. 61). Return the remaining items in that VAT

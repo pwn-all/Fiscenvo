@@ -95,8 +95,8 @@ happens:
 | `block` | refused: `409 credit_limit_exceeded` (with the amounts) or `409 credit_hold` |
 
 On hold, a document is refused in both `warn` and `block`. An **owner or admin** may go ahead with a reason
-(`credit_override_reason`, 3–500 characters, in the issue body, the order's status change or, for an invoice waiting
-for approval, the approval: [PURCHASING.md](PURCHASING.md#approvals)): the reason is kept, sealed,
+(`credit_override_reason`, 3–500 characters, in the issue body, the order's status change, edit or variation or, for an
+invoice waiting for approval, the approval: [PURCHASING.md](PURCHASING.md#approvals)): the reason is kept, sealed,
 on the document (`credit_check`, outcome `overridden`, with who and when) and the audit log records `customer.credit_override`
 (ids only). Anyone else gets `403` with a reason, and so does an API token without the `full` scope.
 
@@ -113,6 +113,8 @@ does not). Checked on:
   order is not counted twice.
 - **Confirming or reopening a sales order.** Reopening checks just what remains unbilled. If the limit or
   hold blocks it, an earlier override cannot authorise the new commitment. Earlier checks stay on the order.
+- **Raising a confirmed sales order**, by editing it or adding a variation: the order counts once, with its new amount. A
+  change that does not raise what the customer owes is never refused.
 
 The check locks the customer's row in the transaction that issues or confirms, so two documents at once never both use
 the same room under the limit: the second waits, then counts the first. Every time a limit is exceeded the automation

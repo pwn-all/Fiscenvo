@@ -408,7 +408,7 @@ source `invoice` and `retention`; the code is frozen on the document when it is 
 | Invoice, retention with VAT upfront | Dr 1100 the total less what is held, Dr 1105 what is held, Cr 4000 net, Cr 2100 VAT on the whole |
 | Its release (`retention`, on its date) | Dr 1100, Cr 1105 (at the invoice's rate; the last one takes what is left in AED) |
 | Invoice, VAT on release | Dr 1100 the total due, Dr 1105 the net left off, Cr 4000 the work certified, Cr 2100 VAT on what is billed |
-| The release's tax invoice | Dr 1100 with its VAT, Cr 1105 at the rate the retention came in at, Cr 2100; a different rate is an exchange difference (7300) |
+| The release's tax invoice | Dr 1100 with its VAT, Cr 1105 at the rate the retention came in at (the last release takes what is left in AED), Cr 2100; a different rate is an exchange difference (7300) |
 | Write-off (`retention`) | Dr 6950 Bad debts (the company's code of it), Cr 1105 |
 
 Work certified is revenue when certified whatever is held (IFRS 15.105-107: a contract asset until the customer owes

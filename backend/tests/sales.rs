@@ -1087,6 +1087,62 @@ async fn reopening_checks_only_the_unbilled_order_commitment() {
     assert_eq!(over["credit_check"]["outcome"], "overridden");
 }
 
+/// A confirmed order raised by a variation or an edit goes through the credit limit like a confirmation: 80 + 4 VAT is
+/// within 100, twice that is 168. What lowers the order is never refused.
+#[tokio::test]
+async fn a_raised_order_is_within_the_credit_limit() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("raised").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let mode = |m: &str| Some(json!({"credit":{"mode":m, "include_orders":true}}));
+    ceo.ok("PUT", &format!("{base}/sales/settings"), mode("block")).await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({"credit_limit":"100"})).await;
+    let line = |price: &str| json!({"description":"Works","item_type":"S","quantity":"1","unit_code":"C62","unit_price":price,"tax_category":"S"});
+    let order = |price: &str| {
+        json!({"customer_id":c,"issue_date":day(0),"currency":"AED","payment_means":"30","transaction_flags":"00000000",
+        "lines":[line(price)]})
+    };
+    let o = ceo.ok("POST", &format!("{base}/sales-orders"), Some(order("80"))).await;
+    let path = format!("{base}/sales-orders/{}", o["id"].as_str().unwrap());
+    let variation = format!("{path}/variation");
+    ceo.ok("POST", &format!("{path}/status"), Some(json!({"status":"confirmed"}))).await;
+    for (method, url, body) in [
+        ("POST", &variation, json!({"lines":[line("80")]})),
+        ("PUT", &path, order("95.25")),
+        ("PUT", &path, order("160")),
+    ] {
+        let (status, err) = ceo.call(method, url, Some(body)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_limit_exceeded")), "{err}");
+    }
+    let kept = ceo.ok("GET", &path, None).await;
+    assert_eq!(
+        (kept["lines"].as_array().unwrap().len(), dec(&kept["totals"]["tax_inclusive"])),
+        (1, dec(&json!("84")))
+    );
+    // 95.24 + 4.76 is 100, the limit itself; back to 80.
+    ceo.ok("PUT", &path, Some(order("95.24"))).await;
+    ceo.ok("PUT", &path, Some(order("80"))).await;
+    // An owner goes ahead with a reason, kept on the order.
+    let over = json!({"lines":[line("80")], "credit_override_reason":"Bank guarantee"});
+    let varied = ceo.ok("POST", &variation, Some(over)).await;
+    assert_eq!(
+        (varied["credit_check"]["outcome"].as_str(), dec(&varied["credit_check"]["exposure"])),
+        (Some("overridden"), dec(&json!("168")))
+    );
+    // Lowered to 157.50, still past the limit: nothing more is asked for.
+    ceo.ok("PUT", &path, Some(order("150"))).await;
+    let mut edit = order("160");
+    edit["credit_override_reason"] = json!("Second guarantee");
+    let edited = ceo.ok("PUT", &path, Some(edit)).await;
+    assert_eq!(edited["credit_check"]["reason"], "Second guarantee");
+    ceo.ok("PUT", &format!("{base}/sales/settings"), mode("warn")).await;
+    let warned = ceo.ok("PUT", &path, Some(order("170"))).await;
+    assert_eq!(
+        (warned["credit_check"]["outcome"].as_str(), dec(&warned["credit_check"]["exposure"])),
+        (Some("warned"), dec(&json!("178.50")))
+    );
+}
+
 /// An order invoiced in full holds no credit any more, even when all of it came back and was credited.
 #[tokio::test]
 async fn a_credited_order_is_not_on_order_again() {

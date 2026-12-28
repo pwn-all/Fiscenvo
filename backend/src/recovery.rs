@@ -2076,6 +2076,8 @@ mod tests {
             retention: false,
             retention_of: None,
             retention_rate: None,
+            retention_aed: None,
+            rounding: None,
             account: None,
             dims: Default::default(),
         };
