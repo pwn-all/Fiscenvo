@@ -11,7 +11,7 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 
 | From the old app | Here |
 | ---------------- | ---- |
-| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. The receivables and payables control accounts stay on 1100 and 2000: later payments of the open documents clear those, so another target (a new account included) blocks the import. Our bank accounts' codes (1010, 1011, …) are targets too. |
+| Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. The account the old app itself marks as the control account of its customers or suppliers (Zoho's types `accounts_receivable` and `accounts_payable`, QuickBooks' "Accounts Receivable" and "Accounts Payable", Xero's system accounts `DEBTORS` and `CREDITORS`, Tally's debtors and creditors) stays on 1100 or 2000: later payments of the open documents clear those, so another target (a new account included) blocks the import. Any other account is a free choice, whatever its name: "VAT Receivable" is suggested for 1300, "Retention receivable" for 1105, "Loan payable to director" as a new account. Our bank accounts' codes (1010, 1011, …) are targets too. |
 | Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. A trial balance that cannot be read (or comes back empty while there are open documents) blocks the import. A cut-over in a filed VAT period or in closed books is refused at import (`409 period_locked`). |
 | Contacts | Customers (existing ones are reused: matched on the name among those with the TRN, else on a TRN only one customer has, else on the name). Members of a VAT group share a TRN: a contact that fits several customers blocks the import until the right customer has that name; one matched by TRN under another name is listed. Suppliers stay as names on their bills. |
 | Items | Items (matched on name). Stock quantities are not moved. |
@@ -23,10 +23,16 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 Tax codes map to the UAE VAT categories S (standard 5%), Z (zero-rated), E (exempt) and O (out of
 scope). The wizard suggests a category from the code's name and rate; the user reviews it.
 
-Discounts on imported sales documents keep their sign. The lines including mapped VAT must add
-up to the source total and the balance cannot exceed it. Check the source and mapping if the
-preview blocks a mismatch. A document without lines carries the source total as a single line, split by its VAT as
-below.
+Discounts, shipping, adjustments and roundings on open sales documents come over as lines with their sign, each with the VAT the
+source gives it. Tally, and QuickBooks where its tax codes cannot be read, state the VAT of the whole document only: 5%
+is put on all lines, or on all but the one without which 5% gives that VAT (government fees of 500 beside a sale of 1,000 with
+VAT of 50). A price with too many decimals to give the amount back (1,200 screws for 1,000) becomes one unit at the whole amount.
+
+When the lines still do not give the source's total and VAT (VAT rounded line by line, a tax code mapped to another rate), the
+document comes over as one amount with the source's total, VAT and balance, split as below, and the check lists it to look at
+(`document_by_total`: `count`, and `numbers` of the first 20). VAT is 5% of the net of its category, so a fil or two of
+VAT rounded line by line can stay in the net: VAT of 1.02 on two items of 10.10 comes over as 20.21 and 1.01. A document
+without lines is brought over the same way. Only an open balance above the total, or a total that cannot be read, blocks the import.
 The only prior payment recorded is the difference between the source total and the amount open.
 
 ### Provisions for employees

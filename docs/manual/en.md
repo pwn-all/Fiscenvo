@@ -1514,7 +1514,8 @@ Details: [POS.md](../POS.md#loyalty-points).
 
 ### 4.15 Marketplace settlements
 
-Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
+If you registered for VAT after your first sales, the import asks for each refund whether its order was sold before the registration:
+no VAT was charged then, so none is taken back. Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
 before booking. If the fee invoice is recorded already, the settlement pays it instead of booking it again; the preview
 says so. A payment a settlement recorded stays with it: correct the document with a credit note. Select the original fee expense for a partial credit or when more than one matches. In orders
 mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. Refunds correct your earlier
@@ -2354,6 +2355,8 @@ Fiscenvo checks the period's data and lists what it finds:
 | Invoices unpaid more than six months after their supply | You can write them off and claim their VAT back (6.9). |
 | Payments received on invoices written off | Nothing: their VAT is due again and already in box 1 (6.9). |
 | Exports not shown to have left within 90 days | Record the export evidence, or charge 5% with a debit note (6.11). |
+| Stock or fixed assets still owned when your VAT registration ends | What you own on the last day counts as supplied at its cost: issue a deemed supply invoice dated on that day. Not for goods whose purchase VAT you never recovered, exempt supplies or capital assets already adjusted; VAT of up to AED 2,000 on all deemed supplies of 12 months is not due. |
+| Goods missing from a designated zone | They count as imported into the UAE: record the import if no VAT was paid on them yet (5.7). |
 | Goods sold at 5% between designated zones | Check the category: such goods are outside the scope while under customs control (6.12). |
 | Shared-cost VAT, but the percentage cannot be worked out | Choose what the period's purchases are used for (6.8). Nothing is recovered until the yearly correction. |
 | Imports under customs suspension or in a designated zone | Record the release when the goods enter the UAE (5.7). |
@@ -2820,7 +2823,7 @@ emirate for sales in these reporting periods. For a correction or voluntary disc
 product you held under **Stockpiling (EX203D)** with the excise tax already paid per unit, any units to exclude and
 whether your stock records are audited, and save: box 5 is worked out. For a sweetened drink with less than 8 g of
 sugar, upload the laboratory report to Files and pick it on the product with the day the FTA accepted it; until then
-the highest rate applies.
+the highest rate applies. When you export those goods later, box 7 gives back the tax of the approved schedule too.
 
 ## 7. Corporate Tax
 

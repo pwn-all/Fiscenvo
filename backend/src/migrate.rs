@@ -1099,26 +1099,92 @@ async fn zoho(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                     .and_then(|o| o.values().find(|x| x["line_items"].is_array()))
                     .cloned()
                     .unwrap_or_default();
-                let inclusive = one["is_inclusive_tax"] == true;
+                if doc.tax.is_zero() {
+                    doc.tax = dec(&one["tax_total"]); // the list may leave it out
+                }
+                // A discount is an amount, or a share of what it is taken off ("10%").
+                let off = |v: &Value, of: Decimal| match v.as_str().and_then(|s| s.trim().strip_suffix('%')) {
+                    Some(p) => dec(&json!(p)).checked_mul(of).map_or(Decimal::ZERO, |x| x / Decimal::ONE_HUNDRED),
+                    None => dec(v),
+                };
+                let mut lines = Vec::new();
                 for l in one["line_items"].as_array().cloned().unwrap_or_default() {
-                    let rate = dec(&l["tax_percentage"]);
-                    let mut price = dec(&l["rate"]);
-                    if inclusive && !rate.is_zero() {
-                        price = (price * Decimal::from(100) / (Decimal::from(100) + rate)).round_dp(4);
-                    }
-                    doc.lines.push(SrcLine {
+                    let (rate, quantity) = (dec(&l["tax_percentage"]), dec(&l["quantity"]));
+                    let full = quantity.checked_mul(dec(&l["rate"])).unwrap_or_default();
+                    lines.push(SrcLine {
                         description: opt_text(&l["description"]).or_else(|| opt_text(&l["name"])).unwrap_or_default(),
-                        quantity: dec(&l["quantity"]),
-                        price,
+                        quantity,
+                        price: match &l["item_total"] {
+                            Value::Null => full.saturating_sub(off(&l["discount"], full)),
+                            net => dec(net),
+                        },
                         tax: opt_text(&l["tax_name"]).unwrap_or_else(|| format!("{rate}%")),
                         rate,
                     });
                 }
+                let untaxed = || ("No VAT".to_string(), Decimal::ZERO);
+                let whole = lines.iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.price));
+                let discount = match text(&one["discount_type"]).as_str() {
+                    "entity_level" => off(&one["discount"], whole),
+                    _ => Decimal::ZERO, // in the lines
+                };
+                // After VAT, a discount lowers none of it.
+                let before = one["is_discount_before_tax"] != false;
+                let discounted = common_tax(&lines).filter(|_| before).unwrap_or_else(untaxed);
+                let shipping = dec(&one["shipping_charge_tax_percentage"]);
+                let shipped = opt_text(&one["shipping_charge_tax_name"]).unwrap_or_else(|| format!("{shipping}%"));
+                for (name, price, (tax, rate)) in [
+                    ("Discount", -discount, discounted),
+                    ("Shipping", dec(&one["shipping_charge"]), (shipped, shipping)),
+                    ("Adjustment", dec(&one["adjustment"]), untaxed()),
+                ] {
+                    if !price.is_zero() {
+                        lines.push(SrcLine { description: name.into(), quantity: Decimal::ONE, price, tax, rate });
+                    }
+                }
+                set_lines(&mut doc, lines, one["is_inclusive_tax"] == true);
             }
             b.documents.push(doc);
         }
     }
     Ok(b)
+}
+
+/// The lines of `doc`, each given with its whole amount in `price`: before VAT, and at the price of one where that gives
+/// the amount back (1,200 screws for 1,000 are one line of 1,000). The amounts of an `inclusive` document hold their VAT,
+/// unless they add up to its net as they are.
+fn set_lines(doc: &mut SrcDoc, lines: Vec<SrcLine>, inclusive: bool) {
+    let sum = lines.iter().fold(Decimal::ZERO, |a, l| a.saturating_add(l.price));
+    let inclusive = inclusive && money(sum) != money(doc.total.saturating_sub(doc.tax));
+    let hundred = Decimal::ONE_HUNDRED;
+    let line = |mut l: SrcLine| {
+        let net = l.price.checked_mul(hundred).and_then(|x| x.checked_div(hundred.saturating_add(l.rate)));
+        let amount = net.filter(|_| inclusive).map_or(l.price, round2);
+        let quantity = if l.quantity.is_zero() { Decimal::ONE } else { l.quantity };
+        let one = amount.checked_div(quantity).unwrap_or_default().round_dp(4);
+        let back = quantity.checked_mul(one).map(money) == Some(money(amount));
+        (l.quantity, l.price) = if back { (quantity, one) } else { (Decimal::ONE, amount) };
+        l
+    };
+    doc.lines = lines.into_iter().map(line).collect();
+}
+
+/// The label and rate of each of `amounts` in a document that states only its VAT: all bear 5%, or all but the one without
+/// which 5% gives that VAT (a government fee, a rounding). When neither does, the document is not known by its lines.
+fn by_vat(amounts: &[Decimal], vat: Decimal) -> Vec<(String, Decimal)> {
+    let sum = amounts.iter().fold(Decimal::ZERO, |a, x| a.saturating_add(*x));
+    let gives = |net: Decimal| round2(net.saturating_mul(Decimal::new(5, 2))) == vat;
+    let mut free = amounts.iter().enumerate().filter(|(_, x)| gives(sum.saturating_sub(**x))).map(|(i, _)| i);
+    let free = if gives(sum) { None } else { free.next().filter(|_| free.next().is_none()) };
+    let taxed = |i: usize| !vat.is_zero() && Some(i) != free;
+    let label = |i| if taxed(i) { ("VAT 5%".into(), Decimal::from(5)) } else { ("No VAT".into(), Decimal::ZERO) };
+    (0..amounts.len()).map(label).collect()
+}
+
+/// The label and rate every one of `lines` has, which a discount on all of them takes; none when they differ.
+fn common_tax(lines: &[SrcLine]) -> Option<(String, Decimal)> {
+    let first = lines.first()?;
+    lines.iter().all(|l| l.tax == first.tax && l.rate == first.rate).then(|| (first.tax.clone(), first.rate))
 }
 
 /// Rows of a trial balance report, wherever they sit in the JSON: objects with an account id and
@@ -1144,8 +1210,44 @@ fn balances_in(v: &Value, id_key: &str, debit: &[&str], credit: &[&str]) -> Vec<
     out.into_iter().filter(|(_, x)| !x.is_zero()).collect()
 }
 
+/// The kind of a source's account: by its own class (Xero, QuickBooks) or type (Zoho), which `hint` starts with, and by the
+/// words of the hint only where neither is known.
 fn kind_from_hint(hint: &str) -> String {
     let h = hint.to_lowercase();
+    match h.split(' ').next().unwrap_or_default() {
+        "asset"
+        | "other_asset"
+        | "other_current_asset"
+        | "non_current_asset"
+        | "intangible_asset"
+        | "right_to_use_asset"
+        | "contract_asset"
+        | "deferred_tax_asset"
+        | "cash"
+        | "bank"
+        | "fixed_asset"
+        | "stock"
+        | "accounts_receivable"
+        | "payment_clearing"
+        | "prepaid_expense"
+        | "input_tax" => return "asset".into(),
+        "liability"
+        | "other_liability"
+        | "other_current_liability"
+        | "long_term_liability"
+        | "non_current_liability"
+        | "contract_liability"
+        | "refund_liability"
+        | "deferred_tax_liability"
+        | "credit_card"
+        | "accounts_payable"
+        | "output_tax"
+        | "overseas_tax_payable" => return "liability".into(),
+        "equity" => return "equity".into(),
+        "revenue" | "income" | "other_income" => return "income".into(),
+        "expense" | "other_expense" | "cost_of_goods_sold" => return "expense".into(),
+        _ => {}
+    }
     let has = |w: &[&str]| w.iter().any(|x| h.contains(x));
     if has(&["equity"]) {
         "equity"
@@ -1306,6 +1408,19 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
             }
         }
     }
+    // The name and rate of each tax code; without them a document's VAT says which lines bear it (`by_vat`).
+    let rates: HashMap<String, Decimal> =
+        query("TaxRate", "").await.unwrap_or_default().iter().map(|r| (text(&r["Id"]), dec(&r["RateValue"]))).collect();
+    let codes: HashMap<String, (String, Decimal)> = query("TaxCode", "")
+        .await
+        .unwrap_or_default()
+        .iter()
+        .filter_map(|c| {
+            let parts = c["SalesTaxRateList"]["TaxRateDetail"].as_array()?;
+            let rate = parts.iter().map(|p| rates.get(&text(&p["TaxRateRef"]["value"])).copied()).sum::<Option<_>>()?;
+            Some((text(&c["Id"]), (text(&c["Name"]), rate)))
+        })
+        .collect();
     let until = format!(" WHERE TxnDate <= '{cutover}'");
     for (entity, kind, contact, prefix, balance_key) in [
         ("Invoice", "invoice", "CustomerRef", "c", "Balance"),
@@ -1316,12 +1431,6 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
         for d in query(entity, &until).await? {
             let total = dec(&d["TotalAmt"]);
             let tax = dec(&d["TxnTaxDetail"]["TotalTax"]);
-            let inclusive = text(&d["GlobalTaxCalculation"]) == "TaxInclusive";
-            let rate = if total > tax && !tax.is_zero() {
-                (tax * Decimal::from(100) / (total - tax)).round_dp(0)
-            } else {
-                Decimal::ZERO
-            };
             let mut doc = SrcDoc {
                 id: text(&d["Id"]),
                 kind: kind.into(),
@@ -1339,30 +1448,50 @@ async fn qbo(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 status: if d["Balance"] == json!(0) { "paid".into() } else { "open".into() },
                 ..Default::default()
             };
+            let (mut lines, mut known, mut discounts) = (Vec::new(), true, Vec::new());
             for l in d["Line"].as_array().cloned().unwrap_or_default() {
-                let detail = l
-                    .as_object()
-                    .and_then(|o| {
-                        o.iter().find(|(k, _)| k.ends_with("LineDetail") && k.as_str() != "SubTotalLineDetail")
-                    })
-                    .map(|(_, x)| x.clone());
-                let Some(detail) = detail else { continue };
+                let detail = l.as_object().and_then(|o| {
+                    o.iter().find(|(k, _)| k.ends_with("LineDetail") && k.as_str() != "SubTotalLineDetail")
+                });
+                let Some((kind, detail)) = detail else { continue };
+                let code = text(&detail["TaxCodeRef"]["value"]);
+                let discount = kind == "DiscountLineDetail";
                 let amount = dec(&l["Amount"]);
-                let qty = Some(dec(&detail["Qty"])).filter(|q| !q.is_zero()).unwrap_or(Decimal::ONE);
-                let taxed = !detail["TaxCodeRef"].is_null() && text(&detail["TaxCodeRef"]["value"]) != "NON";
-                let line_rate = if taxed { rate } else { Decimal::ZERO };
-                let mut price = (amount / qty).round_dp(4);
-                if inclusive && !line_rate.is_zero() {
-                    price = (price * Decimal::from(100) / (Decimal::from(100) + line_rate)).round_dp(4);
+                let named = match codes.get(&code) {
+                    None if code == "NON" || amount.is_zero() => Some(("No VAT".into(), Decimal::ZERO)),
+                    named => named.cloned(),
+                };
+                if discount && named.is_none() {
+                    discounts.push(lines.len());
+                } else {
+                    known &= named.is_some();
                 }
-                doc.lines.push(SrcLine {
-                    description: opt_text(&l["Description"]).unwrap_or_else(|| text(&detail["ItemRef"]["name"])),
-                    quantity: qty,
-                    price,
-                    tax: format!("{line_rate}%"),
-                    rate: line_rate,
+                let (tax, rate) = named.unwrap_or_default();
+                let name = if discount { "Discount".into() } else { text(&detail["ItemRef"]["name"]) };
+                lines.push(SrcLine {
+                    description: opt_text(&l["Description"]).unwrap_or(name),
+                    quantity: dec(&detail["Qty"]),
+                    price: if discount { -amount } else { amount },
+                    tax,
+                    rate,
                 });
             }
+            // A discount without a code of its own is on all the lines.
+            if known && !discounts.is_empty() {
+                let sold: Vec<SrcLine> =
+                    lines.iter().enumerate().filter(|(i, _)| !discounts.contains(i)).map(|(_, l)| l.clone()).collect();
+                match common_tax(&sold) {
+                    Some(of) => discounts.iter().for_each(|i| (lines[*i].tax, lines[*i].rate) = of.clone()),
+                    None => known = false,
+                }
+            }
+            if !known {
+                let amounts: Vec<Decimal> = lines.iter().map(|l| l.price).collect();
+                for (l, of) in lines.iter_mut().zip(by_vat(&amounts, tax)) {
+                    (l.tax, l.rate) = of;
+                }
+            }
+            set_lines(&mut doc, lines, text(&d["GlobalTaxCalculation"]) == "TaxInclusive");
             b.documents.push(doc);
         }
     }
@@ -1486,20 +1615,21 @@ async fn xero(st: &AppState, m: &Move, cutover: Date) -> AppResult<Bundle> {
                 status: text(&x["Status"]),
                 ..Default::default()
             };
+            let mut lines = Vec::new();
             for l in x["LineItems"].as_array().cloned().unwrap_or_default() {
-                let qty = Some(dec(&l["Quantity"])).filter(|q| !q.is_zero()).unwrap_or(Decimal::ONE);
                 let amount = dec(&l["LineAmount"]);
                 let tax = dec(&l["TaxAmount"]);
                 let net = if inclusive { amount - tax } else { amount };
                 let rate = if net.is_zero() { Decimal::ZERO } else { (tax * Decimal::from(100) / net).round_dp(0) };
-                doc.lines.push(SrcLine {
+                lines.push(SrcLine {
                     description: text(&l["Description"]),
-                    quantity: qty,
-                    price: (net / qty).round_dp(4),
+                    quantity: dec(&l["Quantity"]),
+                    price: net,
                     tax: opt_text(&l["TaxType"]).unwrap_or_else(|| format!("{rate}%")),
                     rate,
                 });
             }
+            set_lines(&mut doc, lines, false);
             b.documents.push(doc);
         }
     }
@@ -1755,13 +1885,12 @@ pub mod tally {
             let party_entries = lines.iter().filter(|e| child(**e, "LEDGERNAME") == party);
             let signed: Decimal = party_entries.clone().map(|e| num(&child(*e, "AMOUNT"))).sum();
             let total = signed.abs();
-            let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| num(&child(*e, "AMOUNT")).abs()).sum();
-            let rate = if total > tax && !tax.is_zero() {
-                (tax * Decimal::from(100)).checked_div(total - tax).unwrap_or_default().round_dp(0)
-            } else {
-                Decimal::ZERO
+            // What the party owes for, positive: the entries against its own. A discount or a rounding down is negative.
+            let own = |n: roxmltree::Node| {
+                let amount = num(&child(n, "AMOUNT"));
+                if signed.is_sign_negative() { amount } else { -amount }
             };
-            let label = if rate.is_zero() { "No VAT".to_string() } else { format!("VAT {rate}%") };
+            let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| own(*e)).sum();
             let references: Vec<_> = party_entries
                 .flat_map(|e| entries(*e, &["BILLALLOCATIONS.LIST"]))
                 .filter(|a| child(*a, "BILLTYPE").eq_ignore_ascii_case("new ref"))
@@ -1786,30 +1915,33 @@ pub mod tally {
                 status: "posted".into(),
                 ..Default::default()
             };
-            let stock = entries(*vch, &["ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST"]);
-            if stock.is_empty() {
-                for e in lines.iter().filter(|e| child(**e, "LEDGERNAME") != party && !is_tax(e)) {
-                    doc.lines.push(SrcLine {
-                        description: child(*e, "LEDGERNAME"),
-                        quantity: Decimal::ONE,
-                        price: num(&child(*e, "AMOUNT")).abs(),
-                        tax: label.clone(),
-                        rate,
-                    });
-                }
-            } else {
-                for s in stock {
-                    let qty = Some(num(&child(s, "ACTUALQTY")).abs()).filter(|q| !q.is_zero()).unwrap_or(Decimal::ONE);
-                    let amount = num(&child(s, "AMOUNT")).abs();
-                    doc.lines.push(SrcLine {
-                        description: child(s, "STOCKITEMNAME"),
-                        quantity: qty,
-                        price: amount.checked_div(qty).unwrap_or_default().round_dp(4),
-                        tax: label.clone(),
-                        rate,
-                    });
-                }
+            let line = |description: String, quantity: Decimal, price: Decimal| SrcLine {
+                description,
+                quantity,
+                price,
+                ..Default::default()
+            };
+            let mut sold: Vec<SrcLine> = entries(*vch, &["ALLINVENTORYENTRIES.LIST", "INVENTORYENTRIES.LIST"])
+                .into_iter()
+                .map(|s| line(child(s, "STOCKITEMNAME"), num(&child(s, "ACTUALQTY")).abs(), own(s)))
+                .collect();
+            let others = lines.iter().filter(|e| child(**e, "LEDGERNAME") != party && !is_tax(e));
+            let mut others: Vec<SrcLine> =
+                others.map(|e| line(child(*e, "LEDGERNAME"), Decimal::ONE, own(*e))).collect();
+            others.retain(|l| !l.price.is_zero());
+            // With goods, the voucher can name the account they are sold on as well: their amount once more.
+            if !sold.is_empty() && sold.iter().chain(&others).map(|l| l.price).sum::<Decimal>() + tax != total {
+                let goods = |l: &SrcLine| {
+                    ledger_kind.get(&l.description).is_some_and(|k| ["sales", "cost of sales"].contains(&k.1))
+                };
+                others.retain(|l| !goods(l));
             }
+            sold.extend(others);
+            let amounts: Vec<Decimal> = sold.iter().map(|l| l.price).collect();
+            for (l, of) in sold.iter_mut().zip(by_vat(&amounts, tax)) {
+                (l.tax, l.rate) = of;
+            }
+            set_lines(&mut doc, sold, false);
             docs.push((doc, references, signed));
         }
         let billwise = docs.iter().any(|(_, r, _)| !r.is_empty());
@@ -1879,16 +2011,43 @@ struct Plan {
     cutover: Date,
 }
 
+/// The account the source itself keeps what customers owe, or suppliers are owed, on: later receipts and payments of the
+/// open documents clear ours. Known by its type or system name only, never by the name someone gave it.
+fn control(a: &SrcAccount) -> Option<&'static str> {
+    let hint = a.hint.to_lowercase();
+    if hint.ends_with("receivable") || hint.ends_with("debtors") {
+        Some(acct::RECEIVABLES)
+    } else if hint.ends_with("payable") && !hint.contains("tax") || hint.ends_with("creditors") {
+        Some(acct::PAYABLES)
+    } else {
+        None
+    }
+}
+
 /// A suggested account for a source account: one of ours, or "new" to keep it as its own account.
 fn suggest(a: &SrcAccount) -> &'static str {
+    if let Some(control) = control(a) {
+        return control;
+    }
     let n = format!("{} {}", a.hint, a.name).to_lowercase();
     let has = |w: &[&str]| w.iter().any(|x| n.contains(x));
+    let word = |w: &[&str]| n.split(|c: char| !c.is_alphanumeric()).any(|x| w.contains(&x));
+    // VAT before the words it shares with other accounts, in both kinds: Tally keeps input and output VAT in one group.
+    if word(&["vat", "gst", "tax", "taxes"]) && !has(&["corporate tax", "income tax", "excise", "withholding"]) {
+        let input = has(&["input", "recoverable", "receivable", "refundable"]);
+        match a.kind.as_str() {
+            "asset" | "liability" if input => return acct::VAT_INPUT,
+            "asset" if word(&["vat", "gst"]) => return acct::VAT_INPUT,
+            "liability" => return acct::VAT_OUTPUT,
+            _ => {}
+        }
+    }
     match a.kind.as_str() {
         "asset" => {
-            if has(&["receivable", "debtor"]) {
+            if has(&["retention"]) {
+                acct::RETENTION_RECEIVABLE
+            } else if has(&["accounts receivable", "trade receivable", "trade debtor", "sundry debtor"]) {
                 acct::RECEIVABLES
-            } else if has(&["input", "recoverable"]) && has(&["vat", "tax", "gst"]) {
-                acct::VAT_INPUT
             } else if has(&["bank"]) {
                 acct::BANK
             } else if has(&["cash", "petty"]) {
@@ -1913,12 +2072,12 @@ fn suggest(a: &SrcAccount) -> &'static str {
                 acct::LEAVE_PROVISION
             } else if has(&["air ticket", "airticket", "air fare", "airfare", "air passage"]) {
                 acct::TICKET_PROVISION
-            } else if has(&["payable", "creditor"]) && !has(&["vat", "tax", "salar", "wage"]) {
+            } else if has(&["retention"]) {
+                acct::RETENTION_PAYABLE
+            } else if has(&["accounts payable", "trade payable", "trade creditor", "sundry creditor"]) {
                 acct::PAYABLES
             } else if has(&["corporate tax", "income tax"]) {
                 acct::CORPORATE_TAX_PAYABLE
-            } else if has(&["vat", "tax", "gst"]) {
-                acct::VAT_OUTPUT
             } else if has(&["salar", "wage", "payroll"]) {
                 acct::SALARIES_PAYABLE
             } else if has(&["deferred", "unearned", "advance"]) {
@@ -1974,7 +2133,7 @@ fn suggest(a: &SrcAccount) -> &'static str {
                 acct::BANK_CHARGES
             } else if has(&["depreciation"]) {
                 acct::DEPRECIATION
-            } else if has(&["exchange", "forex", "fx "]) {
+            } else if has(&["exchange", "forex", "fx ", "currency", "revaluation"]) {
                 acct::FX_DIFFERENCES
             } else if has(&["corporate tax", "income tax"]) {
                 acct::CORPORATE_TAX
@@ -2057,10 +2216,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         // A role account keeps its own code where an account of the company's holds the reserved one.
         let suggested = ledger::role_code(&settings.accounts, suggest(a)).unwrap_or_else(|| suggest(a).to_string());
         let chosen = mapping.accounts.get(&a.id).cloned().unwrap_or_else(|| suggested.clone());
-        if [acct::RECEIVABLES, acct::PAYABLES].contains(&suggested.as_str())
-            && chosen != suggested
-            && (chosen == "new" || used.contains(&chosen))
-        {
+        if control(a).is_some() && chosen != suggested && (chosen == "new" || used.contains(&chosen)) {
             // Later receipts and payments of the open documents clear these control accounts.
             problems.push(json!({ "code": "control_account", "account": a.name, "target": suggested }));
             blocking.push(format!("{} must map to {suggested}: settlements clear it there", a.name));
@@ -2305,6 +2461,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let (mut ar_docs, mut ap_docs) = (Decimal::ZERO, Decimal::ZERO);
     let now = rfc3339(OffsetDateTime::now_utc());
     let mut taxes_seen: BTreeMap<String, Decimal> = BTreeMap::new();
+    // Sales documents whose lines do not give the source's total and VAT.
+    let mut by_total: Vec<String> = Vec::new();
     // Bills whose due date is worked out from the company's payment terms.
     let mut by_terms: Vec<String> = Vec::new();
     let supplier_profiles = crate::suppliers::load_all(st, ctx).await?;
@@ -2382,7 +2540,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 problems.push(json!({ "code": "document_without_customer", "number": d.number }));
                 continue;
             };
-            let mut lines: Vec<Line> = d
+            let lines: Vec<Line> = d
                 .lines
                 .iter()
                 .map(|l| {
@@ -2405,10 +2563,6 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                     }
                 })
                 .collect();
-            if lines.is_empty() {
-                let of = |vat| crate::opening::lines(&format!("Total from {origin}"), money(d.total), vat);
-                lines = of(tax).or_else(|| of(Decimal::ZERO)).unwrap_or_default();
-            }
             let snapshot = Customer {
                 id: customer_id,
                 data: snapshots.get(&customer_id).cloned().unwrap_or_default(),
@@ -2435,17 +2589,30 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 seller: Some(Box::new(profile.clone())),
                 ..Default::default()
             };
-            // Only the source total less its open balance evidences prior settlement.
-            // A rounding or tax mapping discrepancy cannot stand in for money received.
-            if doc.totals().tax_inclusive != d.total || d.balance > d.total || d.balance != money(d.balance) {
-                blocking.push(format!("Check the lines, tax mapping and open balance for {origin}. They do not reconcile to the source total."));
+            // The source's total, VAT and balance are what the opening balances hold. Lines that do not give them (a rounding,
+            // a VAT rounded line by line, a tax code mapped to another rate) give way to one amount with that VAT.
+            let (total, balance) = (money(d.total), money(d.balance));
+            if balance > total {
+                blocking
+                    .push(format!("The open balance of {origin} is above its total, or its total could not be read"));
                 continue;
             }
-            if d.total > d.balance {
+            let t = doc.totals();
+            let fits = t.tax_inclusive == total && (!registered || (t.tax_total - tax).abs() <= Decimal::new(5, 2));
+            if doc.input.lines.is_empty() || !fits {
+                if !doc.input.lines.is_empty() {
+                    by_total.push(d.number.clone());
+                }
+                let vat = if registered { round2(d.tax).abs() } else { Decimal::ZERO };
+                let of = |vat| crate::opening::lines(&format!("Total from {origin}"), total, vat);
+                doc.input.lines = of(vat).or_else(|| of(Decimal::ZERO)).unwrap_or_default();
+            }
+            // Only the source total less its open balance evidences prior settlement.
+            if total > balance {
                 doc.payments.push(Payment {
                     id: Uuid::now_v7(),
                     date: cutover.to_string(),
-                    amount: money(d.total - d.balance),
+                    amount: money(total - balance),
                     method: "30".into(),
                     reference: Some(format!("Settled before the move ({origin})")),
                     ..Default::default()
@@ -2511,6 +2678,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     if !without_vat.is_empty() {
         let first = &without_vat[..without_vat.len().min(20)];
         problems.push(json!({ "code": "document_without_vat", "count": without_vat.len(), "numbers": first }));
+    }
+    if !by_total.is_empty() {
+        let first = &by_total[..by_total.len().min(20)];
+        problems.push(json!({ "code": "document_by_total", "count": by_total.len(), "numbers": first }));
     }
     if !by_terms.is_empty() {
         let first = &by_terms[..by_terms.len().min(20)];
@@ -2814,6 +2985,19 @@ mod tests {
         assert_eq!(suggest(&account("expense", "Office Rent")), acct::RENT);
         assert_eq!(suggest(&account("income", "Interest income")), acct::OTHER_INCOME);
         assert_eq!(suggest(&account("asset", "Security deposit")), "new");
+        for (kind, name, code) in [
+            ("asset", "VAT Receivable", "1300"),
+            ("asset", "Input VAT", "1300"),
+            ("liability", "Input VAT 5%", "1300"),
+            ("liability", "Corporate tax payable", "2600"),
+            ("liability", "Private loan", "new"),
+            ("liability", "Loan payable to director", "new"),
+            ("asset", "Retention receivable", "1105"),
+            ("asset", "Staff advances receivable", "new"),
+            ("expense", "Bank Revaluations", "7300"),
+        ] {
+            assert_eq!(suggest(&account(kind, name)), code, "{name}");
+        }
         // The three provisions payroll measures, whatever the old app called them.
         for (name, code) in [
             ("Employee gratuity payable", "2300"),
@@ -2825,6 +3009,96 @@ mod tests {
         ] {
             assert_eq!(suggest(&account("liability", name)), code, "{name}");
         }
+    }
+
+    #[test]
+    fn the_control_accounts_are_the_sources_own() {
+        let named = |hint: &str, name: &str| control(&SrcAccount { hint: hint.into(), ..account("asset", name) });
+        for hint in ["accounts_receivable", "Asset Accounts Receivable", "ASSET CURRENT DEBTORS", "receivable"] {
+            assert_eq!(named(hint, "Trade"), Some(acct::RECEIVABLES), "{hint}");
+        }
+        for hint in ["accounts_payable", "Liability Accounts Payable", "LIABILITY CURRLIAB CREDITORS", "payable"] {
+            assert_eq!(named(hint, "Trade"), Some(acct::PAYABLES), "{hint}");
+        }
+        for hint in [
+            "other_current_asset",
+            "Asset Other Current Asset",
+            "ASSET CURRENT ",
+            "current asset",
+            "overseas_tax_payable",
+        ] {
+            assert_eq!(named(hint, "Accounts Receivable"), None, "{hint}");
+        }
+    }
+
+    #[test]
+    fn kinds_follow_the_sources_own_types() {
+        for (kind, hints) in [
+            (
+                "asset",
+                &["bank", "cash", "payment_clearing", "accounts_receivable", "input_tax", "ASSET BANK ", "Asset Bank"]
+                    [..],
+            ),
+            (
+                "liability",
+                &["credit_card", "accounts_payable", "output_tax", "LIABILITY CURRLIAB GST", "Liability Credit Card"],
+            ),
+            ("equity", &["equity", "EQUITY EQUITY RETAINEDEARNINGS", "Equity Equity"]),
+            ("income", &["income", "other_income", "REVENUE OTHERINCOME ", "Revenue Other Income"]),
+            // Xero's own accounts for exchange differences, on bank accounts too.
+            (
+                "expense",
+                &[
+                    "cost_of_goods_sold",
+                    "EXPENSE EXPENSE BANKCURRENCYGAIN",
+                    "EXPENSE CURRENCYGAIN ",
+                    "Expense Cost of Goods Sold",
+                ],
+            ),
+        ] {
+            for hint in hints {
+                assert_eq!(kind_from_hint(hint), kind, "{hint}");
+            }
+        }
+        // A type nobody told us about goes by its words.
+        assert_eq!(kind_from_hint("restricted_cash_account"), "asset");
+    }
+
+    /// Which lines bear the VAT a document states: 50 on 1,000 beside 500 of government fees, 61.73 on 1,234.56 beside a
+    /// rounding of -0.29, 45 on 1,000 less a discount of 100. Of two lines of 500 it could be either.
+    #[test]
+    fn a_documents_vat_says_which_lines_bear_it() {
+        let d = |x: &str| x.parse::<Decimal>().unwrap();
+        let taxed = |amounts: &[&str], vat: &str| {
+            let amounts: Vec<Decimal> = amounts.iter().map(|x| d(x)).collect();
+            by_vat(&amounts, d(vat)).iter().map(|x| x.1 == Decimal::from(5)).collect::<Vec<_>>()
+        };
+        assert_eq!(taxed(&["1000", "500"], "50"), [true, false]);
+        assert_eq!(taxed(&["1234.56", "-0.29"], "61.73"), [true, false]);
+        assert_eq!(taxed(&["1000", "-100"], "45"), [true, true]);
+        assert_eq!(taxed(&["500", "500"], "25"), [true, true], "either: the total speaks");
+        assert_eq!(taxed(&["1000", "500"], "0"), [false, false]);
+    }
+
+    #[test]
+    fn lines_keep_their_amounts_before_vat() {
+        let d = |x: &str| x.parse::<Decimal>().unwrap();
+        let line = |quantity: &str, price: &str| SrcLine {
+            quantity: d(quantity),
+            price: d(price),
+            rate: d("5"),
+            ..Default::default()
+        };
+        let set = |total: &str, tax: &str, inclusive: bool, l: SrcLine| {
+            let mut doc = SrcDoc { total: d(total), tax: d(tax), ..Default::default() };
+            set_lines(&mut doc, vec![l], inclusive);
+            (doc.lines[0].quantity, doc.lines[0].price)
+        };
+        assert_eq!(set("1050", "50", false, line("4", "1000")), (d("4"), d("250")));
+        assert_eq!(set("1050", "50", false, line("1200", "1000")), (d("1"), d("1000")), "0.8333 x 1,200 is 999.96");
+        assert_eq!(set("1050", "50", true, line("4", "1050")), (d("4"), d("250")));
+        assert_eq!(set("1050", "50", true, line("4", "1000")), (d("4"), d("250")), "stated before VAT already");
+        assert_eq!(set("1050", "50", false, line("0", "1000")), (d("1"), d("1000")));
     }
 
     #[test]

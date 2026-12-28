@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Payment terms of a customer or a supplier (docs/SUPPLIERS.md "Payment terms"): days to pay, optionally counted from
 	// the end of the document's month. Empty days: no terms of its own (`value` null).
+	import { wholeInput } from '#lib/calc.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import type { PaymentTerms } from '#lib/types.ts';
 	import Field from './Field.svelte';
@@ -18,8 +19,8 @@
 	// svelte-ignore state_referenced_locally
 	let eom = $state(value?.end_of_month ?? false);
 	$effect(() => {
-		const n = days.trim();
-		value = /^\d{1,3}$/.test(n) ? { days: Number(n), end_of_month: eom } : null;
+		const n = wholeInput(days, 999);
+		value = n ? { days: Number(n), end_of_month: eom } : null;
 	});
 </script>
 

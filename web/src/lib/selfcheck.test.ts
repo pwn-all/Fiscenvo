@@ -3586,3 +3586,25 @@ test('an e-invoice dated today keeps its date of supply, but for a continuous su
 	const rate = (flags: string, more = {}) => calendar.redatedRate({ ...inv(flags), exchange_rate: '4', ...more }, '2027-10-01');
 	assert.deepEqual([rate('00000000'), rate('00001000'), rate('00001000', { kind: 'credit_note' })], ['4', undefined, '4']);
 });
+
+import { wholeInput } from './calc.ts';
+test('percentages and days of the settings take Arabic digits, and only whole numbers up to their limit', () => {
+	assert.equal(wholeInput('٤٠', 100), '40');
+	assert.equal(wholeInput(' 100 ', 100), '100');
+	for (const bad of ['101', '40.5', '-1', '', 'x']) assert.equal(wholeInput(bad, 100), null, bad);
+});
+
+import { soldBefore } from './marketplaces.ts';
+import { NO_LINK_CHECKS } from './types.ts';
+test('a report is booked once every refund says whether its order was sold before the VAT registration', () => {
+	const refunds = [{ order: 'M2', amount: '2100.00' }, { order: '', amount: '50.00' }];
+	assert.equal(soldBefore(refunds, { M2: 'before' }), undefined, 'one is not answered');
+	assert.deepEqual(soldBefore(refunds, { M2: 'before', '': 'after' }), ['M2']);
+	assert.deepEqual(soldBefore(refunds, { M2: 'after', '': 'after' }), []);
+	assert.equal(soldBefore([], {}), undefined, 'nothing was asked');
+});
+
+test('a shortage in a designated zone opens its item, and what is owned at the end of a registration opens nothing', () => {
+	assert.deepEqual(checkLinks('designated_zone_shortage', ['i1'], () => 'c1'), ['/c/c1/items?open=i1']);
+	assert.ok(NO_LINK_CHECKS.includes('goods_owned_at_deregistration'));
+});

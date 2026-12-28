@@ -71,6 +71,12 @@ export function decimalInput(input: string): string {
 	return units ? `${sign}${units}.${decimals}` : text;
 }
 
+/** A typed whole number from 0 to `max` as the server reads it, in Arabic digits too; null when it is none. */
+export function wholeInput(input: string, max: number): string | null {
+	const n = decimalInput(input);
+	return /^\d+$/.test(n) && Number(n) <= max ? n : null;
+}
+
 export function parseDec(input: string | undefined | null): Dec | null {
 	const str = decimalInput(input ?? '');
 	if (!DEC_RE.test(str)) return null;

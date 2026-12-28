@@ -843,6 +843,7 @@
 									{#each trueUpNotes(c.detail ?? []) as k (k)}<span class="small">{t(k)}</span>{/each}
 								{/if}
 								{#if c.code === 'member_year_unreported'}{#each c.detail ?? [] as l (l.company)}<span class="small">{memberName(l.company ?? '')}: {money(l.amount)}</span>{/each}{/if}
+								{#if c.code === 'goods_owned_at_deregistration'}{#each c.detail ?? [] as l (l.company)}<span class="small">{f.vat?.group_trn ? `${memberName(l.company ?? '')}: ` : ''}{t('fw.owned_at_end', { stock: money(l.stock ?? '0'), assets: money(l.assets ?? '0') })}</span>{/each}{/if}
 								{#if c.code.startsWith('previous_app_') && f.vat?.group_trn}{#each c.detail ?? [] as l (l.company)}<span class="small">{memberName(l.company ?? '')}</span>{/each}{/if}
 								{#if c.code === 'ct_errors_tax_group_period'}<span class="small">{c.refs.map((p) => t('ctx.trued_period', { date: date(p) })).join(', ')}</span>{/if}
 								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && !NO_LINK_CHECKS.includes(c.code)}

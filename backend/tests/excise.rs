@@ -1428,6 +1428,88 @@ impl Warehouse {
     }
 }
 
+/// A zone holds 100 cans of batch A and 100 of B (AED 10, so AED 5 of tax each). Counted 90 and 110: ten stood under the
+/// other batch, nothing left the zone and nothing is due. Counted 85 of the 90 a month later, with B right: five are short,
+/// AED 25. VAT treats them as imported, and the return of that quarter says so.
+#[tokio::test]
+async fn units_found_under_another_batch_are_not_short() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    w.b.ok("PUT", &format!("{}/tax-settings", w.base), Some(calendar)).await;
+    let can = json!({ "name": "Volt", "sku": "V1", "item_type": "G", "unit_code": "H87", "price": "30", "hs_code": "220299",
+        "track_stock": true, "tracking": "batch", "excise": { "category": "energy", "retail_price": "10" } });
+    let can = w.b.ok("POST", &format!("{}/items", w.base), Some(can)).await["id"].as_str().unwrap().to_string();
+    for lot in ["A", "B"] {
+        let receipt = json!({ "kind": "receipt", "date": "2026-09-01", "quantity": "100", "unit_cost": "2", "excise": "import",
+            "location_id": w.zone, "lots": [{ "lot": lot, "quantity": "100" }] });
+        movement(&mut w.b, &w.base, &can, receipt).await;
+    }
+    let counts = format!("{}/stock/counts", w.base);
+    let zone = w.zone.clone();
+    let count = async |w: &mut Warehouse, date: &str, a: &str, b: &str| {
+        let new = json!({ "location_id": zone, "date": date, "item_ids": [can] });
+        let path = format!("{counts}/{}", w.b.ok("POST", &counts, Some(new)).await["id"].as_str().unwrap());
+        let line = |lot: &str, counted: &str| json!({ "item_id": can, "lot": lot, "counted": counted });
+        w.b.ok("PUT", &path, Some(json!({ "lines": [line("A", a), line("B", b)] }))).await;
+        w.b.ok("POST", &format!("{path}/submit"), None).await;
+        w.b.ok("POST", &format!("{path}/approve"), None).await;
+    };
+    let short = async |w: &mut Warehouse, start: &str| {
+        let ret = w.b.ok("GET", &format!("{}/filings/vat/{start}", w.base), None).await;
+        ret["checks"].as_array().unwrap().iter().find(|c| c["code"] == "designated_zone_shortage").cloned()
+    };
+    count(&mut w, "2026-09-20", "90", "110").await;
+    assert_eq!(boxed(&w.period("2026-09").await, "3"), (d("0"), d("0")));
+    assert_eq!(short(&mut w, "2026-07-01").await, None);
+    count(&mut w, "2026-10-20", "85", "110").await;
+    assert_eq!(boxed(&w.period("2026-10").await, "3"), (d("50"), d("25")));
+    let check = short(&mut w, "2026-10-01").await.expect("a shortage");
+    assert_eq!((check["severity"].as_str(), &check["refs"]), (Some("info"), &json!([can])));
+    // In one count: 85 to 70 of A, 110 to 120 of B: ten moved, five short.
+    count(&mut w, "2026-11-20", "70", "120").await;
+    assert_eq!(boxed(&w.period("2026-11").await, "3"), (d("50"), d("25")));
+}
+
+/// 500 units of e-liquid taxed at AED 3 when imported in August. The tax rises to AED 10 on 1 September; 1,200 were sold in
+/// the twelve months before, so 200 are usual stock and 300 excess: AED 2,100. Exported later, the goods give back both:
+/// 1,500 + 2,100, an even share with each unit. The books agree.
+#[tokio::test]
+async fn exported_goods_give_back_the_tax_of_their_schedule() {
+    let Some(mut w) = warehouse("2025-09-01").await else { return };
+    let liquid = json!({ "category": "e_liquid", "retail_price": "6", "content": "10" });
+    let liquid = item(&mut w.b, &w.base, "Vape", "VP", liquid).await;
+    let import = |date: &str, quantity: &str| json!({ "kind": "receipt", "date": date, "quantity": quantity, "unit_cost": "2", "excise": "import", "location_id": w.main });
+    let (first, second) = (import("2025-09-05", "1200"), import("2026-08-20", "500"));
+    movement(&mut w.b, &w.base, &liquid, first).await;
+    let sale = w.sale("2025-10-15", &liquid, "1200", &w.main);
+    w.issue(sale).await;
+    movement(&mut w.b, &w.base, &liquid, second).await;
+    assert_eq!(boxed(&w.period("2026-08").await, "1").1, d("1500"));
+    let row = json!({ "item_id": liquid, "date": "2026-09-01", "previous_duty": "3", "excluded": "0", "reason": "", "audited": true });
+    let september = format!("{}/filings/excise/2026-09-01", w.base);
+    let r = w.b.ok("PUT", &september, Some(json!({ "stockpile": [row] }))).await;
+    assert_eq!(boxed(&r, "5"), (d("1800"), d("2100")));
+
+    let export = async |w: &mut Warehouse, date: &str, quantity: &str| {
+        let sale = w.export(date, &liquid, quantity, &w.main);
+        let path = w.issue(sale).await;
+        w.proof(&path, date).await;
+    };
+    export(&mut w, "2026-10-05", "200").await;
+    assert_eq!(boxed(&w.period("2026-10").await, "7").1, d("600"), "nobody approved the schedule yet: 200 x 3");
+    w.file("2026-09", "2026-10-12").await;
+    // 600 and 200/500 of 2,100.
+    let r = w.period("2026-10").await;
+    assert_eq!(boxed(&r, "7").1, d("1440"));
+    let layer = &r["excise"]["declarations"]["deductible"][0]["paid_layers"][0];
+    assert_eq!((num(&layer["tax"]), num(&layer["stockpile_tax"])), (d("600"), d("840")));
+    export(&mut w, "2026-10-06", "300").await;
+    assert_eq!(boxed(&w.period("2026-10").await, "7").1, d("3600"));
+    // 3 x 1,200 and 3 x 500 on import, less 3,600 back; box 5 is a journal of its own.
+    let bs = w.b.ok("GET", &format!("{}/ledger/reports/balance-sheet?as_of=2026-10-31", w.base), None).await;
+    assert_eq!(line(&bs["liabilities"], "2150"), d("1500"));
+}
+
 #[tokio::test]
 async fn excise_follows_delivery_not_a_foreign_billing_address() {
     let Some(mut w) = warehouse("2026-01-01").await else { return };

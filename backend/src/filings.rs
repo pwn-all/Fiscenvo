@@ -1109,6 +1109,11 @@ struct Inputs {
     /// Issued invoices whose taxed retention is still held at the period's end (`retention::untaxed`).
     retention_held: Vec<Uuid>,
     rc_unmet: Vec<String>,
+    /// Items that went missing from a designated zone in the period, or were used up there (`inventory::zone_shortages`).
+    zone_shortages: Vec<Uuid>,
+    /// The return that ends the VAT registration: by company, the stock and the fixed assets at cost it still owns on that
+    /// day (`owned_at_end`).
+    owned: Vec<(Uuid, Decimal, Decimal)>,
     /// A VAT group's return: the partial exemption adjustments (wash-up, actual use, capital assets scheme) its
     /// members' books post: the group's, shared over them, and a member's own wash-up the group does not report (the
     /// tax year that ended the day before it joined) (`group_inputs`; `entered`).
@@ -1271,6 +1276,8 @@ impl Inputs {
             bad_debt_candidates: Vec::new(),
             retention_held: Vec::new(),
             rc_unmet: Vec::new(),
+            zone_shortages: Vec::new(),
+            owned: Vec::new(),
             members_adjustment: None,
             member_years: Vec::new(),
             unreported_years: Vec::new(),
@@ -1650,6 +1657,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
     inp.income_journals = ledger::income_journals(st, ctx, p.start, p.end).await?;
     inp.cutovers = cut_over(st, ctx, p).await?.into_iter().collect();
     inp.ahead = expenses::dated_after(st, ctx, today()).await?;
+    inp.zone_shortages = crate::inventory::zone_shortages(st, ctx, p.start, p.end).await?;
     // Input tax changes of bills of any age dated in the period, 12 months of cash payments. An older purchase that
     // cannot be read leaves them out and is listed (`expense_unreadable`); the period's own stop the return (`inputs`).
     // shortcut: reads every purchase up to the period's end; keep a plaintext "settled on" day to read only the bills
@@ -1961,6 +1969,20 @@ pub(crate) async fn corrections_of(
 pub(crate) async fn excise_stockpile_in_use(st: &AppState, ctx: &CompanyCtx, item: Uuid) -> AppResult<bool> {
     let saved = stored_returns(&st.db, ctx, "excise", (first_of(1900 * 12), Date::MAX), false).await?;
     Ok(saved.iter().any(|(_, data)| data.approved.is_some() && data.stockpile.iter().any(|r| r.item_id == item)))
+}
+
+/// The approved EX203D schedules: by day and item, the units on hand it was worked out on and its tax. The return of the
+/// period starting on `but` is left out.
+pub(crate) async fn excise_schedules(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    but: Option<Date>,
+) -> AppResult<Vec<excise::Raised>> {
+    let saved = stored_returns(&st.db, ctx, "excise", (first_of(1900 * 12), Date::MAX), false).await?;
+    // An excise period is a calendar month.
+    let approved = saved.iter().filter(|(end, _)| but.is_none_or(|d| end.replace_day(1).ok() != Some(d)));
+    let approved = approved.filter_map(|(_, data)| Some(&data.approved.as_ref()?.figures["declarations"]["stockpile"]));
+    Ok(approved.flat_map(|lines| excise::Raised::of(lines.as_array().map_or(&[][..], Vec::as_slice))).collect())
 }
 
 /// The returns of `kind` filed for periods starting after `after`, oldest first, with their approved figures.
@@ -2729,7 +2751,20 @@ fn vat_figures(
     if inp.calendar.as_ref().is_some_and(|c| c.vat_final == Some(inp.period.end)) {
         let held = inp.retention_held.iter().map(Uuid::to_string).collect();
         check(&mut checks, "retention_vat_undeclared", "warning", held);
+        // What the company owns on that day is a deemed supply at its cost (Decree-Law Arts. 11(4), 37), but for the cases of
+        // Art. 12, which the books cannot tell.
+        let last = |s: &&Stored| s.kind == "invoice" && s.doc.deemed && tax_date(s) == Some(inp.period.end);
+        if !inp.invoices.iter().any(|s| last(&s)) {
+            let companies = inp.owned.iter().map(|x| x.0.to_string()).collect();
+            check(&mut checks, "goods_owned_at_deregistration", "warning", companies);
+            if let Some(c) = checks.iter_mut().find(|c| c.code == "goods_owned_at_deregistration") {
+                let row = |x: &(Uuid, Decimal, Decimal)| json!({ "company": x.0, "stock": x.1, "assets": x.2 });
+                c.detail = Some(inp.owned.iter().map(row).collect());
+            }
+        }
     }
+    let short = inp.zone_shortages.iter().map(Uuid::to_string).collect();
+    check(&mut checks, "designated_zone_shortage", "info", short);
     // Exports whose goods were not shown to have left by their deadline: taxed at 5% as a supply in the State
     // (Executive Regulation Art. 30(9)), unless a debit note charges it already.
     let on = inp.period.end.min(today());
@@ -5463,6 +5498,7 @@ async fn group_inputs(
                     .chain(&x.unreadable)
                     .chain(&x.bad_debt_candidates)
                     .chain(&x.retention_held)
+                    .chain(&x.zone_shortages)
                     .copied(),
             );
         all.ref_companies.extend(ids.map(|id| (id, c.id)));
@@ -5493,6 +5529,7 @@ async fn group_inputs(
         all.bad_debt_candidates.extend(x.bad_debt_candidates);
         all.retention_held.extend(x.retention_held);
         all.rc_unmet.extend(x.rc_unmet);
+        all.zone_shortages.extend(x.zone_shortages);
         if let (Some(a), Some(b)) = (all.einvoicing.as_mut(), x.einvoicing) {
             a.linked.extend(b.linked);
             all.mandatory.extend(x.mandatory);
@@ -5628,6 +5665,24 @@ async fn unreported_years(
     Ok(out)
 }
 
+/// The stock and the fixed assets, at cost, in the company's books at the end of `day`.
+async fn owned_at_end(st: &AppState, ctx: &CompanyCtx, day: Date) -> AppResult<Option<(Uuid, Decimal, Decimal)>> {
+    let books = Box::pin(ledger::Books::load(st, ctx)).await?;
+    let mut costs: std::collections::HashSet<String> =
+        books.register().iter().map(|a| a.terms.accounts().0.to_string()).collect();
+    costs.insert(ledger::acct::FIXED_ASSETS.into());
+    let (mut stock, mut assets) = (zero(), zero());
+    for l in books.postings(ledger::Basis::Accrual).iter().filter(|p| p.date <= day).flat_map(|p| &p.lines) {
+        if l.account == ledger::acct::INVENTORY {
+            stock += l.debit - l.credit;
+        } else if costs.contains(&l.account) {
+            assets += l.debit - l.credit;
+        }
+    }
+    let (stock, assets) = (stock.max(zero()), assets.max(zero()));
+    Ok((!(stock + assets).is_zero()).then_some((ctx.id, stock, assets)))
+}
+
 async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, Vec<Check>, Inputs)> {
     // Boxed: the assistant and MCP reach this deep inside their own futures.
     let group = if f.kind == "vat" {
@@ -5661,6 +5716,11 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         inp.out_of_scope_sales = f.data.out_of_scope_sales.clone();
         // Only while the period holds the cut-over: a journal reversed since, or a document before it, may end that.
         inp.previous_app = still_previous(f.data.previous_app.clone(), &inp.cutovers);
+        if inp.calendar.as_ref().is_some_and(|c| c.vat_final == Some(inp.period.end)) {
+            for c in group.as_ref().map_or(std::slice::from_ref(ctx), |(_, members)| members.as_slice()) {
+                inp.owned.extend(owned_at_end(st, c, inp.period.end).await?);
+            }
+        }
         inp
     } else {
         inputs(st, ctx, &f.period, if f.kind == "ct" { ct_document } else { in_returns }).await?

@@ -102,7 +102,11 @@ The document notes say what the summary is: the period, the settlement number, a
 customers were invoiced by the marketplace or outside Fiscenvo.
 
 A company that is not registered for VAT books the summaries out of scope (`O`), at what the customers
-paid.
+paid. After it registers, a refund of an order sold before then takes back no VAT, because none was charged (Decree-Law Art. 61).
+A report does not say when a refunded order was sold, so while such a summary has something left, the check lists every refund
+(`refunds_to_date`) and the import asks for each whether its order was sold before the registration. Those are credited on the
+summaries without VAT, whatever their destination; the others on the summaries with VAT. March's 3,150 without VAT, then in
+April sales of 10,500 and an order of March of 2,100 sent back: box 1 keeps 10,000 and 500.
 
 ### Customer money: orders mode
 
@@ -274,16 +278,18 @@ All under `/api/companies/:cid/marketplaces`.
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
 | GET | `` | – | `{ settlements: Settlement[], profiles: { noon, amazon, other: { supplier_name, supplier_trn, orders_invoiced, customer_id, mapping } }, amazon_plugin }` |
-| POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `fee_document` (`{ id, date, number, open, pays }` or null), `duplicate`, `overlaps`; nothing is written |
-| POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| duplicate \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `rows: final_vat_period`, `supplier_trn: invalid_trn`, …) |
+| POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `fee_document` (`{ id, date, number, open, pays }` or null), `refunds_to_date` (`[{ order, amount }]`, `order` empty for refunds without one; none when there is nothing to ask), `duplicate`, `overlaps`; nothing is written |
+| POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| duplicate \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `rows: final_vat_period`, `supplier_trn: invalid_trn`, `before_registration: required`, …) |
 
-`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, allow_duplicate?, mapping? }`.
+`ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, allow_duplicate?, before_registration?, mapping? }`.
 Notes on the fields:
 
 - up to 50,000 rows. `emirate` is a UAE code such as `SHJ` (`422 rows.N.emirate` if invalid or required but absent),
 - amounts are signed from the seller's side;
 - `supplier_name` is required for `other`;
 - `fee_expense_id` identifies the original expense for a fee credit with VAT. The credit step returns that id in `original`.
+- `before_registration`: of the orders in `refunds_to_date`, those sold before the VAT registration (`[]`: none). The import needs it
+  when that list is not empty.
 - `mapping` is opaque, kept for the next report.
 
 Warnings:

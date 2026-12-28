@@ -975,6 +975,60 @@ async fn a_summary_never_crosses_from_one_return_into_the_next() {
     assert_eq!(output(&ret), (d("1000"), d("50")));
 }
 
+/// March sold without VAT (3,150), registered from 1 April. In April 10,500 is sold and an order of March (2,100) comes back:
+/// the import asks when it was sold, and credits it on March's summary, without VAT. Box 1b keeps 10,000 and 500. An order
+/// of April sent back (105) lowers them by 100 and 5.
+#[tokio::test]
+async fn a_refund_of_a_sale_before_the_registration_takes_back_no_vat() {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-04-01", "ct_year_end_month": 12 });
+    let Some((mut ceo, base, _)) = seller("before-vat", calendar).await else { return };
+    let mk = format!("{base}/marketplaces");
+    let mut profile = ceo.ok("GET", &base, None).await["profile"].clone();
+    profile["vat_registered"] = json!(false);
+    ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    let sale = |date: &str, order: &str, amount: &str, emirate: Option<&str>| json!({ "date": date, "order": order, "emirate": emirate, "kind": "sale", "amount": amount });
+    let report = |reference: &str, rows: Value| json!({ "marketplace": "noon", "reference": reference, "payouts": [], "rows": rows });
+    let march = json!([sale("2026-03-05", "M1", "1050", None), sale("2026-03-20", "M2", "2100", None)]);
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(report("MAR", march))).await;
+    let march = docs(&done["settlement"], "invoice")[0]["id"].clone();
+    profile["vat_registered"] = json!(true);
+    ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+
+    let output = |ret: &Value| {
+        let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "1b").unwrap();
+        (num(&row["amount"]), num(&row["vat"]))
+    };
+    let rows = json!([sale("2026-04-04", "A1", "10500", Some("DXB")), sale("2026-04-10", "M2", "-2100", Some("DXB"))]);
+    let mut april = report("APR", rows);
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(april.clone())).await;
+    assert_eq!(plan["refunds_to_date"], json!([{ "order": "M2", "amount": "2100.00" }]), "{plan}");
+    let (status, err) = ceo.call("POST", &format!("{mk}/import"), Some(april.clone())).await;
+    let got = (status, err["fields"]["before_registration"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("required")), "{err}");
+    assert_eq!(
+        ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(),
+        1,
+        "nothing is booked"
+    );
+    april["before_registration"] = json!(["M2"]);
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(april)).await["settlement"].clone();
+    assert_eq!(num(&done["unbooked"]), Decimal::ZERO);
+    let notes = docs(&done, "credit_note");
+    assert_eq!(notes.len(), 1, "{done}");
+    let note = ceo.ok("GET", &format!("{base}/invoices/{}", notes[0]["id"].as_str().unwrap()), None).await;
+    assert_eq!(note["credit_note"]["original_invoice_id"], march);
+    assert_eq!((num(&note["totals"]["tax_total"]), num(&note["totals"]["tax_inclusive"])), (d("0"), d("2100")));
+    let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(output(&ret), (d("10000"), d("500")));
+
+    // 1,050 of March can still come back, so it is asked again; this order is April's.
+    let mut may = report("MAY", json!([sale("2026-05-03", "A1", "-105", Some("DXB"))]));
+    may["before_registration"] = json!([]);
+    ceo.ok("POST", &format!("{mk}/import"), Some(may)).await;
+    let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(output(&ret), (d("9900"), d("495")));
+}
+
 /// One supplier document is one purchase, whichever way it comes first: a settlement pays the marketplace's invoice that
 /// is recorded already (in parts, when it covers several), one that arrives after the settlement is the settlement's, and
 /// both at once record it once.

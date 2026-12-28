@@ -230,7 +230,7 @@ test('A settlement mapping is kept by column names and fits the next file only w
 	assert.equal(restoreMapping(saved, ['Order', 'Date', 'Type', 'Amount']), null);
 	assert.equal(presetsFor('other').at(-1), '');
 	assert.ok(presetsFor('noon').length > 1);
-	assert.deepEqual(settlementForm(), { feeInvoice: '', feeExpense: '', overlapOk: false, otherDocument: false });
+	assert.deepEqual(settlementForm(), { feeInvoice: '', feeExpense: '', overlapOk: false, otherDocument: false, sold: {} });
 });
 
 test('Deals move one stage at a time and are summed per currency, exactly', () => {

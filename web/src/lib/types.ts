@@ -1287,7 +1287,7 @@ export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXE
 /** Corporate Tax checks whose refs are the first days of other Tax Periods: links to their returns. */
 export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_filed_return_impairment', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
 /** Checks whose refs open nothing: an amount, a day, or the company of a section of the return itself. */
-export const NO_LINK_CHECKS = ['domestic_reverse_charge_sales', 'previous_app_figures_missing', 'previous_app_figures_unreported', 'excise_cut_over_in_period'];
+export const NO_LINK_CHECKS = ['domestic_reverse_charge_sales', 'previous_app_figures_missing', 'previous_app_figures_unreported', 'excise_cut_over_in_period', 'goods_owned_at_deregistration'];
 export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
 	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'deferred_input_tax_expired'];
 	const to = (id: string, c = company(id)) =>
@@ -1303,7 +1303,7 @@ export function checkLinks(code: string, refs: string[], company: (id: string) =
 						? `/c/${c}/tax/excise/${id}`
 						: code === 'income_outside_documents'
 							? `/c/${c}/accounting?tab=journal`
-							: code === 'excise_content_missing'
+							: code === 'excise_content_missing' || code === 'designated_zone_shortage'
 								? `/c/${c}/items?open=${id}`
 								: code === 'excise_foreign_receipts'
 									? `/c/${c}/purchase-orders/${id}`
@@ -1355,8 +1355,8 @@ export type Filing = {
 	status: FilingStatus;
 	checklist: ChecklistItem[];
 	/** `detail`: what a check lists beyond its references, read live (`ct_loan_interest_trued_up`: the loans' true-ups;
-	 * `member_year_unreported`: each member's amount). */
-	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[]; detail?: (TrueUp & { company?: string })[] }[];
+	 * `member_year_unreported`: each member's amount; `goods_owned_at_deregistration`: each company's stock and fixed assets). */
+	checks: { code: string; severity: 'info' | 'warning' | 'error'; count: number; refs: string[]; detail?: (TrueUp & { company?: string; stock?: string; assets?: string })[] }[];
 	adjustments: Record<string, string>;
 	/** VAT: corrections of earlier returns reported in this one. */
 	corrections?: VatCorrection[];

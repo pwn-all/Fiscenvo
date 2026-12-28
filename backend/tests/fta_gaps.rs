@@ -2775,6 +2775,48 @@ async fn retention_released_after_the_registration_is_billed_without_vat() {
     assert_eq!(balance(&mut b, &base, &end, "1105").await, "0.00");
 }
 
+/// Equipment of 200,000 and 500 chairs at 100 still owned on the last day of the registration, 30 September 2026: a deemed
+/// supply (Decree-Law Art. 11(4)). The return that ends the registration says so with both values, until one is dated on
+/// that day.
+#[tokio::test]
+async fn goods_owned_when_the_registration_ends_are_named_in_its_last_return() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let equipment = json!({ "name": "Press", "acquired": "2026-02-10", "cost": "200000", "residual": "0", "useful_life_months": 60 });
+    b.ok("POST", &format!("{base}/ledger/fixed-assets"), Some(equipment)).await;
+    let chair = json!({ "name": "Chair", "item_type": "G", "unit_code": "H87", "price": "300", "hs_code": "940130", "track_stock": true });
+    let chair = id(&b.ok("POST", &format!("{base}/items"), Some(chair)).await);
+    let receipt = json!({ "kind": "receipt", "date": "2026-03-01", "quantity": "500", "unit_cost": "100" });
+    b.ok("POST", &format!("{base}/items/{chair}/movements"), Some(receipt)).await;
+    let last = format!("{base}/filings/vat/2026-07-01");
+    let code = "goods_owned_at_deregistration";
+    assert_eq!(has_check(&b.ok("GET", &last, None).await, code), None, "the registration goes on");
+    let cal = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                      "vat_final_period_end": "2026-09-30" });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(cal)).await;
+    let ret = b.ok("GET", &last, None).await;
+    let check = has_check(&ret, code).expect("both are still owned");
+    assert_eq!((check["severity"].as_str(), check["count"].as_u64()), (Some("warning"), Some(1)));
+    assert_eq!(
+        (check["detail"][0]["stock"].as_str(), check["detail"][0]["assets"].as_str()),
+        (Some("50000.00"), Some("200000.00")),
+        "at cost: {check}"
+    );
+    let before = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(has_check(&before, code), None, "only the return that ends the registration");
+
+    let own = json!({ "kind": "business", "name": "Falcon Trading (own use)", "legal_name": "Falcon Trading LLC", "trn": "100123456700003",
+                      "legal_id": "1", "legal_id_type": "TL", "legal_id_authority": "DET", "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let own = id(&b.ok("POST", &format!("{base}/customers"), Some(own)).await);
+    let body = json!({ "kind": "invoice", "customer_id": own, "issue_date": "2026-09-30", "currency": "AED", "payment_means": "1",
+        "transaction_flags": "01000000", "lines": [{ "description": "Goods held at deregistration, at cost", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "250000", "tax_category": "S" }] });
+    let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(body)).await);
+    b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+    let ret = b.ok("GET", &last, None).await;
+    assert_eq!(has_check(&ret, code), None);
+    assert_eq!(vat_box(&ret, "1b"), ("250000.00".into(), "12500.00".into()));
+}
+
 /// An employee's receipt of 28 March, 1,000 + 50 of VAT, handed in after the first quarter's return is filed: booked
 /// with its own date and `received_on` the day of the claim, its VAT recovered in the return of that day (Decree-Law
 /// Art. 55(1)).

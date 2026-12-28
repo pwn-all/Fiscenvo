@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Create or edit a catalogue item. The server repeats every check.
 	import { onMount } from 'svelte';
+	import { wholeInput } from '#lib/calc.ts';
 	import { get, post, put } from '#lib/api.ts';
 	import { app, errorText, fieldErrors, level } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -145,8 +146,8 @@
 			barcode: d.barcode?.trim() && !/^[\x21-\x7e]{1,64}$/.test(d.barcode.trim()) ? 'invalid' : null,
 			price: dec(d.price),
 			cost: dec(d.cost),
-			lead: lead && !/^\d{1,4}$/.test(lead) ? 'out_of_range' : null,
-			safety: safety && !/^\d{1,4}$/.test(safety) ? 'out_of_range' : null,
+			lead: lead && !wholeInput(lead, 9999) ? 'out_of_range' : null,
+			safety: safety && !wholeInput(safety, 9999) ? 'out_of_range' : null,
 			reorder_level: dec(d.reorder_level),
 			reorder_quantity: dec(d.reorder_quantity),
 			...Object.fromEntries((d.item_type !== 'S' && d.track_stock ? (d.reorder ?? []) : []).flatMap((r, i) => [[`reorder.${i}.location_id`, r.location_id ? null : 'required'], [`reorder.${i}.level`, dec(r.level) ?? (r.level?.trim() ? null : 'required')], [`reorder.${i}.quantity`, dec(r.quantity)]])),
@@ -189,8 +190,8 @@
 			cost: opt(d.cost),
 			exemption_code: d.tax_category === 'E' ? d.exemption_code : undefined,
 			track_stock: goods && d.track_stock,
-			lead_time_days: goods && d.track_stock && lead ? Number(lead) : undefined,
-			safety_days: goods && d.track_stock && safety ? Number(safety) : undefined,
+			lead_time_days: goods && d.track_stock && lead ? Number(wholeInput(lead, 9999)) : undefined,
+			safety_days: goods && d.track_stock && safety ? Number(wholeInput(safety, 9999)) : undefined,
 			reorder_level: goods && d.track_stock ? opt(d.reorder_level) : undefined,
 			reorder_quantity: goods && d.track_stock ? opt(d.reorder_quantity) : undefined,
 			reorder: goods && d.track_stock ? (d.reorder ?? []).map((r) => ({ ...r, level: r.level.trim(), quantity: opt(r.quantity) })) : [],
