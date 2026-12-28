@@ -16,10 +16,16 @@ fn main() {
         let args: Vec<String> = std::env::args().skip(2).collect();
         std::process::exit(fiscenvo::return_file::verify_cli(&args));
     }
-    run();
+    // Issuing on a schedule calls deep: an unoptimised build needs more than the 2 MiB a thread has by default. Memory is
+    // taken only as it is used.
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .thread_stack_size(8 * 1024 * 1024)
+        .build()
+        .expect("runtime")
+        .block_on(run());
 }
 
-#[tokio::main]
 async fn run() {
     let logs = tracing_subscriber::fmt()
         .with_env_filter(EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info,tower_http=info")));
