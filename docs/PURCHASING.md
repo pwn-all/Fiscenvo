@@ -235,7 +235,8 @@ of the automation (`POST /automation/run`, when a member opens the app) makes th
 covering its period (from that date to the day before the next one: the cost is spread over it on the accrual basis),
 due on the supplier's payment terms; VAT and recovery left out are worked out as for any purchase
 ([API.md](API.md#expenses-purchases-input-vat)); missed runs are caught up (at most 36 per schedule and call), each date once even
-when two runs meet (`recurring_runs`).
+when two runs meet (`recurring_runs`). `PUT /recurring-bills/:id` replaces the schedule: the page sends back what its form does
+not show (recovery, project, dimensions, custom fields, the lines of a bill that has several, whose amounts it leaves alone).
 
 - **Expected bills** (default): each run makes an *expected bill* (`approval: "expected"`), out of the books like one
   waiting for approval: no cost, no input VAT, nothing owed. The supplier's invoice confirms it (`POST

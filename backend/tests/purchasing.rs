@@ -1718,6 +1718,29 @@ async fn recurring_bills_and_journals() {
     assert_eq!(ceo.ok("GET", &format!("{bills}/{sid}"), None).await["history"].as_array().unwrap().len(), 3);
 }
 
+/// An office bill of AED 1,000 and 50 of VAT, 40% of it recoverable, renamed as the page does it (what its form does not
+/// show comes back as it was read): the bill each run books still recovers 20, not 50.
+#[tokio::test]
+async fn a_renamed_schedule_keeps_the_recovery_of_its_bill() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "recur-kept").await;
+    let bills = format!("{base}/recurring-bills");
+    let schedule = json!({ "frequency": "monthly", "interval": 1, "start_date": month(0).0.to_string(), "book": true,
+        "bill": { "supplier_name": "Shared Office LLC", "description": "Office", "category": "office", "currency": "AED",
+                  "net_amount": "1000", "vat_amount": "50", "treatment": "standard", "recoverable_percent": "40", "notes": "Floor 2" } });
+    let id = ceo.ok("POST", &bills, Some(schedule.clone())).await["id"].as_str().unwrap().to_string();
+    let read = ceo.ok("GET", &format!("{bills}/{id}"), None).await;
+    let mut back = schedule;
+    (back["name"], back["bill"]) = (json!("Head office"), read["bill"].clone());
+    let saved = ceo.ok("PUT", &format!("{bills}/{id}"), Some(back)).await;
+    assert_eq!((saved["name"].as_str(), &saved["bill"]), (Some("Head office"), &read["bill"]));
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let all = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let e = all.as_array().unwrap().iter().find(|e| e["supplier_name"] == "Shared Office LLC").unwrap();
+    let recovered = e["totals"]["recoverable_vat_aed"].as_str().unwrap();
+    assert_eq!((recovered.parse::<Decimal>().unwrap(), e["notes"].as_str()), (Decimal::from(20), Some("Floor 2")));
+}
+
 /// A raw email from `from` with these attachments (`name`, MIME type, bytes), base64-encoded parts.
 fn email(from: &str, id: &str, files: &[(&str, &str, &[u8])]) -> Vec<u8> {
     use base64::Engine;

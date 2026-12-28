@@ -169,6 +169,13 @@ impl Browser {
         res
     }
 
+    /// Undoes a bank line that created a document (`path`: its `/reset`), answering the question about that one.
+    pub async fn undo(&mut self, path: &str, answer: &str) -> Value {
+        let (_, asked) = self.call("POST", path, None).await;
+        assert_eq!(asked["error"], "created_document", "{path}: {asked}");
+        self.ok("POST", path, Some(json!({ "created_document": answer, "document": asked["document"] }))).await
+    }
+
     pub async fn try_approve_payroll(&mut self, path: &str) -> (StatusCode, Value) {
         let run = self.ok("GET", path, None).await;
         self.call("POST", &format!("{path}/approve"), Some(json!({ "updated_at": run["updated_at"] }))).await

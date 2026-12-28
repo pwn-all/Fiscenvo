@@ -171,12 +171,14 @@
 			reference: f.reference || undefined,
 			account_id: f.account_id || undefined,
 			line_id: f.kind !== 'line' ? f.line_id || undefined : undefined,
-			currency: f.kind === 'loan' || f.kind === 'line' ? 'AED' : f.currency,
+			// Of a loan or line only AED is asked; one entered in another currency stays in it.
+			currency: !editing && (f.kind === 'loan' || f.kind === 'line') ? 'AED' : f.currency,
 			rate: f.currency !== 'AED' && f.kind !== 'loan' ? decimalInput(f.rate) : undefined,
 			amount: decimalInput(f.amount),
 			start: f.start,
 			expiry: f.expiry || undefined,
 			notes: f.notes || undefined,
+			link: editing?.link,
 			loan:
 				f.kind === 'loan'
 					? { rate: decimalInput(f.loan_rate) || '0', method: f.method, every: Number(f.every), day_count: f.day_count, variable: f.variable, schedule: f.method === 'custom' ? parseSchedule(f.schedule) : [] }

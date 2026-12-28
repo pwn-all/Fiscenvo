@@ -218,10 +218,27 @@ fn units(l: &Line) -> Units {
     (l.item_id, l.unit_code.clone(), l.tax_category.clone(), l.unit_price, discount)
 }
 
+/// How far the net of `category` on a document is from its quantities, prices and percentages worked out exactly: the
+/// roundings of its lines and percentages, and what settled those of earlier notes.
+fn rounding(s: &Stored, category: &str) -> Decimal {
+    let i = &s.doc.input;
+    let hundred = Decimal::ONE_HUNDRED;
+    let net = |l: &Line| l.quantity * l.unit_price * (hundred - l.discount_percent.unwrap_or_default()) / hundred;
+    let lines = || i.lines.iter().filter(|l| l.tax_category == category);
+    let mut exact: Decimal = lines().map(net).sum();
+    for a in i.adjustments.iter().filter(|a| a.tax_category == category && a.reason.as_deref() != Some(SETTLED)) {
+        let base = || lines().filter(|l| !(a.before_retention && l.retention)).map(net).sum::<Decimal>();
+        let amount = a.amount.map_or_else(|| base() * a.percent.unwrap_or_default() / hundred, round2);
+        exact += if a.charge { amount } else { -amount };
+    }
+    let stated = s.doc.totals().breakdown.iter().find(|b| b.category == category).map_or(Decimal::ZERO, |b| b.taxable);
+    stated - exact
+}
+
 /// Every line is rounded, so the notes of a line credited in parts can come to a fils more or less than it: 3 × 10.25
 /// less 5% is 29.21, and one at a time 9.74 each. The note that takes back the last units of a VAT category is for what
-/// is left of it, 9.73, when nothing but those roundings is between them: an allowance (or a charge) of the difference,
-/// which leaves each line and its units as sold.
+/// is left of it, 9.73: an allowance (or a charge) of those roundings, which leaves each line and its units as sold. What
+/// the user agreed on the document itself, an allowance of 0.02 say, is no rounding: it stays, and is left to credit.
 fn settle_net(note: &mut Stored, docs: &[Stored], balances: &Balances, debits: &Debits) {
     let i = &note.doc.input;
     // A margin-scheme note is priced from its own lines, and an advance or its deduction carries no allowance.
@@ -267,14 +284,20 @@ fn settle_net(note: &mut Stored, docs: &[Stored], balances: &Balances, debits: &
         if over.is_zero() || left.is_zero() || held.values().any(|q| !q.is_zero()) {
             continue;
         }
-        if over.abs() > Decimal::new(5, 3) * Decimal::from(rounded) {
+        if over > Decimal::new(5, 3) * Decimal::from(rounded) {
+            continue;
+        }
+        // Never more than is left, whatever made it a fils too much (an allowance credited in thirds, say).
+        let of = |docs: &[&Stored]| docs.iter().map(|d| rounding(d, &b.category)).sum::<Decimal>();
+        let drift = round2(of(&earlier) + rounding(note, &b.category) - of(&sales)).max(over);
+        if drift.is_zero() {
             continue;
         }
         let exempt = note.doc.input.lines.iter().filter(|l| l.tax_category == b.category);
         change.push(calc::Adjustment {
-            charge: over < Decimal::ZERO,
+            charge: drift < Decimal::ZERO,
             reason: Some(SETTLED.into()),
-            amount: Some(over.abs()),
+            amount: Some(drift.abs()),
             tax_category: b.category.clone(),
             exemption_code: exempt.filter_map(|l| l.exemption_code.clone()).next(),
             ..Default::default()
@@ -833,6 +856,48 @@ mod tests {
             assert_eq!(credit(&mut docs, one(id, "10.01")).unwrap().0, d("9.51"));
         }
         assert!(docs[3].doc.input.adjustments.is_empty());
+    }
+
+    /// Two at 10.00, credited one at a time, the second less an allowance of 0.02 the user agreed: no price was rounded,
+    /// so 9.98 is credited and 0.02 is left. With 3 mugs at 10.25 less 5%, whose last one is 0.01 less than its price
+    /// (above), the same allowance leaves 9.74 − 0.01 − 0.02 = 9.71; an agreed 5.00 leaves 4.73.
+    #[test]
+    fn an_agreed_allowance_is_no_rounding() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        let less = |mut note: Stored, amount: &str| {
+            note.doc.input.adjustments.push(calc::Adjustment {
+                reason: Some("Goodwill".into()),
+                amount: Some(d(amount)),
+                tax_category: "S".into(),
+                ..Default::default()
+            });
+            note
+        };
+        let left = |docs: &[Stored]| {
+            history(docs, None, &debit_notes(docs))[&Uuid::from_u128(1)].available[&Limit::Net("S".into())]
+        };
+        let mut docs = vec![doc(1, None, vec![mugs(d("2"), d("10"), d("0"))])];
+        let one = |id: u128| doc(id, Some(1), vec![mugs(d("1"), d("10"), d("0"))]);
+        assert_eq!(credit(&mut docs, one(2)).unwrap().0, d("10"));
+        assert_eq!(credit(&mut docs, less(one(3), "0.02")).unwrap().0, d("9.98"));
+        assert_eq!((docs[2].doc.input.adjustments.len(), left(&docs)), (1, d("0.02")));
+
+        for (agreed, net) in [("0.02", "9.71"), ("5.00", "4.73")] {
+            let mut docs = vec![doc(1, None, vec![mugs(d("3"), d("10.25"), d("5"))])];
+            let one = |id: u128| doc(id, Some(1), vec![mugs(d("1"), d("10.25"), d("5"))]);
+            for id in 2..4 {
+                assert_eq!(credit(&mut docs, one(id)).unwrap().0, d("9.74"));
+            }
+            assert_eq!(credit(&mut docs, less(one(4), agreed)).unwrap().0, d(net));
+            assert_eq!(left(&docs), d(agreed));
+        }
+
+        // An allowance of the whole invoice, 10.00 on three at 33.34 (100.02), typed on the notes in thirds as 3.33: the
+        // notes are 30.01 each, 90.03 for 90.02, and the last takes the 30.00 left.
+        let mut docs = vec![less(doc(1, None, vec![mugs(d("3"), d("33.34"), d("0"))]), "10.00")];
+        let one = |id: u128| less(doc(id, Some(1), vec![mugs(d("1"), d("33.34"), d("0"))]), "3.33");
+        let nets: Vec<Decimal> = (2..5).map(|id| credit(&mut docs, one(id)).unwrap().0).collect();
+        assert_eq!(nets, [d("30.01"), d("30.01"), d("30.00")]);
     }
 
     /// Two sold lines of any price and discount, credited in any parts: the notes add up to the sale, net and VAT.

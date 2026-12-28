@@ -76,6 +76,7 @@
 
 	const addShipTo = () => (c.ship_to = [...(c.ship_to ?? []), { address: emptyAddress(c.address.country) }]);
 	const shipTo = (d: Delivery): Delivery => ({
+		...d,
 		party_name: opt(d.party_name),
 		party_id: opt(d.party_id),
 		address: normalizeAddress(d.address ?? emptyAddress())
@@ -121,6 +122,7 @@
 		if (Object.keys(errors).length) return;
 		const trn = opt(c.trn);
 		const body: CustomerInput = {
+			...c,
 			kind: c.kind,
 			name: c.name.trim(),
 			legal_name: opt(c.legal_name),

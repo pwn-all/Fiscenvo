@@ -31,7 +31,7 @@ const { settingsTabs } = await import('./settings.ts');
 const { app } = await import('./state.svelte.ts');
 const { addMonths } = await import('./notices.ts');
 const { uaeToday } = await import('./dates.ts');
-const { dueRuns, firstDate, resumeIsRight } = await import('./schedules.ts');
+const { dueRuns, firstDate, resumeIsRight, scheduleBill } = await import('./schedules.ts');
 const { date } = format;
 const { setTheme, startTheme, ui } = await import('./theme.svelte.ts');
 const { askBeforeLeaving, guardUnsaved, hasUnsaved, noteEdit } = await import('./unsaved.ts');
@@ -399,4 +399,24 @@ test('Saving a schedule with past dates asks once: make them, start with the nex
 	assert.equal(await resumed, false);
 	assert.equal(await resumeIsRight({ ...s, next_run: next, runs: 15 }, 'posted'), true);
 	dialog.current = null;
+});
+
+test('A schedule’s form sends back what it does not show of the bill', () => {
+	// Office rent of 1,000 + 50 with 40% of the VAT recoverable, made by a tool: renamed, each bill still recovers 20.
+	const was = {
+		supplier_name: 'Landlord', supplier_trn: '100123456700003', supplier_country: 'AE', description: 'Office', category: 'rent',
+		currency: 'USD', exchange_rate: '3.6725', net_amount: '1000', vat_amount: '50', treatment: 'standard', recoverable_percent: '40',
+		attribution: 'residual', project_id: 'p1', dims: { d1: 'v1' }, account: '6110', lease_id: 'l1', supplier_office: { label: 'Dubai' }
+	} as const;
+	const typed = { supplier_name: 'Landlord', supplier_trn: '100123456700003', description: 'Office', category: 'rent', currency: 'USD', net_amount: '1000', vat_amount: '50', treatment: 'standard' } as const;
+	assert.deepEqual(scheduleBill(was, { ...typed, description: 'Office, floor 2' }), { ...was, description: 'Office, floor 2' });
+	// What belonged to a value that is another now goes with it; a blocked category recovers what the server says.
+	const food = scheduleBill(was, { ...typed, category: 'entertainment' });
+	assert.deepEqual([food.recoverable_percent, food.account, food.lease_id, food.attribution, food.project_id], [undefined, undefined, undefined, 'residual', 'p1']);
+	const other = scheduleBill(was, { ...typed, supplier_name: 'New landlord', supplier_trn: undefined, currency: 'AED', category: 'office' });
+	assert.deepEqual([other.supplier_office, other.exchange_rate, other.supplier_trn, other.recoverable_percent], [undefined, undefined, undefined, '40']);
+	// The lines of a bill the form cannot show stay.
+	const lines = [{ description: 'Desk', net_amount: '600' }, { description: 'Chair', net_amount: '400' }] as never[];
+	assert.deepEqual(scheduleBill({ ...was, lines }, typed).lines, lines);
+	assert.deepEqual(scheduleBill(null, typed), typed);
 });

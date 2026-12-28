@@ -96,11 +96,11 @@
 	});
 	const many = $derived((locs?.locations.length ?? 0) > 1);
 
-	/** The preferred supplier: a known one keeps its TRN, country and address. */
+	/** The preferred supplier: left as it is, it keeps what the item holds of it; a known one brings its TRN, country and address. */
 	function preferred(): Supplier | null {
 		const name = supplierName.trim();
 		if (!name) return null;
-		const known = suppliers.find((x) => x.name.toLowerCase() === name.toLowerCase()) ?? (d.supplier?.name === name ? d.supplier : null);
+		const known = (d.supplier?.name === name ? d.supplier : null) ?? suppliers.find((x) => x.name.toLowerCase() === name.toLowerCase());
 		return { ...(known ?? { country: 'AE' }), name, email: supplierEmail.trim() || known?.email || null };
 	}
 	function supplierPicked() {

@@ -12615,4 +12615,5 @@ export const zh: Record<string, string> = {
   "mkt.fee_recorded": "此费用发票已入账（{date}），无法用本报告支付：其未付金额为 {open}。它已付清、正在等待审批，或未付金额小于平台扣留的金额。",
   "mkt.fee_other_document": "这是另一份编号相同的单据：也将其入账",
   "v.not_posted": "采购获批前无法进行",
+  "wf.rec.several_lines": "此账单包含 {n} 行，各行的类别、增值税和金额保持不变。",
 };

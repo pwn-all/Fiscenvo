@@ -54,8 +54,11 @@
 	let detail = $state<Detail | null>(null);
 	let open = $state(false);
 	async function show(id: string) {
+		const [at, of] = [base, month];
 		try {
-			detail = await lastDetail(get<Detail>(`${base}/timesheets/${id}?month=${month}`));
+			const got = await lastDetail(get<Detail>(`${at}/timesheets/${id}?month=${of}`));
+			if (at !== base || of !== month) return; // another month is on the page now
+			detail = got;
 			open = true;
 		} catch (e) {
 			toastError(e);
@@ -65,7 +68,7 @@
 		if (!detail) return;
 		busy = true;
 		try {
-			detail = await post<Detail>(`${base}/timesheets/${detail.employee.id}/${kind}`, { month });
+			detail = await post<Detail>(`${base}/timesheets/${detail.employee.id}/${kind}`, { month: detail.month });
 			toast(kind === 'approve' ? t('att.sheet_approved') : t('att.sheet_reopened'));
 			load();
 		} catch (e) {

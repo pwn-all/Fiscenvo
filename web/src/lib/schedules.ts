@@ -6,6 +6,7 @@ import { addDays, uaeToday } from './dates.ts';
 import { date } from './format.ts';
 import { t } from './i18n/index.svelte.ts';
 import { addMonths } from './notices.ts';
+import { BLOCKED_CATEGORIES, type ExpenseInput } from './types.ts';
 
 export type Schedule = { start_date: string; frequency: string; interval: number; end_date?: string | null; max_runs?: number | null };
 /** What a schedule makes and what becomes of it. */
@@ -56,4 +57,20 @@ export async function resumeIsRight(s: Schedule & { next_run: string | null; run
 	if (due.length < 2) return true;
 	const { title, body } = question(due, makes);
 	return !!(await ask({ title, body: [...body, t('rec.past_skip')].join(' '), confirm: t('rec.past_make', { n: due.length }) }));
+}
+
+/** The bill of a schedule as its form sends it back: what it holds (`was`: made by a tool or another app, say) with what
+ * the form shows (`typed`) over it, less what belonged to a value that is another now. The server fills what is left out. */
+export function scheduleBill(was: Partial<ExpenseInput> | null | undefined, typed: Partial<ExpenseInput>): Partial<ExpenseInput> {
+	if (!was) return typed;
+	const kept = { ...was } as Record<string, unknown>;
+	const changed = (...fields: (keyof ExpenseInput)[]) => fields.some((f) => (was[f] ?? '') !== (typed[f] ?? ''));
+	const drop = (...fields: string[]) => fields.forEach((f) => delete kept[f]);
+	const blocked = (b: Partial<ExpenseInput>) => BLOCKED_CATEGORIES.includes(b.category!);
+	if (changed('supplier_name', 'supplier_trn')) drop('supplier_office');
+	if (changed('currency')) drop('exchange_rate', 'fx_source');
+	if (changed('treatment')) drop('customs', 'import_value', 'permit_no');
+	if (changed('category')) drop('account', 'lease_id', 'employee_benefit', 'deductibility');
+	if (blocked(was) !== blocked(typed)) drop('recoverable_percent');
+	return { ...kept, ...typed };
 }

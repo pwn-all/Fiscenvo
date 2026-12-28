@@ -1614,13 +1614,19 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
                 continue;
             }
         };
+        // The document takes the place of its notice and was received when that first came, at the latest: its input tax
+        // counts from then.
+        let mut received = d.received_at;
         if !awaited.is_empty() {
-            sqlx::query("DELETE FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3)")
-                .bind(ctx.id)
-                .bind(&scoped)
-                .bind(&awaited)
-                .execute(&mut *tx)
-                .await?;
+            let first: Option<time::OffsetDateTime> = sqlx::query_scalar(
+                "DELETE FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3) RETURNING received_at",
+            )
+            .bind(ctx.id)
+            .bind(&scoped)
+            .bind(&awaited)
+            .fetch_optional(&mut *tx)
+            .await?;
+            received = received.into_iter().chain(first).min();
         }
         let doc = InboundDoc::new(xml, None);
         let identity = doc.identity();
@@ -1633,12 +1639,12 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
             .bind(same)
             .bind(ctx.id)
             .bind(&scoped)
-            .bind(d.received_at)
+            .bind(received)
             .execute(&mut *tx)
             .await?;
             continue;
         }
-        if let Some(id) = insert_fetched(&mut tx, ctx, &doc, &scoped, d.received_at).await? {
+        if let Some(id) = insert_fetched(&mut tx, ctx, &doc, &scoped, received).await? {
             stored += 1;
             seen.insert(identity, id);
         }

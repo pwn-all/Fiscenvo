@@ -182,6 +182,7 @@ export type BankRule = {
 	dims?: import('./dimensions.ts').Dims;
 	splits?: RuleSplit[];
 	supplier?: string | null;
+	supplier_id?: string | null;
 	category?: string | null;
 	treatment?: string | null;
 	auto: boolean;
@@ -236,6 +237,8 @@ export type Facility = {
 	loan?: { rate: string; method: 'annuity' | 'equal' | 'bullet' | 'custom'; every: number; day_count: string; variable?: boolean; schedule: { date: string; principal: string; interest: string }[] } | null;
 	supplier?: string | null;
 	purchase_order_id?: string | null;
+	/** The order, project or contract it secures: entered by a tool, kept by the form. */
+	link?: { kind: string; id: string; label?: string | null } | null;
 	direction?: 'issued' | 'received' | null;
 	guarantee_kind?: string | null;
 	counterparty?: string | null;

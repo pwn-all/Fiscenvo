@@ -4971,9 +4971,17 @@ enum Created {
 }
 
 impl Created {
+    /// The document and its version, as the question names them.
+    fn version(&self) -> (Uuid, time::OffsetDateTime) {
+        match self {
+            Created::Purchase(e) => (e.id, e.updated_at),
+            Created::Invoice(s) => (s.id, s.updated_at),
+        }
+    }
+
     /// What `409 created_document` says: `action` is what the answer `remove` does to it.
     async fn json(&self, st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
-        Ok(match self {
+        let mut out = match self {
             Created::Purchase(e) => json!({
                 "kind": "expense", "id": e.id, "label": e.data.supplier_name, "date": e.data.date,
                 "amount": round2(to_supplier(&e.data)), "currency": e.data.currency,
@@ -4983,7 +4991,9 @@ impl Created {
                 "kind": "invoice", "id": s.id, "label": s.number, "date": s.doc.input.issue_date,
                 "amount": s.doc.totals().tax_inclusive, "currency": s.doc.input.currency, "action": "credit",
             }),
-        })
+        };
+        out["updated_at"] = json!(crate::rfc3339(self.version().1));
+        Ok(out)
     }
 }
 
@@ -5020,9 +5030,10 @@ async fn created_document(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<
     }
 }
 
-/// Undoes what reconciled line `t`. `remove`: the document the line created goes in the same transaction (a purchase to
-/// the trash, or reversed where it may no longer be deleted; an invoice by a credit note of all of it), else it stays.
-async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: bool) -> AppResult<()> {
+/// Undoes what reconciled line `t`. `remove`: the document the line created, as it was asked about, goes in the same
+/// transaction (a purchase to the trash, or reversed where it may no longer be deleted; an invoice by a credit note of
+/// all of it); `None`: it stays.
+async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: Option<Created>) -> AppResult<()> {
     ctx.require(Role::Accountant)?;
     need_areas(ctx, t.data.links.iter().map(|l| l.kind.as_str()).chain(t.data.payout.map(|_| "payout")))?;
     // The lease first: a sign-off refuses while it is held (`reconciliation::save`), and `reconcilable` waits for one
@@ -5039,7 +5050,10 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: bool) -> 
             facility_lease = Some(crate::facilities::hold(st, r.id).await?);
             crate::facilities::ensure_reset(st, ctx, r, t.date, t.updated_at, t.data.amount).await?;
         }
-        let made = if remove { created_document(st, ctx, t).await? } else { None };
+        let made = if remove.is_some() { created_document(st, ctx, t).await? } else { None };
+        if made.as_ref().map(Created::version) != remove.as_ref().map(Created::version) {
+            return Err(AppError::conflict("already_reconciled", "The document this line created changed; reload it"));
+        }
         if let Some(Created::Purchase(e)) = &made {
             document_lease = Some(claim(st, e.id).await?);
             expenses::ensure_taken_back(st, ctx, e).await?;
@@ -5130,10 +5144,18 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: bool) -> 
 struct ResetIn {
     /// Whether the document the line created goes with the match (`remove`) or stays in the books (`keep`).
     created_document: Option<String>,
+    /// The document that answer is about, as `409 created_document` named it.
+    document: Option<Asked>,
 }
 
-/// Undoes a line. One that created a purchase or an invoice needs an answer: without it `409 created_document` says what
-/// it is, and nothing changes.
+#[derive(Deserialize)]
+struct Asked {
+    id: Uuid,
+    updated_at: String,
+}
+
+/// Undoes a line. One that created a purchase or an invoice needs an answer that names it and its version: without one
+/// `409 created_document` says what it is now, and nothing changes.
 async fn reset(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -5143,27 +5165,35 @@ async fn reset(
     ctx.require(Role::Accountant)?;
     let mut t = load_tx(&st, &ctx, id).await?;
     let remove = match req.created_document.as_deref() {
-        Some("remove") => {
-            // Deleting a purchase and issuing a credit note are critical, as on their own routes.
-            crate::integrations::require_full_scope(&ctx.auth)?;
-            true
-        }
-        Some("keep") => false,
+        // Deleting a purchase and issuing a credit note are critical, as on their own routes.
+        Some("remove") => crate::integrations::require_full_scope(&ctx.auth).map(|_| true)?,
+        Some("keep") | None => false,
         Some(_) => return Err(AppError::field("created_document", "invalid")),
-        None => {
-            need_areas(&ctx, t.data.links.iter().map(|l| l.kind.as_str()))?;
-            reconcilable(&st, &ctx, &t).await?; // no question about a line that cannot be undone
-            if let Some(made) = created_document(&st, &ctx, &t).await? {
-                let body = json!({
-                    "error": "created_document",
-                    "message": "This line created the document it is matched to: say whether it goes too (remove) or stays (keep)",
-                    "document": made.json(&st, &ctx).await?,
-                });
-                return Ok((StatusCode::CONFLICT, Json(body)).into_response());
-            }
-            false
-        }
     };
+    let asked = req.document.filter(|_| req.created_document.is_some());
+    let asked = match asked {
+        Some(a) => v::version(&Some(a.updated_at))?.map(|at| (a.id, at)),
+        None => None,
+    };
+    need_areas(&ctx, t.data.links.iter().map(|l| l.kind.as_str()))?;
+    reconcilable(&st, &ctx, &t).await?; // no question about a line that cannot be undone
+    let made = created_document(&st, &ctx, &t).await?;
+    match &made {
+        Some(made) if asked != Some(made.version()) => {
+            let body = json!({
+                "error": "created_document",
+                "message": "This line created the document it is matched to: say whether it goes too (remove) or stays (keep), naming it as here",
+                "document": made.json(&st, &ctx).await?,
+            });
+            return Ok((StatusCode::CONFLICT, Json(body)).into_response());
+        }
+        // An answer about a document the line has no more to do with: the match there now was never shown.
+        None if asked.is_some_and(|(id, _)| !t.data.links.iter().any(|l| l.id == id)) => {
+            return Err(AppError::conflict("already_reconciled", "This line was just reconciled elsewhere; reload it"));
+        }
+        _ => {}
+    }
+    let remove = made.filter(|_| remove);
     reset_tx(&st, &ctx, &mut t, remove).await?;
     Ok(Json(tx_json(&t)).into_response())
 }
@@ -6801,7 +6831,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
 pub(crate) async fn repair(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let (mut undone, mut completed) = (0, 0);
     for mut t in half_matched(st, ctx).await? {
-        match reset_tx(st, ctx, &mut t, false).await {
+        match reset_tx(st, ctx, &mut t, None).await {
             Ok(()) => undone += 1,
             Err(e) => tracing::warn!("bank: half-matched line {} not undone: {e:?}", t.id),
         }

@@ -437,7 +437,7 @@ fn expense_props() -> Value {
         "net_amount": { "type": "string", "description": "excl. VAT" },
         "vat_amount": { "type": "string", "description": "give what the invoice shows; default 5% where the treatment bears VAT" },
         "recoverable_percent": { "type": "string", "description": "0-100, default 100, and 0 for entertainment, vehicles and staff benefits" },
-        "lines": { "type": "array", "description": "a document of several lines, each with its own amounts, category, treatment and recovery instead of the document's. On a change, each line is laid over the recorded line of the same description, else (as many lines as before) the same place, and keeps what it does not name; a recorded line left out is removed", "items": expense_line_schema() },
+        "lines": { "type": "array", "description": "a document of several lines, each with its own amounts, category, treatment and recovery instead of the document's. On a change, each line is laid over the recorded line of the same description (of several, name what they differ in), else (as many lines as before) the same place, and keeps what it does not name; a recorded line left out is removed", "items": expense_line_schema() },
         "paid_at": { "type": "string", "description": "YYYY-MM-DD the money left (today or before); default the expense date" },
         "due_date": { "type": "string", "description": "YYYY-MM-DD: a bill to pay later, owed until a payment is recorded" },
         "received_on": { "type": "string", "description": "YYYY-MM-DD the tax invoice was received, when later than its date" },
@@ -580,34 +580,56 @@ pub(crate) fn plugin_lines(input: &mut Value) {
 /// Which line of the document each `given` one means: the one with the same `keys`, the most telling first (its item, then
 /// its description), else, `by_place`, the one in its place when as many lines come as there are. `None`: a new line,
 /// which says so (`new`) or names another item. Any other is asked for, not guessed: what a line there holds and no tool
-/// names (the project or order it bills) would be lost or land on another.
+/// names (the project or order it bills) would be lost or land on another. So is one that several lines there fit (an
+/// item sold at two prices) which differ in something it does not name.
 fn matched(given: &[Value], there: &[Value], keys: &[&str], by_place: bool) -> AppResult<Vec<Option<usize>>> {
     let text = |l: &Value, k: &str| l[k].as_str().map(crate::validate::fold).filter(|t| !t.is_empty());
     let differs = |a: &Value, b: &Value, k: &str| text(a, k).is_some_and(|a| text(b, k).is_some_and(|b| a != b));
     let new = |l: &Value| l["new"] == true || l["new"] == "true";
     let mut used = vec![false; there.len()];
     let mut out = vec![None; given.len()];
+    let mut several = vec![false; given.len()];
     for (n, key) in keys.iter().enumerate() {
         for (i, l) in given.iter().enumerate().filter(|(_, l)| !new(l) && text(l, key).is_some()) {
             if out[i].is_some() {
                 continue;
             }
-            let same =
+            let fits =
                 |j: usize| text(&there[j], key) == text(l, key) && !keys[..n].iter().any(|k| differs(l, &there[j], k));
-            // Its own place first, then a line no other one took; a line split in two is taken twice.
-            let hit = (i < there.len() && !used[i] && same(i))
-                .then_some(i)
-                .or_else(|| (0..there.len()).find(|&j| !used[j] && same(j)))
-                .or_else(|| (0..there.len()).find(|&j| same(j)));
-            if let Some(j) = hit {
+            let mut fit: Vec<usize> = (0..there.len()).filter(|&j| fits(j)).collect();
+            for k in &keys[n + 1..] {
+                let told: Vec<usize> =
+                    fit.iter().copied().filter(|&j| text(l, k).is_some() && text(&there[j], k) == text(l, k)).collect();
+                fit = if told.is_empty() { fit } else { told };
+            }
+            let fields = |j: usize| there[j].as_object().into_iter().flatten().map(|(k, _)| k);
+            let apart = |j: usize| {
+                fields(fit[0]).chain(fields(j)).any(|k| l.get(k).is_none() && !same(&there[fit[0]][k], &there[j][k]))
+            };
+            if fit.iter().any(|&j| apart(j)) {
+                several[i] = true;
+                continue;
+            }
+            // A line no other one took, the one that says most of the same, then its own place; a line split in two is
+            // taken twice.
+            let says = |j: usize| l.as_object().into_iter().flatten().filter(|(k, v)| same(v, &there[j][*k])).count();
+            let best = fit.iter().copied().max_by_key(|&j| (!used[j], says(j), j == i, std::cmp::Reverse(j)));
+            if let Some(j) = best {
                 (out[i], used[j]) = (Some(j), true);
             }
         }
     }
     let mut e = Errors::default();
     for (i, l) in given.iter().enumerate() {
+        if out[i].is_some() || new(l) {
+            continue;
+        }
+        if several[i] {
+            e.add(format!("lines.{i}.description"), "matches_several_lines");
+            continue;
+        }
         let other_item = text(l, "item_id").is_some();
-        if out[i].is_some() || new(l) || other_item || used.iter().all(|u| *u) {
+        if other_item || used.iter().all(|u| *u) {
             continue;
         }
         if by_place && given.len() == there.len() && !used[i] {
@@ -618,6 +640,17 @@ fn matched(given: &[Value], there: &[Value], keys: &[&str], by_place: bool) -> A
     }
     e.finish()?;
     Ok(out)
+}
+
+/// The lines `changes` gives a document, if any: a document without lines is no change a tool may ask for, and what is no
+/// list is said, not dropped.
+fn changed_lines(changes: &Value) -> AppResult<Option<&[Value]>> {
+    match &changes["lines"] {
+        Value::Null => Ok(None),
+        Value::Array(lines) if !lines.is_empty() => Ok(Some(lines)),
+        Value::Array(_) => Err(AppError::field("lines", "required")),
+        _ => Err(AppError::field("lines", "invalid")),
+    }
 }
 
 /// Sales lines as a tool gives them, each laid over the line of `there` it means ([`matched`]), a new one over its
@@ -1170,7 +1203,7 @@ pub fn failure(e: AppError) -> Value {
             let fields: serde_json::Map<_, _> =
                 fields.into_iter().map(|(k, c)| (k.trim_start_matches("address.").to_string(), json!(c))).collect();
             json!({ "error": "validation_failed", "fields": fields,
-                    "hint": "Nothing was saved. Fix these fields (look ids up with the search and list tools) or ask the user; do not repeat the same call unchanged. unknown_field and not_taken: this tool cannot set it, so leave it out and tell the user to change it on the record's page. matches_no_line: name the line's item_id or description as it is now, or send new: true for a line to add." })
+                    "hint": "Nothing was saved. Fix these fields (look ids up with the search and list tools) or ask the user; do not repeat the same call unchanged. unknown_field and not_taken: this tool cannot set it, so leave it out and tell the user to change it on the record's page. matches_no_line: name the line's item_id or description as it is now, or send new: true for a line to add. matches_several_lines: say which one by its description and unit_price (net_amount on a purchase) as they are now, and every other field in which they differ, or ask the user." })
         }
         AppError::Api { code: code @ "duplicate", message, .. } => {
             json!({ "error": code, "message": message,
@@ -1487,6 +1520,7 @@ pub(crate) async fn call(
                 stringify_numbers(&mut input);
                 let inv = find_invoice(st, ctx, &s(&input, "invoice").unwrap_or_default()).await?;
                 let mut changes = input["changes"].clone();
+                changed_lines(&changes)?;
                 let lines = changes.as_object_mut().and_then(|c| c.remove("lines")).filter(Value::is_array);
                 let mut draft: InvoiceInput = patched(&inv.doc.input, &changes)?;
                 let mut gone = Vec::new();
@@ -1496,7 +1530,9 @@ pub(crate) async fn call(
                 let mut saved = draft.clone();
                 invoices::normalize(&mut saved);
                 taken(&changes, &saved)?;
-                lines_taken(lines.as_ref().unwrap_or(&Value::Null), &saved)?;
+                if let Some(given) = &lines {
+                    lines_taken(given, &saved)?;
+                }
                 // Saved against the version the changes were made to: an edit since is not overwritten (409).
                 let edit = invoices::DraftEdit { input: draft, updated_at: Some(rfc3339(inv.updated_at)) };
                 let v = Box::pin(invoices::update(State(st.clone()), ctx.clone(), Path((ctx.id, inv.id)), Input(edit))).await?.0;
@@ -1585,7 +1621,7 @@ pub(crate) async fn call(
                 let e = expenses::load_one(st, ctx, id).await?;
                 let changes = &input["changes"];
                 let there: Vec<Value> = e.data.as_lines().iter().map(|l| json!(l)).collect();
-                let given = changes["lines"].as_array().map_or(&[][..], Vec::as_slice);
+                let given = changed_lines(changes)?.unwrap_or_default();
                 let from = matched(given, &there, &["description"], true)?;
                 let gone = |(i, _): &(usize, &Value)| changes["lines"].is_array() && !from.contains(&Some(*i));
                 let gone: Vec<Value> = there.iter().enumerate().filter(gone).map(|(_, l)| l["description"].clone()).collect();
@@ -2599,6 +2635,40 @@ mod tests {
             Some(vec![Some(0), Some(0), Some(1)]),
             "split in two"
         );
+
+        // One item sold at two prices: its description tells which, in any order; without it the line is asked for. Lines
+        // that differ in nothing left unsaid are taken in turn.
+        let there = [
+            json!({ "item_id": id(1), "description": "Retail", "unit_price": "100", "quantity": "1" }),
+            json!({ "item_id": id(1), "description": "Contract", "unit_price": "50", "quantity": "1" }),
+        ];
+        let find = |given: serde_json::Value| {
+            super::matched(given.as_array().unwrap(), &there, &["item_id", "description"], true)
+        };
+        let swapped =
+            json!([{ "item_id": id(1), "description": "Contract" }, { "item_id": id(1), "description": "Retail" }]);
+        assert_eq!(find(swapped).unwrap(), [Some(1), Some(0)]);
+        for l in [json!({ "item_id": id(1), "quantity": "3" }), json!({ "item_id": id(1), "description": "Trade" })] {
+            match find(json!([l, { "description": "Retail" }])) {
+                Err(AppError::Validation(f)) => {
+                    assert_eq!(f, [("lines.0.description".to_string(), "matches_several_lines")], "{l}")
+                }
+                other => panic!("{l}: {other:?}"),
+            }
+        }
+        let there = [
+            json!({ "description": "Paper", "net_amount": "100" }),
+            json!({ "description": "Paper", "net_amount": "200" }),
+        ];
+        let find =
+            |given: serde_json::Value| super::matched(given.as_array().unwrap(), &there, &["description"], true).ok();
+        assert_eq!(
+            find(
+                json!([{ "description": "Paper", "net_amount": "200" }, { "description": "Paper", "net_amount": "100" }])
+            ),
+            Some(vec![Some(1), Some(0)])
+        );
+        assert_eq!(find(json!([{ "description": "Paper" }, { "description": "Paper" }])), None);
     }
 
     /// What a record's rules drop is named; numbers, case, separators and what a record leaves out as nothing are not.

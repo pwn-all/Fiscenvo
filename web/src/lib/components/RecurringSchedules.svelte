@@ -8,8 +8,8 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
-	import { firstDate, resumeIsRight, type Makes } from '#lib/schedules.ts';
+	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS, type ExpenseInput } from '#lib/types.ts';
+	import { firstDate, resumeIsRight, scheduleBill, type Makes } from '#lib/schedules.ts';
 	import { accountName, type Account } from '#lib/ledger.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -18,7 +18,7 @@
 	let { cid, kind }: { cid: string; kind: 'bill' | 'journal' } = $props();
 	const url = $derived(kind === 'bill' ? `/api/companies/${cid}/recurring-bills` : `/api/companies/${cid}/ledger/recurring-journals`);
 
-	type Line = { account: string; debit: string; credit: string };
+	type Line = { account: string; debit: string; credit: string; dims?: Record<string, string> };
 	type Schedule = {
 		id: string;
 		name: string;
@@ -37,7 +37,7 @@
 		start_date?: string;
 		end_date?: string | null;
 		max_runs?: number | null;
-		bill?: Record<string, string | null>;
+		bill?: Partial<ExpenseInput>;
 		journal?: { memo: string; reference?: string | null; lines: Line[] };
 		upcoming?: string[];
 		history?: { run_date: string; document_id: string | null; number: string | null; status: string | null }[];
@@ -126,12 +126,14 @@
 				book: s.book,
 				memo: j?.memo ?? '',
 				reverse: s.reverse,
-				lines: j ? j.lines.map((l) => ({ account: l.account, debit: Number(l.debit) ? l.debit : '', credit: Number(l.credit) ? l.credit : '' })) : blankLines()
+				lines: j ? j.lines.map((l) => ({ ...l, debit: Number(l.debit) ? l.debit : '', credit: Number(l.credit) ? l.credit : '' })) : blankLines()
 			};
 		}
 		open = true;
 	}
 
+	/** A bill of several lines, which this form does not show: their amounts, VAT and categories are theirs. */
+	const several = $derived((editing?.bill?.lines?.length ?? 0) > 1);
 	const makes = (s: { book: boolean; reverse: boolean }): Makes => (kind === 'bill' ? (s.book ? 'booked' : 'expected') : s.reverse ? 'reversed' : 'posted');
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
@@ -149,20 +151,20 @@
 			...(kind === 'bill'
 				? {
 						book: f.book,
-						bill: {
+						bill: scheduleBill(editing?.bill, {
 							supplier_name: f.supplier_name.trim(),
-							supplier_trn: f.supplier_trn.trim() || null,
+							supplier_trn: f.supplier_trn.trim() || undefined,
 							description: f.description.trim(),
-							category: f.category,
+							category: f.category as ExpenseInput['category'],
 							currency: f.currency.trim().toUpperCase() || 'AED',
 							net_amount: f.net_amount.trim() || '0',
 							vat_amount: f.vat_amount.trim() || '0',
-							treatment: f.treatment
-						}
+							treatment: f.treatment as ExpenseInput['treatment']
+						})
 					}
 				: {
 						reverse: f.reverse,
-						journal: { memo: f.memo.trim(), lines: f.lines.map((l) => ({ account: l.account, debit: l.debit || '0', credit: l.credit || '0' })) }
+						journal: { ...editing?.journal, memo: f.memo.trim(), lines: f.lines.map((l) => ({ ...l, debit: l.debit || '0', credit: l.credit || '0' })) }
 					})
 		};
 		try {
@@ -279,13 +281,13 @@
 			</div>
 			<Field id="rs-desc" label={t('wf.rec.description')} bind:value={form.description} error={errs['bill.description']} />
 			<div class="grid c2">
-				<Field id="rs-cat" label={t('wf.rec.category')} bind:value={form.category} options={categories} error={errs['bill.category']} />
-				<Field id="rs-treat" label={t('wf.rec.treatment')} bind:value={form.treatment} options={treatments} error={errs['bill.treatment']} />
+				<Field id="rs-cat" label={t('wf.rec.category')} bind:value={form.category} options={categories} disabled={several} hint={several ? t('wf.rec.several_lines', { n: editing?.bill?.lines?.length ?? 0 }) : undefined} error={errs['bill.category']} />
+				<Field id="rs-treat" label={t('wf.rec.treatment')} bind:value={form.treatment} options={treatments} disabled={several} error={errs['bill.treatment']} />
 			</div>
 			<div class="grid c3">
-				<Field id="rs-net" label={t('wf.rec.net')} bind:value={form.net_amount} inputmode="decimal" dir="ltr" error={errs['bill.net_amount']} />
-				<Field id="rs-vat" label={t('wf.rec.vat')} bind:value={form.vat_amount} inputmode="decimal" dir="ltr" error={errs['bill.vat_amount']} />
-				<Field id="rs-cur" label={t('wf.rec.currency')} bind:value={form.currency} dir="ltr" error={errs['bill.currency'] ?? errs['bill.exchange_rate']} />
+				<Field id="rs-net" label={t('wf.rec.net')} bind:value={form.net_amount} disabled={several} inputmode="decimal" dir="ltr" error={errs['bill.net_amount']} />
+				<Field id="rs-vat" label={t('wf.rec.vat')} bind:value={form.vat_amount} disabled={several} inputmode="decimal" dir="ltr" error={errs['bill.vat_amount']} />
+				<Field id="rs-cur" label={t('wf.rec.currency')} bind:value={form.currency} disabled={several} dir="ltr" error={errs['bill.currency'] ?? errs['bill.exchange_rate']} />
 			</div>
 			<label class="check"><input type="checkbox" bind:checked={form.book} /><span>{t('wf.rec.book')}</span></label>
 			<p class="small muted">{t('wf.rec.book_hint')}</p>

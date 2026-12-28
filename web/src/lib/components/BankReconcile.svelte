@@ -103,11 +103,12 @@
 	}
 
 	/** The document this line created, once undoing it asked whether that goes too (`409 created_document`). */
-	let created = $state<{ kind: 'expense' | 'invoice'; label: string | null; date: string; amount: string; currency: string; action: 'delete' | 'reverse' | 'credit' } | null>(null);
+	let created = $state<{ id: string; updated_at: string; kind: 'expense' | 'invoice'; label: string | null; date: string; amount: string; currency: string; action: 'delete' | 'reverse' | 'credit' } | null>(null);
 	async function undo(answer?: 'remove' | 'keep') {
 		busy = true;
 		try {
-			const updated = await post<BankTx>(`${base}/reset`, answer && { created_document: answer });
+			// The answer is about the document shown: if the line has another by now, the question comes again.
+			const updated = await post<BankTx>(`${base}/reset`, answer && created && { created_document: answer, document: { id: created.id, updated_at: created.updated_at } });
 			const done = !created ? t('bank.undone') : t(answer === 'keep' ? 'bank.undone_kept' : `bank.undone_${created.action}`, { label: created.label ?? '' });
 			onchange(updated);
 			toast(done);

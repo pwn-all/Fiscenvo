@@ -353,17 +353,21 @@ fn guess_date_format<'a>(cells: impl Iterator<Item = &'a str>) -> &'static str {
     proven_date_format(cells).unwrap_or("dmy")
 }
 
-/// The order of the date parts, when some date can only be read that way.
+/// The order of the date parts, when some date can only be read that way: a real day, not a mistyped 31 February.
 fn proven_date_format<'a>(cells: impl Iterator<Item = &'a str>) -> Option<&'static str> {
     let mut first_big = false;
     let mut second_big = false;
     for raw in cells {
         let Some(p) = date_parts(raw) else { continue };
         if p[0].len() == 4 {
-            return Some("ymd");
+            if date(raw, "ymd").is_some() {
+                return Some("ymd");
+            }
+            continue;
         }
-        first_big |= p[0].parse::<u32>().is_ok_and(|v| v > 12);
-        second_big |= p[1].parse::<u32>().is_ok_and(|v| v > 12);
+        let big = |part: &str| part.parse::<u32>().is_ok_and(|v| v > 12);
+        first_big |= big(&p[0]) && date(raw, "dmy").is_some();
+        second_big |= big(&p[1]) && date(raw, "mdy").is_some();
     }
     (first_big != second_big).then_some(if second_big { "mdy" } else { "dmy" })
 }
@@ -1223,6 +1227,9 @@ mod tests {
         assert_eq!(date("31/02/2026", "dmy"), None);
         assert_eq!(guess_date_format(["01/02/2026", "13/02/2026"].into_iter()), "dmy");
         assert_eq!(guess_date_format(["02/13/2026"].into_iter()), "mdy");
+        // 31 February is no day, read either way: it proves nothing.
+        assert_eq!(proven_date_format(["04/03/2026", "02/31/2026", "31/02/2026", "2026-02-31"].into_iter()), None);
+        assert_eq!(proven_date_format(["04/03/2026", "02/31/2026", "28/02/2026"].into_iter()), Some("dmy"));
     }
 
     #[test]
