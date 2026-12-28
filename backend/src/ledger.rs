@@ -8466,7 +8466,12 @@ mod tests {
             (e.capitalize, e.useful_life_months) = (true, Some(10));
         });
         let scrapped = AssetData { disposed: Some("2026-12-15".into()), ..Default::default() };
-        let overlay = StoredAsset { id: Uuid::now_v7(), expense_id: Some(bill.id), data: scrapped };
+        let overlay = StoredAsset {
+            id: Uuid::now_v7(),
+            expense_id: Some(bill.id),
+            data: scrapped,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
         let mut src = sources_of(vec![], vec![advance, bill]);
         let at = |src: &Sources, to: &str| {
             let ps = derive(src, Basis::Accrual);
