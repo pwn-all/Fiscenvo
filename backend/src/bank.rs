@@ -972,6 +972,8 @@ struct FxMovement {
 enum Direct {
     Receipt,
     Bill,
+    /// A cheque of the register marked cleared by hand.
+    Cheque,
 }
 
 impl FxAccount {
@@ -1002,6 +1004,7 @@ impl FxAccount {
                 None => true,
                 Some(Direct::Receipt) => complete_bank,
                 Some(Direct::Bill) => rules.is_none_or(|r| r.bill_bank),
+                Some(Direct::Cheque) => rules.is_none_or(|r| r.cheques),
             }) && m.day <= day
                 && self.since.is_none_or(|s| m.day >= s)
         });
@@ -1129,7 +1132,9 @@ async fn fx_accounts_of(
             .collect();
         // A matched receipt or bill payment contributes through its bank line exactly once.
         if let Some(v) = values {
-            for (direct, amounts) in [(Direct::Receipt, &v.receipts), (Direct::Bill, &v.bill_payments)] {
+            for (direct, amounts) in
+                [(Direct::Receipt, &v.receipts), (Direct::Bill, &v.bill_payments), (Direct::Cheque, &v.by_hand)]
+            {
                 let Some(payments) = amounts.get(&a.ledger_code) else { continue };
                 for &(pid, by, ref currency, day, amount, posted) in payments {
                     if currency == &a.currency
@@ -7406,6 +7411,19 @@ mod tests {
     }
     fn line(amount: &str, text: &str) -> TxData {
         TxData { amount: d(amount), description: text.into(), ..Default::default() }
+    }
+
+    /// EUR 1,000 of a cheque marked cleared by hand, posted at 4.00: runs saved before they counted it leave it out.
+    #[test]
+    fn a_run_counts_a_cheque_cleared_by_hand_when_saved_so() {
+        let money = vec![(day("2026-11-10"), d("1000"), d("4000"))];
+        let mut account = FxAccount::of("1011", "EUR", Default::default(), money);
+        account.lines[0].direct = Some(Direct::Cheque);
+        let run = |cheques| crate::fx::RunData { complete_bank: true, cheques, ..Default::default() };
+        let at = |on: &str, rules: Option<&crate::fx::RunData>| account.at(day(on), rules);
+        assert_eq!(at("2026-11-30", Some(&run(true))), (d("1000"), d("4000")));
+        assert_eq!(at("2026-11-30", Some(&run(false))), (d("0"), d("0")));
+        assert_eq!((at("2026-11-09", None).0, at("2026-11-10", None).0), (d("0"), d("1000")));
     }
 
     #[test]

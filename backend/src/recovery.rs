@@ -1563,8 +1563,8 @@ pub fn postings(s: &Settings, cal: &Calendar, docs: &Docs, today: Date) -> Vec<P
 
 pub(crate) enum PostingBasis<'a> {
     Accrual(&'a BTreeMap<Date, Decimal>),
-    /// Apply payment timing from this date, keeping any previously closed periods unchanged.
-    Cash(Date),
+    /// Payment timing and the credit applied each apply from their own day (`Rules`): what was closed before keeps its own.
+    Cash(crate::ledger::Rules),
 }
 
 /// Accrual books already credited 1300 with the capital purchases' share at acquisition (IAS 16.16(a)). `residual`
@@ -1616,11 +1616,11 @@ pub(crate) fn postings_net_of_assets(
     let mut out = Vec::new();
     // The return keeps its full allocation (ER Art. 55). Cash books only hold input VAT as paid
     // (MD 114/2023 Art. 1), so each cost can move out of 1300 no earlier than its payment.
-    let cash = |day: Date| matches!(basis, PostingBasis::Cash(from) if day >= from);
+    let cash = |day: Date| matches!(basis, PostingBasis::Cash(r) if r.settled.is_none_or(|from| day >= from));
     let purchases: BTreeMap<_, _> = docs.expenses.iter().map(|e| (e.id, e)).collect();
     let credits = crate::ledger::Credits {
         from: match basis {
-            PostingBasis::Cash(from) => Some(from),
+            PostingBasis::Cash(rules) => rules.credited,
             PostingBasis::Accrual(_) => None,
         },
         purchase: &|id| purchases.get(&id).copied(),

@@ -388,6 +388,68 @@ async fn a_cheque_cleared_by_hand_still_bounces() {
     check_books(u, &base, "2026-12-31", "a cheque cleared by hand", Expect::default()).await;
 }
 
+/// Cheques of a euro account marked cleared by hand: EUR 1,050 received at 4.00 on 10 November and EUR 200 paid out on the
+/// 12th. The account holds 1,050 and then 850 from those days, at 4.10 worth 105.00 and 85.00 more than booked. The bank's
+/// lines of the 16th and 17th take the markings over, and the money is there once.
+#[tokio::test]
+async fn foreign_cheques_cleared_by_hand_are_money_of_their_account_once() {
+    let Some((mut co, _, customer, _)) = start("Oasis Euro Trading LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let bank = u.post(&p("bank/accounts"), json!({ "name": "Euros", "currency": "EUR", "exchange_rate": "3.9" })).await;
+    let (account, code) = (id(&bank), bank["ledger_code"].as_str().unwrap().to_string());
+    let invoice = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-11-01", "currency": "EUR",
+                          "exchange_rate": "4", "payment_means": "20", "transaction_flags": "00000000",
+                          "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                      "unit_price": "1000", "tax_category": "S" }] });
+    let invoice = id(&u.post(&p("invoices"), invoice).await);
+    u.post(&p(&format!("invoices/{invoice}/issue")), json!({})).await;
+    let bill = json!({ "date": "2026-11-02", "supplier_name": "Hotel", "description": "Paris stay", "category": "travel",
+                       "currency": "EUR", "exchange_rate": "4", "net_amount": "200", "vat_amount": "0",
+                       "treatment": "out_of_scope", "due_date": "2026-11-20" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    let received = json!({ "direction": "in", "number": "000301", "bank": "RAKBANK", "contact_id": customer, "currency": "EUR",
+                           "amount": "1050", "date": "2026-11-05", "cheque_date": "2026-11-10",
+                           "links": [{ "id": invoice }] });
+    let issued = json!({ "direction": "out", "number": "000555", "party": "Hotel", "currency": "EUR", "amount": "200",
+                         "date": "2026-11-05", "cheque_date": "2026-11-12", "account_id": account,
+                         "links": [{ "kind": "expense", "id": bill }] });
+    let mut cheques = Vec::new();
+    for (cheque, day) in [(received, "2026-11-10"), (issued, "2026-11-12")] {
+        let c = id(&u.post(&p("cheques"), cheque).await);
+        u.post(&p(&format!("cheques/{c}/clear")), json!({ "date": day, "account_id": account })).await;
+        cheques.push(c);
+    }
+    let gain = async |u: &mut User, day: &str| {
+        let run = json!({ "date": day, "rates": { "EUR": "4.1" } });
+        d(&u.post(&p("ledger/fx-revaluations"), run).await["effect"]["EUR"])
+    };
+    let held = async |u: &mut User| {
+        let all = u.get(&p("bank/balances")).await;
+        d(&all["accounts"].as_array().unwrap().iter().find(|a| a["id"] == json!(account)).unwrap()["balance"])
+    };
+    assert_eq!(gain(u, "2026-11-11").await, dec("105"));
+    assert_eq!(gain(u, "2026-11-13").await, dec("85"));
+    assert_eq!(tb(u, &base, "2026-11-12").await.get(&code), dec("3400"));
+    assert_eq!(held(u).await, dec("850"));
+
+    let lines =
+        statement(&[("2026-11-16", "CHQ DEP 000301", "", "1050.00"), ("2026-11-17", "CHQ 000555", "200.00", "")]);
+    u.post(&p(&format!("bank/accounts/{account}/import")), lines).await;
+    for (cheque, text) in cheques.iter().zip(["CHQ DEP 000301", "CHQ 000555"]) {
+        // On import a deposit naming its cheque is matched to it already.
+        if u.get(&p(&format!("cheques/{cheque}"))).await["cleared"]["line"].is_null() {
+            let line = line(u, &base, text).await;
+            let links = json!({ "links": [{ "kind": "cheque", "id": cheque }] });
+            u.post(&p(&format!("bank/transactions/{line}/match")), links).await;
+        }
+    }
+    assert_eq!(tb(u, &base, "2026-11-17").await.get(&code), dec("3400"));
+    assert_eq!(gain(u, "2026-11-30").await, dec("85"));
+    assert_eq!(held(u).await, dec("850"));
+}
+
 #[tokio::test]
 async fn cheques_are_the_companys_own_and_viewers_only_read() {
     let Some((mut co, account, customer, invoice)) = start("Oasis Access Trading LLC").await else { return };

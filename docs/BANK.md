@@ -62,7 +62,7 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in that
   currency (IAS 21.23(a)). A cash float holds what the books say. An account no statement was imported into (entries by
   hand are none) shows its opening balance plus what the books moved on it since: in another currency the receipts, bill
-  payments and entries in it, as a [revaluation](LEDGER.md) counts them. A member who does not see payroll totals gets
+  payments, cheques marked cleared by hand and entries in it, as a [revaluation](LEDGER.md) counts them. A member who does not see payroll totals gets
   their own books' figure, salaries left out, as the notice above the figures says.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.

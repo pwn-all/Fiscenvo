@@ -1193,6 +1193,9 @@ pub struct RunData {
     /// Include goods received and not billed only in runs saved with this rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub receipts: bool,
+    /// Include cheques marked cleared by hand only in runs saved with this rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub cheques: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1269,6 +1272,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
         complete_bank: true,
         bill_bank: true,
         receipts: true,
+        cheques: true,
         by: Some(ctx.auth.user_id),
         ..Default::default()
     };
