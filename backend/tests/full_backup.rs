@@ -1903,7 +1903,7 @@ async fn restored_tax_credits_keep_their_refund_deadlines_and_references() {
             let sealed = row["data"]["json"].clone();
             (row["amount"], row["reference"]) =
                 (json!(sealed["amount"].as_str().unwrap().parse::<f64>().unwrap()), json!("OLD-1"));
-            for column in ["data", "settled_on", "credit_until"] {
+            for column in ["data", "settled_on", "credit_until", "settled_changes"] {
                 assert!(row.as_object_mut().unwrap().remove(column).is_some(), "{column}");
             }
             row.to_string() + "\n"
@@ -2189,4 +2189,17 @@ async fn an_interrupted_restore_can_be_checked_again() {
     let chunk = json!({ "file": 1, "seq": 4000, "data": "AA==" });
     b.ok("POST", &format!("{path}/chunks"), Some(chunk)).await;
     assert_eq!(b.ok("GET", &path, None).await["status"], "uploading");
+    // Nothing lies between the restored records and the job's end that a server could stop in: one transaction wrote both.
+    let target = new_company(&mut b, "Falcon Whole LLC").await;
+    let whole = restore(&mut b, &target, &parts, ZIP_PW, true).await;
+    assert!(whole["status"] == "restored" && whole["info"]["restored"].as_u64() > Some(0), "{whole}");
+    let together: bool = sqlx::query_scalar(
+        "SELECT j.xmin = a.xmin FROM backup_jobs j JOIN audit_log a ON a.company_id = j.company_id \
+         AND a.action = 'data.imported' WHERE j.id = $1::uuid",
+    )
+    .bind(whole["id"].as_str().unwrap())
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert!(together);
 }

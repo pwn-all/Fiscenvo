@@ -3,6 +3,8 @@
 
 use std::convert::Infallible;
 use std::future::Future;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use axum::body::{Body, HttpBody};
@@ -24,14 +26,47 @@ const WAIT: Duration = Duration::from_secs(30);
 const BEAT: Duration = Duration::from_secs(10);
 const SILENT_SECS: f64 = 45.0;
 
-/// An extension of a 2xx response whose work was refused (a tool's error over MCP): the key is free again.
+/// An extension of a 2xx response whose work was refused (a tool's error over MCP): no success.
 #[derive(Clone)]
 pub struct Refused;
+
+tokio::task_local! {
+    /// Whether the request at work here has committed anything ([`wrote`]).
+    static WROTE: Arc<AtomicBool>;
+}
+
+/// Something the request did is in the database for good (`db::Tx::commit`, `audit`): whatever it answers from here on,
+/// its key is not free again.
+pub(crate) fn wrote() {
+    let _ = WROTE.try_with(|w| w.store(true, Ordering::Relaxed));
+}
+
+/// `work` that the request waits for in another task: what it commits is the request's.
+pub(crate) fn within<F: Future>(work: F) -> impl Future<Output = F::Output> {
+    WROTE.scope(WROTE.try_with(Arc::clone).unwrap_or_default(), work)
+}
+
+/// [`within`] for a blocking thread.
+pub(crate) fn within_blocking<T>(work: impl FnOnce() -> T) -> impl FnOnce() -> T {
+    let wrote = WROTE.try_with(Arc::clone).unwrap_or_default();
+    move || WROTE.sync_scope(wrote, work)
+}
+
+/// Whether an answer that is no success says "try again" and not "no": the request itself was not judged.
+fn passing(status: StatusCode, body: &[u8]) -> bool {
+    let busy = || {
+        let code = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_default();
+        code["error"] == "busy"
+    };
+    status.is_server_error() || matches!(status.as_u16(), 401 | 408 | 429) || (status == StatusCode::CONFLICT && busy())
+}
 
 /// What is kept of an answer: status, headers, body (base64url).
 type Kept = (u16, Vec<(String, String)>, String);
 
-/// Runs `work` unless `user` already sent this request under this key: then the first answer again.
+/// Runs `work` unless `user` already sent this request under this key: then the first answer again. Work that ended
+/// without a success frees the key when it committed nothing. When it did, a clear refusal is kept like a success, and
+/// any other error leaves the key done, without an answer.
 pub async fn once(
     db: &PgPool,
     user: Uuid,
@@ -79,7 +114,7 @@ pub async fn once(
             let Some(answer) = row.get::<Option<Vec<u8>>, _>("answer") else {
                 return Err(AppError::conflict(
                     "request_done",
-                    "This was already done. Its answer is not kept: reload to see the result",
+                    "This was already done, or a part of it. Its answer is not kept: reload to see the result",
                 ));
             };
             return reopen(&crypto::decrypt(&secret, id.as_slice(), &answer)?);
@@ -99,11 +134,13 @@ pub async fn once(
         sleep(Duration::from_millis(300)).await;
     }
 
+    let wrote = Arc::<AtomicBool>::default();
     let res = tokio::select! {
-        res = work => res,
+        res = WROTE.scope(wrote.clone(), work) => res,
         never = beat(db, id.as_slice()) => match never {},
     };
-    if !res.status().is_success() || res.extensions().get::<Refused>().is_some() {
+    let refused = !res.status().is_success() || res.extensions().get::<Refused>().is_some();
+    if refused && !wrote.load(Ordering::Relaxed) {
         let freed = sqlx::query("DELETE FROM idempotency_keys WHERE id = $1").bind(id.as_slice()).execute(db).await;
         if let Err(e) = freed {
             tracing::warn!("key of a refused write not freed: {e}");
@@ -115,6 +152,7 @@ pub async fn once(
         let bytes = axum::body::to_bytes(body, MAX_ANSWER as usize)
             .await
             .map_err(|e| AppError::internal(format!("answer not read: {e}")))?;
+        let keep = parts.status.is_success() || !passing(parts.status, &bytes);
         let headers = parts
             .headers
             .iter()
@@ -122,7 +160,7 @@ pub async fn once(
             .collect();
         let kept: Kept = (parts.status.as_u16(), headers, crypto::b64u(&bytes));
         let plain = zeroize::Zeroizing::new(serde_json::to_vec(&kept).expect("strings serialise"));
-        (Body::from(bytes), Some(crypto::encrypt(&secret, id.as_slice(), &plain)))
+        (Body::from(bytes), keep.then(|| crypto::encrypt(&secret, id.as_slice(), &plain)))
     } else {
         (body, None)
     };
@@ -160,4 +198,34 @@ fn reopen(plain: &[u8]) -> AppResult<Response> {
 pub async fn purge(db: &PgPool) {
     let _ =
         sqlx::query("DELETE FROM idempotency_keys WHERE created_at < now() - interval '24 hours'").execute(db).await;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_answer_that_says_try_again_is_not_kept() {
+        let says = |status: u16, code: &str| {
+            passing(StatusCode::from_u16(status).unwrap(), format!("{{\"error\":\"{code}\"}}").as_bytes())
+        };
+        assert!(says(500, "internal") && says(503, "busy") && says(409, "busy") && says(429, "rate_limited"));
+        assert!(!says(409, "confirmation_required") && !says(422, "validation_failed") && !says(424, "asp_error"));
+        assert!(passing(StatusCode::BAD_GATEWAY, b"<html>") && !passing(StatusCode::CONFLICT, b""));
+    }
+
+    /// What another task or a blocking thread commits for a request counts as the request's; background work it only
+    /// started does not.
+    #[tokio::test]
+    async fn work_in_another_task_marks_its_request() {
+        let marked = async |work: fn() -> tokio::task::JoinHandle<()>| {
+            let wrote = Arc::<AtomicBool>::default();
+            WROTE.scope(wrote.clone(), async move { work().await.unwrap() }).await;
+            wrote.load(Ordering::Relaxed)
+        };
+        assert!(marked(|| tokio::spawn(within(async { wrote() }))).await);
+        assert!(marked(|| tokio::task::spawn_blocking(within_blocking(wrote))).await);
+        assert!(!marked(|| tokio::spawn(async { wrote() })).await);
+        wrote(); // outside a request: nothing to mark
+    }
 }

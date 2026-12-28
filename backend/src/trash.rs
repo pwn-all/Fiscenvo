@@ -100,6 +100,31 @@ pub async fn move_to_trash(st: &AppState, ctx: &CompanyCtx, kind: &str, id: Uuid
     Ok(())
 }
 
+/// [`move_to_trash`] of a customer or a draft invoice; `shown`: the version a person confirmed, `409` if it is another one
+/// by now.
+pub(crate) async fn move_shown(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    id: Uuid,
+    shown: Option<String>,
+) -> AppResult<()> {
+    let shown = crate::validate::version(&shown)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    move_in(&mut tx, ctx, kind, id).await?;
+    // Read with the row locked by the deletion, which leaves its version as it is.
+    let version = match kind {
+        "customer" => "SELECT updated_at FROM customers WHERE id = $1",
+        _ => "SELECT updated_at FROM invoices WHERE id = $1",
+    };
+    let now: time::OffsetDateTime = sqlx::query_scalar(version).bind(id).fetch_one(&mut *tx).await?;
+    if shown.is_some_and(|shown| shown != now) {
+        return Err(crate::agent::changed());
+    }
+    tx.commit().await?;
+    Ok(())
+}
+
 /// `move_to_trash` in the caller's transaction (its row lock held through the deletion).
 pub(crate) async fn move_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, kind: &str, id: Uuid) -> AppResult<()> {
     let (trash, _) = sql(kind)?;

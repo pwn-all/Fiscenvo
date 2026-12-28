@@ -77,6 +77,17 @@ impl Guard {
         Ok(())
     }
 
+    /// Whether `key` has its `max` hits already, without another one: for what is counted only once it is done.
+    pub(crate) async fn spent(&self, key: &str, max: u32) -> AppResult<bool> {
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM rate_limits WHERE key = $1 AND expires_at > now() AND hits >= $2)",
+        )
+        .bind(key)
+        .bind(max as i32)
+        .fetch_one(&self.db)
+        .await?)
+    }
+
     pub async fn reset(&self, key: &str) {
         if let Err(e) = sqlx::query("DELETE FROM rate_limits WHERE key = $1").bind(key).execute(&self.db).await {
             tracing::warn!("rate limit reset failed: {e}");
@@ -759,7 +770,7 @@ async fn register(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<R
     let keys = derive_keys(&st, &req.password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
     let id = Uuid::now_v7();
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     if first {
         // Two first sign-ups at once (the check above is before the key derivation): one at a time from here, and
         // only one of them is the install's first account.
@@ -1045,7 +1056,7 @@ async fn recover(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Re
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // The companies are locked first, as key rotation does, and their keys opened again under the lock: a
     // rotation since the check above sealed a new key version.
     let mut deks = Vec::new();
@@ -1176,7 +1187,7 @@ async fn reset(State(st): State<AppState>, meta: ReqMeta, Input(req): Input<Rese
     let salt: [u8; 16] = crypto::random_bytes();
     let keys = derive_keys(&st, &req.new_password, &salt, st.cfg.kdf).await?;
     let (secret, public) = crypto::keypair();
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     remember_password(&mut tx, user).await?;
     sqlx::query(
         "UPDATE users SET kdf_salt = $2, kdf_params = $3, auth_hash = $4, public_key = $5, secret_key_enc = $6, \
@@ -1289,7 +1300,7 @@ async fn change_password(
         }
         None => None,
     };
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     remember_password(&mut tx, user.id).await?;
     // Only over what was read: a reset, recovery or TOTP change meanwhile must not get stale keys written back.
     let done = sqlx::query(
@@ -1398,7 +1409,7 @@ async fn totp_enable(
     check_totp(&st, user.id, &secret, &req.code, user.totp_last_step, &session_device(&st, &auth).await?, &meta.ip)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Under the user's row lock: the password (so the KEK) is still the one checked, and the first-factor
     // rule still holds.
     let current: bool = sqlx::query_scalar("SELECT auth_hash = $2 FROM users WHERE id = $1 FOR UPDATE")
@@ -1438,7 +1449,7 @@ async fn totp_disable(
     check_totp(&st, user.id, &secret, &req.code, user.totp_last_step, &session_device(&st, &auth).await?, &meta.ip)
         .await
         .map_err(|_| AppError::field("code", "invalid"))?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // The user row lock serialises this with passkey removal, so the last factor cannot go.
     sqlx::query("SELECT 1 FROM users WHERE id = $1 FOR UPDATE").bind(user.id).execute(&mut *tx).await?;
     let passkeys: i64 = sqlx::query_scalar("SELECT count(*) FROM passkeys WHERE user_id = $1")

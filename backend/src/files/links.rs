@@ -1520,7 +1520,7 @@ async fn public_upload(
     }
     st.guard.hit(&format!("file-link-upload:{}", meta.network()), 60, 3600).await?;
     let (nonce, data) = req.bytes(super::FILE_MAX + 1024)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let uses: i32 = sqlx::query_scalar(
         "UPDATE file_links SET uses = uses + 1, last_used_at = now() \
          WHERE id = $1 AND uses < $2 AND revoked_at IS NULL AND (expires_at IS NULL OR expires_at > now()) RETURNING uses",

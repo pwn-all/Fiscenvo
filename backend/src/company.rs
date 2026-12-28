@@ -923,7 +923,7 @@ async fn create(State(st): State<AppState>, auth: Auth, Input(mut req): Input<Cr
     let recovery_raw = crypto::random_key();
     let recovery_public = crypto::public_key(&crypto::recovery_secret(&recovery_raw));
     let data = seal_doc(&dek, "companies", id, &req.profile);
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let created_at: OffsetDateTime = sqlx::query_scalar(
         "INSERT INTO companies (id, recovery_public_key, recovery_wrapped_dek, data, logo_enc, adjusting_entries_only) \
          VALUES ($1, $2, $3, $4, $5, $6) RETURNING created_at",

@@ -75,6 +75,10 @@ pub async fn connect_with(url: &str, connections: u32) -> Result<PgPool, sqlx::E
                 checked
             })
         })
+        // shortcut: sqlx 0.9 asks a second time after this, in a task of its own and without a limit, so a connection that
+        // falls silent between the two answers keeps its place until TCP gives it up. Nothing outside sqlx-core reaches
+        // that task (`PoolConnection::return_to_pool`): bound it there once upstream can, or in a patched copy if places
+        // are ever seen to go missing.
         .after_release(|c, _| Box::pin(alive(c)))
         .connect_with(session)
         .await
@@ -193,6 +197,12 @@ impl Drop for Turn {
     }
 }
 
+/// A transaction that only talks to its own connection, so it needs no turn. Every write of a request begins here or
+/// with [`Turns::begin`]: its commit is what keeps the request from being done twice (`idempotency::wrote`).
+pub(crate) async fn begin(db: &PgPool) -> Result<Tx, sqlx::Error> {
+    Ok(Tx { tx: db.begin().await?, _turn: None })
+}
+
 /// A transaction and its turn, which ends with it. Dropped, it is rolled back.
 pub struct Tx {
     // Before the turn: fields drop in this order.
@@ -202,7 +212,12 @@ pub struct Tx {
 
 impl Tx {
     pub async fn commit(self) -> Result<(), sqlx::Error> {
-        self.tx.commit().await
+        let done = self.tx.commit().await;
+        // Only a refusal of the database says for sure that nothing was saved: an answer lost on the way does not.
+        if !matches!(done, Err(sqlx::Error::Database(_))) {
+            crate::idempotency::wrote();
+        }
+        done
     }
 
     pub async fn rollback(self) -> Result<(), sqlx::Error> {

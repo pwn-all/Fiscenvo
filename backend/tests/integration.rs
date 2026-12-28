@@ -1167,6 +1167,76 @@ async fn a_write_repeated_under_its_key_is_done_once() {
     assert_eq!(ceo.call("DELETE", &extra, None).await.0, StatusCode::NOT_FOUND);
 }
 
+/// What frees a key is not the kind of the answer but whether anything was saved: work that saved something is never done
+/// again under its key.
+#[tokio::test]
+async fn a_key_is_free_again_only_when_nothing_was_saved() {
+    use axum::http::Method;
+    use axum::response::{IntoResponse, Response};
+    let Some((db, _, _)) = setup().await else { return };
+    let state = AppState::new(db.clone(), test_config(std::env::var("DATABASE_URL_TEST").unwrap()));
+    let user = uuid::Uuid::now_v7();
+    enum Saves {
+        Nothing,
+        /// A transaction of its own, with a turn, as every posting.
+        Commits,
+        RollsBack,
+        /// One statement on the pool, with its audit entry.
+        Statement,
+    }
+    // Answers twice under one key: both answers, and how often the work ran.
+    let twice = async |saves: Saves, status: u16, code: &str| {
+        let key = axum::http::HeaderValue::from_str(&new_key()).unwrap();
+        let runs = std::cell::Cell::new(0);
+        let send = async || -> (u16, String) {
+            let work = async {
+                runs.set(runs.get() + 1);
+                match saves {
+                    Saves::Nothing => {}
+                    Saves::Commits => state.begin(None).await.unwrap().commit().await.unwrap(),
+                    Saves::RollsBack => drop(state.begin(None).await.unwrap()),
+                    Saves::Statement => {
+                        fiscenvo::audit(&db, None, None, "webhook.updated", json!({}), "10.0.0.1").await;
+                    }
+                }
+                let body = axum::Json(json!({ "error": code, "run": runs.get() }));
+                (StatusCode::from_u16(status).unwrap(), body).into_response()
+            };
+            let request = (&Method::POST, "/api/x", &b"{}"[..]);
+            let res: Response = fiscenvo::idempotency::once(&db, user, &key, request, work)
+                .await
+                .unwrap_or_else(IntoResponse::into_response);
+            let status = res.status().as_u16();
+            let body = res.into_body().collect().await.unwrap().to_bytes();
+            let body: Value = serde_json::from_slice(&body).unwrap();
+            (status, format!("{} {}", body["error"].as_str().unwrap(), body["run"]))
+        };
+        let answers = (send().await, send().await);
+        (answers, runs.get())
+    };
+    let answer = |status: u16, said: &str| (status, said.to_string());
+    // Nothing saved: the work runs again, whatever it said.
+    for (saves, status, code) in [
+        (Saves::Nothing, 422, "validation_failed"),
+        (Saves::Nothing, 500, "internal"),
+        (Saves::RollsBack, 500, "internal"),
+        (Saves::RollsBack, 409, "confirmation_required"),
+    ] {
+        let (first, again) = (answer(status, &format!("{code} 1")), answer(status, &format!("{code} 2")));
+        assert_eq!(twice(saves, status, code).await, ((first, again), 2));
+    }
+    // Saved, and a clear refusal: the same one again.
+    for saves in [Saves::Commits, Saves::Statement] {
+        let said = answer(409, "confirmation_required 1");
+        assert_eq!(twice(saves, 409, "confirmation_required").await, ((said.clone(), said), 1));
+    }
+    // Saved, and a failure or "try again": it was done, whatever the answer was.
+    for (status, code) in [(500, "internal"), (503, "busy"), (409, "busy")] {
+        let said = (answer(status, &format!("{code} 1")), answer(409, "request_done null"));
+        assert_eq!(twice(Saves::Commits, status, code).await, (said, 1));
+    }
+}
+
 #[tokio::test]
 async fn a_key_belongs_to_one_request_of_one_user() {
     let Some((db, app, inbox)) = setup().await else { return };

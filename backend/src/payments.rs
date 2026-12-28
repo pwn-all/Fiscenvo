@@ -1291,15 +1291,20 @@ async fn reverse_refund(
     let (inv_id, cn_id) = refund_target(&doc).ok_or_else(AppError::not_found)?;
     let work = async {
         let mut inv = invoices::load(&st, &ctx, inv_id).await?;
-        let refunds = &inv.doc.online_refunds;
-        let r = refunds.iter().find(|r| r.id == rid && r.credit_note_id == cn_id).ok_or_else(AppError::not_found)?;
+        let refunds = &mut inv.doc.online_refunds;
+        let at = refunds.iter().position(|r| r.id == rid && r.credit_note_id == cn_id);
+        let at = at.ok_or_else(AppError::not_found)?;
         if refunds.iter().any(|x| x.reverses == Some(rid)) {
             return Ok(());
         }
+        let r = &mut refunds[at];
         if r.returned_at.is_none() || r.status != "refunded" {
             return Err(AppError::conflict("not_returned", "The payment provider did not return this refund"));
         }
         let date = confirmed_on(&st, &ctx, invoices::today()).await?;
+        // Both stay at the rate it was booked at: a rate of its day found later (`fx::fill_missing`) would move only
+        // the one whose period is open.
+        r.rate_missing = None;
         let mut back = OnlineRefund {
             id: Uuid::now_v7(),
             amount: -r.amount,
@@ -1315,9 +1320,10 @@ async fn reverse_refund(
         match cn_id {
             Some(c) => {
                 let mut cn = invoices::load(&st, &ctx, c).await?;
-                // At the rate it was booked with: taking it back leaves no exchange difference.
-                let paid = cn.doc.payments.iter().find(|p| Some(p.id) == recorded).cloned();
+                let paid = cn.doc.payments.iter_mut().find(|p| Some(p.id) == recorded);
                 let paid = paid.ok_or_else(|| AppError::conflict("conflict", "The refund is no longer recorded"))?;
+                paid.rate_missing = None;
+                let paid = paid.clone();
                 let pid = Uuid::now_v7();
                 cn.doc.payments.push(Payment {
                     id: pid,

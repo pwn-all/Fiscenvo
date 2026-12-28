@@ -3041,16 +3041,26 @@ pub async fn update(
     Ok(Json(s.to_json(Some(&customer))))
 }
 
-pub async fn remove(
+async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
+    remove_shown(&st, &ctx, id, None).await
+}
+
+/// Moves a draft to the trash; `shown`: the version a person confirmed, `409` if it is another one by now.
+pub(crate) async fn remove_shown(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    shown: Option<String>,
+) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    if load_any(&st, &ctx, id, true).await?.issued() {
+    if load_any(st, ctx, id, true).await?.issued() {
         return Err(AppError::conflict("conflict", "Only drafts can be deleted"));
     }
-    crate::trash::move_to_trash(&st, &ctx, "invoice", id).await?;
+    crate::trash::move_shown(st, ctx, "invoice", id, shown).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

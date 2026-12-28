@@ -2542,6 +2542,7 @@ async fn find(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Po> {
 pub(crate) async fn describe_send(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
     let po = find(st, ctx, input["order"].as_str().unwrap_or_default()).await?;
     input["order"] = json!(po.id);
+    input["updated_at"] = json!(rfc3339(po.updated_at));
     let to = crate::agent::recipients(input, po.doc.input.supplier.email.clone());
     if to.is_empty() {
         return Err(AppError::field("to", "required"));
@@ -2608,6 +2609,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "send_purchase_order" => {
                 let po = find(st, ctx, &s("order").unwrap_or_default()).await?;
+                crate::agent::as_shown(&input, po.updated_at)?;
                 let to =
                     input["to"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
                 let req = SendIn { to: to.unwrap_or_default(), cc: Vec::new(), message: s("message") };

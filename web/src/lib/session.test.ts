@@ -137,7 +137,8 @@ test('An answer that is not the server’s is an error, never a success', async 
 test('A write whose answer was lost is sent again under the same key, until an answer came', async () => {
 	let first: string | undefined;
 	const running = () => [409, { error: 'request_running' }];
-	for (const answer of [failed, () => html(504), () => html(), cut, running, () => [401, { error: 'invalid_credentials' }], () => html(404)]) {
+	const refusals = [[401, 'invalid_credentials'], [408, 'timeout'], [429, 'rate_limited'], [409, 'busy'], [403, 'password_change_required'], [503, 'busy'], [503, 'request_interrupted'], [500, 'internal']] as const;
+	for (const answer of [failed, () => html(504), () => html(), cut, running, ...refusals.map(([status, error]) => () => [status, { error }]), () => html(404)]) {
 		const { sent } = await refusedWith(answer);
 		first ??= keys(sent)[0];
 		assert.match(first, /^[0-9a-f]{8}-[0-9a-f]{4}-4/);
@@ -151,10 +152,33 @@ test('A write whose answer was lost is sent again under the same key, until an a
 	assert.notEqual(keys(sent)[1], first, 'the next equal payment is another one');
 	await api.get('/api/x');
 	assert.equal(keys(sent)[2], undefined);
-	for (const clear of ['validation_failed', 'internal', 'request_interrupted', 'request_done']) {
-		const before = keys((await refusedWith(() => [clear === 'internal' ? 500 : 409, { error: clear }])).sent)[0];
+	for (const clear of ['validation_failed', 'request_interrupted', 'request_done', 'confirmation_required']) {
+		const before = keys((await refusedWith(() => [409, { error: clear }])).sent)[0];
 		assert.notEqual(keys((await refusedWith(() => [409, { error: clear }])).sent)[0], before, clear);
 	}
+});
+
+test('A payment done once is found again after the server was busy in between, and a write answered 204 ends its key', async () => {
+	const done = new Map<string, unknown>();
+	let turn = 0;
+	const sent = server((r) => {
+		turn++;
+		if (turn === 2) return [503, { error: 'busy' }]; // before it looked at the key
+		const key = r.headers['Idempotency-Key'];
+		if (!done.has(key)) done.set(key, { paid: `${(done.size + 1) * 100}.00` });
+		return turn === 1 ? failed() : done.get(key); // the first answer is lost
+	});
+	const pay = () => api.post<{ paid: string }>('/api/companies/c1/tax-account/entries', { amount: '100.00' });
+	await assert.rejects(pay(), { status: 0, error: 'network' });
+	await assert.rejects(pay(), { status: 503, error: 'busy' });
+	assert.deepEqual(await pay(), { paid: '100.00' });
+	assert.equal(new Set(keys(sent)).size, 1);
+
+	const again = server(() => new Response(null, { status: 204 }));
+	const redeliver = () => api.post('/api/companies/c1/webhooks/w1/deliveries/d1/redeliver');
+	await redeliver();
+	await redeliver();
+	assert.equal(new Set(keys(again)).size, 2, 'asked for twice on purpose');
 });
 
 test('A lost answer says that saving again is safe; signing in only names the network', async () => {

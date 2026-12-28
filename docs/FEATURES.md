@@ -566,8 +566,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
 - An **MCP server** with OAuth 2.1 and API tokens, so **ChatGPT, Claude, Grok and Gemini CLI** can work in the app with
   read, write or full scope ([connection guides](INTEGRATIONS.md)). A connection holds the keys of the
   companies it was granted only, so it cannot open any other company, even of the same person.
-- Critical actions (issue, send, delete, approve) ask for confirmation in the in-app chat. The autonomy
-  level is a setting.
+- Critical actions (issue, send, delete, approve) ask for confirmation in the in-app chat, and run only on the version of
+  the record the card showed. The autonomy level is a setting.
 - **Voice control** in the assistant: speak, hear the answer, or use the hands-free conversation mode.
   Speech recognition runs on OpenAI, xAI or Google, with the browser as a fallback ([details](VOICE.md)).
 - **The assistant in Telegram and WhatsApp** (optional, per company): text or voice notes, Confirm buttons

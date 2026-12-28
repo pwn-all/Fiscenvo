@@ -12930,6 +12930,8 @@ export const es: Record<string, string> = {
   "err.request_interrupted": "El servidor se interrumpió mientras trabajaba en esto. Recargue la página y compruebe si se guardó antes de repetirlo.",
   "err.request_done": "Esto ya se hizo. Recargue la página para ver el resultado.",
   "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado a una parte vinculada por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él; si se compra a una persona vinculada (art. 36) que no es parte vinculada, cada deducción pierde la misma proporción. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
+  "err.request_done": "Esto ya se hizo, al menos en parte. Recargue la página para ver el resultado.",
+  "ctx.tp_applied": "En la base imponible de este periodo, incluidos los documentos de periodos anteriores: aumento {up} · reducción {down}. Un activo comprado por encima de su valor de mercado no deduce amortización hasta que su valor contable baja a él. Un servicio cuenta según sus meses y una factura, con el criterio de caja, cuando se paga.",
   "mny.fx_kind.receipt": "Mercancías recibidas antes de su factura",
   "err.email_unconfirmed": "El servidor de correo aceptó el mensaje, pero no lo confirmó: puede que haya llegado. Pregunte al destinatario antes de enviarlo de nuevo.",
   "err.email_try_later": "El servidor de correo pide enviar el mensaje más tarde. No se ha enviado: inténtelo de nuevo en unos minutos.",

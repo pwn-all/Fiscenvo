@@ -198,6 +198,22 @@ async fn security_alerts_are_sent_once() {
     round.await.unwrap().unwrap();
     assert_eq!(count("A passkey was added"), 1, "delivered after the one that hung");
 
+    // A server that stops after it took an alert up and before the letter went: the next one sends it, once.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = (*a.cfg).clone();
+    cfg.smtp_url = Some(format!("smtp://{}", listener.local_addr().unwrap()));
+    let dying = AppState::new(db.clone(), cfg);
+    fiscenvo::audit(&db, None, Some(user), "user.recovered", json!({}), "10.0.0.1").await;
+    let round = tokio::spawn(async move { alerts::deliver_pending(&dying).await });
+    let _taken = listener.accept().await.unwrap();
+    round.abort();
+    assert!(round.await.unwrap_err().is_cancelled());
+    sqlx::query("DELETE FROM job_leases WHERE key = 'security-alerts'").execute(&db).await.unwrap(); // ten minutes later
+    for _ in 0..2 {
+        alerts::deliver_pending(&b).await.unwrap();
+        assert_eq!(count("Your account was recovered"), 1);
+    }
+
     // The user sees their own security events in Settings → Security.
     let events = ceo.ok("GET", "/api/auth/security-events", None).await;
     let actions: Vec<&str> = events.as_array().unwrap().iter().map(|e| e["action"].as_str().unwrap()).collect();

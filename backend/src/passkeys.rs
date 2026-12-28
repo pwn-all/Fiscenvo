@@ -386,7 +386,7 @@ async fn register(State(st): State<AppState>, auth: Auth, Input(req): Input<Regi
         return Err(invalid("passkey_invalid"));
     }
     let (alg, _) = parse_cose(&cose)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Under the user's row lock: the key wrapped below is still the account's (no reset meanwhile), and
     // the first-factor rule still holds.
     let current: bool = sqlx::query_scalar("SELECT public_key = $2 FROM users WHERE id = $1 FOR UPDATE")
@@ -481,7 +481,7 @@ async fn rename(
 }
 
 async fn remove(State(st): State<AppState>, auth: Auth, Path(id): Path<Uuid>) -> AppResult<StatusCode> {
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // The user row lock serialises removals with TOTP changes, so the last factor cannot go.
     // Lock first, then count in a separate statement: a subquery in the locking statement would use the
     // snapshot taken before waiting and miss a passkey removed concurrently.

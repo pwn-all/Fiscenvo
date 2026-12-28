@@ -541,7 +541,7 @@ async fn upload(
     if listed.is_empty() {
         return Err(AppError::field("file", "empty"));
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let id = Uuid::now_v7();
     sqlx::query("INSERT INTO sanctions_lists (id, version, source) VALUES ($1, $2, $3)")
         .bind(id)

@@ -396,7 +396,7 @@ async fn switch(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<S
         .await?;
         ctx.audit(&st.db, "messenger.enabled", json!({ "consent_version": CONSENT_VERSION })).await;
     } else if on {
-        let mut tx = st.db.begin().await?;
+        let mut tx = crate::db::begin(&st.db).await?;
         sqlx::query(
             "UPDATE companies SET messenger_enabled = false, messenger_enabled_by = NULL, messenger_enabled_at = NULL, \
              messenger_consent_version = NULL WHERE id = $1",
@@ -772,7 +772,7 @@ async fn remove_bot(
     if let Ok((Some(tg), _)) = bot_api(&st, Chan { platform, bot: Some(id) }).await {
         let _ = tg_call(&st, &tg, "deleteWebhook", json!({})).await;
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let revoked: i64 = sqlx::query_scalar(
         "WITH d AS (DELETE FROM api_tokens WHERE id IN (SELECT id FROM messenger_links WHERE bot_id = $1) RETURNING 1) \
          SELECT count(*) FROM d",
@@ -939,7 +939,7 @@ async fn on_text(st: &AppState, ch: Chan<'_>, chat: &str, text: &str) -> Vec<Out
 async fn link(st: &AppState, ch: Chan<'_>, chat: &str, code: &str) -> AppResult<Vec<Out>> {
     let (platform, key) = (ch.platform, messenger_key(st)?);
     let hash = chat_hash(key, &ch.scope(), chat);
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // A code only works on the bot it was made for.
     let row: Option<(Uuid, Vec<u8>)> = sqlx::query_as(
         "SELECT id, wrapped_secret FROM messenger_links \
@@ -1201,7 +1201,7 @@ async fn renew_turn(
     attempts: i32,
     lease: Option<&crate::Lease>,
 ) -> AppResult<bool> {
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let changed = sqlx::query(
         "UPDATE messenger_updates SET lease_until = now() + interval '5 minutes' \
          WHERE platform = $1 AND update_key = $2 AND state = 'processing' AND attempts = $3",
@@ -1367,7 +1367,7 @@ pub async fn work_round(st: &AppState) -> AppResult<()> {
 /// owner or admin visit. Returns how many links were revoked.
 pub async fn revoke_stale_links(st: &AppState) -> AppResult<u64> {
     let fp = st.cfg.messengers.key.as_ref().map(|k| key_fp(k).to_vec());
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT l.id, l.company_id FROM messenger_links l \
          WHERE l.chat_hash IS NOT NULL AND ($1::bytea IS NULL OR l.key_fp IS DISTINCT FROM $1) \
@@ -1399,7 +1399,7 @@ pub async fn rotate_if_requested(st: &AppState, ctx: &CompanyCtx) -> AppResult<b
     if !sqlx::query_scalar::<_, bool>(asked).bind(ctx.id).fetch_one(&st.db).await? {
         return Ok(false);
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let wanted: bool = sqlx::query_scalar("SELECT rotate_requested FROM companies WHERE id = $1 FOR UPDATE")
         .bind(ctx.id)
         .fetch_one(&mut *tx)

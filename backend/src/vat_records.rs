@@ -158,10 +158,11 @@ async fn write_off(
     let stale = crate::payments::retire_stale_link(&mut s);
     invoices::save_in(&mut tx, &ctx, &mut [&mut s]).await?;
     ctx.audit_tx(&mut tx, "invoice.written_off", json!({ "invoice_id": id, "write_off_id": wid })).await?;
+    let out = invoices::issued_json(&st, &ctx, &s, None).await?;
     tx.commit().await?;
     invoices::touch_portals(&st, &ctx, &[&mut s]).await;
     crate::payments::switch_off(&st, &ctx, stale).await;
-    Ok(Json(invoices::issued_json(&st, &ctx, &s, None).await?))
+    Ok(Json(out))
 }
 
 /// `409 vat_not_reported` unless the return of the supply's period is filed: the relief adjusts output tax "paid for

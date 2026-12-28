@@ -288,7 +288,7 @@ async fn webhooks_deliver_signed_thin_events() {
     let first = log.as_array().unwrap().last().unwrap()["id"].as_str().unwrap().to_string();
     let before = seen.lock().unwrap().len();
     let (status, _) = ceo.call("POST", &format!("{base}/webhooks/{endpoint}/deliveries/{first}/redeliver"), None).await;
-    assert_eq!(status, StatusCode::ACCEPTED);
+    assert_eq!(status, StatusCode::NO_CONTENT);
     webhooks::deliver_due(&state).await.unwrap();
     assert_eq!(seen.lock().unwrap().len(), before + 1);
 
@@ -407,6 +407,37 @@ async fn webhooks_deliver_signed_thin_events() {
     .unwrap();
     assert!(busy <= 4 && most <= 1, "{busy} endpoints, {most} at once on one");
     round.abort();
+
+    // --- Two instances looking for work at one moment: of four lanes three are taken, so one of them gets the fourth --
+    let taken = "UPDATE webhook_endpoints e SET held_until = NULL, busy_until = CASE WHEN n <= 3 THEN now() + interval '1 hour' END \
+         FROM (SELECT id, row_number() OVER (ORDER BY id) AS n FROM webhook_endpoints WHERE company_id = $1) x WHERE x.id = e.id";
+    sqlx::query(taken).bind(slow_id).execute(&db).await.unwrap();
+    sqlx::query("UPDATE webhook_deliveries d SET state = 'pending', next_attempt_at = now() FROM webhook_endpoints e WHERE e.id = d.endpoint_id AND e.company_id = $1")
+        .bind(slow_id)
+        .execute(&db)
+        .await
+        .unwrap();
+    let mut held = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *held).await.unwrap();
+    common::lock_table(&mut held, "LOCK TABLE webhook_endpoints IN SHARE ROW EXCLUSIVE MODE").await;
+    let rounds: Vec<_> = [state.clone(), other.clone()]
+        .into_iter()
+        .map(|st| tokio::spawn(async move { webhooks::deliver_due(&st).await }))
+        .collect();
+    common::wait_behind(&db, holder, 2).await;
+    held.rollback().await.unwrap();
+    let busy = async || -> i64 {
+        let sql = "SELECT count(*) FROM webhook_endpoints WHERE company_id = $1 AND busy_until > now()";
+        sqlx::query_scalar(sql).bind(slow_id).fetch_one(&db).await.unwrap()
+    };
+    let started = std::time::Instant::now();
+    while busy().await < 4 {
+        assert!(started.elapsed().as_secs() < 8, "the free lane is used");
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    assert_eq!(busy().await, 4);
+    rounds.iter().for_each(|r| r.abort());
     sqlx::query("DELETE FROM webhook_endpoints WHERE company_id = $1").bind(slow_id).execute(&db).await.unwrap();
 
     // --- Delete ---------------------------------------------------------------------------------------

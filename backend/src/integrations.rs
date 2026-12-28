@@ -182,7 +182,7 @@ pub(crate) async fn insert_token(
     active: bool,
     kind: &str,
 ) -> AppResult<(Uuid, Secret32)> {
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let out = insert_token_tx(&mut tx, user, home, grants, name, scope, days, client, active, kind).await?;
     tx.commit().await?;
     Ok(out)
@@ -590,7 +590,7 @@ async fn revoke_token(
     .await?
     .ok_or_else(AppError::not_found)?;
     let (name, owner): (String, Uuid) = (row.get("name"), row.get("user_id"));
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     if owner == ctx.auth.user_id {
         sqlx::query("DELETE FROM api_tokens WHERE id = $1").bind(id).execute(&mut *tx).await?;
     } else if ctx.role >= Role::Admin {
@@ -944,7 +944,7 @@ async fn exchange(st: &AppState, meta: &ReqMeta, f: &HashMap<String, String>) ->
     };
     let bad = ("invalid_grant", "The code is invalid, expired or does not match");
     let code: [u8; 32] = crypto::b64u_decode(code).and_then(|c| c.try_into().ok()).ok_or(bad)?;
-    let mut tx = st.db.begin().await.map_err(server)?;
+    let mut tx = crate::db::begin(&st.db).await.map_err(server)?;
     let row = sqlx::query(
         "SELECT token_id, client_id, redirect_uri, code_challenge, wrapped_token_secret, \
                 expires_at < now() AS expired, used_at IS NOT NULL AS used \
@@ -1020,7 +1020,7 @@ async fn refresh(st: &AppState, meta: &ReqMeta, f: &HashMap<String, String>) -> 
     };
     let bad = ("invalid_grant", "The refresh token is invalid, expired or revoked");
     let (id, secret) = parse_token(REFRESH_PREFIX, raw).ok_or(bad)?;
-    let mut tx = st.db.begin().await.map_err(server)?;
+    let mut tx = crate::db::begin(&st.db).await.map_err(server)?;
     let row = sqlx::query(
         "SELECT r.token_id, r.secret_hash, r.wrapped_secret_key, r.expires_at < now() AS expired, \
                 r.used_at IS NOT NULL AS used, COALESCE(r.used_at > now() - make_interval(secs => $2), false) AS in_grace, \

@@ -1983,7 +1983,7 @@ async fn a_members_bad_debt_waits_for_the_representatives_return() {
     if std::env::var("DATABASE_URL_TEST").is_err() {
         return;
     }
-    let (_db, mut b, [a, c, _], _) = vat_group_of_two("vgbd").await;
+    let (db, mut b, [a, c, _], _) = vat_group_of_two("vgbd").await;
     let outside = customer(&mut b, &c, "External LLC", "100999888700003").await;
     let sale = sell(&mut b, &c, &outside, "2026-04-10", &[("S", "1000")]).await;
     let off = format!("/api/companies/{c}/invoices/{sale}/write-offs");
@@ -2002,7 +2002,44 @@ async fn a_members_bad_debt_waits_for_the_representatives_return() {
     let owed = acc["obligations"][0]["outstanding"].clone();
     assert_eq!(owed, "50.00", "the member's 50 of VAT is in the representative's return: {acc}");
     let pay = json!({ "entry": "payment", "kind": "vat", "amount": owed, "on_date": "2026-07-25", "period_start": "2026-04-01" });
-    b.ok("POST", &format!("/api/companies/{a}/tax-account/entries"), Some(pay)).await;
+    let account = format!("/api/companies/{a}/tax-account");
+    b.ok("POST", &format!("{account}/entries"), Some(pay)).await;
+    // Paid too much later on: the return was settled in July all the same, when the member asks about October.
+    let more = json!({ "entry": "payment", "kind": "vat", "amount": "10", "on_date": "2026-10-20", "period_start": "2026-04-01" });
+    let paid = b.ok("POST", &format!("{account}/entries"), Some(more)).await;
+    let mut part = w.clone();
+    part["amount"] = json!("525");
+    let written = b.ok("POST", &off, Some(part)).await;
+    assert_eq!(written["totals"]["due"], "525.00", "{written}");
+    // The account as an older version left it, sealed by the representative's next write, a bank fee: marked with it.
+    for e in paid["entries"].as_array().unwrap() {
+        sqlx::query(
+            "UPDATE tax_account_entries SET data = NULL, amount = $2::numeric, settled_on = NULL, credit_until = NULL, \
+             settled_changes = NULL WHERE id = $1::uuid",
+        )
+        .bind(e["id"].as_str().unwrap())
+        .bind(e["amount"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let bank = format!("/api/companies/{a}/bank");
+    let main = json!({ "name": "Main", "iban": "AE070331234567890123456" });
+    let main = b.ok("POST", &format!("{bank}/accounts"), Some(main)).await["id"].as_str().unwrap().to_string();
+    let statement = json!({ "content": "Date,Description,Amount\n2026-08-03,FEE,-25.00\n" });
+    b.ok("POST", &format!("{bank}/accounts/{main}/import"), Some(statement)).await;
+    let fee = b.ok("GET", &format!("{bank}/transactions?account_id={main}"), None).await["items"][0]["id"].clone();
+    let fee = format!("{bank}/transactions/{}/categorise", fee.as_str().unwrap());
+    b.ok("POST", &fee, Some(json!({ "account": "7100" }))).await;
+    let marks: (i64, Option<Vec<time::Date>>) = sqlx::query_as(
+        "SELECT count(*) FILTER (WHERE data IS NULL), max(settled_changes) FROM tax_account_entries WHERE company_id = $1::uuid",
+    )
+    .bind(&a)
+    .fetch_one(&db)
+    .await
+    .unwrap();
+    assert_eq!(marks, (0, Some(vec![time::macros::date!(2026 - 07 - 25)])));
+    assert_eq!(b.ok("GET", &account, None).await["available"]["vat"], "10.00");
     let written = b.ok("POST", &off, Some(w)).await;
     assert_eq!(
         (written["payment_status"].as_str(), written["totals"]["due"].as_str()),

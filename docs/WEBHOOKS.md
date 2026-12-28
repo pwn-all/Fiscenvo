@@ -129,7 +129,7 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 - An endpoint is **paused** when an attempt fails more than 60 hours after its first failure since the last success,
   however few or many attempts there were, and the company's owners and admins get an email. Resume it in Settings:
   what waited is then delivered at once. Events that happen while it is paused are not recorded for it.
-- Each server instance serves up to eight endpoints side by side, at most four of one company, and the company with
+- Each server instance serves up to eight endpoints side by side, at most four of one company over all instances, and the company with
   the fewest under way goes first, so slow receivers of one company do not hold up another's.
 - Delivery is **at least once**: a retry or a restart can repeat an event. Deduplicate on
   `Fiscenvo-Event-Id`. An endpoint, and each delivery just before it is sent, is claimed for two minutes, and only

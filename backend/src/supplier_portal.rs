@@ -810,7 +810,7 @@ async fn public_answer(
     }
     let company: Uuid = r.get("company_id");
     let closed = || AppError::conflict("order_closed", "This order can no longer be acknowledged or rejected");
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     if !listed(&mut tx, id, "open_orders", po).await? {
         return Err(closed());
     }
@@ -916,7 +916,7 @@ async fn public_upload(
     let kind = kind_of(&bytes)?;
     crate::files::scan::ensure_clean(&st, &bytes, "file").await?;
     let company: Uuid = r.get("company_id");
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let closed = || AppError::conflict("order_closed", "This order no longer takes invoices");
     if !listed(&mut tx, id, "bill_orders", req.po_id).await? {
         return Err(closed());

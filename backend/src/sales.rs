@@ -2672,14 +2672,20 @@ struct PauseIn {
     paused: bool,
 }
 
-pub async fn set_paused(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool) -> AppResult<Value> {
-    pause_kind(st, ctx, id, paused, "invoice").await
-}
-
-async fn pause_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, paused: bool, kind: &str) -> AppResult<Value> {
+/// `card`: the input a person confirmed, naming the version its card showed (`agent::as_shown`).
+async fn pause_kind(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    paused: bool,
+    kind: &str,
+    card: &Value,
+) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
-    let mut data = lock_recurring(&mut tx, ctx, id, kind).await?.data;
+    let r = lock_recurring(&mut tx, ctx, id, kind).await?;
+    crate::agent::as_shown(card, r.updated_at)?;
+    let mut data = r.data;
     if !paused {
         // Resuming a schedule that issues or sends on its own is as critical as switching that on.
         if data.auto_issue || data.auto_send {
@@ -2706,7 +2712,7 @@ async fn pause_recurring(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<PauseIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(set_paused(&st, &ctx, id, req.paused).await?))
+    Ok(Json(pause_kind(&st, &ctx, id, req.paused, "invoice", &Value::Null).await?))
 }
 
 /// Deletes the schedule only; what it made stays.
@@ -2780,7 +2786,7 @@ async fn pause_k<const K: usize>(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(req): Input<PauseIn>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(pause_kind(&st, &ctx, id, req.paused, KINDS[K]).await?))
+    Ok(Json(pause_kind(&st, &ctx, id, req.paused, KINDS[K], &Value::Null).await?))
 }
 
 pub fn schedule_routes() -> Router<AppState> {
@@ -3993,6 +3999,7 @@ pub(crate) fn strings(input: &Value, key: &str) -> Vec<String> {
 pub(crate) async fn describe_quote_email(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
     let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
     input["quote"] = json!(q.id);
+    input["updated_at"] = json!(rfc3339(q.updated_at));
     let buyer = quote_print(st, ctx, &q).await?.buyer;
     let to = crate::agent::recipients(input, buyer.and_then(|c| c.data.email));
     if to.is_empty() {
@@ -4026,10 +4033,11 @@ fn wording(t: &InvoiceInput) -> String {
 }
 
 /// The card of resuming a schedule: what it will do from now on, unattended.
-pub(crate) async fn describe_resume(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<String> {
+pub(crate) async fn describe_resume(st: &AppState, ctx: &CompanyCtx, input: &mut Value) -> AppResult<String> {
     let id =
         text(input, "recurring").and_then(|x| x.parse().ok()).ok_or_else(|| AppError::field("recurring", "invalid"))?;
     let r = load_recurring(st, ctx, Some(id), "invoice").await?.pop().ok_or_else(AppError::not_found)?;
+    input["updated_at"] = json!(rfc3339(r.updated_at));
     let customers = invoices::customer_map(st, ctx).await?;
     let (d, t) = (&r.data, &r.data.template);
     let customer = t.customer_id.and_then(|c| customers.get(&c));
@@ -4192,6 +4200,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     (DocKind::Invoice, id, "invoices")
                 } else {
                     let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
+                    crate::agent::as_shown(input, q.updated_at)?;
                     (DocKind::Quote, q.id, "quotes")
                 };
                 let req = SendReq { to: strings(input, "to"), message: text(input, "message"), ..Default::default() };
@@ -4231,7 +4240,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "pause_recurring" => {
                 let id: Uuid = text(input, "recurring").and_then(|x| x.parse().ok()).ok_or_else(|| AppError::field("recurring", "invalid"))?;
                 let paused = input["paused"] != false;
-                let r = set_paused(st, ctx, id, paused).await?;
+                let r = pause_kind(st, ctx, id, paused, "invoice", input).await?;
                 let summary = format!("{} {}", if paused { "Paused" } else { "Resumed" }, r["name"].as_str().unwrap_or(""));
                 Ok((json!({ "paused": paused, "next_run": r["next_run"] }), card(summary, format!("{base}/recurring/{id}"))))
             }

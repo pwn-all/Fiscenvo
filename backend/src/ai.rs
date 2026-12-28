@@ -430,7 +430,7 @@ pub async fn put_switch(
         .await?;
         ctx.audit(&st.db, "ai.enabled", json!({ "consent_version": CONSENT_VERSION })).await;
     } else if ctx.ai_enabled {
-        let mut tx = st.db.begin().await?;
+        let mut tx = crate::db::begin(&st.db).await?;
         sqlx::query(
             // The messenger and autonomous assistants need AI: they go off too (token grants, revoked below).
             "UPDATE companies SET ai_enabled = false, ai_enabled_by = NULL, ai_enabled_at = NULL, \

@@ -328,7 +328,7 @@ async fn refresh(
     };
     let snap = snapshot(st, ctx, b, &c).await?;
     let (nonce, blob) = seal(id, key, &snap.plain);
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // A refresh from newer books got there first (one that started later but ran faster): it stays.
     let written = sqlx::query(
         "UPDATE portals SET nonce = $2, blob = $3, open_quotes = $4, refreshed_at = $5 WHERE id = $1 AND refreshed_at <= $5",
@@ -779,7 +779,7 @@ async fn public_answer(
     let company: Uuid = r.get("company_id");
     let today = invoices::today();
     let closed = || AppError::conflict("quote_closed", "This quote can no longer be accepted or declined");
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Read again under the row lock: a quote saved for another customer leaves this list in the same
     // kind of transaction (`sales::save_quote`), so it is either gone here or that save waits for us.
     let open: Value = sqlx::query_scalar("SELECT open_quotes FROM portals WHERE id = $1 FOR UPDATE")

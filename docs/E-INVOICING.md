@@ -906,7 +906,8 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
 - **Submit**: `POST /invoices` (or `/credit-notes` for a credit note) with the XML. A-Cube has no
   idempotency key, so Fiscenvo first looks for the same number among the issuer's outgoing documents
   (`GET /invoices?direction=outgoing&tin=…&itemsPerPage=100&page=…`) and takes that document instead of sending
-  it twice. A first hand-over reads the latest page; a retry after a hand-over that went unanswered pages on,
+  it twice. A first hand-over reads the latest page; a retry after a hand-over that went unanswered, or whose
+  server stopped before it could record the answer, pages on,
   newest first, until it finds the number, the list ends or a whole page is older than the document (at most 50
   pages; beyond that it sends nothing and asks you to look in A-Cube). A-Cube documents no order for this list,
   so only retries depend on it, and a page counts as newest first only when its first document is dated

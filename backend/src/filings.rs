@@ -8355,7 +8355,7 @@ async fn submit(
         .ok_or_else(|| AppError::conflict("submission_in_progress", "This return is already being submitted"))?;
     // A disconnected tab must not release the reservation while its plugin is
     // still running in a blocking task. Keep the whole operation inside the lease.
-    tokio::spawn(async move {
+    tokio::spawn(crate::idempotency::within(async move {
         let result =
             tokio::time::timeout(std::time::Duration::from_secs(8 * 60), submit_approved(st, ctx, kind, start, p, f))
                 .await;
@@ -8363,7 +8363,7 @@ async fn submit(
         result.unwrap_or_else(|_| {
             Err(AppError::conflict("submission_timeout", "Submission timed out. Check the integrator before retrying."))
         })
-    })
+    }))
     .await
     .map_err(|e| AppError::internal(format!("filing submission: {e}")))?
 }

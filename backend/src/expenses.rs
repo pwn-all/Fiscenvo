@@ -2490,12 +2490,12 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
         };
         crate::aml::after_save(&st, &mut tx, &ctx, &ev).await?;
     }
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    let group = crate::vat_group::load(&st, &ctx).await?;
     tx.commit().await?;
     inserted(&st, &ctx, &e).await;
-    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let v = shown(&st, &ctx, &mut e, false, frozen).await?;
-    Ok((StatusCode::CREATED, Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
-        .into_response())
+    Ok((StatusCode::CREATED, Json(tagged(v, &ctx, &e.data, group.as_ref()))).into_response())
 }
 
 // Decision 13/2026 Arts. 4 and 5(2): answers belong to the verified supply.
@@ -2817,6 +2817,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     let after = crate::items::bill_effects(&mut tx, &ctx, &next).await?;
     crate::items::ensure_effects_open(&st, &ctx, &effects, &after).await?;
     ctx.audit_tx(&mut tx, "expense.updated", json!({ "expense_id": id, "approval": approval })).await?;
+    let group = crate::vat_group::load(&st, &ctx).await?;
     tx.commit().await?;
     if let Some(doc) = matched {
         crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
@@ -2834,7 +2835,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
         }
     }
     let v = shown(&st, &ctx, &mut e, false, frozen).await?;
-    Ok(Json(tagged(v, &ctx, &e.data, crate::vat_group::load(&st, &ctx).await?.as_ref())))
+    Ok(Json(tagged(v, &ctx, &e.data, group.as_ref())))
 }
 
 /// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
@@ -3368,8 +3369,8 @@ async fn add_payment(
     .await?;
     ctx.audit_tx(&mut tx, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await?;
     crate::aml::after_save(&st, &mut tx, &ctx, &pay).await?;
-    tx.commit().await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(shown(&st, &ctx, &mut after, false, frozen).await?)).into_response())
 }
 
@@ -3493,8 +3494,8 @@ async fn retention_entry(
     .await?;
     let action = if release { "expense.retention_released" } else { "expense.retention_held" };
     ctx.audit_tx(&mut tx, action, json!({ "expense_id": id, "payment_id": pid })).await?;
-    tx.commit().await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
+    tx.commit().await?;
     Ok((StatusCode::CREATED, Json(shown(st, ctx, &mut after, false, frozen).await?)).into_response())
 }
 
@@ -3540,8 +3541,9 @@ async fn delete_payment(
     }
     crate::aml::forget(&mut tx, &ctx, pid).await?;
     ctx.audit_tx(&mut tx, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok(Json(shown(&st, &ctx, &mut after, false, frozen).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -3575,8 +3577,9 @@ async fn apply_credit(
         json!({ "expense_id": id, "credit_id": credit_id, "payment_id": pid }),
     )
     .await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok(Json(shown(&st, &ctx, &mut after, false, frozen).await?))
 }
 
 /// Also applies the recorded advance selected when converting a part-prepaid invoice.
@@ -3728,8 +3731,9 @@ async fn record_notice(
     })
     .await?;
     ctx.audit_tx(&mut tx, "expense.bad_debt_notice_recorded", json!({ "expense_id": id })).await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok(Json(shown(&st, &ctx, &mut after, false, frozen).await?))
 }
 
 /// Removes a supplier's bad-debt notice recorded by mistake; its day must still be open.
@@ -3745,8 +3749,9 @@ async fn remove_notice(
     })
     .await?;
     ctx.audit_tx(&mut tx, "expense.bad_debt_notice_removed", json!({ "expense_id": id })).await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok(Json(shown(&st, &ctx, &mut after, false, frozen).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -3780,8 +3785,9 @@ async fn mark_late_recovery(
     })
     .await?;
     ctx.audit_tx(&mut tx, "expense.late_recovery_handled", json!({ "expense_id": id })).await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok(Json(shown(&st, &ctx, &mut after, false, frozen).await?))
 }
 
 /// Takes the mark back: the returns list the purchase again.
@@ -3797,8 +3803,9 @@ async fn unmark_late_recovery(
     })
     .await?;
     ctx.audit_tx(&mut tx, "expense.late_recovery_reopened", json!({ "expense_id": id })).await?;
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
-    Ok(Json(shown(&st, &ctx, &mut after, false, filings::adjusting_only(&st.db, ctx.id).await?).await?))
+    Ok(Json(shown(&st, &ctx, &mut after, false, frozen).await?))
 }
 
 /// Links the expense to supplier profile `supplier` if it is still the version read at `version`; returns whether
@@ -3856,35 +3863,48 @@ pub(crate) async fn amend(
     Ok(true)
 }
 
-pub async fn remove(
+async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
+    remove_shown(&st, &ctx, id, None).await
+}
+
+/// Moves a purchase to the trash; `shown`: the version a person confirmed, `409` if it is another one by now.
+pub(crate) async fn remove_shown(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    shown: Option<String>,
+) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    let e = load_one(&st, &ctx, id).await?;
+    let e = load_one(st, ctx, id).await?;
+    if v::version(&shown)?.is_some_and(|shown| shown != e.updated_at) {
+        return Err(changed());
+    }
     if e.data.reversal.is_some() {
         return Err(crate::ledger::already_reversed("purchase"));
     }
-    ensure_independent(&st, &ctx, id).await?;
+    ensure_independent(st, ctx, id).await?;
     ensure_not_opening(&e)?;
     if e.approval.is_none() && filings::adjusting_only(&st.db, ctx.id).await? {
         return Err(filings::adjusting_entries_only("purchase"));
     }
-    crate::claims::ensure_owed_kept(&st, &ctx, id, &e.data, None).await?;
+    crate::claims::ensure_owed_kept(st, ctx, id, &e.data, None).await?;
     ensure_no_payments(&e)?;
-    ensure_open(&st, &ctx, &e.data, e.imported).await?;
+    ensure_open(st, ctx, &e.data, e.imported).await?;
     // The payment and deletion must observe each other. A payment that won
     // this lock stays in the books. An edit also invalidates the checks above.
     let mut tx = ctx.begin(&st.db).await?;
-    let current = load_locked(&mut tx, &ctx, id, false).await?;
+    let current = load_locked(&mut tx, ctx, id, false).await?;
     ensure_no_payments(&current)?;
     if e.updated_at != current.updated_at {
         return Err(changed());
     }
-    let effects = crate::items::bill_effects(&mut tx, &ctx, &current).await?;
-    crate::items::ensure_effects_open(&st, &ctx, &effects, &[]).await?;
-    crate::trash::move_in(&mut tx, &ctx, "expense", id).await?;
+    let effects = crate::items::bill_effects(&mut tx, ctx, &current).await?;
+    crate::items::ensure_effects_open(st, ctx, &effects, &[]).await?;
+    crate::trash::move_in(&mut tx, ctx, "expense", id).await?;
     tx.commit().await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -4013,6 +4033,7 @@ async fn reverse(
         )
         .await?;
     }
+    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
     if let Some(c) = &copy {
         inserted(&st, &ctx, c).await;
@@ -4020,7 +4041,6 @@ async fn reverse(
     if let Some(doc) = held {
         crate::approvals::notify_submitted(&st, &ctx, "bill", &doc.label, doc.amount_aed).await;
     }
-    let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let none = Default::default();
     let body = json!({ "reversed": out(reversed.as_ref().unwrap_or(&e), none, false, frozen),
                        "replacement": copy.as_ref().map(|c| out(c, none, false, frozen)) });

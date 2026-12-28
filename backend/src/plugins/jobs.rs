@@ -326,7 +326,7 @@ async fn grant_ctx(st: &AppState, row: &sqlx::postgres::PgRow) -> AppResult<Comp
 /// the company key rotates at the next owner or admin visit.
 pub async fn revoke_stale(st: &AppState) -> AppResult<u64> {
     let fp = st.cfg.plugins.key.as_ref().map(|k| key_fp(k).to_vec());
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT token_id, company_id FROM plugin_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT token_id, company_id FROM stripe_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
@@ -490,7 +490,7 @@ pub async fn receive(
 /// Lock in the same order as a permissions or package change. Use the current manifest in case
 /// the schedule was removed or its interval changed while the previous job ran.
 async fn ensure_schedules(st: &AppState, install: Uuid, completed: Option<(Uuid, i32, Option<&str>)>) -> AppResult<()> {
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let current: Option<(Uuid, String)> = sqlx::query_as(
         "SELECT company_id, package_hash FROM plugin_installs \
          WHERE id = $1 AND 'jobs.background' = ANY(granted) FOR UPDATE",

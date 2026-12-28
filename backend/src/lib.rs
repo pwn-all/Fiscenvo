@@ -193,7 +193,7 @@ impl AppState {
     }
 
     /// A transaction that asks the pool for more while it is open; `whose`: the company (or the user) whose work it is. A
-    /// company's own writes use `CompanyCtx::begin`; one that only talks to its own connection needs no turn (`db.begin()`).
+    /// company's own writes use `CompanyCtx::begin`; one that only talks to its own connection needs no turn (`db::begin`).
     pub async fn begin(&self, whose: Option<Uuid>) -> AppResult<db::Tx> {
         self.turns.begin(&self.db, whose).await
     }
@@ -299,8 +299,13 @@ pub async fn audit(
     details: serde_json::Value,
     ip: &str,
 ) {
+    let failed = alerts::outcome(action) == "failure" || details["ok"] == false || details["outcome"] == "failed";
     if let Err(e) = write_audit(db, company, user, action, details, ip).await {
         tracing::warn!("audit log write failed for {action}: {e}");
+    }
+    // The entry says what was done, also by a single statement without a transaction of its own.
+    if !failed {
+        idempotency::wrote();
     }
 }
 
@@ -454,7 +459,7 @@ pub(crate) async fn round<T>(work: impl Future<Output = T>) -> Option<T> {
 /// times.
 const LONG: [&str; 21] = [
     "/automation/run",
-    "/chats/",
+    "/chats",
     "/mcp",
     "/import",
     "/migrate",
@@ -726,9 +731,15 @@ mod tests {
         for ordinary in ["invoices", "invoices/1/issue", "bank/transactions/1/match", "dashboard", "members"] {
             assert_eq!(minutes(ordinary), 5, "{ordinary}");
         }
-        for long in
-            ["automation/run", "import/backup", "filings/vat/2026-01-01/mark-filed", "chats/1/messages", "ai/check"]
-        {
+        // The first message of a chat asks the AI as often as any later one.
+        for long in [
+            "automation/run",
+            "import/backup",
+            "filings/vat/2026-01-01/mark-filed",
+            "chats",
+            "chats/1/messages",
+            "ai/check",
+        ] {
             assert_eq!(minutes(long), 30, "{long}");
         }
     }
@@ -778,6 +789,27 @@ mod tests {
                     head.lines().count()
                 );
             }
+        }
+    }
+
+    /// A transaction begun on the pool itself commits without a word to `idempotency`, and a repeated request would do the
+    /// same again: every write begins with `db::begin` or a turn.
+    #[test]
+    fn no_commit_goes_unnoticed() {
+        let mut files = vec![std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src")];
+        while let Some(p) = files.pop() {
+            if p.is_dir() {
+                files.extend(std::fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
+                continue;
+            }
+            // One reads a snapshot, one marks what reminders read: neither is what a request was sent for.
+            if p.extension().is_none_or(|x| x != "rs")
+                || ["db.rs", "company.rs", "tax_account.rs"].iter().any(|f| p.ends_with(f))
+            {
+                continue;
+            }
+            let text = std::fs::read_to_string(&p).unwrap();
+            assert!(!text.contains(concat!("db", ".begin()")), "{}: use `db::begin`", p.display());
         }
     }
 
