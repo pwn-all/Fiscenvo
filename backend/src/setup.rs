@@ -137,7 +137,7 @@ async fn put_setup(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inpu
     }
     e.finish()?;
     // Read, change and write under the row lock, so two admins marking steps at once both count.
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let text: String = sqlx::query_scalar("SELECT setup::text FROM companies WHERE id = $1 FOR UPDATE")
         .bind(ctx.id)
         .fetch_one(&mut *tx)

@@ -1391,10 +1391,10 @@ The FTA may hold a refund until it finishes verification (Tax Procedures Law Art
 
 Tax → **FTA account** settles what is filed (Decree-Law 8/2017 Art. 73-74; Tax Procedures Law Art. 9 and 38). Its
 entries (`tax_account_entries`) seal the amount and the FTA reference with the company key. Kinds and dates stay readable,
-like the tax calendar, with the day a return was settled and the last day a credit can be claimed: that is what the daily
-reminders work from without the key, so their emails name the return and the dates, not the amount. For a VAT group member's
-bad debt relief the same day tells whether the representative's return is settled; while a penalty on that return is
-open it counts as unsettled.
+like the tax calendar, with the days a return was settled or owed again and the last day a credit can be claimed: that is
+what the daily reminders work from without the key, so their emails name the return and the dates, not the amount. For a VAT
+group member's bad debt relief the same days tell whether the representative's return was settled on the day of the claim;
+while a penalty on that return is open it counts as unsettled, and a payment made later changes nothing for an earlier day.
 
 - **Filing a return** writes what it assessed: the approved payable (VAT box 14, Excise box 8, Corporate Tax payable),
   due on the return's due date. A payment date typed when marking it filed records its payment. A VAT return asking

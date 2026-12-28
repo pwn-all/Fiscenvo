@@ -604,6 +604,11 @@ async fn store(st: &AppState, slot: &str, days: &[(Date, Rates)]) -> AppResult<(
     Ok(())
 }
 
+/// The cache row's provider: a keyed one's rates are the company's own.
+fn slot(p: &Provider, ctx: &CompanyCtx) -> String {
+    if p.keyed { format!("{}:{}", p.id, ctx.id) } else { p.id.to_string() }
+}
+
 async fn day_rates(st: &AppState, slot: &str, day: Date) -> AppResult<Option<Rates>> {
     let rows = sqlx::query("SELECT base, currency, rate::text AS rate FROM fx_rates WHERE provider = $1 AND date = $2")
         .bind(slot)
@@ -800,43 +805,83 @@ pub(crate) async fn payment_rate(
     }
 }
 
+/// Days a run of [`fill_missing`] asks the provider about in vain before it goes on with the rates at hand.
+const UNANSWERED_DAYS: u32 = 3;
+
 /// Gives the payments recorded while the rates did not answer (`rate_missing`) the rate of their day once they do
 /// (docs/FX-RATES.md "Exchange differences"). A payment in a closed period stays as it was closed, and a rate given
-/// meanwhile stays. Stops at the first day the provider still says nothing about. Returns how many it settled.
+/// meanwhile stays. A day the provider says nothing about keeps no other waiting. Returns how many it settled.
 pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
     // Reads every document: at most every ten minutes, however often the app is opened.
     if ctx.role < Role::Accountant || st.guard.hit(&format!("fx-fill:{}", ctx.id), 1, 600).await.is_err() {
         return Ok(0);
     }
-    let mut filled = 0;
-    // The rate to record for a payment entered on `date` whose day `missing` has none (`None`: not now); `Err(())`:
-    // the provider still does not answer.
-    let found = async |currency: &str, fx: Decimal, date: Option<&str>, missing: &str| {
-        let (Some(date), Some(day)) = (date.and_then(parse_date), parse_date(missing)) else { return Ok(None) };
-        if crate::filings::ensure_unlocked(&st.db, ctx.id, date).await.is_err() {
-            return Ok(None);
-        }
-        match payment_rate(st, ctx, currency, day).await {
-            (_, Some(_)) => Err(()),
-            (rate, None) => Ok(Some(rate.filter(|r| *r != fx))),
+    let sales = invoices::load_all(st, ctx).await?;
+    let bills = crate::expenses::load_range(st, ctx, None, None).await?;
+    // What waits: the payment's id and date, its currency and the day whose rate is missing.
+    let mut waits: Vec<(Uuid, Date, String, Date)> = Vec::new();
+    let mut note = |id, currency: &str, rate: Option<Decimal>, date: Option<&str>, missing: Option<&str>| {
+        if let (None, Some(on), Some(day)) = (rate, date.and_then(parse_date), missing.and_then(parse_date)) {
+            waits.push((id, on, currency.to_string(), day));
         }
     };
-    for mut s in invoices::load_all(st, ctx).await? {
-        let (fx, currency, mut n) = (s.doc.fx(), s.doc.input.currency.clone(), 0);
-        for p in s.doc.payments.iter_mut().filter(|p| p.rate.is_none()) {
-            let Some(missing) = p.rate_missing.clone() else { continue };
-            match found(&currency, fx, Some(&p.date), &missing).await {
-                Ok(Some(rate)) => (p.rate, p.rate_missing, n) = (rate, None, n + 1),
-                Ok(None) => {}
-                Err(()) => return Ok(filled),
+    for s in &sales {
+        let currency = &s.doc.input.currency;
+        for p in &s.doc.payments {
+            note(p.id, currency, p.rate, Some(&p.date), p.rate_missing.as_deref());
+        }
+        for r in &s.doc.online_refunds {
+            note(r.id, currency, r.rate, r.date.as_deref(), r.rate_missing.as_deref());
+        }
+    }
+    for e in &bills {
+        for p in e.data.paid() {
+            note(p.id, &e.data.currency, p.rate, Some(&p.date), p.rate_missing.as_deref());
+        }
+    }
+    let mut waiting: BTreeMap<Uuid, (String, Date)> = BTreeMap::new();
+    for (id, on, currency, day) in waits {
+        if crate::filings::ensure_unlocked(&st.db, ctx.id, on).await.is_ok() {
+            waiting.insert(id, (currency, day));
+        }
+    }
+    // Each day once, from another one at every run: days refused for good do not keep the others from being asked about.
+    let mut days: Vec<(String, Date)> = waiting.values().cloned().collect();
+    days.sort();
+    days.dedup();
+    if days.is_empty() {
+        return Ok(0);
+    }
+    let from = u32::from_be_bytes(crate::crypto::random_bytes::<4>()) as usize % days.len();
+    days.rotate_left(from);
+    let slot = effective(st, ctx).await.map(|(p, ..)| slot(p, ctx))?;
+    let (mut rates, mut unanswered) = (BTreeMap::new(), 0);
+    for (currency, day) in days {
+        let rate = if unanswered < UNANSWERED_DAYS {
+            let (rate, missing) = payment_rate(st, ctx, &currency, day).await;
+            unanswered += u32::from(missing.is_some());
+            missing.is_none().then_some(rate)
+        } else {
+            day_rates(st, &slot, day).await?.and_then(|r| aed_per(&r, &currency)).map(Some)
+        };
+        if let Some(rate) = rate {
+            rates.insert((currency, day), rate);
+        }
+    }
+    // The rate to record for payment `id` of a document at `fx` (`None`: the document's own), once its day has one.
+    let found = |id: Uuid, fx: Decimal| Some(rates.get(waiting.get(&id)?)?.filter(|r| *r != fx));
+
+    let mut filled = 0;
+    for mut s in sales {
+        let (fx, mut n) = (s.doc.fx(), 0);
+        for p in &mut s.doc.payments {
+            if let Some(rate) = found(p.id, fx) {
+                (p.rate, p.rate_missing, n) = (rate, None, n + 1);
             }
         }
-        for r in s.doc.online_refunds.iter_mut().filter(|r| r.rate.is_none()) {
-            let Some(missing) = r.rate_missing.clone() else { continue };
-            match found(&currency, fx, r.date.as_deref(), &missing).await {
-                Ok(Some(rate)) => (r.rate, r.rate_missing, n) = (rate, None, n + 1),
-                Ok(None) => {}
-                Err(()) => return Ok(filled),
+        for r in &mut s.doc.online_refunds {
+            if let Some(rate) = found(r.id, fx) {
+                (r.rate, r.rate_missing, n) = (rate, None, n + 1);
             }
         }
         if n == 0 {
@@ -851,16 +896,10 @@ pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<u
             Err(e) => tracing::warn!("exchange rate of invoice {} not filled: {e:?}", s.id),
         }
     }
-    for e in crate::expenses::load_range(st, ctx, None, None).await? {
-        let (fx, mut rates) = (e.data.fx(), BTreeMap::new());
-        for p in e.data.paid().iter().filter(|p| p.rate.is_none()) {
-            let Some(missing) = &p.rate_missing else { continue };
-            match found(&e.data.currency, fx, Some(&p.date), missing).await {
-                Ok(Some(rate)) => _ = rates.insert(p.id, rate),
-                Ok(None) => {}
-                Err(()) => return Ok(filled),
-            }
-        }
+    for e in bills {
+        let fx = e.data.fx();
+        let rates: BTreeMap<Uuid, Option<Decimal>> =
+            e.data.paid().iter().filter_map(|p| Some((p.id, found(p.id, fx)?))).collect();
         if rates.is_empty() {
             continue;
         }
@@ -918,7 +957,7 @@ pub(crate) async fn quote(
     if p.keyed && key.is_none() {
         return Err(key_missing(p));
     }
-    let slot = if p.keyed { format!("{}:{}", p.id, ctx.id) } else { p.id.to_string() };
+    let slot = slot(p, ctx);
     // Nothing is published ahead: a future day takes today's (or the latest) rate.
     let date = date.min(invoices::today());
     find(st, &Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: false, strict }, currency, date).await
@@ -1113,14 +1152,7 @@ async fn put_settings(
     if let Some(k) = &key
         && p.keyed
     {
-        let ask = Ask {
-            p,
-            key: Some(k),
-            slot: format!("{}:{}", p.id, ctx.id),
-            company: Some(ctx.id),
-            fresh: true,
-            strict: false,
-        };
+        let ask = Ask { p, key: Some(k), slot: slot(p, &ctx), company: Some(ctx.id), fresh: true, strict: false };
         find(&st, &ask, "USD", invoices::today()).await?;
     }
     let settings = Settings { provider: p.id.into(), api_key };
@@ -1142,8 +1174,7 @@ async fn test_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult
     if p.keyed && key.is_none() {
         return Err(key_missing(p));
     }
-    let slot = if p.keyed { format!("{}:{}", p.id, ctx.id) } else { p.id.to_string() };
-    let ask = Ask { p, key: key.as_deref(), slot, company: Some(ctx.id), fresh: true, strict: false };
+    let ask = Ask { p, key: key.as_deref(), slot: slot(p, &ctx), company: Some(ctx.id), fresh: true, strict: false };
     Ok(Json(find(&st, &ask, "USD", invoices::today()).await?))
 }
 

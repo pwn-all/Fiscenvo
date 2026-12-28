@@ -232,14 +232,15 @@ async fn talk(
     c.command(Data).await?;
     *handed_over = true;
     c.message(&text).await?;
-    // The letter is taken: a slow goodbye changes nothing.
-    let _ = tokio::time::timeout(Duration::from_secs(5), c.quit()).await;
+    // The letter is taken, whatever time is left: nobody waits for the goodbye.
+    tokio::spawn(async move { tokio::time::timeout(Duration::from_secs(5), c.quit()).await.is_ok() });
     Ok(())
 }
 
 /// A failure by kind, without the server's text.
 fn category(e: &lettre::transport::smtp::Error) -> &'static str {
-    let auth_code = e.status().is_some_and(|c| ["454", "530", "534", "535", "538"].contains(&c.to_string().as_str()));
+    // Not 454, which says that the server cannot check the password (or offer TLS) right now (RFC 4954, RFC 3207).
+    let auth_code = e.status().is_some_and(|c| ["530", "534", "535", "538"].contains(&c.to_string().as_str()));
     // lettre reports a server without STARTTLS as a client error.
     if e.is_tls() || (e.is_client() && e.to_string().contains("STARTTLS")) {
         "tls_failed"

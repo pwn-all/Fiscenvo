@@ -725,15 +725,18 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
         sqlx::query(days).execute(&db).await.unwrap();
     };
     forget().await;
-    // The Central Bank answering for every day, EUR at 4.30; the usual test configuration reaches nobody.
+    // The Central Bank answering for every day but 3 October, EUR at 4.30; the usual test configuration reaches nobody.
     let router = axum::Router::new().route(
         "/umbraco/Surface/Exchange/GetExchangeRateAllCurrencyDate",
         get(|Query(q): Query<std::collections::HashMap<String, String>>| async move {
+            if q["dateTime"] == "2018-10-03" {
+                return (StatusCode::INTERNAL_SERVER_ERROR, "maintenance").into_response();
+            }
             let day = fiscenvo::validate::parse_date(&q["dateTime"]).unwrap();
             let stamp =
                 day.format(time::macros::format_description!("[day padding:none] [month repr:long] [year]")).unwrap();
             let page = fixture("cbuae-2026-12-10.html").replace("10 December 2026", &stamp).replace("3.976719", "4.3");
-            Html(page)
+            Html(page).into_response()
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -751,10 +754,8 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
         "vat_registered": true, "trn": "100123456700003",
         "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }, "bank": { "iban": "AE070331234567890123456" }
     });
-    let cid = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await["company"]["id"]
-        .as_str()
-        .unwrap()
-        .to_string();
+    let company = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let cid = company["company"]["id"].as_str().unwrap().to_string();
     let base = format!("/api/companies/{cid}");
     let id = |v: &Value| v["id"].as_str().unwrap().to_string();
     let customer = owner
@@ -771,7 +772,7 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
         d
     };
     let (unsaid, typed) = (invoice(&mut owner, "2018-10-01").await, invoice(&mut owner, "2018-10-01").await);
-    let closed = invoice(&mut owner, "2018-09-15").await;
+    let (closed, refused) = (invoice(&mut owner, "2018-09-15").await, invoice(&mut owner, "2018-10-01").await);
     let bill = json!({ "date": "2018-10-01", "due_date": "2018-10-31", "supplier_name": "Cloud Inc", "supplier_country": "US",
                        "document_number": "C-1", "description": "Hosting", "category": "software", "currency": "EUR", "exchange_rate": "4",
                        "net_amount": "10000", "vat_amount": "0", "treatment": "reverse_charge", "recoverable_percent": "100" });
@@ -787,6 +788,7 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
     let p = paid(&mut owner, &typed, pay("2018-10-09", "10500", Some("4.1"))).await;
     assert_eq!((p["rate"].as_str(), p.get("rate_missing")), (Some("4.1"), None), "{p}");
     paid(&mut owner, &closed, pay("2018-09-30", "1", None)).await;
+    paid(&mut owner, &refused, pay("2018-10-03", "1", None)).await;
     let mut body = pay("2018-10-09", "10000", None);
     body["method"] = json!("bank_transfer");
     owner.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(body)).await;
@@ -795,7 +797,39 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
         let all = close["checks"].as_array().unwrap();
         all.iter().find(|c| c["key"] == "payments_without_rate").unwrap()["count"].clone()
     };
-    assert_eq!(waiting(&mut owner).await, 3);
+    assert_eq!(waiting(&mut owner).await, 4);
+
+    // --- A refund the provider sent back, taken out of the books again: both stay at the rate the refund was booked at,
+    // so the bank ends where it was, whatever the day's rate turns out to be ----------------------------------------
+    let sale = invoice(&mut owner, "2018-10-01").await;
+    let receipt = paid(&mut owner, &sale, pay("2018-10-01", "10500", Some("4"))).await["id"].clone();
+    let note = id(&owner.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await);
+    owner.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    let (refund, booked) = (uuid::Uuid::now_v7().to_string(), uuid::Uuid::now_v7().to_string());
+    let key = company["recovery_key"].as_str().unwrap();
+    let at = "2018-10-09T08:00:00Z";
+    common::edit_sealed(&db, &base, key, "invoices", &note, |d| {
+        d["payments"] = json!([{ "id": booked, "date": "2018-10-09", "amount": "100.00", "method": "54", "reference": "re_1",
+                                 "online": true, "provider": "stripe", "rate_missing": "2018-10-09" }]);
+    })
+    .await;
+    common::edit_sealed(&db, &base, key, "invoices", &sale, |d| {
+        d["online_refunds"] = json!([{ "id": refund, "credit_note_id": note, "payment_id": receipt, "provider": "stripe",
+            "payment_reference": "pi_1", "amount": "100.00", "status": "refunded", "reference": "re_1", "created_at": at,
+            "recorded": booked, "returned_at": at }]);
+    })
+    .await;
+    assert_eq!(waiting(&mut owner).await, 5);
+    owner.ok("POST", &format!("{base}/invoices/{note}/refunds/{refund}/reverse"), None).await;
+    let refunded = async |b: &mut Browser| -> Vec<(String, bool, bool)> {
+        let n = b.ok("GET", &format!("{base}/invoices/{note}"), None).await;
+        let all = n["payments"].as_array().unwrap().iter();
+        all.map(|p| (p["amount"].as_str().unwrap().into(), p.get("rate").is_some(), p.get("rate_missing").is_some()))
+            .collect()
+    };
+    let both = vec![("100.00".to_string(), false, false), ("-100.00".to_string(), false, false)];
+    assert_eq!(refunded(&mut owner).await, both);
+    assert_eq!(waiting(&mut owner).await, 4);
     owner.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2018-09-30" }))).await;
 
     // --- The rates still away: nothing changes. Back: each open one gets its own day's --------------------------------
@@ -805,8 +839,12 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
     };
     assert_eq!(automate(&mut owner).await, 0);
     owner.app = back;
+    // The day the provider says nothing about keeps neither the other invoice nor the bill waiting.
     assert_eq!(automate(&mut owner).await, 2);
     assert_eq!(automate(&mut owner).await, 0, "once");
+    assert_eq!(refunded(&mut owner).await, both);
+    let p = owner.ok("GET", &format!("{base}/invoices/{refused}"), None).await["payments"][0].clone();
+    assert_eq!((p.get("rate"), p["rate_missing"].as_str()), (None, Some("2018-10-03")), "{p}");
     let first = async |b: &mut Browser, path: String| b.ok("GET", &path, None).await["payments"][0].clone();
     for path in [format!("{base}/invoices/{unsaid}"), format!("{base}/expenses/{bill}")] {
         let p = first(&mut owner, path).await;
@@ -818,6 +856,6 @@ async fn a_payment_recorded_without_the_rates_gets_its_rate_later() {
     let tb = owner.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2018-10-31"), None).await;
     let fx = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "7300").unwrap().clone();
     assert_eq!(fx["credit"], "1200.00", "3,150.00 + 1,050.00 - 3,000.00: {fx}");
-    assert_eq!(waiting(&mut owner).await, 0, "the closed period's own is not this period's");
+    assert_eq!(waiting(&mut owner).await, 1, "the closed period's own is not this period's");
     forget().await;
 }

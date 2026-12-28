@@ -21,7 +21,7 @@ Application instances keep nothing in memory that others need. Everything shared
 | Sessions, OAuth codes and tokens, WebAuthn challenges | regular tables | Any instance can serve any request; no sticky sessions. |
 | Rate-limit counters, request-signature replay cache | `rate_limits`, `seen_signatures` (UNLOGGED) | One write per guarded request (about 0.4 ms on a local database). |
 | Writes in progress and answers of the last 24 hours, for repeated requests | `idempotency_keys` | Two small writes per change, plus the encrypted answer (at most 1 MiB). A running write says every 10 seconds that it lives, so a dead instance is noticed ([SECURITY-MODEL.md](SECURITY-MODEL.md#answers-kept-for-repeated-requests)). |
-| Security-alert outbox | `audit_log.alert_pending`, `job_leases` | One instance at a time sends the pending alerts, each marked done once its letters were handled. |
+| Security-alert outbox | `audit_log.alert_pending`, `job_leases` | One instance at a time sends the pending alerts, each counted and marked done once its letters were handled: one that stops in between leaves the alert to the next, which may send it a second time. |
 | Webhook outbox | `webhook_endpoints.busy_until`, `webhook_deliveries` | An endpoint is claimed by one instance (`FOR UPDATE SKIP LOCKED`, a two-minute lease) for its next deliveries. |
 | Letters waiting to be sent again | memory of the instance that sent them | The exception: a restart within the hour drops them ([Letters refused for now](#letters-refused-for-now)). |
 | Hourly housekeeping, bank automation, bank-feed syncs, outreach and messenger workers | `job_leases` | One instance runs each job; a second request for the same company is skipped. A lease expires after 10 minutes (so a dead instance never blocks the job) and is released only by the acquisition that holds it; bank-feed syncs stop after 8 minutes and resume next time. |
@@ -137,7 +137,7 @@ No request waits for ever, and one company cannot take all connections of an ins
 | ---- | ----- | ---- |
 | A transaction waits for its turn (at most 8 of the 20 connections, 4 of them for one company, belong to transactions that need a second connection; 2 more to full backups and restores) | 30 seconds, holding nothing | `503 busy` |
 | A request waits for a free connection, or for the database to accept one | 5 seconds | `503 busy` |
-| A connection is asked whether it lives, before each use and after it | 1 second | It is closed and replaced |
+| A connection is asked whether it lives, before each use and after it | 1 second (a last question after it, asked right after an answer, has no limit of its own: a connection that falls silent at that very moment keeps its place until its TCP connection ends) | It is closed and replaced |
 | A statement waits for a record another request is changing (`lock_timeout`) | 10 seconds | `409 busy` |
 | A transaction says nothing (`idle_in_transaction_session_timeout`): its server hangs | 60 seconds; 10 minutes for closing books, filing, key rotation, backup and restore; 1 hour for the delivery of security alerts | PostgreSQL ends it and frees its records |
 | A server is gone without closing its connections (PostgreSQL's TCP keepalives) | 60 seconds | PostgreSQL ends its sessions |
@@ -195,7 +195,8 @@ archive_timeout = 60
   waiting, and keep `/tmp` on a disk with room for it. A restore runs in one transaction. Each job has its own folder
   there (`fiscenvo-backup-…`, the files inside encrypted), deleted with the job. What a server that stopped in the middle
   leaves is deleted when an instance on that disk starts and every hour after: a folder in use is locked by its process
-  and never touched, one without a lock goes after a day without changes.
+  and never touched, one on a disk where files cannot be locked goes after a day without changes. Only folders with the
+  exact name the app gives them and its lock file inside are deleted, never one you put there.
 - The audit log is never purged by the application. Keep it in backups for at least as long as tax
   records (5 years for VAT, 15 years for VAT records related to real estate, Executive Regulation
   Art. 71(2); 7 years for Corporate Tax).
@@ -279,7 +280,7 @@ Settings → Security. Without SMTP the events are still recorded and shown, but
 One letter, connecting and the whole dialogue included, takes at most 60 seconds, through the instance's server or a
 company's. What the app sends in the background (invitations, password resets, address confirmations, alerts and
 notices) goes again after 1, 5, 15 and 40 minutes when the mail server asks to repeat it later (a `4xx`, such as
-greylisting) or cannot be reached. A refusal for good (`5xx`), a TLS or sign-in error is logged and not repeated, and
+greylisting or a sign-in that cannot be checked right now) or cannot be reached. A refusal for good (`5xx`), a TLS or sign-in error is logged and not repeated, and
 neither is a letter whose text was handed over without a reply: it may have arrived. The letters that wait are held in
 memory only, because their links are secrets that are not written to the database: a restart within the hour drops them
 (the log names the place in the code each came from). Invite the person or ask for the link again.

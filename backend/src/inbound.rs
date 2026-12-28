@@ -2052,7 +2052,7 @@ async fn inbox_create(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
 async fn inbox_delete(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
     open_pending(&st, &ctx).await?; // nothing sealed may be left without its key
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Deliveries hold the inbox `FOR KEY SHARE` while they store: once locked here, any that got the key
     // has stored its document, and later ones find no inbox.
     sqlx::query("SELECT 1 FROM inboxes WHERE company_id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
@@ -2093,7 +2093,7 @@ async fn receive(State(st): State<AppState>, Path(token): Path<String>, req: Req
     let public: [u8; 32] =
         row.get::<Vec<u8>, _>("public_key").try_into().map_err(|_| AppError::internal("bad inbox key"))?;
     let id = Uuid::now_v7();
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // The inbox (with this key) must still exist when the document is stored: see `inbox_delete`.
     sqlx::query("SELECT 1 FROM inboxes WHERE company_id = $1 AND public_key = $2 FOR KEY SHARE")
         .bind(company)

@@ -212,20 +212,30 @@ pub(crate) async fn settled_by(
     on: Date,
 ) -> AppResult<Option<bool>> {
     mark_unsealed(db, company).await?;
-    let row: Option<(Date, Option<Date>)> = sqlx::query_as(
-        "SELECT on_date, settled_on FROM tax_account_entries WHERE company_id = $1 AND kind = $2 AND period_start = $3 \
-         AND entry = 'assessed' AND disclosure_id IS NULL",
+    let row: Option<(Date, Option<Date>, Option<Vec<Date>>)> = sqlx::query_as(
+        "SELECT on_date, settled_on, settled_changes FROM tax_account_entries WHERE company_id = $1 AND kind = $2 \
+         AND period_start = $3 AND entry = 'assessed' AND disclosure_id IS NULL",
     )
     .bind(company)
     .bind(kind)
     .bind(start)
     .fetch_optional(db)
     .await?;
-    Ok(row.map(|(filed, settled)| filed <= on && settled.is_some_and(|d| d <= on)))
+    Ok(row.map(|(filed, settled, changes)| match changes {
+        Some(changes) => settled_at(&changes, on),
+        // Marked before the days were kept, until the representative's next visit (`seal_existing`).
+        None => filed <= on && settled.is_some_and(|d| d <= on),
+    }))
 }
 
-/// Writes what the reminders read without the company key (`settled_on`, `credit_until`) from the whole account.
-/// Neither depends on the day it is worked out: only entries settle a return or use a credit.
+/// Whether nothing was owed at the end of the day `on`: `changes` as in [`Obligation::changes`].
+fn settled_at(changes: &[Date], on: Date) -> bool {
+    changes.iter().filter(|d| **d <= on).count() % 2 == 1
+}
+
+/// Writes what is read without the company key from the whole account: for the reminders `settled_on` and
+/// `credit_until`, for the members of a VAT group (`settled_by`) `settled_changes`. None depends on the day it is worked
+/// out: only entries settle a return or use a credit.
 async fn mark(tx: &mut sqlx::PgConnection, company: Uuid, entries: &[Entry], acc: &Account) -> AppResult<()> {
     let settled: HashMap<Uuid, Date> = acc
         .obligations
@@ -233,18 +243,24 @@ async fn mark(tx: &mut sqlx::PgConnection, company: Uuid, entries: &[Entry], acc
         .filter(|o| o.outstanding.is_zero())
         .filter_map(|o| Some((o.id, o.settled_on?)))
         .collect();
+    // Each as an array's text: SQL has no array of arrays of different lengths.
+    let list = |days: &[Date]| format!("{{{}}}", days.iter().map(|d| d.to_string()).collect::<Vec<_>>().join(","));
+    let changes: HashMap<Uuid, String> = acc.obligations.iter().map(|o| (o.id, list(&o.changes))).collect();
     let credit: HashMap<Uuid, Date> =
         acc.lots.iter().filter(|l| l.remaining > Decimal::ZERO).map(|l| (l.id, l.refund_by)).collect();
     sqlx::query(
-        "UPDATE tax_account_entries e SET settled_on = x.settled, credit_until = x.credit \
-         FROM unnest($2::uuid[], $3::date[], $4::date[]) AS x(id, settled, credit) \
+        "UPDATE tax_account_entries e \
+         SET settled_on = x.settled, credit_until = x.credit, settled_changes = x.changes::date[] \
+         FROM unnest($2::uuid[], $3::date[], $4::date[], $5::text[]) AS x(id, settled, credit, changes) \
          WHERE e.id = x.id AND e.company_id = $1 \
-           AND (e.settled_on, e.credit_until) IS DISTINCT FROM (x.settled, x.credit)",
+           AND (e.settled_on, e.credit_until, e.settled_changes) \
+               IS DISTINCT FROM (x.settled, x.credit, x.changes::date[])",
     )
     .bind(company)
     .bind(entries.iter().map(|e| e.id).collect::<Vec<_>>())
     .bind(entries.iter().map(|e| settled.get(&e.id).copied()).collect::<Vec<_>>())
     .bind(entries.iter().map(|e| credit.get(&e.id).copied()).collect::<Vec<_>>())
+    .bind(entries.iter().map(|e| changes.get(&e.id).cloned()).collect::<Vec<_>>())
     .execute(tx)
     .await?;
     Ok(())
@@ -267,7 +283,8 @@ async fn mark_unsealed(db: &PgPool, company: Uuid) -> AppResult<()> {
     Ok(())
 }
 
-/// Seals the entries still in the old columns, in the caller's transaction holding the account's lock.
+/// Seals the entries still in the old columns, in the caller's transaction holding the account's lock, and marks the
+/// account: whoever reads it without the key (`mark_unsealed`) can work nothing out of sealed entries.
 async fn seal_plain(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
     let rows: Vec<(Uuid, String, Option<String>)> = sqlx::query_as(
         "SELECT id, amount::text, reference FROM tax_account_entries WHERE company_id = $1 AND data IS NULL FOR UPDATE",
@@ -283,17 +300,28 @@ async fn seal_plain(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<
             .execute(&mut *tx)
             .await?;
     }
+    if !rows.is_empty() {
+        remark(tx, ctx).await?;
+    }
     Ok(())
 }
 
-/// The company's visit with its key: entries made before amounts were sealed are sealed, once.
+async fn remark(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
+    let entries = load_tx(tx, ctx).await?;
+    mark(tx, ctx.id, &entries, &compute(&entries, filings::today())).await
+}
+
+/// The company's visit with its key: entries made before amounts were sealed are sealed, and returns marked before the
+/// days they were settled were kept get them, once.
 pub(crate) async fn seal_existing(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
-    let plain: bool =
-        sqlx::query_scalar("SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 AND data IS NULL)")
-            .bind(ctx.id)
-            .fetch_one(&st.db)
-            .await?;
-    if plain {
+    let old: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM tax_account_entries WHERE company_id = $1 \
+         AND (data IS NULL OR (entry = 'assessed' AND settled_changes IS NULL)))",
+    )
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    if old {
         let mut tx = ctx.begin(&st.db).await?;
         restored(&mut tx, ctx).await?;
         tx.commit().await?;
@@ -304,8 +332,7 @@ pub(crate) async fn seal_existing(st: &AppState, ctx: &CompanyCtx) -> AppResult<
 /// The entries as a backup brought them, of any age: all sealed, and marked by what they say themselves.
 pub(crate) async fn restored(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<()> {
     lock_sealed(tx, ctx).await?;
-    let entries = load_tx(tx, ctx).await?;
-    mark(tx, ctx.id, &entries, &compute(&entries, filings::today())).await
+    remark(tx, ctx).await
 }
 
 /// One return's or disclosure's settlement.
@@ -337,6 +364,10 @@ pub struct Obligation {
     pub state: &'static str,
     #[serde(skip)]
     settlements: Vec<(Date, Decimal)>,
+    /// The days at whose end it turned from owed to settled (the first, third…) or back (the second, fourth…): a penalty
+    /// can follow a payment.
+    #[serde(skip)]
+    changes: Vec<Date>,
 }
 
 /// A credit with what used it.
@@ -598,6 +629,7 @@ fn replay(entries: &[Entry], today: Date) -> (Account, BTreeMap<Uuid, Decimal>) 
                 settled_on: None,
                 state: "unpaid",
                 settlements: Vec::new(),
+                changes: Vec::new(),
             }),
             "assessed" => {
                 let source = if e.disclosure_id.is_some() { "disclosure" } else { "return" };
@@ -619,6 +651,7 @@ fn replay(entries: &[Entry], today: Date) -> (Account, BTreeMap<Uuid, Decimal>) 
                     settled_on: Some(e.on_date),
                     state: "paid",
                     settlements: Vec::new(),
+                    changes: Vec::new(),
                 });
                 if e.amount < Decimal::ZERO {
                     acc.lots.push(Lot::new(e, source, -e.amount, origin));
@@ -700,6 +733,11 @@ fn replay(entries: &[Entry], today: Date) -> (Account, BTreeMap<Uuid, Decimal>) 
         // Also settle days without draws and credits restored by a refusal.
         if sorted.get(n + 1).is_none_or(|next| next.0 != on) {
             settle(&mut acc, on);
+            for o in &mut acc.obligations {
+                if o.outstanding.is_zero() != settled_at(&o.changes, on) {
+                    o.changes.push(on);
+                }
+            }
         }
     }
     for o in &mut acc.obligations {
@@ -1017,19 +1055,22 @@ pub fn routes() -> Router<AppState> {
 
 /// The account, its entries, and the returns and disclosures it knows (for the forms' pickers).
 pub async fn account_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
-    let entries = load(&st.db, ctx).await?;
+    Ok(shown(&load(&st.db, ctx).await?))
+}
+
+fn shown(entries: &[Entry]) -> Value {
     let today = filings::today();
-    let acc = compute(&entries, today);
+    let acc = compute(entries, today);
     let available: BTreeMap<&str, Decimal> = KINDS.iter().map(|k| (*k, acc.available(k, today))).collect();
     let refundable: BTreeMap<&str, Decimal> = KINDS.iter().map(|k| (*k, acc.refundable(k, today))).collect();
     let outstanding: BTreeMap<&str, Decimal> = KINDS
         .iter()
         .map(|k| (*k, acc.obligations.iter().filter(|o| o.kind == *k).map(|o| o.outstanding).sum()))
         .collect();
-    Ok(json!({
+    json!({
         "obligations": acc.obligations, "lots": acc.lots, "refunds": acc.refunds,
         "entries": entries, "available": available, "refundable": refundable, "outstanding": outstanding,
-    }))
+    })
 }
 
 async fn read(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
@@ -1204,8 +1245,10 @@ async fn add(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Entr
                 "disclosure_id": new.disclosure_id, "bank_tx_id": new.bank_tx_id }),
     )
     .await?;
+    // Read before the commit: after it, nothing may fail.
+    let out = shown(&load_tx(&mut tx, &ctx).await?);
     tx.commit().await?;
-    Ok((StatusCode::CREATED, Json(account_json(&st, &ctx).await?)).into_response())
+    Ok((StatusCode::CREATED, Json(out)).into_response())
 }
 
 /// Removes an entry recorded by mistake; an assessment stays (filing wrote it), and a refund request goes only once
@@ -1247,8 +1290,9 @@ async fn remove(
         .await?;
     check_draws(&mut tx, &ctx, &before, false).await?;
     ctx.audit_tx(&mut tx, "tax_account.entry_removed", json!({ "entry_id": id, "entry": entry })).await?;
+    let out = shown(&load_tx(&mut tx, &ctx).await?);
     tx.commit().await?;
-    Ok(Json(account_json(&st, &ctx).await?))
+    Ok(Json(out))
 }
 
 #[derive(Deserialize)]
@@ -1463,6 +1507,29 @@ mod tests {
 
     fn assessed(start: Date, end: Date, due: Date, amount: &str, on: Date) -> Entry {
         Entry { due_on: Some(due), origin_end: Some(end), ..entry("assessed", "vat", Some(start), amount, on) }
+    }
+
+    /// What a member of a VAT group is told of a day is what the account showed at its end: 100 assessed on 20 July and
+    /// paid on 25 July, a penalty of 20 on 1 August paid on 1 October, 10 too much on 20 October.
+    #[test]
+    fn settled_days_match_the_account_of_each_day() {
+        let start = date!(2026 - 04 - 01);
+        let entries = [
+            // Dated before the return was marked filed: it counts from then.
+            entry("payment", "vat", Some(start), "30", date!(2026 - 07 - 10)),
+            assessed(start, date!(2026 - 06 - 30), date!(2026 - 07 - 28), "100", date!(2026 - 07 - 20)),
+            entry("payment", "vat", Some(start), "70", date!(2026 - 07 - 25)),
+            entry("penalty", "vat", Some(start), "20", date!(2026 - 08 - 01)),
+            entry("payment", "vat", Some(start), "20", date!(2026 - 10 - 01)),
+            entry("payment", "vat", Some(start), "10", date!(2026 - 10 - 20)),
+        ];
+        let changes = compute(&entries, date!(2026 - 12 - 01)).obligations[0].changes.clone();
+        assert_eq!(changes, [date!(2026 - 07 - 25), date!(2026 - 08 - 01), date!(2026 - 10 - 01)]);
+        for day in std::iter::successors(Some(date!(2026 - 07 - 01)), |d| d.next_day()).take(150) {
+            let then: Vec<Entry> = entries.iter().filter(|e| e.on_date <= day).cloned().collect();
+            let owed = compute(&then, day).obligation("vat", start).map(|o| o.outstanding);
+            assert_eq!(settled_at(&changes, day), owed.is_some_and(|o| o.is_zero()), "{day}");
+        }
     }
 
     #[test]

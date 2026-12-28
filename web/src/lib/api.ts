@@ -29,6 +29,9 @@ const SESSION_ERRORS = new Set([
 /** The server took the write but cannot say (yet) what came of it: like a lost answer, status 0. */
 const OPEN = new Set(['request_running', 'request_interrupted', 'request_done']);
 
+/** Refusals that do not judge the request: someone else is at work, or the person has something else to do first. */
+const UNHEARD = new Set(['busy', 'request_running', 'mfa_setup_required', 'password_change_required']);
+
 let unauthorizedHook: ((reason: string, background: boolean) => boolean) | null = null;
 /** Called when the session is lost: true when the page stays (someone signs in over it), else the app's state is cleared
  * before the way to /login. */
@@ -102,8 +105,9 @@ async function request<T>(method: string, path: string, body: string | undefined
 			if (retried) throw lost();
 			return request(method, path, body, read, background, true);
 		}
-		// A lost session says nothing of an earlier attempt, which may be done; nor does a gateway's page.
-		if (data.error && res.status !== 401 && data.error !== 'request_running') unanswered.delete(write);
+		// Only a clear refusal of the request itself ends its key. Anything else (a gateway's page, a server that failed or is
+		// busy, a lost session) may come before the server looked whether an earlier attempt is done.
+		if (data.error && res.status < 500 && ![401, 408, 429].includes(res.status) && !UNHEARD.has(data.error)) unanswered.delete(write);
 		const err = new ApiError(OPEN.has(data.error ?? '') ? 0 : res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields, data);
 		// A stale timestamp is rejected without revoking the session: retry once with the corrected clock.
 		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, read, background, true);

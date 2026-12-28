@@ -254,7 +254,8 @@ Export, check and restore run as background jobs started by the member's request
 company key in memory only while it runs (the server has no company key of its own), and the browser
 polls the job. One job runs per company at a time. A job reports at least once a minute; one silent for 10 minutes (its
 instance stopped) is `failed` with `interrupted`, for every request alike: a restore can be checked again from the
-files already uploaded, take more files or be deleted, and the company's next job can start.
+files already uploaded, take more files or be deleted, and the company's next job can start. A restore writes its end
+together with the restored records, so it never counts as failed once they are there.
 
 The export reads one consistent snapshot (`REPEATABLE READ`) table by table with a database cursor: memory
 holds one row and one data entry of up to 4 MiB; parts are written to the instance's temporary directory

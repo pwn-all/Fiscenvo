@@ -322,12 +322,16 @@ Without the header each request is an action of its own.
 | Answer to the repeated request | Meaning |
 | ------------------------------ | ------- |
 | the first answer | it was done, once |
-| it runs | the first one was refused (4xx, 5xx, a tool's error over MCP): the key is free again, for a corrected body too |
+| it runs | the first one ended without a success (4xx, 5xx, a tool's error over MCP) and had saved nothing: the key is free again, for a corrected body too |
+| the first refusal again | the first one was refused (4xx, a tool's error over MCP) after it had saved a part of its work, for example a plugin's action that asks for a confirmation after its first steps. For what comes next, use a new key |
 | `409 request_running` | the first one still runs after a wait of 30 seconds: send it again later, with the same key |
-| `409 request_done` | done, but the answer is not kept: one above 1 MiB (a large PDF or ZIP), or sent as a stream |
+| `409 request_done` | done, but the answer is not kept: one above 1 MiB (a large PDF or ZIP) or sent as a stream. Or done at least in part, and it then ended with an answer that says "try again" (5xx, 401, 408, 429, `409 busy`): look at what was saved |
 | `409 request_interrupted` | the server stopped while it worked on it, or it took longer than its limit: look whether it was saved, then use a new key |
 | `422 idempotency_key_reused` | the key was used with another method, path or body |
 | `400 bad_idempotency_key` | the key is not a UUID |
+
+Keep the key as long as you do not know what became of the request: after a lost answer, a 5xx, 401, 408, 429, `409 busy` or
+`409 request_running`. A success or any other refusal ends it.
 
 A key belongs to the user: another user's equal key is another action. Uploads (JSON with the file inside) work like any
 write. Reads and the routes used without a session (signing in, registration, recovery, share links, webhooks received) ignore
@@ -2713,7 +2717,7 @@ type WebhookDelivery = { id: string; event_id: string; type: string; state: "pen
 | DELETE | `/api/companies/:cid/webhooks/:id` | – | `204` |
 | GET | `/api/companies/:cid/webhooks/:id/deliveries` | – | `WebhookDelivery[]` (latest 50) |
 | POST | `/api/companies/:cid/webhooks/:id/test` | – | `{ok, status, error, duration_ms}`: a `webhook.test` event sent now |
-| POST | `/api/companies/:cid/webhooks/:id/deliveries/:did/redeliver` | – | `202`: queued again |
+| POST | `/api/companies/:cid/webhooks/:id/deliveries/:did/redeliver` | – | `204`: queued again |
 
 Errors: `409 webhooks_disabled`; `422` with `url`: `invalid_url`, `https_required`, `private_address`,
 `unresolved`, `residency_blocked`, `too_many` (20 endpoints per company); `events`: `required`, `invalid`.

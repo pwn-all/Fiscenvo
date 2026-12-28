@@ -349,8 +349,8 @@ pub async fn worker(st: AppState) {
 const ROUND: std::time::Duration = std::time::Duration::from_secs(7 * 60);
 
 /// Sends every pending alert, oldest first; returns the number of emails sent. An alert stays pending until its letters
-/// were handled, so a crash part-way sends it again rather than losing it; the per-recipient rate limit keeps such
-/// repeats rare. A letter the mail server asks to repeat later goes again in the background (`mail::send_later_with`).
+/// were handled, and the per-recipient limits count those handled, so a crash part-way sends it again rather than losing
+/// it. A letter the mail server asks to repeat later goes again in the background (`mail::send_later_with`).
 pub async fn deliver_pending(st: &AppState) -> AppResult<usize> {
     crate::with_lease(&st.db, "security-alerts", send_pending(st)).await?.unwrap_or(Ok(0))
 }
@@ -386,18 +386,23 @@ async fn send_one(st: &AppState, mailer: &std::sync::Arc<mail::Mailer>, r: &sqlx
     let company: Option<Uuid> = r.get("company_id");
     let details: Value = serde_json::from_str(&r.get::<String, _>("details")).unwrap_or_default();
     let body = body(st, alert, company, r.get("user_id"), r.get("ip"), r.get("created_at")).await?;
+    let scope = company.map(|c| c.to_string()).unwrap_or_default();
+    let limits =
+        |email: &str| [(format!("alert:{action}:{scope}:{email}"), 1, 900), (format!("alert:{email}"), 20, 3600)];
     let mut to = Vec::new();
     for email in recipients(st, alert.to, company, r.get("user_id"), &details).await? {
-        let scope = company.map(|c| c.to_string()).unwrap_or_default();
-        let limited = st.guard.hit(&format!("alert:{action}:{scope}:{email}"), 1, 900).await.is_err()
-            || st.guard.hit(&format!("alert:{email}"), 20, 3600).await.is_err();
-        if !limited {
+        let [(event, once, _), (all, many, _)] = limits(&email);
+        if !st.guard.spent(&event, once).await? && !st.guard.spent(&all, many).await? {
             to.push(email);
         }
     }
     // Side by side: a server that hangs costs one letter's time, however many the recipients.
     let letters =
         futures_util::future::join_all(to.iter().map(|email| mailer.send(email, SUBJECT, body.clone()))).await;
+    // Counted after the letters: a server that stops in between sends one twice, never none.
+    for (key, max, window) in to.iter().flat_map(|email| limits(email)) {
+        let _ = st.guard.hit(&key, max, window).await;
+    }
     let (mut sent, mut again) = (0, Vec::new());
     for (email, letter) in to.into_iter().zip(letters) {
         match letter {

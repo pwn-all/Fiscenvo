@@ -306,7 +306,12 @@ async fn claim_endpoint(st: &AppState) -> AppResult<Option<(Uuid, OffsetDateTime
            ORDER BY busy.n, due.since LIMIT 1 FOR UPDATE OF e SKIP LOCKED) \
          RETURNING id, busy_until"
     );
-    Ok(sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(COMPANY_LANES).fetch_optional(&st.db).await?)
+    // One claim at a time, over all instances: two at once would both count the company's lanes before either took one.
+    let mut tx = crate::db::begin(&st.db).await?;
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended('webhook-claim', 0))").execute(&mut *tx).await?;
+    let claim = sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(COMPANY_LANES).fetch_optional(&mut *tx).await?;
+    tx.commit().await?;
+    Ok(claim)
 }
 
 /// Sends a claimed endpoint's due deliveries one after another until none is left, one fails or the claim's time is
@@ -437,7 +442,7 @@ async fn deliver_one(
                 // Endpoint first, then the claim: the same order as any delete of the endpoint (which cascades
                 // to its deliveries), so two of these or an API delete cannot deadlock. A worker that took the
                 // delivery over meanwhile wins.
-                let mut tx = st.db.begin().await?;
+                let mut tx = crate::db::begin(&st.db).await?;
                 // Encrypted anew at every change, so the same bytes are the same address.
                 let same = "id = $1 AND url IS NOT DISTINCT FROM $2 AND url_enc IS NOT DISTINCT FROM $3";
                 let target: Option<i32> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
@@ -816,7 +821,7 @@ async fn test(
     let key = enabled_key(&st)?;
     st.guard.hit(&format!("webhook-test:{id}"), 10, 600).await?;
     let (event, delivery) = (Uuid::now_v7(), Uuid::now_v7());
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     sqlx::query("INSERT INTO webhook_events (id, company_id, type, data) VALUES ($1, $2, $3, $4::jsonb)")
         .bind(event)
         .bind(ctx.id)
@@ -869,7 +874,7 @@ async fn redeliver(
     }
     // Asked for by a person: not held back by the endpoint's last failure.
     sqlx::query("UPDATE webhook_endpoints SET held_until = NULL WHERE id = $1").bind(id).execute(&st.db).await?;
-    Ok(StatusCode::ACCEPTED)
+    Ok(StatusCode::NO_CONTENT)
 }
 
 // ---------------------------------------------------------------------------

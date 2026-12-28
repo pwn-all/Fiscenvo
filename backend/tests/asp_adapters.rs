@@ -20,7 +20,8 @@ use tokio::sync::Notify;
 const TIN: &str = "1001234567";
 const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
 
-/// What the fake providers hold. `lose` makes the next filing succeed while its answer is an error; `garble`
+/// What the fake providers hold. `lose` makes the next filing succeed while its answer is an error, `hang` while no
+/// answer comes at all; `garble`
 /// answers the next Flick status with a proxy's HTML page (200). `acube_logins` counts A-Cube sign-ins,
 /// `acube_pages` the pages of its outgoing list read, `acube_body` keeps the last XML A-Cube received, `tdd`
 /// makes A-Cube serve Tax Data Documents (`tdd_html`: a firewall's page in their place, 200), `deny` refuses every
@@ -40,6 +41,7 @@ struct Fake {
     acube_syncs: usize,
     detail: Option<Value>,
     lose: bool,
+    hang: bool,
     garble: bool,
 }
 
@@ -104,6 +106,7 @@ fn acube(fake: Shared) -> axum::Router {
                 let fake = f2.clone();
                 async move {
                     assert!(authed(&h) && xml_in(&h) && body.contains("<Invoice "));
+                    let (doc, hang) = {
                     let mut f = fake.lock().unwrap();
                     f.acube_body = body.clone();
                     // An unknown buyer is refused by A-Cube's checks before anything is filed.
@@ -119,6 +122,11 @@ fn acube(fake: Shared) -> axum::Router {
                     f.acube.insert(0, doc.clone());
                     if std::mem::take(&mut f.lose) {
                         return (StatusCode::BAD_GATEWAY, "<html>proxy timeout</html>").into_response();
+                    }
+                    (doc, std::mem::take(&mut f.hang))
+                    };
+                    if hang {
+                        std::future::pending::<()>().await;
                     }
                     (StatusCode::CREATED, Json(doc)).into_response()
                 }
@@ -291,6 +299,10 @@ async fn acube_and_flick_adapters() {
     tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
     let mut cfg = test_config(url);
     cfg.allow_insecure_asp = true;
+    // Another server on the same database, which stops a request after three seconds.
+    let mut hasty = AppState::new(db.clone(), cfg.clone());
+    hasty.time_limit = |_| std::time::Duration::from_secs(3);
+    let hasty = fiscenvo::app(hasty);
     let app = app(AppState::new(db.clone(), cfg));
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
@@ -725,6 +737,41 @@ async fn acube_and_flick_adapters() {
     assert_eq!(ceo.ok("GET", &format!("{invoice}/xml"), None).await, body);
     let history = ceo.ok("GET", &format!("{base}/history/invoices/{refused_id}"), None).await;
     assert!(history.to_string().contains("1009998887"), "the refused version stays in the history: {history}");
+
+    // --- The server stops after A-Cube took the document and before it could note anything: found again, behind 100 newer
+    // ones, and not filed twice ----------------------------------------------------------------------------------
+    let stopped = issue(&mut ceo).await;
+    fake.lock().unwrap().hang = true;
+    let mut elsewhere = ceo.clone();
+    elsewhere.app = hasty;
+    let submit = format!("{base}/invoices/{stopped}/submit");
+    let (status, err) = elsewhere.call("POST", &submit, None).await;
+    let interrupted = (StatusCode::SERVICE_UNAVAILABLE, Some("request_interrupted"));
+    assert_eq!((status, err["error"].as_str()), interrupted, "{err}");
+    let kept = ceo.ok("GET", &format!("{base}/invoices/{stopped}"), None).await;
+    assert!(kept["einvoice"]["attempts"].as_array().is_none_or(Vec::is_empty), "{kept}");
+    let (posts, reference) = {
+        let mut f = fake.lock().unwrap();
+        let reference = f.acube[0]["uuid"].as_str().unwrap().to_string();
+        for n in 0..100 {
+            let newer = json!({ "uuid": format!("newer-{n}"), "status": "accepted", "invoiceNumber": format!("NEWER-{n}"),
+                                "direction": "outgoing", "invoiceDate": "2027-01-06T00:00:00+00:00" });
+            f.acube.insert(0, newer);
+        }
+        (f.acube_posts, reference)
+    };
+    sqlx::query("DELETE FROM job_leases WHERE key = $1")
+        .bind(format!("einvoice:{stopped}"))
+        .execute(&db)
+        .await
+        .unwrap();
+    let sent = ceo.ok("POST", &submit, None).await;
+    assert_eq!(
+        (sent["einvoice"]["status"].as_str(), sent["einvoice"]["asp_ref"].as_str()),
+        (Some("submitted"), Some(reference.as_str())),
+        "{sent}"
+    );
+    assert_eq!(fake.lock().unwrap().acube_posts, posts, "filed once");
 
     // Back to the sandbox: no secret is kept for it, and Flick's key is gone with it.
     let saved = ceo.ok("PUT", &einv, Some(json!({ "provider": "sandbox" }))).await;

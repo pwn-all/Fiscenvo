@@ -145,7 +145,9 @@ Settings → AI assistant → *Critical actions* (admins):
 - **Prepare only** — critical tools are not offered; the assistant drafts and tells you where to finish.
 - **Ask before critical actions** (default) — the assistant prepares the action; the chat shows a card
   with *Confirm* / *Cancel*. Confirming runs it with your current permissions (`POST
-  /api/companies/:cid/chats/:id/actions/:action` with `{ "confirm": true|false }`, once only).
+  /api/companies/:cid/chats/:id/actions/:action` with `{ "confirm": true|false }`, once only). A
+  record named on the card (a draft, a purchase, a customer, a quote, a purchase order, a schedule) that was edited since the
+  card was made is left alone and the card says so: ask again.
 - **Act without asking** — critical actions run as soon as you ask.
 
 Core tools added for full control: `issue_invoice`, `submit_einvoice`, `delete_invoice_draft`,

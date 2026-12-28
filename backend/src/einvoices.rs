@@ -470,11 +470,13 @@ async fn send_held(
             "Already validated in this sandbox or test service: it goes again once a live provider is set up",
         ));
     }
-    // An earlier hand-over went unanswered: the provider may hold it already (A-Cube looks further for it).
-    let retry = e.attempts.iter().any(|a| a.outcome == "error");
     // An immediate refusal, a timeout or a key rotation during the request must not lose the exact
     // payload. Retries reuse it byte for byte. A correction has a fresh UUID and its own copy.
-    let xml = match stored_xml(st, ctx, &s).await? {
+    let stored = stored_xml(st, ctx, &s).await?;
+    // An earlier hand-over went unanswered, or its server stopped before it could note the answer (the copy is stored
+    // first): the provider may hold it already (A-Cube looks further for it).
+    let retry = stored.is_some() || e.attempts.iter().any(|a| a.outcome == "error");
+    let xml = match stored {
         Some(frozen) => frozen,
         None => {
             let payload = match corrected {
@@ -1166,7 +1168,7 @@ async fn receive(
         return Ok(StatusCode::ACCEPTED);
     };
     // The event is taken and its document marked together: a retry is dropped only once the mark is made.
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let fresh = sqlx::query(
         "INSERT INTO einvoice_webhook_events (company_id, event_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
     )

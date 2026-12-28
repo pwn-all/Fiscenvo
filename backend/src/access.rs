@@ -496,7 +496,7 @@ async fn read(
     Path((_, uid)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let (role, limits) = member(&mut tx, ctx.id, uid).await?;
     Ok(Json(out(ctx.role, uid, role, &limits)))
 }
@@ -516,7 +516,7 @@ async fn update(
     Input(req): Input<AccessIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let (role, _) = member(&mut tx, ctx.id, uid).await?;
     if !editable(ctx.role, role) {
         return Err(AppError::forbidden());

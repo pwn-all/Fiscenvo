@@ -234,7 +234,7 @@ async fn cancel_invite(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let role: Option<String> =
         sqlx::query_scalar("DELETE FROM invitations WHERE id = $1 AND company_id = $2 RETURNING role")
             .bind(id)
@@ -340,7 +340,7 @@ async fn accept(
             "This invitation was sent to a different email address",
         ));
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Claim the invitation in this transaction: one cancelled since it was read grants nothing.
     sqlx::query("DELETE FROM invitations WHERE id = $1 AND expires_at > now() RETURNING id")
         .bind(inv.id)
@@ -401,7 +401,7 @@ async fn change_role(
     ctx.require(Role::Owner)?;
     auth::confirm_password(&st, ctx.auth.user_id, &req.password).await?;
     let new = Role::parse(&req.role).ok_or_else(|| AppError::field("role", "invalid"))?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Locked first, as revocation does: two owners stepping down at once are counted one after the other.
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
     let current: Option<(String, String)> =
@@ -469,7 +469,7 @@ async fn set_until(
     Input(req): Input<UntilIn>,
 ) -> AppResult<Json<serde_json::Value>> {
     ctx.require(Role::Admin)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // A membership past its end is no longer one (`expire`): it is invited again.
     let member: Option<(String, bool)> = sqlx::query_as(
         "SELECT role, auditor FROM memberships WHERE company_id = $1 AND user_id = $2 \
@@ -508,7 +508,7 @@ async fn revoke(
     if uid == ctx.auth.user_id {
         return Err(AppError::bad_request("You cannot revoke your own access"));
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Locked first, as the rotation below does: a token the member creates meanwhile either commits before
     // its grant is deleted here or waits and finds the key rotated, never gets the new key.
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
@@ -573,7 +573,7 @@ async fn require_password_change(
     if !can_manage(ctx.role, role) {
         return Err(AppError::forbidden());
     }
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     // Locked first, as `revoke` does: a token the member grants this company meanwhile commits first, or waits.
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(ctx.id).execute(&mut *tx).await?;
     sqlx::query("UPDATE users SET password_change_required = true WHERE id = $1").bind(uid).execute(&mut *tx).await?;
@@ -640,7 +640,7 @@ pub async fn expire(db: &sqlx::PgPool, only: Option<(Uuid, Uuid)>) -> AppResult<
     .await?;
     let mut ended = 0;
     for (company, user) in due {
-        let mut tx = db.begin().await?;
+        let mut tx = crate::db::begin(db).await?;
         // Locked first, as `revoke` does: a token the member creates meanwhile commits before its grant goes, or waits.
         sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR UPDATE").bind(company).execute(&mut *tx).await?;
         let role: Option<String> = sqlx::query_scalar(
@@ -841,7 +841,7 @@ pub(crate) async fn rotate(tx: &mut PgConnection, ctx: &CompanyCtx) -> AppResult
 
 async fn rotate_key(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<serde_json::Value>> {
     ctx.require(Role::Owner)?;
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let version = rotate(&mut tx, &ctx).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "company.key_rotated", json!({ "key_version": version })).await;

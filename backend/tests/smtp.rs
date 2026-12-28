@@ -269,8 +269,9 @@ async fn company_smtp() {
 }
 
 /// A mail server whose connections go as `script` says, one word each, the last one for all further ones: `450` asks to
-/// repeat the letter later, `drop` hangs up before its greeting, `cut` takes the letter and hangs up without a reply,
-/// `ok` takes it. Returns its port and the letters it took.
+/// repeat the letter later, `454` cannot check the password right now, `drop` hangs up before its greeting, `cut` takes
+/// the letter and hangs up without a reply, `ok` takes it, `stay` too but never answers the goodbye. Returns its port and
+/// the letters it took.
 async fn scripted_smtp(script: &'static [&'static str]) -> (u16, Arc<Mutex<Vec<String>>>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -301,6 +302,10 @@ async fn scripted_smtp(script: &'static [&'static str]) -> (u16, Arc<Mutex<Vec<S
                     }
                     let command = line.to_ascii_uppercase();
                     let reply: &[u8] = match command.split([' ', ':']).next().unwrap_or_default() {
+                        "EHLO" => b"250-test\r\n250 AUTH PLAIN\r\n",
+                        "AUTH" if act == "454" => b"454 4.7.0 Temporary authentication failure\r\n",
+                        "AUTH" => b"235 2.7.0 Accepted\r\n",
+                        "QUIT" if act == "stay" => continue,
                         "RCPT" if act == "450" => b"450 4.2.0 Greylisted, try again in 5 minutes\r\n",
                         "DATA" => {
                             text = Some(String::new());
@@ -324,14 +329,14 @@ async fn scripted_smtp(script: &'static [&'static str]) -> (u16, Arc<Mutex<Vec<S
 async fn letters_refused_for_now_go_again() {
     const QUICK: &[std::time::Duration] = &[std::time::Duration::from_millis(50); 4];
     let mailer = |port: u16| {
-        let url = format!("smtp://127.0.0.1:{port}");
+        let url = format!("smtp://app:secret@127.0.0.1:{port}");
         let from = "Fiscenvo <no-reply@fiscenvo.test>";
         let mut m = fiscenvo::mail::Mailer::from_config(Some(&url), from, false).unwrap();
         m.again = QUICK;
         Arc::new(m)
     };
     let to = || vec!["ap@oasis.example".to_string()];
-    for script in [&["450", "drop", "ok"][..], &["ok"], &["cut"]] {
+    for script in [&["450", "drop", "454", "ok"][..], &["ok"], &["cut"]] {
         let (port, letters) = scripted_smtp(script).await;
         assert!(fiscenvo::mail::send_later_with(Some(mailer(port)), to(), "Invitation".into(), "Join us".into()));
         for _ in 0..100 {
@@ -345,11 +350,19 @@ async fn letters_refused_for_now_go_again() {
         assert_eq!(got.len(), 1, "{script:?}: {got:?}");
         assert!(got[0].contains("Subject: Invitation") && got[0].contains("Join us"), "{got:?}");
     }
-    for (script, failure) in [(&["450"][..], "try_later"), (&["drop"], "connect_failed"), (&["cut"], "unanswered")] {
+    let failures =
+        [(&["450"][..], "try_later"), (&["454"], "try_later"), (&["drop"], "connect_failed"), (&["cut"], "unanswered")];
+    for (script, failure) in failures {
         let (port, _) = scripted_smtp(script).await;
         let sent = mailer(port).send("ap@oasis.example", "Invoice", "Body".into()).await;
         assert_eq!(sent, Err(failure.to_string()));
     }
+    // Taken is sent: the time of the goodbye is not the letter's.
+    let (port, letters) = scripted_smtp(&["stay"]).await;
+    let started = std::time::Instant::now();
+    assert_eq!(mailer(port).send("ap@oasis.example", "Invoice", "Body".into()).await, Ok(()));
+    assert!(started.elapsed() < std::time::Duration::from_secs(4), "{:?}", started.elapsed());
+    assert_eq!(letters.lock().unwrap().len(), 1);
 }
 
 #[derive(Clone, Default)]

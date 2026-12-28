@@ -796,14 +796,24 @@ async fn peppol_check(
     Ok(Json(out))
 }
 
-pub async fn remove(
+async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
+    remove_shown(&st, &ctx, id, None).await
+}
+
+/// Moves a customer to the trash; `shown`: the version a person confirmed, `409` if it is another one by now.
+pub(crate) async fn remove_shown(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    shown: Option<String>,
+) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     // Issued invoices keep their own customer snapshot, so deleting a customer never alters them; one with a live
-    // virtual account is not deleted (`trash::move_to_trash`).
-    crate::trash::move_to_trash(&st, &ctx, "customer", id).await?;
+    // virtual account is not deleted (`trash::move_in`).
+    crate::trash::move_shown(st, ctx, "customer", id, shown).await?;
     Ok(StatusCode::NO_CONTENT)
 }

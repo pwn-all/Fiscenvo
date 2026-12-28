@@ -231,7 +231,7 @@ async fn agent_switch(
         if !req.consent {
             return Err(AppError::field("consent", "required"));
         }
-        let mut tx = st.db.begin().await?;
+        let mut tx = crate::db::begin(&st.db).await?;
         // FOR SHARE conflicts with switching AI off (an UPDATE of this row).
         let ai_on: bool = sqlx::query_scalar("SELECT ai_enabled FROM companies WHERE id = $1 FOR SHARE")
             .bind(ctx.id)
@@ -277,7 +277,7 @@ async fn agent_switch(
         tx.commit().await?;
         ctx.audit(&st.db, "agent.enabled", json!({ "consent_version": CONSENT_VERSION })).await;
     } else {
-        let mut tx = st.db.begin().await?;
+        let mut tx = crate::db::begin(&st.db).await?;
         sqlx::query(
             "UPDATE companies SET agent_enabled = false, agent_enabled_by = NULL, agent_enabled_at = NULL, \
              agent_consent_version = NULL WHERE id = $1",
@@ -333,7 +333,7 @@ pub async fn agent_ctx(st: &AppState, company: Uuid) -> AppResult<CompanyCtx> {
 /// assistant goes off, and the company key rotates at the next owner or admin visit.
 pub async fn revoke_stale(st: &AppState) -> AppResult<u64> {
     let fp = st.cfg.agent.key.as_ref().map(|k| key_fp(k).to_vec());
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let gone: Vec<(Uuid, Uuid)> = sqlx::query_as(
         "SELECT token_id, company_id FROM agent_grants WHERE $1::bytea IS NULL OR key_fp IS DISTINCT FROM $1 \
          UNION SELECT t.id, k.company_id FROM api_tokens t JOIN token_company_keys k ON k.token_id = t.id \
@@ -2499,7 +2499,7 @@ async fn poll_mailbox(st: &AppState, ctx: &CompanyCtx, now: OffsetDateTime, forc
     // Saved only while the mailbox is still the one read: settings changed meanwhile reset the
     // position (mailbox_put), and an old poll must not write the old folder's UID back. The row lock
     // orders this against that change.
-    let mut tx = st.db.begin().await?;
+    let mut tx = crate::db::begin(&st.db).await?;
     let enc: Option<Vec<u8>> = sqlx::query_scalar("SELECT imap_enc FROM companies WHERE id = $1 FOR SHARE")
         .bind(ctx.id)
         .fetch_one(&mut *tx)

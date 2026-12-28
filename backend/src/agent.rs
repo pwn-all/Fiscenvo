@@ -694,6 +694,27 @@ impl Card {
     }
 }
 
+impl Card {
+    /// Shows what a record says that can still be edited: `describe` writes its version into the input, and the action
+    /// is refused on another one ([`as_shown`]).
+    fn of_a_version(self) -> bool {
+        use Card::*;
+        matches!(self, Invoice(_) | Customer | Expense | EmailQuote | EmailOrder | ResumeSchedule)
+    }
+}
+
+pub(crate) fn changed() -> AppError {
+    AppError::conflict("conflict", "The record changed since this was prepared; nothing was done. Look at it again")
+}
+
+/// `409` when a record at version `now` is not the one the card behind `input` showed.
+pub(crate) fn as_shown(input: &Value, now: OffsetDateTime) -> AppResult<()> {
+    match crate::validate::version(&s(input, "updated_at"))? {
+        Some(shown) if shown != now => Err(changed()),
+        _ => Ok(()),
+    }
+}
+
 /// The longest card: more than any letter's text and addresses.
 const MAX_CARD: usize = 4000;
 
@@ -724,11 +745,14 @@ pub(crate) async fn describe(st: &AppState, ctx: &CompanyCtx, name: &str, input:
         Card::EmailOrder => Box::pin(crate::purchasing::describe_send(st, ctx, input)).await?,
         Card::Customer => {
             let c = customers::load(&st.db, ctx, uuid_of(input, "customer_id")?).await?;
+            input["updated_at"] = json!(c.updated_at);
             let trn = c.data.trn.map(|t| format!(", TRN {t}")).unwrap_or_default();
             format!("Move customer to trash: {}{trn}", c.data.name)
         }
         Card::Expense => {
-            let e = Box::pin(expenses::load_one(st, ctx, uuid_of(input, "expense_id")?)).await?.data;
+            let e = Box::pin(expenses::load_one(st, ctx, uuid_of(input, "expense_id")?)).await?;
+            input["updated_at"] = json!(rfc3339(e.updated_at));
+            let e = e.data;
             let total = e.totals().total_aed;
             format!("Move expense to trash: {}, {}, AED {total}, {}", e.supplier_name, e.date, e.description)
         }
@@ -1221,7 +1245,7 @@ pub(crate) async fn call(
                         ))
                     }
                     _ => {
-                        Box::pin(invoices::remove(State(st.clone()), ctx.clone(), path)).await?;
+                        Box::pin(invoices::remove_shown(st, ctx, inv.id, s(&input, "updated_at"))).await?;
                         Ok((json!({ "moved_to_trash": inv.id }), action(true, "Draft moved to trash".into(), Some(format!("{base}/trash")))))
                     }
                 }
@@ -1243,7 +1267,7 @@ pub(crate) async fn call(
             }
             "delete_customer" => {
                 let id = uuid_of(&input, "customer_id")?;
-                Box::pin(customers::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id)))).await?;
+                Box::pin(customers::remove_shown(st, ctx, id, s(&input, "updated_at"))).await?;
                 Ok((json!({ "moved_to_trash": id }), action(true, "Customer moved to trash".into(), Some(format!("{base}/trash")))))
             }
             "update_expense" => {
@@ -1266,7 +1290,7 @@ pub(crate) async fn call(
             }
             "delete_expense" => {
                 let id = uuid_of(&input, "expense_id")?;
-                Box::pin(expenses::remove(State(st.clone()), ctx.clone(), Path((ctx.id, id)))).await?;
+                Box::pin(expenses::remove_shown(st, ctx, id, s(&input, "updated_at"))).await?;
                 Ok((json!({ "moved_to_trash": id }), action(true, "Expense moved to trash".into(), Some(format!("{base}/trash")))))
             }
             "list_trash" => Ok((json!({ "items": Box::pin(crate::trash::list(State(st.clone()), ctx.clone())).await?.0 }), None)),
@@ -1960,19 +1984,21 @@ pub(crate) async fn say(
         }
         // Nothing was done, and the app offers the message again: it is taken back.
         Err(e) => {
-            let undone = if new {
-                sqlx::query("DELETE FROM chats WHERE id = $1 AND company_id = $2")
-                    .bind(id)
-                    .bind(ctx.id)
-                    .execute(&st.db)
-                    .await
-                    .map(drop)
-                    .map_err(AppError::from)
-            } else {
+            let undone = async {
                 let same = |m: &ChatMessage| m.role == "user" && m.at == asked.at && m.text == asked.text;
-                change(st, ctx, id, |chat| chat.messages.retain(|m| !same(m))).await.map(drop)
+                let (chat, _, saved) = change(st, ctx, id, |chat| chat.messages.retain(|m| !same(m))).await?;
+                // A chat this began goes with its message, unless another tab found it and wrote in it meanwhile.
+                if new && chat.messages.is_empty() {
+                    sqlx::query("DELETE FROM chats WHERE id = $1 AND company_id = $2 AND updated_at = $3")
+                        .bind(id)
+                        .bind(ctx.id)
+                        .bind(saved)
+                        .execute(&st.db)
+                        .await?;
+                }
+                Ok::<_, AppError>(())
             };
-            if let Err(e) = undone {
+            if let Err(e) = undone.await {
                 tracing::warn!("unanswered chat message not taken back: {e:?}");
             }
             Err(e)
@@ -2074,8 +2100,8 @@ pub(crate) async fn decide_action(
         ));
     }
     // Older confirmation cards did not record the revision they displayed.
-    if req.confirm && p.tool == "issue_invoice" && !p.input["updated_at"].is_string() {
-        return Err(invoices::changed());
+    if req.confirm && Card::of(&p.tool).is_some_and(Card::of_a_version) && !p.input["updated_at"].is_string() {
+        return Err(changed());
     }
     p.state = if req.confirm { "confirmed" } else { "cancelled" }.into();
     let (name, input) = (p.tool.clone(), p.input.clone());

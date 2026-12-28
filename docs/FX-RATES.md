@@ -191,11 +191,15 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
 - **The provider did not answer**: the payment is recorded all the same, at the document's rate for the time being, and
   keeps the day it lacks a rate for (`rate_missing`; the invoice shows it, and the
   [period close](LEDGER.md#closing-a-period) counts such payments). The automation run asks again, at most every ten
-  minutes, and gives the payment its own day's rate with the exchange difference, as if it had been there at once.
+  minutes, and gives the payment its own day's rate with the exchange difference, as if it had been there at once. A day
+  the provider refuses does not hold up the others: after three days without an answer a run goes on with the rates at
+  hand, and the next run starts from another day.
   Not in a closed period, whose books stay as they were closed, and never over a rate given meanwhile.
 - **Bank matches**: a line of a foreign-currency account pays a document in that currency at the account's rate; a
   line in another currency than the document's (a USD invoice paid in dirhams) gives the document's amount and the
   line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
+- **A refund the provider sent back** is taken out at the rate it was booked at, also when that was the document's for want of
+  a rate of its day: both entries then keep that rate, so the bank account ends where it was.
 - **Credit applied** between documents at different rates: accepted, the difference booked on the invoice or the bill
   (an advance applied to a bill leaves its account at the advance's rate).
   The final settlement takes the last fils, even when it is an application of credit. Any

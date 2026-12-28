@@ -914,8 +914,18 @@ async fn every_critical_step_is_confirmed_by_its_own_summary() {
         w.owner.ok("GET", &format!("{}/invoices/{id}", w.base), None).await
     };
 
-    let (code, first, c1, _) = press(&Value::Null).await;
-    assert_eq!(code, StatusCode::CONFLICT);
+    // The first answer is lost: the same request again is asked the same, and the customer is not created twice.
+    let key = uuid::Uuid::new_v4().to_string();
+    let ask = async || {
+        let mut b = w.owner.clone();
+        let mut req = b.request("POST", &run, &json!({ "confirmation": null }).to_string(), true);
+        req.headers_mut().insert("idempotency-key", key.parse().unwrap());
+        b.send(req).await
+    };
+    let (code, asked) = ask().await;
+    assert_eq!((code, asked["error"].as_str()), (StatusCode::CONFLICT, Some("confirmation_required")), "{asked}");
+    assert_eq!(ask().await, (code, asked.clone()));
+    let (first, c1) = (asked["summary"].as_str().unwrap().to_string(), asked["confirmation"].clone());
     assert_eq!(first, "Probe: Issue invoice: draft 2026-12-01 AED 10.50, Oasis Retail");
     // The draft is edited before the member confirms: they see the new amount instead.
     let path = format!("{base}/invoices/{}", drafts[0]);

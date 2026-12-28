@@ -23,7 +23,7 @@ deliberately does **not** protect against. If you find a gap, please follow [SEC
 - **Metadata is plaintext:** user emails and display names, row counts, timestamps, invoice numbers,
   draft/issued status, membership roles, expense dates, expense claim numbers, statuses and claimants, document file types and sizes, trash timestamps,
   the tax calendar (VAT period length, period start, financial year end), filing statuses, the kinds and dates of
-  the FTA account's entries with the day each return was settled and the last day a credit can be claimed (never an
+  the FTA account's entries with the days each return was settled or owed again and the last day a credit can be claimed (never an
   amount or an FTA reference), the labels and events of webhooks, the date the
   books are closed up to (the period lock is checked before a company key is at hand), and the next
   send day and delivery history (status, period, recipient count) of management packs, and the
@@ -824,7 +824,8 @@ in by the host, not trusted:
   - **`id`**: HKDF-SHA256 of the header's UUID with the user's id. No user, company, path or IP address is stored.
   - **`request`**: HKDF of the UUID with the SHA-256 of method, path and body, so a body with a password or an amount
     cannot be guessed from it.
-  - **`answer`**: status, headers and body of a successful answer up to 1 MiB, which can hold business data or a secret shown
+  - **`answer`**: status, headers and body of a successful answer up to 1 MiB (or of a refusal that came after a part of
+    the work was saved), which can hold business data or a secret shown
     once (a new API token), encrypted (XChaCha20-Poly1305) under a key derived from the UUID and the user's id.
 
   The UUID is stored nowhere, is taken off the request before a handler runs and is not logged, so a copy of the database

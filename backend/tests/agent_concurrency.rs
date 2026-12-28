@@ -229,3 +229,125 @@ async fn a_turn_the_provider_breaks_off_keeps_what_it_did() {
     assert_eq!(ceo.ok("GET", &chat, None).await["messages"], next["messages"]);
     assert_eq!(ceo.ok("GET", &chats, None).await.as_array().unwrap().len(), 1);
 }
+
+/// Fake Claude: "bin <kind> <id>" prepares the deletion of an expense or a customer, "fail" keeps the caller waiting
+/// until `go` and is then refused; anything else is answered.
+async fn waiting_claude(asked: Arc<tokio::sync::Notify>, go: Arc<tokio::sync::Notify>) -> String {
+    let router = axum::Router::new().route(
+        "/v1/messages",
+        post(move |Json(body): Json<Value>| {
+            let (asked, go) = (asked.clone(), go.clone());
+            async move {
+                let last = body["messages"].as_array().unwrap().last().unwrap()["content"].clone();
+                let words: Vec<&str> = last.as_str().unwrap_or_default().split(' ').collect();
+                let content = match words[..] {
+                    ["fail"] => {
+                        asked.notify_one();
+                        go.notified().await;
+                        let limit = json!({ "error": { "type": "rate_limit_error", "message": "Rate limited" } });
+                        return (StatusCode::TOO_MANY_REQUESTS, Json(limit)).into_response();
+                    }
+                    ["bin", kind, id] => json!({ "type": "tool_use", "id": "t1", "name": format!("delete_{kind}"),
+                                                 "input": { format!("{kind}_id"): id } }),
+                    _ => json!({ "type": "text", "text": "Done." }),
+                };
+                let stop = if content["type"] == "tool_use" { "tool_use" } else { "end_turn" };
+                Json(json!({ "stop_reason": stop, "content": [content] })).into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    url
+}
+
+/// An owner whose company has the assistant switched on; its path.
+async fn assisted(ai_url: String, who: &str) -> Option<(Browser, String)> {
+    let url = std::env::var("DATABASE_URL_TEST").ok()?;
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let mut cfg = test_config(url);
+    cfg.ai_anthropic_url = ai_url;
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("{who}-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003", "bank": { "iban": "AE070331234567890123456" },
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let ai = json!({ "provider": "anthropic", "api_key": "sk-test", "consent": true });
+    ceo.ok("PUT", &format!("{base}/ai"), Some(ai)).await;
+    Some((ceo, base))
+}
+
+/// Another tab writes in a new chat while its first message still waits for the provider, which then fails: only that
+/// message goes, not what the other tab was answered.
+#[tokio::test]
+async fn a_failed_first_message_leaves_what_another_tab_said() {
+    let (asked, go) = (Arc::new(tokio::sync::Notify::new()), Arc::new(tokio::sync::Notify::new()));
+    let claude = waiting_claude(asked.clone(), go.clone()).await;
+    let Some((mut ceo, base)) = assisted(claude, "tabs").await else { return };
+    let chats = format!("{base}/chats");
+    let (mut tab, path) = (ceo.clone(), chats.clone());
+    let first = tokio::spawn(async move { tab.call("POST", &path, Some(json!({ "message": "fail" }))).await });
+    asked.notified().await;
+    let id = ceo.ok("GET", &chats, None).await[0]["id"].as_str().unwrap().to_string();
+    let chat = format!("{chats}/{id}");
+    let said = ceo.ok("POST", &format!("{chat}/messages"), Some(json!({ "message": "bin customer" }))).await;
+    assert_eq!(said["messages"].as_array().unwrap().len(), 3, "{said}");
+    go.notify_one();
+    assert!(!first.await.unwrap().0.is_success());
+    let left = ceo.ok("GET", &chat, None).await["messages"].clone();
+    assert_eq!(left, json!([said["messages"][1], said["messages"][2]]));
+
+    // Nobody else wrote in it: gone with its message.
+    go.notify_one();
+    let (status, _) = ceo.call("POST", &chats, Some(json!({ "message": "fail" }))).await;
+    assert!(!status.is_success());
+    assert_eq!(ceo.ok("GET", &chats, None).await.as_array().unwrap().len(), 1);
+}
+
+/// What a card shows is what is deleted: a record edited after the card was prepared stays, until it is asked about anew.
+#[tokio::test]
+async fn a_confirmed_deletion_is_of_what_the_card_showed() {
+    let claude = waiting_claude(Default::default(), Default::default()).await;
+    let Some((mut ceo, base)) = assisted(claude, "card").await else { return };
+    let bill = |net: &str| {
+        json!({ "date": "2026-11-02", "due_date": "2026-12-02", "supplier_name": "Gulf Paper", "description": "Paper",
+                "category": "office", "currency": "AED", "net_amount": net, "vat_amount": "0", "treatment": "exempt" })
+    };
+    let buyer = |name: &str| {
+        json!({ "kind": "individual", "name": name,
+                "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })
+    };
+    for (kind, list, before, after) in [
+        ("expense", "expenses", bill("10"), bill("1000")),
+        ("customer", "customers", buyer("Oasis"), buyer("Oasis Holding")),
+    ] {
+        let list = format!("{base}/{list}");
+        let id = ceo.ok("POST", &list, Some(before)).await["id"].as_str().unwrap().to_string();
+        let mut tab = ceo.clone();
+        let mut confirm = async |edit: Option<Value>| -> bool {
+            let ask = json!({ "message": format!("bin {kind} {id}") });
+            let chat = tab.ok("POST", &format!("{base}/chats"), Some(ask)).await;
+            let action = &chat["messages"][1]["pending"][0]["id"];
+            if let Some(edit) = edit {
+                tab.ok("PUT", &format!("{list}/{id}"), Some(edit)).await;
+            }
+            let path = format!("{base}/chats/{}/actions/{}", chat["id"].as_str().unwrap(), action.as_str().unwrap());
+            let done = tab.ok("POST", &path, Some(json!({ "confirm": true }))).await;
+            let messages = done["messages"].as_array().unwrap();
+            messages.last().unwrap()["actions"][0]["ok"].as_bool().unwrap()
+        };
+        assert!(!confirm(Some(after)).await, "{kind}: edited since");
+        assert_eq!(ceo.call("GET", &format!("{list}/{id}"), None).await.0, StatusCode::OK, "{kind} stays");
+        assert!(confirm(None).await, "{kind}: the card shows it as it is");
+        assert_eq!(ceo.call("GET", &format!("{list}/{id}"), None).await.0, StatusCode::NOT_FOUND, "{kind}");
+    }
+}

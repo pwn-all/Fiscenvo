@@ -475,7 +475,7 @@ pub async fn call(
         deadline: Instant::now() + if widget { WIDGET_TIMEOUT } else { TIMEOUT },
     });
     let (export, input, h, id) = (export.to_string(), input.to_string(), host.clone(), install.id);
-    let out = tokio::task::spawn_blocking(move || -> AppResult<String> {
+    let run = crate::idempotency::within_blocking(move || -> AppResult<String> {
         let _turn = turn; // the next call waits until this module has stopped
         let (rt, started) = (h.rt.clone(), Instant::now());
         let ran = (|| {
@@ -495,9 +495,8 @@ pub async fn call(
             rt.block_on(lease.release());
         }
         ran
-    })
-    .await
-    .map_err(|e| AppError::internal(format!("plugin task: {e}")))?;
+    });
+    let out = tokio::task::spawn_blocking(run).await.map_err(|e| AppError::internal(format!("plugin task: {e}")))?;
     let confirm = host.confirm.lock().expect("confirm").take();
     if confirm.is_some() {
         return Ok(Outcome { value: Value::Null, confirm });
