@@ -2376,11 +2376,12 @@ async fn reverse_charge_is_due_before_deferred_input_recovery() {
         assert_eq!(faf["content"].as_str().unwrap().contains("IMP-1"), due != "0");
     }
     file_vat(&base, "2026-01-01", "2026-03-31").await;
-    for (method, path, body) in
-        [("DELETE", format!("{base}/expenses/{id}"), None), ("POST", format!("{base}/expenses"), Some(goods))]
-    {
+    for (method, path, body, code) in [
+        ("DELETE", format!("{base}/expenses/{id}"), None, "period_locked"),
+        ("POST", format!("{base}/expenses"), Some(goods), "reverse_charge_filed"),
+    ] {
         let (status, error) = b.call(method, &path, body).await;
-        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+        assert_eq!((status, error["error"].as_str()), (StatusCode::CONFLICT, Some(code)));
     }
 }
 

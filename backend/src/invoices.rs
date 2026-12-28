@@ -3546,8 +3546,9 @@ pub(crate) async fn issue_loaded(
         let field = if s.doc.input.supply_date.is_some() { "supply_date" } else { "issue_date" };
         return Err(AppError::field(field, "before_vat"));
     }
-    // The company's own go-live counts only for a buyer an e-invoice could not name.
-    let live = match crate::filings::tax_date(&s).filter(|_| pint_ae::buyer_unnamed(&s.doc)) {
+    // The company's own go-live counts only for a buyer an e-invoice could not name; a note of one handed over is one too.
+    let handed_over = corrected.as_ref().is_some_and(|o| o.doc.einvoice.handed_over());
+    let live = match crate::filings::tax_date(&s).filter(|_| !handed_over && pint_ae::buyer_unnamed(&s.doc)) {
         Some(on) => on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?,
         None => true,
     };

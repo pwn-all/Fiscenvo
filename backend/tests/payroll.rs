@@ -3327,7 +3327,7 @@ async fn a_leaver_who_owes_more_than_the_settlement_pays() {
 }
 
 /// A settlement drafted before December's run left 15 days unpaid is out of date: 2,922 days of service on 12,000 are
-/// 78,065.75, the 2,907 left are 77,572.60 (Art. 51(4)). So is one drafted before the pay changed.
+/// 78,065.75, the 2,907 left are 77,572.60 (Art. 51(4)). So is one drafted before the pay of its last days changed.
 #[tokio::test]
 async fn a_drafted_settlement_is_rechecked_at_approval() {
     let Some(mut w) = Wps::new().await else { return };
@@ -3352,7 +3352,7 @@ async fn a_drafted_settlement_is_rechecked_at_approval() {
     assert!(w.ceo.call("DELETE", &path(&s), None).await.0.is_success());
     let s = w.ceo.ok("POST", &settle, Some(leaving.clone())).await;
     assert_eq!(dec(&s["settlement"]["gratuity"]), d("77572.60"));
-    emp["basic"] = json!("13000");
+    (emp["basic"], emp["pay_from"]) = (json!("13000"), json!("2026-12-01"));
     w.ceo.ok("PUT", &p(&format!("employees/{}", e["id"].as_str().unwrap())), Some(emp)).await;
     let (status, err) = w.ceo.try_approve_payroll(&path(&s)).await;
     assert_eq!((status, err["error"].as_str().map(str::to_string)), changed, "{err}");
@@ -4205,7 +4205,7 @@ async fn difc_leave_is_worth_the_daily_wage() {
 
 /// `v` without what differs between two companies that did the same: ids, who and when.
 fn strip(v: &Value) -> Value {
-    const OWN: [&str; 18] = [
+    const OWN: [&str; 19] = [
         "id",
         "employee_id",
         "claim_id",
@@ -4224,6 +4224,7 @@ fn strip(v: &Value) -> Value {
         "payroll_run_id",
         "submitted_at",
         "at",
+        "under_85",
     ];
     match v {
         Value::Object(o) => {
@@ -4515,7 +4516,7 @@ async fn a_draft_the_staff_outgrew_is_not_approved() {
     let l = w.ceo.ok("POST", &p("employees"), Some(lena)).await;
     let made = named(&mut w.ceo, "Lena", "added").await;
     assert_eq!((dec(&made["totals"]["net"]), made["lines"].as_array().unwrap().len()), (d("21700"), 2));
-    ravi["eos"] = json!({ "scheme": "savings", "from": "2026-11-01" });
+    ravi["eos"] = json!({ "scheme": "savings", "from": "2026-11-01", "basic": "12000" });
     w.ceo.ok("PUT", &p(&format!("employees/{}", r["id"].as_str().unwrap())), Some(ravi)).await;
     let made = named(&mut w.ceo, "Ravi", "coverage").await;
     assert_eq!(dec(&line_of(&made, &r).1["scheme"]["amount"]), d("699.60"));

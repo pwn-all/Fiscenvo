@@ -81,7 +81,7 @@ async fn figures(u: &mut User, base: &str, as_of: &str) -> Value {
         "vat_nov": u.get(&format!("{base}/filings/vat/2026-11-01")).await["vat"],
         "faf_nov": u.get(&format!("{base}/faf/check?from=2026-11-01&to=2026-11-30")).await,
         "stock": u.get(&format!("{base}/stock/valuation?date={as_of}")).await,
-        "ar": receivables(u, base).await.to_string(),
+        "ar": receivables(u, base, as_of).await.to_string(),
         "ap": payables(u, base, as_of).await.to_string(),
         "advances": advances(u, base).await.to_string(),
         "dashboard_aging": u.get(&format!("{base}/dashboard")).await["aging"],

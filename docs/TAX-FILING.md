@@ -572,6 +572,7 @@ with box 1 as a whole.
 | `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
 | `previous_app_figures_missing` | The period holds the day the books were brought over, and the return says nothing of the days before it (error: approval is refused; `detail`: `[{company, from, to}]`): [The period you moved in](#the-period-you-moved-in). |
 | `previous_app_figures_unreported` | The same of a return approved or filed without them: declare them by reopening it, a correction or a voluntary disclosure (warning). |
+| `excise_cut_over_in_period` | The month holds the day the books were brought over: record the movements before it with their own dates (excise returns, warning). |
 | `income_outside_documents` | Manual journals (a member's, the assistant's or MCP's) credit an income account in the period: no box reads them. A standard-rated sale needs a tax invoice; opening balances, accruals and reclassifications are fine (warning; the references are the journals). |
 | `box6_differs_from_customs` | Box 6 as customs prefilled it differs from the imports recorded here: the references are the imports (with their customs declaration numbers), or box 6 itself (`6`) when none is recorded (customs reported an import no purchase holds). A warning until box 7 makes up the difference, then information. |
 

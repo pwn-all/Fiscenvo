@@ -1832,7 +1832,7 @@ async fn tp_values_loss_transfers_and_filed_group_returns() {
     late["held_since"] = json!("2025-01-02");
     let (status, err) = ceo.call("PUT", &transfers, Some(late)).await;
     assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY);
-    assert_eq!(err["fields"]["held_since"], "out_of_range");
+    assert_eq!(err["fields"]["amount"], "exceeds_available", "the loss is of the year that began a day before: {err}");
     let listed = ceo.ok("PUT", &transfers, Some(body("600000", "100"))).await;
     assert_eq!(listed["transfers"][0]["amount"], "600000.00");
     let lct = format!("/api/companies/{l}/filings/ct/2026-01-01");
@@ -3516,9 +3516,9 @@ fn brought_in(ct: &Value) -> Vec<(String, rust_decimal::Decimal)> {
 }
 
 /// Admitted again from 2026 with the 250,000 it then had, the Subsidiary's group ends with 2026 before the group's 2026
-/// return is marked filed: its own 2027 return brings in the 250,000 declared for that stay, dated before it (CT Law Art.
-/// 42(3), 42(6)), not the 100,000 its first stay left in the group's 2024 return, which its own 2025 return brought in
-/// already. Declared 0, it brings in nothing: neither lost nor used twice.
+/// return is marked filed: its own 2027 return brings in the 250,000 declared for that stay (CT Law Art. 42(3), 42(6)),
+/// each loss with the Tax Period it arose in: the 100,000 of 2023 its own 2025 return brought in already, and the 150,000
+/// that year lost. Declared 0, it brings in nothing: neither lost nor used twice.
 #[tokio::test]
 async fn a_group_ended_before_a_re_admitted_members_stay_is_filed_hands_on_that_stays_losses() {
     let Some((mut ceo, _)) = owner("ctg-again-ended").await else { return };
@@ -3534,7 +3534,8 @@ async fn a_group_ended_before_a_re_admitted_members_stay_is_filed_hands_on_that_
     let aed = rust_decimal::Decimal::from;
     assert_eq!(brought_in(&ceo.ok("GET", &own("2025"), None).await), [("2023-12-31".to_string(), aed(100_000))]);
     let s27 = ceo.ok("GET", &own("2027"), None).await;
-    assert_eq!(brought_in(&s27), [("2025-12-31".to_string(), aed(250_000))], "{}", s27["checks"]);
+    let each = [("2023-12-31".to_string(), aed(100_000)), ("2025-12-31".to_string(), aed(150_000))];
+    assert_eq!(brought_in(&s27), each, "{}", s27["checks"]);
     ceo.ok("PUT", &path, Some(ended("0"))).await;
     assert_eq!(brought_in(&ceo.ok("GET", &own("2027"), None).await), []);
 }
@@ -11759,45 +11760,45 @@ async fn a_loss_since_the_ownership_moves_past_an_older_one() {
     assert_eq!(f["ct"]["losses"]["available"], "500000.00");
 }
 
-/// The Subsidiary bought plant of ten years from the Parent on 1 January 2025 for AED 1,000,000, worth 600,000; both are in
-/// a Tax Group from 2026, which keeps the depreciation (MD 134/2023 Art. 3(1)(a)): 99,999.96 a year is no deduction until
-/// the 400,000 are used up. 2026 earns 2,000,000 and is taxed on it. Scrapped at the end of 2027, the plant costs the
+/// The Subsidiary bought plant of ten years from the Parent on 1 January 2024 for AED 1,000,000, worth 600,000; both are in
+/// a Tax Group from 2025, which keeps the depreciation (MD 134/2023 Art. 3(1)(a)): 99,999.96 a year is no deduction until
+/// the 400,000 are used up. 2025 earns 2,000,000 and is taxed on it. Scrapped at the end of 2026, the plant costs the
 /// 800,000.08 still in the books, of which 200,000.08 were above market value: 1,000,000 - 600,000. A fee between the two
-/// in 2026 is eliminated, so its market value adds nothing.
+/// in 2025 is eliminated, so its market value adds nothing.
 #[tokio::test]
 async fn an_asset_bought_before_the_group_keeps_its_market_value() {
     let Some((mut b, _)) = owner("group-old-asset").await else { return };
-    let (parent, sub, report) = tax_group_pair(&mut b, "2026-01-01", "0").await;
-    for (id, day) in [(&parent, "2026-02-01"), (&sub, "2026-02-01"), (&sub, "2027-02-01")] {
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    for (id, day) in [(&parent, "2025-02-01"), (&sub, "2025-02-01"), (&sub, "2026-02-01")] {
         book_member(&mut b, id, day, "1010", "4000", "1000000").await;
     }
     let base = format!("/api/companies/{sub}");
-    let plant = json!({ "date": "2025-01-01", "supplier_name": "Falcon Holding LLC", "supplier_trn": "100123456700003",
+    let plant = json!({ "date": "2024-01-01", "supplier_name": "Falcon Holding LLC", "supplier_trn": "100123456700003",
                         "supplier_country": "AE", "description": "Plant", "category": "office", "currency": "AED",
                         "net_amount": "1000000", "vat_amount": "0", "treatment": "zero", "recoverable_percent": "100",
                         "capitalize": true, "useful_life_months": 120 });
     let plant = b.ok("POST", &format!("{base}/expenses"), Some(plant)).await["id"].as_str().unwrap().to_string();
-    spend(&mut b, &sub, "2026-03-01", "50000", "Falcon Holding LLC", Some("100123456700003")).await;
+    spend(&mut b, &sub, "2025-03-01", "50000", "Falcon Holding LLC", Some("100123456700003")).await;
     let tags = json!({ "parties": [{ "name": "Falcon Holding LLC", "trn": "100123456700003", "country": "AE",
                                      "basis": "ownership", "related_party": true }] });
     let tags = b.ok("PUT", &format!("{base}/ct-profile/related-parties"), Some(tags)).await;
     let party = tags["related_parties"][0]["id"].as_str().unwrap();
-    for (year, kind, worth) in [("2025", "assets", "600000"), ("2026", "services", "20000")] {
+    for (year, kind, worth) in [("2024", "assets", "600000"), ("2025", "services", "20000")] {
         let value = json!({ "method": "cup", "market_expenditure": worth });
         let values = json!({ "tp_values": { format!("{party}:{kind}"): value } });
         b.ok("PUT", &format!("{base}/filings/ct/{year}-01-01/classification"), Some(values)).await;
     }
-    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(
         (r["result"]["add_backs"].as_str(), r["result"]["taxable_income"].as_str()),
         (Some("99999.96"), Some("2000000.00")),
         "{}",
         r["result"]
     );
-    let scrapped = json!({ "name": "Plant", "residual": "0", "useful_life_months": 120, "disposed": "2027-12-31",
+    let scrapped = json!({ "name": "Plant", "residual": "0", "useful_life_months": 120, "disposed": "2026-12-31",
                            "proceeds": "0" });
     b.ok("PUT", &format!("{base}/ledger/fixed-assets/{plant}"), Some(scrapped)).await;
-    let r = b.ok("GET", &format!("{report}?start=2027-01-01"), None).await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
     assert_eq!(
         (r["result"]["add_backs"].as_str(), r["result"]["taxable_income"].as_str()),
         (Some("200000.08"), Some("400000.00")),

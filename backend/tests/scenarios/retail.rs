@@ -223,7 +223,7 @@ async fn refunds_keep_the_discount_apart_from_rounding() {
     let item = format!("{base}/items/{}", sale["lines"][0]["item_id"].as_str().unwrap());
     let mut priced = u.get(&item).await;
     priced["price"] = json!("101");
-    u.put(&item, priced.clone()).await;
+    u.put(&item, priced).await;
     let discounts = async |u: &mut User| d(&u.get(&format!("{base}/pos")).await["session"]["report"]["discounts"]);
     let back = async |u: &mut User, sold: &Value, line: usize| {
         let url = format!("{base}/pos/sales/{}/refund", id(&sold["document"]));
@@ -241,6 +241,7 @@ async fn refunds_keep_the_discount_apart_from_rounding() {
         assert_eq!(discounts(u).await, dec(left));
     }
 
+    let mut priced = u.get(&item).await;
     priced["price"] = json!("100");
     u.put(&item, priced).await;
     let free = json!({"item_id":sale["lines"][0]["item_id"],"quantity":"1","discount_percent":"100"});

@@ -162,9 +162,15 @@ fn vat_checks() -> BTreeSet<String> {
     for (at, _) in text.match_indices("check(") {
         let call = &text[at..text.len().min(at + 200)];
         let Some(code) = call.split('"').nth(1) else { continue };
+        if code == "error" {
+            continue; // the code is a constant: below
+        }
         if !code.is_empty() && code.chars().all(|c| c.is_ascii_lowercase() || c == '_') && !code.starts_with("ct_") {
             out.insert(code.to_string());
         }
+    }
+    for (at, _) in text.match_indices(": &str = \"previous_app_") {
+        out.extend(text[at..].split('"').nth(1).map(str::to_string));
     }
     out
 }

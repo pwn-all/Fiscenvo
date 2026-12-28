@@ -780,7 +780,7 @@ async fn an_expected_bill_takes_the_rate_and_due_date_of_its_invoice() {
     for name in ["Cloud Terms Inc", "Cloud Now Inc", "Cloud Typed Inc"] {
         let schedule = json!({ "frequency": "monthly", "start_date": "2018-02-05", "max_runs": 1,
             "bill": { "supplier_name": name, "supplier_country": "US", "description": "Hosting", "category": "software",
-                      "currency": "EUR", "net_amount": "1000", "treatment": "reverse_charge" } });
+                      "currency": "EUR", "exchange_rate": "3.9", "net_amount": "1000", "treatment": "reverse_charge" } });
         owner.ok("POST", &format!("{base}/recurring-bills"), Some(schedule)).await;
     }
     owner.ok("POST", &format!("{base}/automation/run"), None).await;

@@ -1883,12 +1883,10 @@ async fn mark_returned(
         };
         (r.returned_at, r.message) = (Some(rfc3339(OffsetDateTime::now_utc())), message.clone());
         let ids = json!({ "credit_note_id": r.credit_note_id, "invoice_id": inv_id, "refund_id": id });
-        match invoices::save(st, ctx, &mut inv).await {
+        match invoices::save_with(st, ctx, &mut [&mut inv], "payments.refund_returned", ids).await {
             Err(AppError::Api { code: "invoice_changed", .. }) => continue,
-            saved => saved?,
+            saved => return saved,
         }
-        ctx.audit(&st.db, "payments.refund_returned", ids).await;
-        return Ok(());
     }
     Err(invoices::changed())
 }

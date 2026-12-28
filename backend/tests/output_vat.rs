@@ -1903,7 +1903,9 @@ async fn an_adjustment_percentage_beyond_the_limit_is_refused() {
 #[tokio::test]
 async fn opening_invoices_keep_the_vat_in_their_totals() {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };
-    customer(&mut b, &base, json!({})).await; // the rows find it by its TRN
+    // The rows find it by its TRN.
+    customer(&mut b, &base, json!({ "legal_id": "1234567", "legal_id_type": "TL", "legal_id_authority": "Dubai DET" }))
+        .await;
     let cut = "2026-06-30";
     let journal = json!({ "date": cut, "memo": "Opening balances",
         "lines": [{ "account": "1100", "debit": "6300" }, { "account": "3000", "credit": "6300" }] });

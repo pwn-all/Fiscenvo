@@ -835,7 +835,7 @@ async fn the_return_of_the_quarter_of_a_move_takes_the_previous_apps_figures() {
     let buyer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
                         "address": { "street": "SZR 2", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
     let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await["id"].clone();
-    let sale = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-09-10", "currency": "AED", "payment_means": "30",
+    let sale = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-09-10", "currency": "AED", "payment_means": "10",
         "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
         "unit_price": "2000", "tax_category": "S" }] });
     let sale = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await["id"].as_str().unwrap().to_string();

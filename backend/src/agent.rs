@@ -773,6 +773,7 @@ fn same(a: &Value, b: &Value) -> bool {
     let text = |v: &Value| match v {
         Value::Null | Value::Bool(false) => String::new(),
         Value::String(s) => crate::validate::fold(s),
+        Value::Number(n) => n.to_string(),
         Value::Array(a) if a.is_empty() => String::new(),
         Value::Object(o) if o.is_empty() => String::new(),
         v => {

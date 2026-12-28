@@ -216,9 +216,10 @@ fn row_value(r: &Value, field: &str) -> Decimal {
     }
 }
 
-/// Receivables by document: what issued invoices still owe less open credit notes, in AED at their rates.
-pub async fn receivables(u: &mut User, base: &str) -> Decimal {
-    report_sum(u, base, "invoices", "balance_aed").await
+/// Receivables by document at `as_of`: what issued invoices still owe less open credit notes, in AED at their rates.
+pub async fn receivables(u: &mut User, base: &str, as_of: &str) -> Decimal {
+    let aged = u.get(&format!("{base}/ledger/reports/aged-receivables?as_of={as_of}")).await;
+    d(&aged["reconciliation"]["documents"])
 }
 
 /// Payables by document at `as_of`, at what the supplier is owed (`totals.total_aed`: self-assessed VAT is not), as the
@@ -304,7 +305,7 @@ pub async fn check_books(u: &mut User, base: &str, as_of: &str, phase: &str, x: 
         assert_eq!(stock, t.get("1200"), "{phase}: the stock register equals 1200 Inventory");
     }
     if x.ar {
-        let ar = receivables(u, base).await;
+        let ar = receivables(u, base, as_of).await;
         assert_eq!(ar, t.get("1100"), "{phase}: open invoices less open credit notes equal 1100 Receivables");
     }
     if x.ap {

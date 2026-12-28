@@ -889,7 +889,7 @@ async fn an_opening_journal_brings_over_the_vat_owed() {
     };
     let first = b.ok("POST", &journals, Some(opening("2026-06-30"))).await["id"].as_str().unwrap().to_string();
     refused(&mut b, "2026-06-30").await;
-    let items = json!({ "cutover": "2026-06-30", "kind": "invoices",
+    let items = json!({ "cutover": "2026-06-30", "kind": "invoices", "vat": "none",
                         "rows": [{ "number": "OLD-7", "date": "2026-06-10", "contact": "Oasis", "open": "1050" }] });
     let brought = b.ok("POST", &format!("{base}/opening-items/import"), Some(items)).await;
     assert_eq!(brought["checks"]["matches"], true, "{brought}");

@@ -735,6 +735,8 @@ async fn stripe_disputes_follow_their_charges() {
     let reset = format!("{bank}/transactions/{}/reset", id(taken));
     // The reset is held after reading the invoice for its removal (the till's records locked).
     let mut gate = co.db.begin().await.unwrap();
+    // On a busy machine the steps below can take longer than a transaction may rest.
+    sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0").execute(&mut *gate).await.unwrap();
     let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *gate).await.unwrap();
     crate::common::lock_table(&mut gate, "LOCK TABLE pos_sales IN ACCESS EXCLUSIVE MODE").await;
     let mut tab = co.owner.b.clone();
