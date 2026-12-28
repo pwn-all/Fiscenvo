@@ -85,7 +85,7 @@ test('Receipt quantities leave cleared goods out of a delivery', () => {
 
 import { expiryState, itemLine, leavesShort, lotsLeft, priceRequests, trimLots, type ItemData } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
-import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
+import { bySupplier, changedCounts, countKey, expiryQuery, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, orderProfiles, payeeOf, stillOwed, type SupplierBill, type SupplierCheck } from './suppliers.ts';
 import { formatDuration, parseDuration, purchaseProject, unbilledTime, type TimeEntry } from './projects.ts';
 import { latest } from './latest.ts';
@@ -1747,6 +1747,24 @@ test('marketplace summaries keep destinations separate before netting', () => {
 	);
 	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
 	assert.deepEqual(out.rows.map((r) => [r.emirate, r.amount]), [['SHJ', '105.00'], ['DXB', '210.00']]);
+});
+
+test('a refund without an order number is not netted with the sales of its day', () => {
+	const csv = parseCsv(
+		'Transaction Date,Order Number,Transaction Type,Net Proceeds,Shipping Credits\n' +
+			'2026-04-04,,Order,10500.00,-5.00\n' + // a promotion lowers its own sale
+			'2026-04-04,,Refund,-2100.00,10.00\n' +
+			'2026-04-10,,Refund,-1050.00,\n' +
+			'2026-04-10,A1,Order,210.00,\n' +
+			'2026-04-10,A1,Refund,-105.00,\n'
+	);
+	const out = mapSettlement(csv, settlementMapping(csv.headers, 'noon_transactions'), 'noon_transactions');
+	assert.deepEqual(out.rows.map((r) => [r.date, r.order, r.amount]), [
+		['2026-04-04', undefined, '10495.00'],
+		['2026-04-04', undefined, '-2090.00'],
+		['2026-04-10', undefined, '-1050.00'],
+		['2026-04-10', 'A1', '105.00']
+	]);
 });
 
 test('settlement mapping: types, fee signs, payout rows, currencies and dates', () => {
@@ -3678,13 +3696,22 @@ test('percentages and days of the settings take Arabic digits, and only whole nu
 	for (const bad of ['101', '40.5', '-1', '', 'x']) assert.equal(wholeInput(bad, 100), null, bad);
 });
 
+test('the expiry report and its downloads ask for the days typed, up to ten years', () => {
+	assert.equal(expiryQuery('١٠٩٥', ''), 'days=1095');
+	assert.equal(expiryQuery('1095', 'l1', 'csv'), 'days=1095&location=l1&format=csv');
+	assert.equal(expiryQuery('3650', ''), 'days=3650');
+	assert.equal(expiryQuery('0', ''), 'days=0');
+	assert.equal(expiryQuery(' ', ''), '', 'the company’s window');
+	for (const bad of ['3651', '30.5', 'x']) assert.equal(expiryQuery(bad, 'l1'), null, bad);
+});
+
 import { soldBefore } from './marketplaces.ts';
 import { NO_LINK_CHECKS } from './types.ts';
 test('a report is booked once every refund says whether its order was sold before the VAT registration', () => {
-	const refunds = [{ order: 'M2', amount: '2100.00' }, { order: '', amount: '50.00' }];
+	const refunds = [{ order: 'M2', amount: '2100.00' }, { order: '2026-04-10', date: '2026-04-10', amount: '50.00' }];
 	assert.equal(soldBefore(refunds, { M2: 'before' }), undefined, 'one is not answered');
-	assert.deepEqual(soldBefore(refunds, { M2: 'before', '': 'after' }), ['M2']);
-	assert.deepEqual(soldBefore(refunds, { M2: 'after', '': 'after' }), []);
+	assert.deepEqual(soldBefore(refunds, { M2: 'before', '2026-04-10': 'after' }), ['M2']);
+	assert.deepEqual(soldBefore(refunds, { M2: 'after', '2026-04-10': 'after' }), []);
 	assert.equal(soldBefore([], {}), undefined, 'nothing was asked');
 });
 

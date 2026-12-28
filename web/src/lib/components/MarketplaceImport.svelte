@@ -381,9 +381,10 @@
 							<span id="mkt-sold">{t('mkt.sold_before')}</span>
 							<ul class="stack tight plain">
 								{#each asked as r (r.order)}
+									{@const name = r.date ? `${t('mkt.sold_no_order')} · ${day(r.date)}` : r.order}
 									<li class="row between">
-										<span class="grow"><bdi>{r.order || t('mkt.sold_no_order')}</bdi> · {money(r.amount)}</span>
-										<select class="sold" aria-describedby="mkt-sold" aria-label={r.order || t('mkt.sold_no_order')} disabled={busy} bind:value={() => form.sold[r.order] ?? '', (v) => (form.sold[r.order] = v)} onchange={() => soldBefore(asked, form.sold) && check()}>
+										<span class="grow"><bdi>{name}</bdi> · {money(r.amount)}</span>
+										<select class="sold" aria-describedby="mkt-sold" aria-label={name} disabled={busy} bind:value={() => form.sold[r.order] ?? '', (v) => (form.sold[r.order] = v)} onchange={() => soldBefore(asked, form.sold) && check()}>
 											<option value="">{t('common.select')}</option>
 											<option value="before">{t('mkt.sold.before')}</option>
 											<option value="after">{t('mkt.sold.after')}</option>

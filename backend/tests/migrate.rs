@@ -899,7 +899,7 @@ async fn an_invoices_roundings_discounts_and_fees_never_stop_a_move() {
         ["VAT Receivable", "Retention receivable", "Loan payable to director", "Sundry Debtors"].map(suggested),
         ["1300", "1105", "new", "1100"]
     );
-    let problems = json!([{ "code": "document_by_total", "count": 1, "numbers": ["E1"] }]);
+    let problems = json!([{ "code": "document_by_total", "count": 1, "numbers": ["E1 (VAT 1.02 / 1.01)"] }]);
     assert_eq!(report["problems"], problems, "only the VAT rounded item by item is looked at");
     ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
     let s = |net: &str| ("S".to_string(), d(net));
@@ -974,6 +974,56 @@ async fn zohos_discounts_shipping_and_adjustments_are_read() {
     // 5% of 1,000 - 100 + 50 is 47.50.
     let got = brought_over(&mut ceo, &base, "z2").await;
     assert_eq!(got, ("997.00".into(), "47.50".into(), vec![s("1000"), s("-100"), s("50"), ("O".into(), d("-0.5"))]));
+}
+
+/// Xero, 20 lines of 1,000.10 with 50.01 of VAT each (50.005): 21,002.20 with 1,000.20, where 5% of 20,002 is 1,000.10. No
+/// net of ours gives 1,000.20 in that total, so the invoice takes the nearest, 1,000.10, and is listed with both. A bill
+/// keeps the VAT its supplier charged.
+#[tokio::test]
+async fn vat_rounded_on_many_lines_is_not_lost() {
+    fn answer(path: &str, query: &str) -> Option<Value> {
+        if path != "/xero-api/Invoices" || !query.split('&').any(|kv| kv == "page=1") {
+            return None;
+        }
+        let line = json!({ "Description": "Work", "Quantity": 1, "UnitAmount": 1000.10, "LineAmount": 1000.10, "TaxAmount": 50.01, "TaxType": "OUTPUT" });
+        let doc = |id: &str, kind: &str, contact: &str| {
+            json!({ "InvoiceID": id, "InvoiceNumber": id, "Type": kind, "Contact": { "ContactID": contact, "Name": "x" },
+                "DateString": "2026-06-10T00:00:00", "DueDateString": "2026-07-31T00:00:00", "CurrencyCode": "AED",
+                "Total": 21002.20, "TotalTax": 1000.20, "AmountDue": 21002.20, "Status": "AUTHORISED",
+                "LineAmountTypes": "Exclusive", "LineItems": vec![line.clone(); 20] })
+        };
+        Some(json!({ "Invoices": [doc("T20", "ACCREC", "c-oasis"), doc("B20", "ACCPAY", "c-gulf")] }))
+    }
+    let Some((mut ceo, base, id, report)) = moving("xero", answer).await else { return };
+    let listed = report["problems"].as_array().unwrap().iter().find(|p| p["code"] == "document_by_total");
+    let numbers = listed.map(|p| &p["numbers"]);
+    assert_eq!(numbers, Some(&json!(["T20 (VAT 1000.20 / 1000.10)"])), "{report}");
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({ "accounts": { "a-eq": "3000" } }))).await;
+    let got = brought_over(&mut ceo, &base, "T20").await;
+    // 20,002.09 + 1,000.10 + 0.01
+    let lines = vec![("S".to_string(), d("20002.09")), ("O".to_string(), d("0.01"))];
+    assert_eq!(got, ("21002.20".into(), "1000.10".into(), lines));
+    let bills = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let bill = bills.as_array().unwrap().iter().find(|e| e["document_number"] == "B20").expect("open bill");
+    let figures = [&bill["net_amount"], &bill["vat_amount"], &bill["open_balance"]].map(|v| v.as_str().unwrap());
+    assert_eq!(figures, ["20002.00", "1000.20", "21002.20"]);
+}
+
+/// Zoho states no VAT for the invoice, but its line of 1,000 at 5% gives the total of 1,050. With the label mapped to zero
+/// rated the invoice comes over by its total and keeps the 50; 525 is still due, with 25 of it.
+#[tokio::test]
+async fn the_vat_of_the_lines_stands_in_for_one_the_source_leaves_out() {
+    let Some((mut ceo, base, id, _)) = moving("zoho", |_, _| None).await else { return };
+    let import = format!("{base}/migrate/{id}/import");
+    let taxes = json!({ "VAT": "Z" });
+    let done = ceo.ok("POST", &import, Some(json!({ "dry_run": true, "taxes": taxes }))).await;
+    let listed = done["report"]["problems"].as_array().unwrap().iter().find(|p| p["code"] == "document_by_total");
+    assert_eq!(listed.map(|p| &p["numbers"]), Some(&json!(["INV-000101"])), "{done}");
+    ceo.ok("POST", &import, Some(json!({ "taxes": taxes }))).await;
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", list[0]["id"].as_str().unwrap()), None).await;
+    let totals = ["tax_inclusive", "tax_total", "due"].map(|k| inv["totals"][k].as_str().unwrap());
+    assert_eq!(totals, ["1050.00", "50.00", "525.00"], "{inv}");
 }
 
 /// QuickBooks: a discount line is deducted, and each line has the rate of its own tax code.

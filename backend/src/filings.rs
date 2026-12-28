@@ -5749,6 +5749,10 @@ async fn owned_at_end(st: &AppState, ctx: &CompanyCtx, day: Date) -> AppResult<O
             assets += l.debit - l.credit;
         }
     }
+    // A write-down lowers what the goods are worth, not what they cost (Decree-Law Art. 37).
+    let catalogue = crate::items::load_items(st, ctx).await?;
+    let held = crate::items::valuations_at(st, ctx, &catalogue, Some(day)).await?;
+    stock += held.values().map(crate::items::Valuation::written_down).sum::<Decimal>();
     let (stock, assets) = (stock.max(zero()), assets.max(zero()));
     Ok((!(stock + assets).is_zero()).then_some((ctx.id, stock, assets)))
 }
@@ -5787,8 +5791,13 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         // Only while the period holds the cut-over: a journal reversed since, or a document before it, may end that.
         inp.previous_app = still_previous(f.data.previous_app.clone(), &inp.cutovers);
         if inp.calendar.as_ref().is_some_and(|c| c.vat_final == Some(inp.period.end)) {
-            for c in group.as_ref().map_or(std::slice::from_ref(ctx), |(_, members)| members.as_slice()) {
-                inp.owned.extend(owned_at_end(st, c, inp.period.end).await?);
+            let companies = group.as_ref().map_or(std::slice::from_ref(ctx), |(_, members)| members.as_slice());
+            // What a member that left before that day owns is its own.
+            let end = inp.period.end;
+            let there =
+                |c: &&CompanyCtx| group.as_ref().is_none_or(|(g, _)| g.member(c.id).is_some_and(|m| m.covers(end)));
+            for c in companies.iter().filter(there) {
+                inp.owned.extend(owned_at_end(st, c, end).await?);
             }
         }
         inp
@@ -8346,6 +8355,9 @@ pub async fn approve(
             "Box 7 (deductible tax) is below zero: reduce the negative correction before approving",
         ));
     }
+    if kind == "excise" {
+        ensure_schedule_free(&st, &ctx, p.start, &live).await?;
+    }
     // Each VAT group member keeps its part of the figures approved (`vat_group::Share`), with what the return deferred
     // and released of its purchases.
     let members = match inp.shares.is_empty() {
@@ -8404,6 +8416,21 @@ pub async fn approve(
     Ok(Json(render(&st, &ctx, &f).await?))
 }
 
+/// Refuses to approve or reopen an EX203D schedule that would change the deductions of a month already filed.
+async fn ensure_schedule_free(st: &AppState, ctx: &CompanyCtx, start: Date, figures: &Value) -> AppResult<()> {
+    match excise::filed_month_moved(st, ctx, start, &figures["declarations"]["stockpile"]).await? {
+        Some(month) => Err(AppError::conflict(
+            "schedule_in_use",
+            format!(
+                "A return already filed deducted goods of this stockpiling schedule, and its figures would change. \
+                 Correct an approved schedule by a voluntary disclosure or in a later return; enter the tax of a new one \
+                 in box 5 by hand. Return of the month from: {month}"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 async fn reopen(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -8419,6 +8446,9 @@ async fn reopen(
             "conflict",
             "A filed return cannot be reopened: correct it in a later period or by voluntary disclosure, or take its filed mark back if it was never filed",
         ));
+    }
+    if let Some(approved) = f.data.approved.as_ref().filter(|_| kind == "excise") {
+        ensure_schedule_free(&st, &ctx, p.start, &approved.figures).await?;
     }
     // A return still with an integrator may be reopened (an HTTP integrator reports no later rejection), but its
     // submission is kept in the audit trail: the FTA may still file it, and a new approval is a new submission.

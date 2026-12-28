@@ -814,12 +814,16 @@ export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): M
 			problems.push({ line: r.line, error: 'emirate' });
 			continue;
 		}
+		const kindIn = (a: (typeof moving)[number]): SettlementKind =>
+			a.kind !== 'type' ? a.kind : SETTLEMENT_KINDS.includes(kind as SettlementKind) ? (kind as SettlementKind) : 'other';
+		// Without an order number nothing says which sale came back: a refund stays apart from the day's sales.
+		const refund = !order && Number(sumAmounts(moving.filter((a) => kindIn(a) === 'sale').map((a) => a.value!))) < 0;
 		for (const a of moving) {
-			const k: SettlementKind = a.kind !== 'type' ? a.kind : SETTLEMENT_KINDS.includes(kind as SettlementKind) ? (kind as SettlementKind) : 'other';
+			const k = kindIn(a);
 			const fee = k === 'fee' || k === 'fee_vat';
 			const amount = m.fees_positive && fee ? minus('0', a.value!) : a.value!;
 			const delivery = k === 'sale' ? emirate : undefined;
-			const id = JSON.stringify([date, order, k, delivery]);
+			const id = JSON.stringify([date, order, k, delivery, k === 'sale' && refund]);
 			const prev = merged.get(id);
 			merged.set(id, { date, order, ...(delivery && { emirate: delivery }), kind: k, amount: prev ? sumAmounts([prev.amount, amount]) : amount });
 		}

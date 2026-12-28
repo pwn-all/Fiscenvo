@@ -1304,12 +1304,12 @@ fn stock_type(kind: items::EventKind, tag: Option<&str>, qty: Decimal) -> &'stat
 async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult<Built> {
     ctx.require(Role::Accountant)?;
     let (from, to) = range(q)?;
-    let b = excise::Books::load(st, ctx, true)
+    let mut b = excise::Books::load(st, ctx, true)
         .await?
         .ok_or_else(|| AppError::conflict("excise_not_registered", "Set up the excise registration first"))?;
     let profile = ctx.profile(&st.db).await?;
     let trn = b.profile.trn.clone().or(profile.trn.clone());
-    let events = excise::derive(&b);
+    let events = excise::events(st, ctx, &mut b).await?;
     let within = |d: Date| from <= d && d <= to;
     let event = |source: Uuid, item: Uuid| events.iter().find(|e| e.source_id == source && e.item_id == item);
     let mut out = company_table(&profile, trn.as_deref(), from, to);

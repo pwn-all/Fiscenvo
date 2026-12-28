@@ -109,23 +109,27 @@ fn money_ok(d: Decimal) -> bool {
     d.normalize().scale() <= 2 && d > Decimal::ZERO && d <= Decimal::from(1_000_000_000_000u64)
 }
 
+/// The most VAT an amount of `total` can hold: its net is at least 20 times the VAT less 0.10, or 5% of it rounds to less.
+pub(crate) fn most_vat(total: Decimal) -> Decimal {
+    let most = total.saturating_add(Decimal::new(10, 2)) / Decimal::from(21);
+    round2(most.round_dp_with_strategy(2, rust_decimal::RoundingStrategy::ToZero).max(Decimal::ZERO))
+}
+
 /// `total` as a standard-rated net whose 5% is `vat`, and the rest that bears none; they add up to it to the fils.
-/// `None`: more VAT than 5% of any part of it. An app that rounds VAT line by line can state a few fils more than 5% of
-/// the net: those stay in the total, not in the VAT.
+/// `None`: more VAT than 5% of any part of it. An app that rounds VAT line by line can state a little more than 5% of the
+/// net (up to 1% of it on lines of 10 or more): that stays in the total, not in the VAT.
 pub(crate) fn taxed(total: Decimal, vat: Decimal) -> Option<(Decimal, Decimal)> {
     if vat.is_zero() {
         return Some((Decimal::ZERO, total));
     }
-    if vat < Decimal::ZERO || vat >= total {
+    let v = vat.min(most_vat(total));
+    if v <= Decimal::ZERO || vat - v > (vat / Decimal::ONE_HUNDRED).max(Decimal::new(5, 2)) {
         return None;
     }
-    // The nets whose 5% rounds to `v` run from 20 v - 0.10 to 20 v + 0.09.
-    (0..=5).map(|fils| vat - Decimal::new(fils, 2)).filter(|v| *v > Decimal::ZERO).find_map(|v| {
-        let (twenty, left) = (v.saturating_mul(Decimal::from(20)), total - v);
-        // Beyond what rounding explains, the rest is something else sold with it.
-        let net = if left - twenty > Decimal::ONE { twenty } else { left.min(twenty + Decimal::new(9, 2)) };
-        (net > Decimal::ZERO && net >= twenty - Decimal::new(10, 2)).then(|| (net, left - net))
-    })
+    let (twenty, left) = (v.saturating_mul(Decimal::from(20)), total - v);
+    // Beyond what rounding explains, the rest is something else sold with it. Up to 20 v + 0.09 the 5% still rounds to `v`.
+    let net = if left - twenty > Decimal::ONE { twenty } else { left.min(twenty + Decimal::new(9, 2)) };
+    Some((net, left - net))
 }
 
 /// The lines of an invoice or credit note known by its `total` and the `vat` in it only (`taxed`).
@@ -1080,6 +1084,12 @@ mod tests {
         assert_eq!(taxed(d("33.09"), d("1.59")), Some((d("31.51"), d("0"))));
         assert_eq!(taxed(d("1050"), d("60")), None, "more than 5%");
         assert_eq!(taxed(d("0.05"), d("0.05")), None);
+        // 20 lines of 1,000.10, each with 50.005 rounded to 50.01: 1,000.20 stated, 5% of 20,002 is 1,000.10.
+        assert_eq!(taxed(d("21002.20"), d("1000.20")), Some((d("20002.09"), d("0.01"))));
+        assert_eq!(
+            (most_vat(d("21002.20")), most_vat(d("1050")), most_vat(d("0.05"))),
+            (d("1000.10"), d("50"), d("0"))
+        );
         // Every total with 5% in it adds up, and its VAT is within a fils of 5/105.
         for total in (1..=30_000).map(|c| Decimal::new(c, 2)) {
             let vat = round2(total * d("5") / d("105"));

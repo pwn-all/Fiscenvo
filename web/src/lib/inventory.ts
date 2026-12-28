@@ -1,6 +1,6 @@
 // Inventory across locations (backend/src/inventory.rs, docs/ITEMS.md "Locations").
 import type { Supplier } from './purchasing.ts';
-import { decimalInput } from './calc.ts';
+import { decimalInput, wholeInput } from './calc.ts';
 import type { Emirate } from './types.ts';
 import type { LotLine, Movement, Tracking } from './items.ts';
 
@@ -118,6 +118,18 @@ export type Fefo = { lots: LotLine[]; unallocated: string };
 export type LookupMatch = { item_id: string; name: string; sku?: string | null; tracking: Tracking; lot: string | null; expiry: string | null };
 export type ExpiryRow = { item_id: string; name: string; sku?: string | null; unit_code: string; lot: string; expiry: string; days_left: number; location_id: string; bin: string | null; quantity: string; value: string };
 export type ExpiryReport = { days: number; today: string; rows: ExpiryRow[] };
+/** The longest warning window, as the server has it (`/stock/expiry`, `/stock/options`). */
+export const MAX_EXPIRY_DAYS = 3650;
+/** The query of the expiry report and of its downloads (no days: the company's window); null when the typed days are none. */
+export function expiryQuery(days: string, location: string, format = ''): string | null {
+	const p = new URLSearchParams();
+	const within = wholeInput(days, MAX_EXPIRY_DAYS);
+	if (days.trim() && within === null) return null;
+	if (within) p.set('days', within);
+	if (location) p.set('location', location);
+	if (format) p.set('format', format);
+	return p.toString();
+}
 
 export type StockReceipt = { movement_id: string; item_id: string; name: string; sku?: string | null; date: string; quantity: string; unit_cost: string; value: string; location_id: string; reference: string };
 export type LandedExpense = { id: string; date: string; supplier_name: string; document_number?: string | null; description?: string | null; cost: string; allocated: string; available: string; credit_note?: boolean; /** The receipts of the bill a credit note is for. */ movement_ids?: string[] };

@@ -1210,7 +1210,8 @@ async fn put_count(
 const REBATCHED: &str = ": found under another batch or bin";
 
 /// Units that went missing from the company's designated zones in `[from, to]`, or were used up there: the item of each
-/// (VAT treats them as imported, Executive Regulation Art. 51(9)).
+/// (VAT treats them as imported, Executive Regulation Art. 51(9)). Excise records a shortage the FTA excused as `destroyed`
+/// too, and VAT knows no excuse (Art. 51(9)(b)): those are named for a person to tell from goods really destroyed.
 pub(crate) async fn zone_shortages(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
     let locations = load_locations(st, ctx).await?;
     if locations.iter().all(|l| l.data.designated_zone.is_none()) {
@@ -1222,7 +1223,7 @@ pub(crate) async fn zone_shortages(st: &AppState, ctx: &CompanyCtx, from: Date, 
     let gone = |m: &items::MovementData| {
         m.kind == "adjustment"
             && m.quantity < Decimal::ZERO
-            && !matches!(m.excise.as_deref(), Some("input" | "destroyed"))
+            && m.excise.as_deref() != Some("input")
             && !m.reason.as_ref().is_some_and(|r| r.ends_with(REBATCHED))
             && v::parse_date(&m.date).is_some_and(|d| from <= d && d <= to)
             && zoned(m.location_id)

@@ -97,15 +97,19 @@ FTA changed from a day within a month, or a VAT group joined or left on a day th
 ([TAX-FILING.md](TAX-FILING.md)). Customer money is netted **per order, part of the month and destination** before it
 is split into sales and refunds. A promotion inside an order lowers that order's sale. An order sold and
 refunded in the same part nets to nothing; refunded after it, it is a sale and a refund. An order whose money is negative was refunded.
+Without an order number nothing says which sale a refund belongs to: it is never netted with sales, and the refunds of a day are
+asked about together.
 
 The document notes say what the summary is: the period, the settlement number, and that the
 customers were invoiced by the marketplace or outside Fiscenvo.
 
 A company that is not registered for VAT books the summaries out of scope (`O`), at what the customers
 paid. After it registers, a refund of an order sold before then takes back no VAT, because none was charged (Decree-Law Art. 61).
-A report does not say when a refunded order was sold, so while such a summary has something left, the check lists every refund
+A report does not say when a refunded order was sold, so while such a summary has something left, and in the first six months
+from a known registration day (the first VAT period has its own end in the tax calendar), the check lists every refund
 (`refunds_to_date`) and the import asks for each whether its order was sold before the registration. Those are credited on the
-summaries without VAT, whatever their destination; the others on the summaries with VAT. March's 3,150 without VAT, then in
+summaries without VAT, whatever their destination; the others on the summaries with VAT. What was sold before the
+registration in another app has no summary here: its refund stays in the clearing account and takes back no VAT. March's 3,150 without VAT, then in
 April sales of 10,500 and an order of March of 2,100 sent back: box 1 keeps 10,000 and 500.
 
 ### Customer money: orders mode
@@ -278,7 +282,7 @@ All under `/api/companies/:cid/marketplaces`.
 | Method | Path | Body | Result |
 | --- | --- | --- | --- |
 | GET | `` | – | `{ settlements: Settlement[], profiles: { noon, amazon, other: { supplier_name, supplier_trn, orders_invoiced, customer_id, mapping } }, amazon_plugin }` |
-| POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `fee_document` (`{ id, date, number, open, pays }` or null), `refunds_to_date` (`[{ order, amount }]`, `order` empty for refunds without one; none when there is nothing to ask), `duplicate`, `overlaps`; nothing is written |
+| POST | `/preview` | `ImportIn` | what would be booked: `documents`, `payments`, `sales`, `refunds`, `fees`, `fee_vat`, `other`, `unbooked`, `left`, `payouts`, `warnings`, `fee_document` (`{ id, date, number, open, pays }` or null), `refunds_to_date` (`[{ order, date?, amount }]`; refunds without an order number are one entry per day, with that day in `order` and `date`; none when there is nothing to ask), `duplicate`, `overlaps`; nothing is written |
 | POST | `/import` | `ImportIn` | `{ duplicate, settlement }`; `409 overlap \| period_locked \| duplicate \| busy`; `422` field errors (`rows.N.date`, `rows.N.kind`, `rows: fee_vat_sign`, `rows: final_vat_period`, `supplier_trn: invalid_trn`, `before_registration: required`, …) |
 
 `ImportIn`: `{ marketplace: "noon" | "amazon" | "other", reference?, rows: [{ date, order?, emirate?, kind: "sale" | "fee" | "fee_vat" | "other", amount }], payouts: [{ date, amount, reference? }], fee_invoice?, fee_expense_id?, supplier_name?, supplier_trn?, orders_invoiced, overlap_ok?, allow_duplicate?, before_registration?, mapping? }`.

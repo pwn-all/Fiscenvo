@@ -1554,7 +1554,7 @@ Details: [POS.md](../POS.md#loyalty-points).
 ### 4.15 Marketplace settlements
 
 If you registered for VAT after your first sales, the import asks for each refund whether its order was sold before the registration:
-no VAT was charged then, so none is taken back. Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
+no VAT was charged then, so none is taken back. Refunds without an order number are asked about by day. Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
 before booking. If the fee invoice is recorded already, the settlement pays it instead of booking it again; the preview
 says so. A payment a settlement recorded stays with it: correct the document with a credit note. Select the original fee expense for a partial credit or when more than one matches. In orders
 mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. Refunds correct your earlier
@@ -2887,7 +2887,9 @@ emirate for sales in these reporting periods. For a correction or voluntary disc
 product you held under **Stockpiling (EX203D)** with the excise tax already paid per unit, any units to exclude and
 whether your stock records are audited, and save: box 5 is worked out. For a sweetened drink with less than 8 g of
 sugar, upload the laboratory report to Files and pick it on the product with the day the FTA accepted it; until then
-the highest rate applies. When you export those goods later, box 7 gives back the tax of the approved schedule too.
+the highest rate applies. When you export those goods later, box 7 gives back the tax of the approved schedule too, shared
+over all units you held. If you left units out and export only those, correct box 7 by hand. Once a later month that gave back
+this tax is filed, the schedule cannot be reopened: correct it by a voluntary disclosure or in a later return.
 
 ## 7. Corporate Tax
 

@@ -30,9 +30,10 @@ VAT of 50). A price with too many decimals to give the amount back (1,200 screws
 
 When the lines still do not give the source's total and VAT (VAT rounded line by line, a tax code mapped to another rate), the
 document comes over as one amount with the source's total, VAT and balance, split as below, and the check lists it to look at
-(`document_by_total`: `count`, and `numbers` of the first 20). VAT is 5% of the net of its category, so a fil or two of
-VAT rounded line by line can stay in the net: VAT of 1.02 on two items of 10.10 comes over as 20.21 and 1.01. A document
-without lines is brought over the same way. Only an open balance above the total, or a total that cannot be read, blocks the import.
+(`document_by_total`: `count`, and `numbers` of the first 20). VAT is 5% of the net of its category, so some
+VAT rounded line by line can stay in the net: VAT of 1.02 on two items of 10.10 comes over as 20.21 and 1.01. The nearest VAT
+that 5% of a net gives is taken, and the list shows both: `E1 (VAT 1.02 / 1.01)`. When the source states no VAT for the document,
+that of its lines counts, unless they come to the total without it (a reverse charge). A document without lines is brought over the same way. Only an open balance above the total, or a total that cannot be read, blocks the import.
 The only prior payment recorded is the difference between the source total and the amount open.
 
 ### Provisions for employees
@@ -104,9 +105,9 @@ later changes the VAT of an open period:
 - a payment changes nothing about it.
 
 An invoice is stored as a standard-rated line of the net whose 5% is the VAT, and an out-of-scope line of the rest, which
-add up to the total to the fils. An old app that rounds line by line may state up to 0.05 more VAT than 5% of the net:
-that much stays in the total. A bill keeps the share of the VAT in what was still open; enter only input tax you
-recovered.
+add up to the total to the fils. An old app that rounds line by line may state a little more VAT than 5% of the net:
+up to 1% of it (or 0.05) stays in the total. A bill keeps the VAT stated, as far as its amount was still open; enter only
+input tax you recovered.
 
 Where the VAT comes from: the document's lines and tax in a move; the column or the answer in a spreadsheet (below). A
 move warns when open documents came without lines and without VAT (`document_without_vat`, with `count` and up to 20

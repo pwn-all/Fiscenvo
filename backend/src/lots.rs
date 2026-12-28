@@ -244,7 +244,7 @@ pub fn allocate(
 /// batch, if any), a serial line one serial per unit that the company does not hold already; untracked
 /// lines name bins only. `partial` (goods coming back on a credit note) lets units come back without a batch
 /// or serial: sold before tracking, or offline without one. `earlier`: what the document's earlier lines of
-/// the item bring (a serial comes in once, a batch with one expiry date).
+/// the item bring (a serial comes in once, a batch with one expiry date), and, below zero, what its lines take.
 pub fn check_in(
     val: Option<&Valuation>,
     tracking: &str,
@@ -288,7 +288,8 @@ pub fn check_in(
             if l.quantity != Decimal::ONE {
                 return Err((Some(i), "quantity", "invalid"));
             }
-            if before().next().is_some() || val.is_some_and(|v| peak(v, lot, date) > Decimal::ZERO) {
+            let held = val.map_or(Decimal::ZERO, |v| peak(v, lot, date).max(Decimal::ZERO));
+            if held + before().map(|x| x.quantity).sum::<Decimal>() > Decimal::ZERO {
                 return Err((Some(i), "lot", "duplicate"));
             }
         }
@@ -377,8 +378,13 @@ pub(crate) async fn resolve_with(
     let edits = instead.map_or(&[][..], std::slice::from_ref);
     let vals = items::valuations_with(st, ctx, &involved, None, edits).await?;
     let mut avail: BTreeMap<Uuid, BTreeMap<Key, Decimal>> = BTreeMap::new();
-    // What earlier inbound lines bring, per item: each line is checked against the stock before the document.
+    // What earlier inbound lines bring, per item: each line is checked against the stock before the document, less what
+    // the document itself takes (a count that finds a serial in another bin).
     let mut incoming: BTreeMap<Uuid, Vec<LotLine>> = BTreeMap::new();
+    for w in wants.iter().filter(|w| w.quantity < Decimal::ZERO) {
+        let taken = w.lots.iter().map(|l| LotLine { quantity: -l.quantity, ..l.clone() });
+        incoming.entry(w.item_id).or_default().extend(taken);
+    }
     for w in wants {
         let item = find(w.item_id).expect("kept");
         let val = vals.get(&w.item_id);

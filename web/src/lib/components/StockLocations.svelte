@@ -8,7 +8,7 @@
 	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { EMIRATES, type Member } from '#lib/types.ts';
-	import type { InventorySettings, Location, Locations, StockOptions } from '#lib/inventory.ts';
+	import { MAX_EXPIRY_DAYS, type InventorySettings, type Location, type Locations, type StockOptions } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 	import Picker from './Picker.svelte';
@@ -112,8 +112,8 @@
 
 	async function saveOptions(e: SubmitEvent) {
 		e.preventDefault();
-		const days = wholeInput(opt.days, 999);
-		optErrs = days ? {} : { expiry_warning_days: 'invalid' };
+		const days = wholeInput(opt.days, MAX_EXPIRY_DAYS);
+		optErrs = days ? {} : { expiry_warning_days: 'out_of_range' };
 		if (optErrs.expiry_warning_days) return;
 		try {
 			showOptions(await put<StockOptions>(`/api/companies/${cid}/stock/options`, { location_costing_from: opt.from || null, expiry_warning_days: Number(days) }));

@@ -1029,6 +1029,62 @@ async fn a_refund_of_a_sale_before_the_registration_takes_back_no_vat() {
     assert_eq!(output(&ret), (d("9900"), d("495")));
 }
 
+/// Refunds without order numbers, and refunds of sales the previous app keeps. 3,150 sold without VAT in March, then in April
+/// 10,500 sold and 2,100 of March sent back, no order named: box 1b keeps 10,000 and 500. A company whose March is not here
+/// sells 5,250 and gives 1,050 of March back: 5,000 and 250, and the 1,050 stays in the clearing account.
+#[tokio::test]
+async fn refunds_nobody_can_match_are_asked_about_and_take_back_no_vat() {
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-04-01", "vat_first_period_end": "2026-06-30",
+                           "ct_year_end_month": 12 });
+    let sale = |date: &str, order: Option<&str>, amount: &str, emirate: Option<&str>| json!({ "date": date, "order": order, "emirate": emirate, "kind": "sale", "amount": amount });
+    let report = |reference: &str, rows: Value| json!({ "marketplace": "noon", "reference": reference, "payouts": [], "rows": rows });
+    let output = |ret: &Value| {
+        let row = ret["vat"]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "1b").unwrap();
+        (num(&row["amount"]), num(&row["vat"]))
+    };
+
+    // The refund is on another day than the sale, and on the same.
+    for day in ["2026-04-10", "2026-04-04"] {
+        let Some((mut ceo, base, _)) = seller("no-orders", calendar.clone()).await else { return };
+        let mk = format!("{base}/marketplaces");
+        let mut profile = ceo.ok("GET", &base, None).await["profile"].clone();
+        profile["vat_registered"] = json!(false);
+        ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+        let march = json!([sale("2026-03-05", None, "3150", None)]);
+        ceo.ok("POST", &format!("{mk}/import"), Some(report("MAR", march))).await;
+        profile["vat_registered"] = json!(true);
+        ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+        let rows = json!([sale("2026-04-04", None, "10500", Some("DXB")), sale(day, None, "-2100", Some("DXB"))]);
+        let mut april = report("APR", rows);
+        let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(april.clone())).await;
+        let asked = json!([{ "order": day, "date": day, "amount": "2100.00" }]);
+        assert_eq!(plan["refunds_to_date"], asked, "{plan}");
+        let (status, err) = ceo.call("POST", &format!("{mk}/import"), Some(april.clone())).await;
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        april["before_registration"] = json!([day]);
+        let done = ceo.ok("POST", &format!("{mk}/import"), Some(april)).await["settlement"].clone();
+        let notes: Vec<_> = docs(&done, "credit_note").iter().map(|n| num(&n["total"])).collect();
+        assert_eq!((notes, num(&done["unbooked"])), (vec![d("2100")], Decimal::ZERO), "{done}");
+        let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+        assert_eq!(output(&ret), (d("10000"), d("500")), "{day}");
+    }
+
+    let Some((mut ceo, base, _)) = seller("moved", calendar).await else { return };
+    let mk = format!("{base}/marketplaces");
+    let rows = json!([
+        sale("2026-04-04", Some("A1"), "5250", Some("DXB")),
+        sale("2026-04-10", Some("M2"), "-1050", Some("DXB"))
+    ]);
+    let mut april = report("APR", rows);
+    let plan = ceo.ok("POST", &format!("{mk}/preview"), Some(april.clone())).await;
+    assert_eq!(plan["refunds_to_date"], json!([{ "order": "M2", "amount": "1050.00" }]), "{plan}");
+    april["before_registration"] = json!(["M2"]);
+    let done = ceo.ok("POST", &format!("{mk}/import"), Some(april)).await["settlement"].clone();
+    assert_eq!((docs(&done, "credit_note").len(), num(&done["unbooked"])), (0, d("1050")), "{done}");
+    let ret = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(output(&ret), (d("5000"), d("250")));
+}
+
 /// One supplier document is one purchase, whichever way it comes first: a settlement pays the marketplace's invoice that
 /// is recorded already (in parts, when it covers several), one that arrives after the settlement is the settlement's, and
 /// both at once record it once.

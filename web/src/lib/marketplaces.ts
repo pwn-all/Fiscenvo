@@ -41,7 +41,8 @@ type Sums = {
 	documents: SettlementDoc[];
 };
 export type Settlement = Sums & { id: string; status: 'importing' | 'booked'; created_at: string; fee_invoice?: string | null; payments: number };
-export type RefundedOrder = { order: string; amount: string };
+/** `date`: refunds of that day without an order number (`order` is then the day). */
+export type RefundedOrder = { order: string; date?: string; amount: string };
 type Brief = { id: string; reference?: string | null; start: string; end: string; status: string };
 export type SettlementPlan = Sums & {
 	supplier_trn?: string | null;
@@ -49,8 +50,8 @@ export type SettlementPlan = Sums & {
 	warnings: string[];
 	/** The purchase recorded under the fee invoice's number already, and whether this settlement can pay it. */
 	fee_document?: { id: string; date: string; number?: string | null; open: string; pays: boolean } | null;
-	/** Per refunded order (none: ''), what came back, while sales billed without VAT before the registration can still be
-	 * credited: the import asks which of them were sold then. */
+	/** Per refunded order, what came back, while sales billed without VAT before the registration can still be refunded: the
+	 * import asks which of them were sold then. */
 	refunds_to_date: RefundedOrder[];
 	duplicate: Brief | null;
 	overlaps: Brief[];

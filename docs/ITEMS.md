@@ -421,7 +421,7 @@ adjustment at the location on the count date, valued at the average cost and pos
 Inventory against 5100 Stock adjustments. Approval is refused for a date in or before a closed period
 (`409 period_locked`) and happens once (`409 status`). It checks batches and serials like any document, under
 the same lock: units found need their batch or serial, a serial once in a unit of one that is held nowhere else
-(`422 lines.<i>.lots…: required | duplicate | invalid`), and a batch or serial counted short must still be there
+(`422 lines.<i>.lots…: required | duplicate | invalid`; one the same count finds missing in another bin moves), and a batch or serial counted short must still be there
 afterwards (`422 lines.<i>.lots.0.lot: short | not_in_stock`); units without one stay at their place. Edits of one sheet are saved one at a time, so two
 people counting different shelves never overwrite each other. Save only changed lines. Send the original count
 as `previous_counted` (blank by default) when changing or clearing a quantity. A stale change receives
@@ -519,7 +519,7 @@ Tracking can start any time from `none` to `batch` (units already in stock have 
 any other change needs the item to hold no units (`409 stock_on_hand`). An item a kit uses keeps no tracking
 (`422 tracking: in_kit`).
 
-**Expiry.** Batches expired or expiring within the warning window (`expiry_warning_days`, default 30) with
+**Expiry.** Batches expired or expiring within the warning window (`expiry_warning_days`, default 30, at most 3,650) with
 units on hand show in the notification bell (`expiring` in `GET /notifications?notices=true`) and in the expiry
 report. First expiry first out never suggests an expired batch; one can still be named, e.g. to write it off.
 

@@ -1170,6 +1170,35 @@ async fn a_member_leaves_on_a_day_the_fta_set() {
     assert!(locked(&c, time::macros::date!(2026 - 08 - 15)).await.unwrap());
 }
 
+/// A member leaves on 31 August, a day the FTA set, and the group ends on 30 September. What the member buys in September is
+/// its own: the group's last return names the representative's goods only.
+#[tokio::test]
+async fn the_last_return_of_a_group_names_what_its_last_members_own() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], group) = vat_group_of_two("vgo").await;
+    let ends = registration(
+        &a,
+        &[(&a, "2026-04-01", Some("2026-09-30"), false), (&c, "2026-04-01", Some("2026-08-31"), true)],
+    );
+    b.ok("PUT", &format!("{group}/vat-group"), Some(ends)).await;
+    let cal = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "vat_final_period_end": "2026-09-30",
+                      "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings"), Some(cal)).await;
+    let buy = async |b: &mut Browser, id: &str, cost: &str| {
+        let press = json!({ "name": "Press", "acquired": "2026-09-10", "cost": cost, "residual": "0", "useful_life_months": 60 });
+        b.ok("POST", &format!("/api/companies/{id}/ledger/fixed-assets"), Some(press)).await;
+        let ret = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-07-01"), None).await;
+        let checks = ret["checks"].as_array().unwrap();
+        checks.iter().find(|x| x["code"] == "goods_owned_at_deregistration").map(|x| x["detail"].clone())
+    };
+    assert_eq!(buy(&mut b, &c, "200000").await, None, "it left before");
+    let owned = buy(&mut b, &a, "1000").await.expect("the representative owns it on the last day");
+    assert_eq!(owned.as_array().unwrap().len(), 1, "{owned}");
+    assert_eq!((owned[0]["company"].as_str(), owned[0]["assets"].as_str()), (Some(a.as_str()), Some("1000.00")));
+}
+
 #[tokio::test]
 async fn assigned_calendar_and_emirate_split() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
