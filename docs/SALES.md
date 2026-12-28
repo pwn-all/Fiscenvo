@@ -212,8 +212,9 @@ of a month): its start (new), each change of plan and its cancellation.
     or AED 1,258.06. The allowance or charge is of the whole invoice, so the books share it over the invoice's lines of its VAT
     category, not by how much each line changed. The schedule shows the adjustments in `subscription.pending` for `pending_on`.
     The next month bills AED 1,500. A pending adjustment is an amount in the schedule's currency
-    for one period: until its invoice is made, an edit keeps that currency (`409 pending_currency`) and the start
-    (`409 pending_start`). One left from a skipped period goes when the currency changes.
+    for one period: until its invoice is made, an edit keeps that currency (`409 pending_currency`), the start, the
+    frequency and the interval (`409 pending_start`). One left from a skipped period goes when the currency, the frequency or
+    the interval changes.
   - **After the period's run**, the same upgrade drafts an invoice for AED 258.06 (16/31 of AED 500).
     A reduction drafts a credit note against the issued invoice of that exact period (Executive Regulation
     Art. 60(1)(g)). A draft or missing original cannot be credited (`409 nothing_to_credit`).
@@ -221,7 +222,8 @@ of a month): its start (new), each change of plan and its cancellation.
     period's own invoice, as far as earlier credit notes (drafts of the plan included) left them. One credit note names
     all of them; invoices at different exchange rates get one each (`more_credits` in the plan's log). When they hold less
     than the credit, nothing is changed (`409 credit_exceeds_period`): issue the last change's invoice first.
-    What rises is invoiced and what falls is credited, by VAT treatment, income account, project and dimensions: two
+    What rises is invoiced and what falls is credited, by VAT treatment, income account, project and dimensions, discounts
+    and charges on the whole invoice shared over its lines as the books share them: two
     services of 1,000 on projects of their own that become 1,600 and 800 on 16 April make an invoice of 300 for the first
     and a credit note of 100 for the second. Review both drafts in the plan history. Lines that only move to another account
     or project at the same price bill nothing.

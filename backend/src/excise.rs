@@ -1126,24 +1126,25 @@ pub(crate) async fn events(st: &AppState, ctx: &CompanyCtx, b: &mut Books) -> Ap
     Ok(if b.raised.is_empty() { events } else { derive(b) })
 }
 
-/// The first month after the return starting on `start` whose filed return would no longer agree with the ledger if the
-/// schedule `lines` of that return began or stopped counting.
-pub(crate) async fn filed_month_moved(
+/// The first month whose filed return would no longer agree with the ledger, or whose closed books would change, if the
+/// schedule `lines` of the return starting on `start` began or stopped counting.
+pub(crate) async fn closed_month_moved(
     st: &AppState,
     ctx: &CompanyCtx,
     start: Date,
     lines: &Value,
 ) -> AppResult<Option<Date>> {
     let own: Vec<Raised> = Raised::of(lines.as_array().map_or(&[][..], Vec::as_slice)).collect();
-    let filed: Vec<(Date, Date)> = sqlx::query_as(
+    let mut shut: Vec<(Date, Date)> = sqlx::query_as(
         "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'excise' \
-         AND status IN ('submitted', 'filed') AND period_start > $2 ORDER BY period_start",
+         AND status IN ('submitted', 'filed') AND period_start > $2",
     )
     .bind(ctx.id)
     .bind(start)
     .fetch_all(&st.db)
     .await?;
-    if own.is_empty() || filed.is_empty() {
+    shut.extend(filings::books_closed_until(&st.db, ctx.id).await?.filter(|d| *d >= start).map(|d| (Date::MIN, d)));
+    if own.is_empty() || shut.is_empty() {
         return Ok(None);
     }
     let Some(mut b) = Books::load(st, ctx, true).await? else { return Ok(None) };
@@ -1154,8 +1155,9 @@ pub(crate) async fn filed_month_moved(
     b.raise(raised);
     let with = derive(&b);
     // The same events in the same order: only the deductions differ.
-    let moved: Vec<Date> = without.iter().zip(&with).filter(|(x, y)| x.tax != y.tax).map(|(x, _)| x.date).collect();
-    Ok(filed.iter().find(|(from, to)| moved.iter().any(|d| from <= d && d <= to)).map(|p| p.0))
+    let moved = without.iter().zip(&with).filter(|(x, y)| x.tax != y.tax).map(|(x, _)| x.date);
+    let first = moved.filter(|d| shut.iter().any(|(from, to)| from <= d && d <= to)).min();
+    Ok(first.and_then(|d| d.replace_day(1).ok()))
 }
 
 // ---------------------------------------------------------------------------

@@ -2653,6 +2653,13 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
     later["start_date"] = json!(month_start(-2).to_string());
     let (status, err) = ceo.call("PUT", &path, Some(later)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
+    // The difference is of a month's days: the schedule does not turn weekly or two-monthly under it, its start kept.
+    for (key, value) in [("frequency", json!("weekly")), ("interval", json!(2))] {
+        let mut other = changed.clone();
+        other[key] = value;
+        let (status, err) = ceo.call("PUT", &path, Some(other)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{key}: {err}");
+    }
     let mut named = changed;
     named["name"] = json!("Analytics for Oasis");
     let saved = ceo.ok("PUT", &path, Some(named)).await;

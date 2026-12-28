@@ -33,7 +33,8 @@ document comes over as one amount with the source's total, VAT and balance, spli
 (`document_by_total`: `count`, and `numbers` of the first 20). VAT is 5% of the net of its category, so some
 VAT rounded line by line can stay in the net: VAT of 1.02 on two items of 10.10 comes over as 20.21 and 1.01. The nearest VAT
 that 5% of a net gives is taken, and the list shows both: `E1 (VAT 1.02 / 1.01)`. When the source states no VAT for the document,
-that of its lines counts, unless they come to the total without it (a reverse charge). A document without lines is brought over the same way. Only an open balance above the total, or a total that cannot be read, blocks the import.
+that of its lines counts, unless they come to the total without it (a reverse charge).
+Prices the source says include VAT hold it, whether or not it states the document's VAT. A document without lines is brought over the same way. Only an open balance above the total, or a total that cannot be read, blocks the import.
 The only prior payment recorded is the difference between the source total and the amount open.
 
 ### Provisions for employees

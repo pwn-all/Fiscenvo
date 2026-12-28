@@ -477,6 +477,15 @@ fn deducted(s: &Stored) -> Decimal {
     -lines.map(|l| calc::line_amounts(l, l.quantity).2).sum::<Decimal>()
 }
 
+/// What a document asks for each of its lines: the net after its discounts and charges, shared as the books share them. What
+/// settles the roundings of earlier notes is none of them.
+fn asked(s: &Stored) -> Vec<Decimal> {
+    let mut input = s.doc.input.clone();
+    invoices::credits::unsettle(&mut input);
+    let t = calc::compute_doc(&input.lines, &input.adjustments, &[], Decimal::ONE);
+    input.line_values(&t, Decimal::ONE)
+}
+
 /// [`credited`] less the goods that came back to stock: what the orders bill again.
 fn given_back(docs: &[Stored]) -> Vec<Back> {
     let mut out = credited(docs);
@@ -485,10 +494,10 @@ fn given_back(docs: &[Stored]) -> Vec<Back> {
 }
 
 /// What issued credit notes take off the order lines of the invoices they correct, in the order they were issued. A
-/// service comes back by the amount credited of it. Goods that stay with the customer come back at the price they stand
-/// at, or once all that is asked for them is credited, on their line or with the whole invoice: a lower price agreed for
-/// them stands. Goods that came back to stock are `returned`. What a debit note charges again with its VAT
-/// (`invoices::charge`) is left out.
+/// service comes back by the amount credited of it, after the discounts and charges of the whole document ([`asked`]).
+/// Goods that stay with the customer come back at the price they stand at, or once all that is asked for them is credited,
+/// on their line or with the whole invoice: a lower price agreed for them stands. Goods that came back to stock are
+/// `returned`. What a debit note charges again with its VAT (`invoices::charge`) is left out.
 fn credited(docs: &[Stored]) -> Vec<Back> {
     let charged: Vec<Uuid> =
         docs.iter().filter(|d| d.doc.input.debit_note.is_some()).filter_map(|d| d.doc.replaces).collect();
@@ -512,7 +521,7 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
         docs.iter().filter(|s| bills_orders(s)).filter_map(|s| Some((s, by.remove(&s.id)?))).collect();
     notes.retain(|(_, sales)| credited.iter().any(|(s, _)| sales.contains(&s.id)));
     // The lines of each credited invoice, with the units and the net no credit note took yet, and what is still asked for
-    // those units: less than their net once a lower price is agreed.
+    // those units: other than their net with a discount on the whole invoice, or once a lower price is agreed.
     struct Left<'a> {
         sale: Uuid,
         at: usize,
@@ -524,10 +533,10 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
     }
     let mut left: Vec<Left> = credited
         .iter()
-        .flat_map(|(s, _)| s.doc.input.lines.iter().enumerate().map(|(at, l)| (s.id, at, l)))
-        .filter_map(|(sale, at, line)| {
+        .flat_map(|(s, _)| s.doc.input.lines.iter().zip(asked(s)).enumerate().map(|(at, l)| (s.id, at, l)))
+        .filter_map(|(sale, at, (line, asked))| {
             let (quantity, net) = (line.quantity, calc::line_amounts(line, line.quantity).2);
-            Some(Left { sale, at, line, order_line: line.order_line?, quantity, net, asked: net })
+            Some(Left { sale, at, line, order_line: line.order_line?, quantity, net, asked })
         })
         .collect();
     let price = |l: &Line| (l.unit_price, l.discount_percent.unwrap_or_default());
@@ -536,8 +545,9 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
     let mut unnamed: Vec<Uuid> = Vec::new();
     for (n, sales) in &notes {
         let returned = crate::excise::moves_goods(n);
-        for l in n.doc.input.lines.iter().filter(|l| l.is_supply()) {
-            let (mut units, mut value) = (l.quantity, calc::line_amounts(l, l.quantity).2);
+        for (l, mut value) in n.doc.input.lines.iter().zip(asked(n)).filter(|(l, _)| l.is_supply()) {
+            let mut units = l.quantity;
+            let plain = value == calc::line_amounts(l, l.quantity).2;
             for sale in sales {
                 // A line typed anew credits the services of its VAT category, or takes back goods by their item.
                 let same = |x: &Left| match l.order_line {
@@ -546,7 +556,7 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
                     None => {
                         l.item_id.is_none_or(|i| x.line.item_id == Some(i))
                             && l.tax_category == x.line.tax_category
-                            && x.net > Decimal::ZERO
+                            && x.asked > Decimal::ZERO
                     }
                 };
                 let mut lines: Vec<&mut Left> =
@@ -554,7 +564,10 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
                 // One order line can be billed on several lines: the one the credit note copied goes first.
                 lines.sort_by_key(|x| (x.line.project_id != l.project_id, price(x.line) != price(l)));
                 for x in lines {
-                    let billed = price(l) == price(x.line);
+                    // At the price of the invoice: with no discount on the whole note, or one that leaves what is asked for
+                    // these units (to the roundings of a line and its share).
+                    let billed = price(l) == price(x.line)
+                        && (plain || value + Decimal::new(2, 2) >= x.asked * units / x.quantity);
                     let (quantity, net, taken) = if goods(x.line) {
                         // Of more units than this line has, its part; an amount alone goes as far as it reaches.
                         let share = if units > x.quantity { round2(value * x.quantity / units) } else { value };
@@ -580,30 +593,36 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
                             (false, true) => value.min(x.asked),
                             (false, false) => value,
                         };
-                        let net = match (quantity == x.quantity, billed) {
+                        let net = match (quantity == x.quantity, billed && plain) {
                             (true, _) => x.net,
                             (false, true) => taken.min(x.net),
                             (false, false) => round2(x.net * quantity / x.quantity),
                         };
                         (quantity, net, taken)
                     } else {
-                        let net = value.min(x.net);
+                        let share = value.min(x.asked);
                         // shortcut: an amount no four-decimal quantity of a large lump sum equals leaves its last part
                         // unbilled on the order; bill by amount if that shows up.
-                        let part = || (x.quantity * net / x.net).round_dp(4);
-                        let quantity = match (net == x.net, billed) {
-                            (true, _) => x.quantity,
-                            (false, true) => units.min(x.quantity),
-                            (false, false) => part(),
+                        let (quantity, net) = if share == x.asked {
+                            (x.quantity, x.net)
+                        } else if billed {
+                            let quantity = units.min(x.quantity);
+                            let net = if plain { value } else { round2(x.net * quantity / x.quantity) };
+                            (quantity, net.min(x.net))
+                        } else if share > Decimal::ZERO {
+                            ((x.quantity * share / x.asked).round_dp(4), round2(x.net * share / x.asked))
+                        } else {
+                            continue;
                         };
-                        (quantity, net, net)
+                        (quantity, net, share)
                     };
                     if quantity <= Decimal::ZERO {
                         continue;
                     }
-                    // What was asked for the units leaves with them, whatever part of it is credited.
+                    // What was asked for goods leaves with them, whatever part of it is credited.
                     let rest = round2(x.asked * (x.quantity - quantity) / x.quantity);
-                    x.asked = rest.min(x.asked - taken).max(Decimal::ZERO);
+                    let left = x.asked - taken;
+                    x.asked = if goods(x.line) { rest.min(left) } else { left }.max(Decimal::ZERO);
                     (units, value) = ((units - quantity).max(Decimal::ZERO), (value - taken).max(Decimal::ZERO));
                     (x.quantity, x.net) = (x.quantity - quantity, x.net - net);
                     out.push(Back {
@@ -703,7 +722,7 @@ fn take_deliveries<'a>(
         let before = taken.entry((d.note, d.line)).or_default();
         let quantity = (d.quantity - *before).min(*want);
         if quantity > Decimal::ZERO {
-            out.push(BilledDelivery { order_line, note: d.note, line: d.line, quantity });
+            out.push(BilledDelivery { order_line, note: d.note, line: d.line, quantity, from: None });
             *before += quantity;
             *want -= quantity;
         }
@@ -799,6 +818,20 @@ fn mark(runs: &mut Vec<Run>, want: &mut Decimal, last: bool, fits: impl Fn(&Run)
     *runs = out;
 }
 
+/// Takes the units after the first `from` out of `runs`.
+fn after(runs: &mut Vec<Run>, mut from: Decimal) -> Vec<Run> {
+    let mut out = Vec::new();
+    for r in std::mem::take(runs) {
+        let before = r.quantity.min(from);
+        from -= before;
+        runs.push(Run { quantity: before, ..r.clone() });
+        out.push(Run { quantity: r.quantity - before, ..r });
+    }
+    runs.retain(|r| r.quantity > Decimal::ZERO);
+    out.retain(|r| r.quantity > Decimal::ZERO);
+    out
+}
+
 /// What became of every delivered unit: billed by invoices, given back or returned by credit notes, in the order those
 /// were issued.
 fn runs(notes: &[Note], invoices: &[Stored]) -> Runs {
@@ -824,7 +857,10 @@ fn runs(notes: &[Note], invoices: &[Stored]) -> Runs {
         for (line, b) in sales.get(&s.id).into_iter().flatten() {
             if let Some(units) = out.get_mut(&(b.note, b.line)) {
                 let billed = |r: Run| Run { sale: Some(s.id), line: *line, open: false, ..r };
-                mark(units, &mut b.quantity.clone(), false, |r| r.open, billed);
+                let (mut want, mut own) = (b.quantity, after(units, b.from.unwrap_or_default()));
+                mark(&mut own, &mut want, false, |r| r.open, billed);
+                units.append(&mut own);
+                mark(units, &mut want, false, |r| r.open, billed);
             }
         }
         for b in back.iter().filter(|b| b.by == s.id) {
@@ -1439,11 +1475,16 @@ pub async fn check_invoice(
         return Ok(());
     }
     let mut ids: Vec<Uuid> = lines.iter().filter_map(|l| l.order_line.map(|k| k.id)).collect();
+    ids.extend(s.doc.input.sales_order_id);
     ids.sort();
     ids.dedup();
     lock(tx, ctx, &ids).await?;
     lock_invoices(tx, ctx, &lines.iter().filter_map(|l| l.deposit_id).collect::<Vec<_>>()).await?;
     let book = Book::load(st, ctx).await?;
+    if let Some(o) = s.doc.input.sales_order_id.and_then(|o| book.order(o)) {
+        settle_retention(s, o, &book.invoices);
+    }
+    let lines = &s.doc.input.lines;
     let tally = tallies(&book.notes, &book.invoices, Some(s.id));
     let mut e = Errors::default();
     let on = crate::filings::tax_date(s);
@@ -1533,7 +1574,8 @@ pub async fn check_invoice(
         for (_, w) in waiting.iter_mut().filter(|(key, _)| *key == k) {
             let quantity = w.quantity.min(want);
             if quantity > Decimal::ZERO {
-                let b = BilledDelivery { order_line: k, note: w.note, line: w.line as u32, quantity };
+                let (line, from) = (w.line as u32, Some(w.from));
+                let b = BilledDelivery { order_line: k, note: w.note, line, quantity, from };
                 parts.push((b, w.from));
                 (w.quantity, w.from, want) = (w.quantity - quantity, w.from + quantity, want - quantity);
             }
@@ -1800,13 +1842,18 @@ fn settle_certificate(s: &mut Stored, o: &Order, docs: &[Stored], legacy: bool) 
     s.doc.credited_vat = Some(settled).filter(|x| *x != vat);
 }
 
-/// A draft certificate's figures as issuing makes them, for the approval rules; issuing settles them under the order's lock.
+/// The retention and the certificate of an order's draft as issuing makes them, for the approval rules; issuing settles them
+/// under the order's lock.
 pub(crate) async fn preview(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<()> {
-    let Some(id) = s.doc.input.sales_order_id.filter(|_| s.doc.input.certificate.is_some()) else { return Ok(()) };
+    let (certified, retained) = (s.doc.input.certificate.is_some(), s.doc.input.retention.is_some());
+    let Some(id) = s.doc.input.sales_order_id.filter(|_| certified || retained) else { return Ok(()) };
     let orders = load_orders(st, ctx).await?;
     if let Some(o) = orders.iter().find(|o| o.id == id) {
         let docs = invoices::load_all(st, ctx).await?;
-        settle_certificate(s, o, &docs, legacy_rounding(st, ctx).await?);
+        settle_retention(s, o, &docs);
+        if certified {
+            settle_certificate(s, o, &docs, legacy_rounding(st, ctx).await?);
+        }
     }
     Ok(())
 }
@@ -1924,26 +1971,58 @@ fn certified(o: &Order, b: &Book, req: &ProgressIn, legacy: bool) -> AppResult<O
     Ok(Some(out))
 }
 
-/// The order's retention terms for one more of its invoices: its cap less what its other invoices (issued and drafts)
-/// withheld and credit notes did not give back, at most what those left of each invoice; none once the cap is reached.
-/// `skip`: an invoice left out.
-fn retention_for(o: &Order, docs: &[Stored], skip: Option<Uuid>) -> Option<Retention> {
+/// What the cap of the order's retention still leaves to withhold, none without a cap: the cap less what its other invoices
+/// withhold now, those retained and not given back by credit notes, at most what those left of each invoice. Drafts count
+/// for a new draft; for the invoice being issued (`issuing`) only issued ones do, as a draft is looked at again in its turn.
+fn cap_left(o: &Order, docs: &[Stored], issuing: Option<Uuid>) -> Option<Decimal> {
+    let cap = o.doc.input.retention.as_ref()?.cap?;
+    let back = credited(docs);
+    let used: Decimal = docs
+        .iter()
+        .filter(|s| s.kind == "invoice" && s.doc.input.sales_order_id == Some(o.id))
+        .filter(|s| issuing.is_none_or(|id| s.issued() && s.id != id))
+        .map(|s| {
+            let t = s.doc.totals();
+            let withheld = s.doc.input.retention_withheld(&t) - crate::retention::credited(docs, s.id, Date::MAX);
+            // Its work after the discounts of the whole invoice, for the part of the lines not given back.
+            let (work, lines) = (t.tax_exclusive + deducted(s), t.line_total + deducted(s));
+            let left = match lines > Decimal::ZERO {
+                true => round2(work * (lines - billed_net(o, s, &back).1) / lines),
+                false => work,
+            };
+            withheld.min(left).max(Decimal::ZERO)
+        })
+        .sum();
+    Some((cap - used).max(Decimal::ZERO))
+}
+
+/// The order's retention terms for one more of its invoices, with what its cap leaves; none once the cap is reached.
+fn retention_for(o: &Order, docs: &[Stored]) -> Option<Retention> {
     let mut r = o.doc.input.retention.clone()?;
-    if let Some(cap) = r.cap {
-        let back = credited(docs);
-        let used: Decimal = docs
-            .iter()
-            .filter(|s| s.kind == "invoice" && s.doc.input.sales_order_id == Some(o.id) && Some(s.id) != skip)
-            .map(|s| {
-                let t = s.doc.totals();
-                let withheld = s.doc.input.retention_withheld(&t) - crate::retention::credited(docs, s.id, Date::MAX);
-                withheld.min(t.tax_exclusive + deducted(s) - billed_net(o, s, &back).1)
-            })
-            .sum();
-        r.cap = Some(cap - used).filter(|c| *c > Decimal::ZERO);
+    if r.cap.is_some() {
+        r.cap = cap_left(o, docs, None).filter(|c| !c.is_zero());
         r.cap?;
     }
     Some(r)
+}
+
+/// An invoice of order `o` as issuing makes it withholds no more than the order's cap leaves by then, whatever its draft was
+/// made or edited to.
+fn settle_retention(s: &mut Stored, o: &Order, docs: &[Stored]) {
+    let Some(left) = cap_left(o, docs, Some(s.id)) else { return };
+    let Some(mut r) = s.doc.input.retention.clone() else { return };
+    if s.doc.input.retention_withheld(&s.doc.totals()) <= left {
+        return;
+    }
+    r.cap = Some(left);
+    let input = &mut s.doc.input;
+    if r.vat == "on_release" {
+        input.lines.retain(|l| !l.retention);
+        let lines = invoices::retention_lines(&input.lines, &r);
+        input.lines.extend(lines);
+        input.discount_before_retention();
+    }
+    input.retention = Some(r).filter(|_| !left.is_zero());
 }
 
 /// The certificate an invoice of order `o` billing `lines` makes: the order's net its issued invoices billed before, less
@@ -2031,7 +2110,7 @@ pub async fn invoice_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Progr
         }
     }
     let certificate = wanted.is_some().then(|| certificate(o, &book.invoices, &lines, None));
-    let retention = retention_for(o, &book.invoices, None);
+    let retention = retention_for(o, &book.invoices);
     let lines = with_deductions(&book.invoices, o, lines, retention.as_ref());
     let input = InvoiceInput {
         issue_date: today.to_string(),
@@ -4466,7 +4545,7 @@ mod tests {
         assert_eq!(of(&[first()]), [notes[0].id]);
         // The next invoice takes the other one, in the order they were issued.
         assert_eq!(of(&[invoice("2026-12-06T08:00:00Z", Vec::new()), first()]), [notes[0].id, notes[1].id]);
-        let kept = BilledDelivery { order_line: order, note: notes[0].id, line: 0, quantity: Decimal::ONE };
+        let kept = BilledDelivery { order_line: order, note: notes[0].id, line: 0, quantity: Decimal::ONE, from: None };
         assert_eq!(of(&[invoice("2026-12-06T08:00:00Z", vec![kept])]), [notes[0].id]);
         // Until a delivery displaces it, an invoice bills the earliest one, as it was matched.
         let early = [note("2026-12-03", "2026-12-03T08:00:00Z"), note("2026-12-02", "2026-12-03T09:00:00Z")];
@@ -4599,6 +4678,27 @@ mod tests {
         check("the balance after a retention", copy(&of), vec![note], none, ("0.9", "900"));
         let note = less(issued(2, &[works], Some((of.id, c))), "100", true);
         check("with its retention", copy(&of), vec![note], none, all);
+        // 400 off the whole credit note is six tenths of the work, as 40% off its line is; of the pumps it is a lower price.
+        let off = |mut s: Stored, amount: &str| {
+            let amount = Some(d(amount));
+            s.doc.input.adjustments = vec![calc::Adjustment { amount, tax_category: "S".into(), ..Default::default() }];
+            s
+        };
+        let of = issued(1, &[works], None);
+        let note = off(issued(2, &[works], Some((of.id, c))), "400");
+        check("a discount on the note", copy(&of), vec![note], none, ("0.6", "600"));
+        let of = issued(1, &[pumps], None);
+        let note = off(issued(2, &[pumps], Some((of.id, c))), "400");
+        check("a discount on the note for goods", copy(&of), vec![note], none, none);
+        // 200 off an invoice of 2,000: 900 each. A copy gives back all, four pumps less their 40 are four, and half of the
+        // work less its 50 is half.
+        let of = off(issued(1, &[pumps, works], None), "200");
+        let note = off(issued(2, &[pumps, works], Some((of.id, c))), "200");
+        check("a discounted invoice", copy(&of), vec![note], ("10", "1000"), all);
+        let note = off(issued(2, &[(p, "G", "4", "100")], Some((of.id, c))), "40");
+        let rest = off(issued(3, &[(p, "G", "6", "100"), (w, "S", "0.5", "1000")], Some((of.id, c))), "110");
+        check("four of a discounted invoice", copy(&of), vec![copy(&note)], ("4", "400"), none);
+        check("then six and half of the work", copy(&of), vec![note, rest], ("10", "1000"), ("0.5", "500"));
         // Goods and services together. Three pumps come back, the other seven are credited as one amount.
         let of = issued(1, &[pumps, works], None);
         let note =
@@ -4666,7 +4766,7 @@ mod tests {
         let key = OrderLine { id: Uuid::now_v7(), line: 0 };
         let notes = [delivered(key, "2026-12-03", &["X", "Y"])];
         let mut sale = issued(1, &[(Some(key), "G", "2", "100")], None);
-        let billed = BilledDelivery { order_line: key, note: notes[0].id, line: 0, quantity: d("2") };
+        let billed = BilledDelivery { order_line: key, note: notes[0].id, line: 0, quantity: d("2"), from: None };
         sale.doc.billed_deliveries = vec![billed];
         for returned in ["X", "Y"] {
             let mut back = issued(2, &[(Some(key), "G", "1", "100")], Some((sale.id, "DL8.61.1.D")));
@@ -4676,6 +4776,27 @@ mod tests {
             let runs = runs(&notes, &[credit, back, copy(&sale)]);
             let open: Vec<bool> = runs[&(notes[0].id, 0)].iter().map(|r| r.open).collect();
             assert_eq!(open, [returned == "Y", returned == "X"], "{returned} came back");
+        }
+    }
+
+    /// Serials X and Y of one delivery. X is billed and credited, then a draft of Y is issued: X still waits, not Y. An
+    /// invoice that does not say which unit it took has the first that waited.
+    #[test]
+    fn an_invoice_keeps_the_units_it_took() {
+        let key = OrderLine { id: Uuid::now_v7(), line: 0 };
+        let notes = [delivered(key, "2026-12-03", &["X", "Y"])];
+        let bill = |at, from| {
+            let mut s = issued(at, &[(Some(key), "G", "1", "100")], None);
+            let (note, quantity) = (notes[0].id, d("1"));
+            s.doc.billed_deliveries = vec![BilledDelivery { order_line: key, note, line: 0, quantity, from }];
+            s
+        };
+        for (from, open) in [(Some(d("1")), [true, false]), (None, [false, true])] {
+            let first = bill(1, Some(d("0")));
+            let credit = issued(2, &[(Some(key), "G", "1", "100")], Some((first.id, "DL8.61.1.C")));
+            let docs = [bill(3, from), credit, first];
+            let runs = runs(&notes, &docs);
+            assert_eq!(runs[&(notes[0].id, 0)].iter().map(|r| r.open).collect::<Vec<_>>(), open, "{from:?}");
         }
     }
 
@@ -4690,7 +4811,7 @@ mod tests {
             let mut s = issued(at, &vec![unit; projects.len()], of);
             s.doc.input.lines.iter_mut().zip(projects).for_each(|(l, p)| l.project_id = Some(*p));
             if of.is_none() {
-                let part = BilledDelivery { order_line: key, note: notes[0].id, line: 0, quantity: d("1") };
+                let part = BilledDelivery { order_line: key, note: notes[0].id, line: 0, quantity: d("1"), from: None };
                 s.doc.billed_deliveries = vec![part; projects.len()];
             }
             s
@@ -4716,7 +4837,7 @@ mod tests {
         let notes = [delivered(key, "2026-12-02", &["X"]), delivered(key, "2026-12-03", &["Y"])];
         let one = |at, of| issued(at, &[(Some(key), "G", "1", "100")], of);
         let (first, second, mut again) = (one(1, None), one(2, None), one(4, None));
-        let x = BilledDelivery { order_line: key, note: notes[0].id, line: 0, quantity: d("1") };
+        let x = BilledDelivery { order_line: key, note: notes[0].id, line: 0, quantity: d("1"), from: None };
         again.doc.billed_deliveries = vec![x];
         let docs = [again, one(3, Some((first.id, "DL8.61.1.C"))), second, first];
         let runs = runs(&notes, &docs);
@@ -4744,7 +4865,7 @@ mod tests {
         let five = |at| {
             let mut s = issued(at, &[(Some(key), "G", "5", "100")], None);
             s.doc.billed_deliveries =
-                vec![BilledDelivery { order_line: key, note: note.id, line: 0, quantity: d("5") }];
+                vec![BilledDelivery { order_line: key, note: note.id, line: 0, quantity: d("5"), from: None }];
             s
         };
         let (a, b, c) = (five(1), five(2), five(4));

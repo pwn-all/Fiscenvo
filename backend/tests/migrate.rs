@@ -1026,6 +1026,23 @@ async fn the_vat_of_the_lines_stands_in_for_one_the_source_leaves_out() {
     assert_eq!(totals, ["1050.00", "50.00", "525.00"], "{inv}");
 }
 
+/// The same invoice at a price with VAT: its line of 1,050 is the total and holds 50, of which 25 is in the 525 due.
+#[tokio::test]
+async fn a_price_with_vat_holds_it_when_the_source_does_not_say_how_much() {
+    fn answer(path: &str, _: &str) -> Option<Value> {
+        (path == "/zoho-api/books/v3/invoices/zi1").then(|| {
+            json!({ "invoice": { "is_inclusive_tax": true, "line_items": [
+                { "name": "Design", "quantity": 1, "rate": 1050, "item_total": 1050, "tax_percentage": 5, "tax_name": "VAT" }] } })
+        })
+    }
+    let Some((mut ceo, base, id, _)) = moving("zoho", answer).await else { return };
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    let inv = ceo.ok("GET", &format!("{base}/invoices/{}", list[0]["id"].as_str().unwrap()), None).await;
+    let totals = ["tax_exclusive", "tax_total", "due"].map(|k| inv["totals"][k].as_str().unwrap());
+    assert_eq!(totals, ["1000.00", "50.00", "525.00"], "{inv}");
+}
+
 /// QuickBooks: a discount line is deducted, and each line has the rate of its own tax code.
 #[tokio::test]
 async fn quickbooks_discounts_and_tax_codes_are_read() {

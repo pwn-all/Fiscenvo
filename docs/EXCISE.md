@@ -205,8 +205,9 @@ Notes:
   earlier movements and sales would land in a filed return.
 - The registration settings (registered, its date, export evidence) change only where no event of a
   filed return moves (`409 excise_filed`), registering from an earlier date included.
-- An EX203D whose tax the deductions of a later filed month give back is not reopened, and one that would change such a month is
-  not approved (`409 schedule_in_use`, naming the month). Correct an approved schedule by a voluntary disclosure or in a later
+- An EX203D whose tax the deductions of a later filed month, or of a month whose books are closed (its own too), give back is not
+  reopened, and one that would change such a month is not approved (`409 schedule_in_use`, naming the month). If only the
+  books are closed, reopen them first. Else correct an approved schedule by a voluntary disclosure or in a later
   return; for a new one enter the tax in box 5 by hand, and what the filed month should have given back in a correction of box 7.
 - Closed books ([LEDGER.md](LEDGER.md#closing-the-books)) count as filed for the points on locations, items and settings: excise events
   post to the ledger, so none dated on or before the close date may move.

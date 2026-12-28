@@ -1823,6 +1823,155 @@ async fn after_a_credit_the_rest_is_billed_once_and_held_once() {
     assert_eq!((dec(&c["previous"]), dec(&c["to_date"])), (d("300"), d("1000")));
 }
 
+/// A confirmed order of one service, its path.
+async fn service_order(
+    b: &mut Browser,
+    base: &str,
+    customer: &str,
+    (quantity, price): (&str, &str),
+    cap: Option<&str>,
+) -> String {
+    let retention = cap.map(|cap| json!({ "percent": "10", "cap": cap, "vat": "on_release" }));
+    let body = json!({ "customer_id": customer, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "retention": retention, "lines": [{ "description": "Fit-out", "item_type": "S",
+        "quantity": quantity, "unit_code": "LS", "unit_price": price, "tax_category": "S" }] });
+    let order = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/sales-orders/{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    format!("{base}/sales-orders/{order}")
+}
+
+/// Changes a draft (`with`) and issues it: its net and VAT.
+async fn issue_with(b: &mut Browser, path: &str, with: impl Fn(&mut Value)) -> (Decimal, Decimal) {
+    let mut draft = b.ok("GET", path, None).await;
+    with(&mut draft);
+    b.ok("PUT", path, Some(draft)).await;
+    let doc = b.ok("POST", &format!("{path}/issue"), None).await;
+    (dec(&doc["totals"]["tax_exclusive"]), dec(&doc["totals"]["tax_total"]))
+}
+
+/// Ten days at 100, invoiced and credited less 400: on the whole credit note or as 40% off its line, six days are billed
+/// again. Each order ends with 1,000 of revenue (1,000 - 600 + 600) and 50 of VAT.
+#[tokio::test]
+async fn a_discount_on_a_credit_note_counts_however_it_is_written() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let net = |x: i64| (Decimal::from(x), Decimal::from(x) / Decimal::from(20));
+    for whole in [true, false] {
+        let order = service_order(&mut b, &base, &oasis, ("10", "100"), None).await;
+        let sale = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+        b.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+        let note = id(&b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await);
+        let credited = issue_with(&mut b, &format!("{base}/invoices/{note}"), |n| {
+            if whole {
+                n["adjustments"] =
+                    json!([{ "charge": false, "amount": "400", "reason": "Work kept", "tax_category": "S" }]);
+            } else {
+                n["lines"][0]["discount_percent"] = json!("40");
+            }
+        })
+        .await;
+        assert_eq!(credited, net(600));
+        let again = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+        let again = b.ok("POST", &format!("{base}/invoices/{again}/issue"), None).await;
+        assert_eq!(dec(&again["lines"][0]["quantity"]), Decimal::from(6), "{again}");
+        assert_eq!((dec(&again["totals"]["tax_exclusive"]), dec(&again["totals"]["tax_total"])), net(600));
+    }
+    let books = trial(&mut b, &base).await;
+    assert_eq!(["4000", "2100"].map(|c| account(&books, c)), [Decimal::from(-2000), Decimal::from(-100)]);
+}
+
+/// Orders of 2,000 with 10% retained, 100 at most. Half of it less a discount of 100 is billed at 800 and credited in full:
+/// the invoice of all the work holds 100, not more, and is for 1,900. Certificates of 25% and 50% drafted together, the
+/// first then raised to 35%, bill 1,200 of work and hold 100 between them, whichever is issued first.
+#[tokio::test]
+async fn the_cap_of_an_orders_retention_holds_whatever_became_of_its_drafts() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let draft = async |b: &mut Browser, path: String, body: Option<Value>| {
+        let made = b.ok("POST", &path, body).await;
+        format!("{base}/invoices/{}", made["id"].as_str().or(made["invoice_id"].as_str()).unwrap())
+    };
+    let percent = |p: &str| Some(json!({ "percent": p }));
+    let order = service_order(&mut b, &base, &oasis, ("1", "2000"), Some("100")).await;
+    let sale = draft(&mut b, format!("{order}/invoice"), percent("50")).await;
+    let asked = issue_with(&mut b, &sale, |s| {
+        s["adjustments"] = json!([{ "charge": false, "amount": "100", "reason": "Discount", "tax_category": "S" }]);
+    })
+    .await;
+    assert_eq!(asked, (d("800"), d("40")));
+    let note = draft(&mut b, format!("{sale}/credit-note"), None).await;
+    assert_eq!(issue_with(&mut b, &note, |_| ()).await, (d("800"), d("40")));
+    let all = draft(&mut b, format!("{order}/invoice"), None).await;
+    assert_eq!(issue_with(&mut b, &all, |_| ()).await, (d("1900"), d("95")));
+
+    for (first, nets) in [(0, [("630", "31.5"), ("470", "23.5")]), (1, [("650", "32.5"), ("450", "22.5")])] {
+        let order = service_order(&mut b, &base, &oasis, ("1", "2000"), Some("100")).await;
+        let mut drafts = Vec::new();
+        for p in ["25", "50"] {
+            drafts.push(draft(&mut b, format!("{order}/invoice"), percent(p)).await);
+        }
+        let mut raised = b.ok("GET", &drafts[0], None).await;
+        raised["lines"][0]["quantity"] = json!("0.35");
+        b.ok("PUT", &drafts[0], Some(raised)).await;
+        for i in [first, 1 - first] {
+            let doc = b.ok("POST", &format!("{}/issue", drafts[i]), None).await;
+            let figures = (dec(&doc["totals"]["tax_exclusive"]), dec(&doc["totals"]["tax_total"]));
+            assert_eq!(figures, (d(nets[i].0), d(nets[i].1)), "draft {i}, {first} issued first: {doc}");
+        }
+        let contract = b.ok("GET", &order, None).await["contract"].clone();
+        assert_eq!(dec(&contract["retention_held"]), d("100"), "{contract}");
+    }
+}
+
+/// Serials X and Y of one delivery. X is invoiced and Y drafted; X is credited before the draft is issued. The draft bills Y
+/// on the day it was delivered, and the next invoice X on its own day.
+#[tokio::test]
+async fn a_draft_issued_after_a_credit_keeps_its_own_units() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let day = |n: i64| (today() - Duration::days(n)).to_string();
+    let laptop = json!({ "name": "Laptop", "item_type": "G", "unit_code": "H87", "price": "3000", "hs_code": "847130",
+                         "track_stock": true, "tracking": "serial" });
+    let laptop = id(&b.ok("POST", &format!("{base}/items"), Some(laptop)).await);
+    let both = json!([{ "lot": "X", "quantity": "1" }, { "lot": "Y", "quantity": "1" }]);
+    let receipt = json!({ "kind": "receipt", "date": day(30), "quantity": "2", "unit_cost": "2000", "lots": both });
+    b.ok("POST", &format!("{base}/items/{laptop}/movements"), Some(receipt)).await;
+    let mut body = order_body(&oasis, &laptop);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    (body["lines"][0]["quantity"], body["lines"][0]["hs_code"]) = (json!("2"), json!("847130"));
+    let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+    let order = format!("{base}/sales-orders/{order}");
+    b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let note = json!({ "date": day(1), "deliver": true, "lines": [{ "line": 0, "quantity": "2", "lots": both }] });
+    b.ok("POST", &format!("{order}/deliver"), Some(note)).await;
+    let first = format!("{base}/invoices/{}", id(&b.ok("POST", &format!("{order}/invoice"), None).await));
+    issue_with(&mut b, &first, |s| s["lines"][0]["quantity"] = json!("1")).await;
+    let second = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+    let credit = id(&b.ok("POST", &format!("{first}/credit-note"), None).await);
+    b.ok("POST", &format!("{base}/invoices/{credit}/issue"), None).await;
+    let mut billed = Vec::new();
+    let mut issue = async |b: &mut Browser, draft: String| {
+        let doc = b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+        billed.push((doc["lines"][0]["lots"][0]["lot"].clone(), doc["supply_date"].clone()));
+    };
+    issue(&mut b, second).await;
+    let third = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+    issue(&mut b, third).await;
+    assert_eq!(billed, [(json!("Y"), json!(day(1))), (json!("X"), Value::Null)]);
+}
+
 /// An invoice of ten delivered reams and two filters it took out of stock itself. One credit note cannot leave the reams
 /// with the customer and bring the filters back, so it is not re-issued in one step. By hand: the reams credited for their
 /// price, the filters as returned, both billed again. Stock and cost of sales (10 × 10 + 2 × 30) stay as they were.

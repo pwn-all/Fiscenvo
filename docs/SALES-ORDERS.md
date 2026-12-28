@@ -71,6 +71,9 @@ show how far an order is.
 - **goods that came back** (reasons A and D) do not: the order stays fulfilled, and what is credited later is of the units
   the customer still has. Nor does a sale charged again with its VAT ([TAX-FILING.md](TAX-FILING.md)).
 
+What a credit note takes off is measured after its own discounts and charges, those on the whole document shared over its lines
+of their VAT category as the books share them: ten days at 100 credited less 400 give back six, like ten days credited at 60.
+
 An advance the invoice deducted, or retention it left off, pays for its part of the work until a credit note gives it back
 too: with 1,000 of work less an advance of 400, crediting the 600 asked leaves 600 to bill, not 1,000 (the advance is used
 once). Retention the credit note does not name stays held and counts towards the order's cap.
@@ -242,7 +245,9 @@ A customer may hold back a share of the work certified until the work is complet
 ends. `retention` on an order (or a quote, an invoice, a recurring template) sets the terms: a `percent` of the
 work each invoice certifies (the net of its lines before advance deductions), an optional `cap` (on an order, for
 all its invoices together), a release `schedule` (shares by due date, such as half at completion and half when the
-defects-liability period ends) and the VAT treatment:
+defects-liability period ends) and the VAT treatment. An invoice of the order withholds at most the cap less what the
+others withhold then. Its draft counts the other drafts too; when it is issued this is looked at again against the issued
+invoices, so a draft edited meanwhile can be issued with less retention, and more to pay, than it showed:
 
 - **`upfront`**: the tax invoice is billed and taxed in full; the retention is a part of the receivable not yet due.
   The amount withheld cannot exceed net consideration after allowances and advance deductions, excluding charges
