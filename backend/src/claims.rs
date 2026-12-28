@@ -9,7 +9,7 @@
 //! is when the cash basis counts them.
 use std::collections::HashMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::{Json, Router, routing::get, routing::post, routing::put};
@@ -585,15 +585,18 @@ async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
     let c = editable(&st, &ctx, id).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let done = sqlx::query("DELETE FROM expense_claims WHERE id = $1 AND company_id = $2 AND status = $3")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(&c.status)
-        .execute(&mut *tx)
-        .await?;
+    let done =
+        sqlx::query("DELETE FROM expense_claims WHERE id = $1 AND company_id = $2 AND status = $3 AND updated_at = $4")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(&c.status)
+            .bind(v::version(&shown.updated_at)?.unwrap_or(c.updated_at))
+            .execute(&mut *tx)
+            .await?;
     if done.rows_affected() == 0 {
         return Err(AppError::conflict("claim_changed", "This claim was changed meanwhile; reload it"));
     }
@@ -1225,6 +1228,40 @@ pub(crate) async fn unsettle_run(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx
     .await?;
     settle(conn, ctx, &ids, None, run).await?;
     Ok(ids.len())
+}
+
+/// Takes claims off a payroll run that no longer pays them: those `stays`, given the status and the employee, does not
+/// keep.
+pub(crate) async fn leave_run(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    run: Uuid,
+    stays: impl Fn(&str, Option<Uuid>) -> bool,
+) -> AppResult<()> {
+    let rows = sqlx::query(
+        "SELECT id, status, data FROM expense_claims WHERE company_id = $1 AND payroll_run_id = $2 ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(run)
+    .fetch_all(&mut *conn)
+    .await?;
+    let mut gone: Vec<Uuid> = Vec::new();
+    for r in rows {
+        let id: Uuid = r.get("id");
+        let doc: ClaimDoc = open_doc(&ctx.dek, "expense_claims", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        if !stays(r.get("status"), doc.employee_id) {
+            gone.push(id);
+        }
+    }
+    sqlx::query(
+        "UPDATE expense_claims SET payroll_run_id = NULL, \
+         updated_at = greatest(now(), updated_at + interval '1 microsecond') WHERE company_id = $1 AND id = ANY($2)",
+    )
+    .bind(ctx.id)
+    .bind(&gone)
+    .execute(conn)
+    .await?;
+    Ok(())
 }
 
 /// The claims a payroll run pays (outside the WPS file), for the run's page.

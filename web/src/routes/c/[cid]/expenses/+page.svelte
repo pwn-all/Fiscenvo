@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
-	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post, seen } from '#lib/api.ts';
 	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
@@ -153,7 +153,7 @@
 		const body = e.ever_booked || !e.approval ? t('exp.void_body') : t('exp.delete_body');
 		if (!(await ask({ title: t('exp.delete_title'), body, confirm: t('trash.move'), danger: true }))) return;
 		try {
-			await del(`/api/companies/${cid}/expenses/${e.id}`);
+			await del(`/api/companies/${cid}/expenses/${e.id}${seen(e)}`);
 			items = (items ?? []).filter((x) => x.id !== e.id);
 			open = false;
 			toast(t('exp.deleted'));

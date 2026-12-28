@@ -97,6 +97,12 @@ pub fn version(s: &Option<String>) -> AppResult<Option<time::OffsetDateTime>> {
         .transpose()
 }
 
+/// `?updated_at=` of a deletion: the version the person saw, as an edit sends it. Left out: not checked.
+#[derive(serde::Deserialize, Default)]
+pub struct Shown {
+    pub updated_at: Option<String>,
+}
+
 /// What a screen showed of a tax document (a return, a disclosure, a Tax Group; docs/API.md "Revisions"):
 /// `<stored>.<digest>`, the version stored and a digest of the figures worked out from it, keyed with `key` (the
 /// company's) so that it tells nothing of figures the member is not shown.

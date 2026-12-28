@@ -480,7 +480,8 @@ Staff clock in and out on **Time** (`/c/:cid/time`), on a phone or a computer.
 5. In the payroll run, choose **Add to the run** under "From approved timesheets" to add overtime, unpaid
    days and half-pay sick days to the run. A month already paid counts at its own pay: overtime is added and unpaid days
    are taken back as an amount. If that month's pay is approved or changed later, the run asks you to **Update** the
-   figures and review the pay before you approve it.
+   figures and review the pay before you approve it. If you record sick leave for days before an approved month, that month's
+   sick days may be paid less: the app says so, and the next run proposes the difference.
 
 Rules, legal sources and limits: [ATTENDANCE.md](../ATTENDANCE.md).
 
@@ -540,7 +541,11 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    Download the WPS file (kept as downloaded in **Files → Tax archive → Bank files → Payroll**; if your bank or exchange house
    asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first). If an IBAN, routing code or labour card number
    turns out wrong after approval, correct it on the employee and choose **Use the new details** on the run, as long as nothing
-   of it is paid or with the bank. If your opening balances hold provisions for gratuity, leave or air tickets, the first
+   of it is paid or with the bank. If anything else is wrong, choose **Take back the approval** and give the reason: the run is a
+   draft again and its entries leave the books. Correct it (a changed pay on the employee, with its first day in this month),
+   choose **Make the draft again** and approve. Take back a payment marked by hand first, and a later run or settlement of the
+   same people before this one. It is not possible once the bank has the file or the period is closed. When people joined, left or
+   were insured since the draft was made, the approval asks you to make it again; what you typed for the others stays. If your opening balances hold provisions for gratuity, leave or air tickets, the first
    approval takes them over and says so. Download also the **Pension contributions**
    schedule, then mark the run paid, or match the WPS
    transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
@@ -563,7 +568,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    the settlement, recreate it. Where a draft pay run has unpaid days of the leaver, approve that run first or take the
    days out of it: they shorten the service the gratuity counts. Approve the last month's timesheet before you create the settlement (from the day after
    the last working day).
-   Salary in the settlement carries its share of pension contributions.
+   Salary in the settlement carries its share of pension contributions. If the person stays, or the last day was wrong, take the
+   approval back: the last working day it set is open again.
 5. **WPS calendar**: wages are due on the 1st of the following month. The calendar shows each month's due and
    payment dates, late payments and workers paid below 85% of their wage; a salary the bank returned counts as unpaid
    until you match its replacement. The bell and an email remind you before payday. Where a final settlement covers the whole salary period, no regular run is due for that person.

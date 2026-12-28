@@ -3,7 +3,7 @@
 	import { quantityLeft } from '#lib/calc.ts';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -238,9 +238,10 @@
 	}
 
 	async function remove() {
+		const version = seen(po);
 		if (!(await ask({ title: t('po.delete_title'), body: t('po.delete_body'), confirm: t('common.delete'), danger: true }))) return;
 		try {
-			await del(base);
+			await del(base + version);
 			toast(t('po.deleted'));
 			await goto(`/c/${cid}/purchase-orders`);
 		} catch (e) {

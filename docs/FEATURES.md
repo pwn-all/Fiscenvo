@@ -515,6 +515,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   - pensions of UAE and GCC nationals (the General Pension and Social Security Authority, with rates by the date the
     person was first insured; the Abu Dhabi Pension Fund; the GCC extension) with the monthly contributions
     schedule, and the AED 6,000 minimum wage for UAE nationals;
+  - an approved run, a final settlement or a payment marked by mistake taken back with a reason, while no bank file, later run
+    or closed period counts on it, and a draft made again when the staff changed;
   - deductions by type within the Labour Law's limits, and employee loans and salary advances recovered with the
     employee's consent;
   - final settlement (gratuity, unused leave, notice pay, the ticket home, loans) with its own WPS file and a

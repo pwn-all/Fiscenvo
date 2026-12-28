@@ -302,7 +302,11 @@ export const en = {
 	'err.in_payroll': 'A payroll run uses this timesheet; take it out of the run first.',
 	'err.not_linked': 'You are not linked to an employee record.',
 	'err.shift_running': 'Clock out before you change this shift.',
-	'err.employee_has_attendance': 'This employee has attendance records: set a last working day instead.'
+	'err.employee_has_attendance': 'This employee has attendance records: set a last working day instead.',
+	'att.leave_moved': 'Sick or maternity days of approved months are now paid less, because the earlier days count first: {months}. The next pay run proposes the difference.',
+	'att.leave_moved_month': '{month} (days: {n})',
+	'att.prl.recounted': 'Sick or maternity days paid otherwise since leave was recorded for earlier days: {days}.',
+	'att.prl.owed': 'Owed to the employee for them: +{amount}.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -607,5 +611,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.in_payroll': 'تستخدم عملية حساب الرواتب جدول الدوام هذا؛ لذا يجب إزالته من العملية أولاً.',
 	'err.not_linked': 'أنت غير مرتبط بسجل أي موظف.',
 	'err.shift_running': 'سجّل انصرافك قبل تغيير هذه الوردية.',
-	'err.employee_has_attendance': 'هذا الموظف لديه سجلات حضور: قم بتعيين آخر يوم عمل بدلاً من ذلك.'
+	'err.employee_has_attendance': 'هذا الموظف لديه سجلات حضور: قم بتعيين آخر يوم عمل بدلاً من ذلك.',
+	'att.leave_moved': 'أصبحت أيام مرضية أو أيام أمومة في أشهر معتمدة تُدفع بأقل، لأن الأيام الأسبق تُحتسب أولًا: {months}. يقترح مسير الرواتب التالي الفرق.',
+	'att.leave_moved_month': '{month} (الأيام: {n})',
+	'att.prl.recounted': 'أيام مرضية أو أيام أمومة تغيّر أجرها بعد تسجيل إجازة لأيام أسبق: {days}.',
+	'att.prl.owed': 'المستحق للموظف عنها: +{amount}.'
 };

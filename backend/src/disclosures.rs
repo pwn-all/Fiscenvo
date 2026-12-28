@@ -1270,19 +1270,24 @@ async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<filings::RevisionIn>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let d = load_one(&st, &ctx, id).await?;
     if d.status == "submitted" {
         return Err(AppError::conflict("submitted", "A submitted disclosure is kept"));
     }
+    unchanged(&ctx, &d, &shown.revision, None)?;
     let mut tx = ctx.begin(&st.db).await?;
-    let gone = sqlx::query("DELETE FROM disclosures WHERE id = $1 AND company_id = $2 AND status <> 'submitted'")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?
-        .rows_affected();
+    let gone = sqlx::query(
+        "DELETE FROM disclosures WHERE id = $1 AND company_id = $2 AND status <> 'submitted' AND updated_at = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(d.updated_at)
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
     if gone == 0 {
         return Err(AppError::conflict("disclosure_changed", "This disclosure was changed meanwhile; reload it"));
     }

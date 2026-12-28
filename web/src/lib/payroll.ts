@@ -124,7 +124,7 @@ export type RunLine = {
 	hours_ratio?: string | null;
 	temporary?: boolean;
 };
-export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the limits on deductions left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string };
+export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the limits on deductions left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string; /** Leave days paid otherwise than approved, as leave recorded since for earlier days counts first, and what that owes the employee. */ recounted?: [string, string][]; owed?: string };
 
 /** What a line deducts besides its typed deductions: the pension share as far as the pay took it, and what timesheets take off. */
 export function fixedDeductions(l: Pick<RunLine, 'pension' | 'pension_carried' | 'attendance'>): string {
@@ -198,6 +198,17 @@ export type Run = {
 	left_over?: Provisions | null;
 	/** Draft regular runs: employees whose approved settlement ended their service before their last working day now. */
 	left_out?: { employee_id: string; name: string; last_day: string }[];
+	/** Draft regular runs: whom they no longer fit. Approval refuses all but `pay`; `POST …/redraft` makes the draft again. */
+	outdated?: { employee_id: string; name: string; why: 'added' | 'left' | 'coverage' | 'pay' }[];
+	/** Approved runs: the last run approved after it that counts on it, to be taken back first. */
+	later_run?: RunSummary | null;
+	/** Approved runs: the first day it can be paid (a loan it recovers was lent then). */
+	payable_from?: string | null;
+	/** The bank line matched as its payment, and salaries the bank returned. */
+	bank_line?: string | null;
+	returns?: unknown[];
+	/** Approvals taken back, the oldest first, with what each had given out. */
+	taken_back?: { at: string; by: string; reason: string; approved_by?: string | null; approved_at?: string | null; net: string; sif_at?: string; slips_at?: string }[];
 	/** Approved runs not with the bank: employees whose bank details or labour card number changed since. */
 	details_changed?: string[];
 };

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { ApiError, del, get, post, put } from '#lib/api.ts';
+	import { ApiError, del, get, post, put, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -120,9 +120,10 @@
 	}
 
 	async function remove() {
+		const version = seen(current);
 		if (!current || !(await ask({ title: t('ecl.delete_title'), body: t('ecl.delete_body'), confirm: t('common.delete'), danger: true }))) return;
 		const id = current.id;
-		if (await run(() => del(`${base}/${id}`), t('ecl.deleted'))) {
+		if (await run(() => del(`${base}/${id}${version}`), t('ecl.deleted'))) {
 			list = (list ?? []).filter((c) => c.id !== id);
 			open = false;
 		}

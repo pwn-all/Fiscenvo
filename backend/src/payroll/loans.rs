@@ -128,16 +128,20 @@ pub fn outstanding(loans: &[Loan], runs: &[Run], employee: Uuid, last: Date) -> 
         .collect()
 }
 
-/// Cash-basis recoveries are dated on the payment, which can precede the month-end posting.
-pub(super) async fn check_payment(st: &AppState, ctx: &CompanyCtx, run: &Run, date: Date) -> AppResult<()> {
+/// The first day the run can be paid on: the last of the days the loans it recovers were lent; none: any day.
+pub(super) async fn payable_from(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Option<Date>> {
     let ids: std::collections::HashSet<_> =
         run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
-    if !ids.is_empty()
-        && load(st, ctx, None)
-            .await?
-            .iter()
-            .any(|l| ids.contains(&l.id) && v::parse_date(&l.data.date).is_some_and(|lent| date < lent))
-    {
+    if ids.is_empty() {
+        return Ok(None);
+    }
+    let loans = load(st, ctx, None).await?;
+    Ok(loans.iter().filter(|l| ids.contains(&l.id)).filter_map(|l| v::parse_date(&l.data.date)).max())
+}
+
+/// Cash-basis recoveries are dated on the payment, which can precede the month-end posting.
+pub(super) async fn check_payment(st: &AppState, ctx: &CompanyCtx, run: &Run, date: Date) -> AppResult<()> {
+    if payable_from(st, ctx, run).await?.is_some_and(|lent| date < lent) {
         return Err(AppError::field("date", "before_loan"));
     }
     Ok(())

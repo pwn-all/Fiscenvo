@@ -32,12 +32,14 @@ use crate::validate::{self as v, Errors, Input};
 use crate::{AppState, rfc3339};
 
 pub(crate) mod bank;
+mod draft;
 mod import;
 mod loans;
 mod pay;
 pub(crate) mod payslip;
 pub(crate) mod pension;
 pub(crate) mod provisions;
+mod reopen;
 mod settlement;
 pub(crate) mod wps;
 
@@ -514,6 +516,13 @@ pub struct Applied {
     /// The hours behind the amounts, in minutes.
     pub overtime_minutes: u32,
     pub half_pay_days: u32,
+    /// Leave days this line counts at another pay than their timesheet was approved with, as sickness or maternity leave
+    /// recorded since for earlier days moved them on (`recount`): the day and its pay.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recounted: Vec<(String, crate::attendance::calc::Pay)>,
+    /// Pay of such days that earlier months took off and owe after all (added to `variable`).
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub owed: Decimal,
 }
 
 impl Applied {
@@ -560,6 +569,7 @@ fn suggest(
         a.overtime += crate::attendance::calc::overtime_pay(t, rates, basic, fixed, s.data.overtime_exempt);
         a.overtime_minutes += t.overtime + t.night + t.rest_day + t.holiday;
         a.half_pay_days += t.half_pay_days;
+        a.recounted.extend(s.data.recounted.iter().cloned());
         let half = round2(fixed * Decimal::from(t.half_pay_days) / Decimal::from(60));
         let days = t.unpaid_leave_days + t.absent_days;
         let dates = s.data.days.iter().filter(|d| settlement::unpaid(d)).map(|d| d.date.clone());
@@ -578,6 +588,54 @@ fn suggest(
         a.unpaid_on.extend(dates.skip(typed as usize));
     }
     a
+}
+
+/// Adds the difference on days of `taken`, the timesheets `others` took, whose pay is another now than those runs
+/// counted: 15 sick days of a service year are paid in full, 30 half and the rest not, from its first day (Decree-Law
+/// 33/2021 Art. 31(3)), so sickness recorded later for earlier days moves the later ones on. At the pay of the month the
+/// day is of, like the other days of months already paid.
+// shortcut: an unpaid day paid after all stays out of the gratuity's service; count it again once leave of a paid month
+// is cancelled in practice.
+fn recount<'a>(
+    a: &mut Applied,
+    line: &RunLine,
+    taken: &[crate::attendance::Sheet],
+    others: impl Iterator<Item = &'a Run> + Clone,
+    runs: &[Run],
+) {
+    use crate::attendance::calc::Pay;
+    // What the last run to look at the day counted, a draft being the last of all; else its timesheet.
+    let counted = |day: &str| {
+        let lines = others.clone().flat_map(|r| r.data.lines.iter().map(move |l| (r, l)));
+        let mine = lines.filter(|(_, l)| l.employee_id == line.employee_id);
+        let told = mine.filter_map(|(r, l)| {
+            let pay = l.attendance.as_ref()?.recounted.iter().find(|(d, _)| d == day)?.1;
+            Some(((r.status == "draft", r.approved()), pay))
+        });
+        told.max_by_key(|(when, _)| *when).map(|(_, pay)| pay)
+    };
+    for s in taken.iter().filter(|s| s.employee_id == line.employee_id) {
+        let (mut half, mut unpaid) = (0, 0);
+        for (day, now) in &s.data.recounted {
+            let was = counted(day).or_else(|| s.data.days.iter().find(|d| d.date == *day)?.leave_pay);
+            if was == Some(*now) {
+                continue;
+            }
+            let more = |pay: Pay| i32::from(*now == pay) - i32::from(was == Some(pay));
+            (half, unpaid) = (half + more(Pay::Half), unpaid + more(Pay::Unpaid));
+            a.recounted.push((day.clone(), *now));
+            if *now == Pay::Unpaid {
+                a.unpaid_on.push(day.clone());
+            }
+        }
+        let fixed = paid_line(runs, line.employee_id, s.month).unwrap_or(line).pay().fixed();
+        let month_days = Decimal::from(month_bounds(s.month).1.day());
+        let back = round2(fixed * Decimal::from(half) / Decimal::from(60) + fixed * Decimal::from(unpaid) / month_days);
+        a.overpaid += back.max(Decimal::ZERO);
+        a.owed -= back.min(Decimal::ZERO);
+        a.half_pay_days += half.max(0).unsigned_abs();
+        a.overpaid_days += unpaid.max(0).unsigned_abs();
+    }
 }
 
 impl RunLine {
@@ -685,17 +743,27 @@ impl RunLine {
         self.attendance.as_ref().map_or(Decimal::ZERO, |a| a.overpaid)
     }
 
+    /// A line from before typed deductions has their total only: kept as one `other` deduction.
+    fn itemise(&mut self) {
+        let total = self.deductions;
+        self.recompute();
+        if total > self.deductions {
+            let rest = Deduction { kind: "other".into(), amount: total - self.deductions, ..Default::default() };
+            self.deduction_items.push(rest);
+        }
+    }
+
     /// Takes the figures of approved timesheets back out.
     fn take_attendance(&mut self) {
         if let Some(old) = self.attendance.take() {
-            self.variable = (self.variable - old.overtime).max(Decimal::ZERO);
+            self.variable = (self.variable - old.overtime - old.owed).max(Decimal::ZERO);
             self.deductions = (self.deductions - old.deductions - old.overpaid).max(Decimal::ZERO);
             self.leave_days = self.leave_days.saturating_sub(old.unpaid_days);
         }
     }
 
     fn add_attendance(&mut self, a: Applied) {
-        self.variable += a.overtime;
+        self.variable += a.overtime + a.owed;
         self.deductions += a.deductions + a.overpaid;
         self.leave_days += a.unpaid_days;
         self.attendance = Some(a);
@@ -797,6 +865,13 @@ pub struct RunData {
     /// well (`bank::submit`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sif_at: Option<String>,
+    /// Whether a settlement's approval set the employee's end date (it was open); unset on settlements approved without
+    /// that record, and on every other run.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub ended: Option<bool>,
+    /// The approvals taken back (`reopen`), the oldest first, with what each had given out.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub taken_back: Vec<reopen::TakenBack>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -877,9 +952,24 @@ impl Run {
             "wps_ratio": self.wps_ratio(),
             "settlement": self.data.settlement, "minimum_wage_override": self.data.minimum_wage_override,
             "bank_line": self.data.bank.as_ref().map(|b| b.line), "returns": self.data.returns,
-            "sif_at": self.data.sif_at,
+            "sif_at": self.data.sif_at, "taken_back": self.data.taken_back,
             "taken_over": self.taken_over(), "left_over": self.data.left_over,
         })
+    }
+
+    /// When it was approved.
+    fn approved(&self) -> Option<OffsetDateTime> {
+        let at = self.data.approved_at.as_deref()?;
+        OffsetDateTime::parse(at, &time::format_description::well_known::Rfc3339).ok()
+    }
+
+    /// What messages to owners and admins call it.
+    fn label(&self) -> String {
+        let month = month_key(self.month);
+        match self.data.settlement.as_ref().and(self.data.lines.first()) {
+            Some(l) => format!("The final settlement of {} ({month})", l.name),
+            None => format!("The pay run of {month}"),
+        }
     }
 
     /// What its approval took over of the provisions made before payroll ran here.
@@ -1325,9 +1415,17 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
         let stale = stale_details(run, &employees).into_iter();
         j["details_changed"] = json!(stale.map(|(_, e)| e.id).collect::<Vec<_>>());
     }
+    if run.status == "approved" {
+        // What stands in the way of taking the approval back, and the first day the bank may pay it.
+        j["later_run"] = json!(reopen::counted_on_by(run, &load_runs(st, ctx).await?).map(Run::summary));
+        j["payable_from"] = json!(loans::payable_from(st, ctx, run).await?.map(|d| d.to_string()));
+    }
     if run.status == "draft" && run.kind == "regular" {
         let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
         j["left_out"] = left_out_json(&employees, &runs, run.month);
+        let outdated = Box::pin(draft::outdated(st, ctx, run, &runs, &employees)).await?.into_iter();
+        let row = |(e, why): (&Employee, &str)| json!({ "employee_id": e.id, "name": e.data.name, "why": why });
+        j["outdated"] = json!(outdated.map(row).collect::<Vec<_>>());
         // What approval would refuse on its lines, seen while there is time to correct it.
         let mut e = Errors::default();
         if !imported(run) {
@@ -1366,6 +1464,11 @@ fn line_problems(
         if l.leave_encashment.is_some() && settled(runs, l.employee_id).is_some() {
             e.add(format!("lines.{i}.leave_encashment_days"), "exceeds_leave_balance");
         }
+        // Unpaid days typed here that a later month's run took back already, by the timesheet that dates them.
+        let typed = l.leave_days.saturating_sub(l.attendance.as_ref().map_or(0, |a| a.unpaid_days));
+        if typed > 0 && taken_back_later(runs, l.employee_id, run.month) {
+            e.add(format!("lines.{i}.leave_days"), "taken_by_later_run");
+        }
         // Another run gave the shares back since this draft was saved.
         if -l.pension_carried > pension_owed(runs, l.employee_id, run.booked_on()) {
             e.add(format!("lines.{i}.deductions"), "exceeds_balance");
@@ -1380,6 +1483,13 @@ fn line_problems(
         }
     }
     below
+}
+
+/// Whether an approved run of a later month took back unpaid days of `month`.
+fn taken_back_later(runs: &[Run], employee: Uuid, month: Date) -> bool {
+    let later = runs.iter().filter(|r| r.status != "draft" && r.month > month).flat_map(|r| &r.data.lines);
+    let days = later.filter(|l| l.employee_id == employee).filter_map(|l| l.attendance.as_ref());
+    days.flat_map(|a| &a.unpaid_on).filter_map(|d| v::parse_date(d)).any(|d| month_bounds(d).0 == month)
 }
 
 /// An imported run pays what the external payroll system paid (`paid_fixed`, net of its unpaid leave): attendance
@@ -1407,17 +1517,20 @@ fn check_attendance(lines: &[RunLine], covered: &HashSet<(Uuid, Date)>) -> AppRe
     Ok(())
 }
 
-/// The approved timesheets none of `runs` took and no register covers.
+/// The approved timesheets none of `runs` took and no register covers, their leave days at the pay of now, and those the
+/// runs took (`recount`).
 fn unclaimed<'a>(
     sheets: Vec<crate::attendance::Sheet>,
     runs: impl Iterator<Item = &'a Run> + Clone,
-) -> Vec<crate::attendance::Sheet> {
+) -> (Vec<crate::attendance::Sheet>, Vec<crate::attendance::Sheet>) {
     let lines = runs.clone().flat_map(|r| r.data.lines.iter().map(move |l| (r, l)));
     let covered: HashSet<(Uuid, Date)> =
         lines.clone().filter(|(r, _)| imported(r)).map(|(r, l)| (l.employee_id, r.month)).collect();
     let taken: HashSet<Uuid> =
         lines.filter_map(|(_, l)| l.attendance.as_ref()).flat_map(|a| a.timesheets.iter().copied()).collect();
-    sheets.into_iter().filter(|s| !taken.contains(&s.id) && !covered.contains(&(s.employee_id, s.month))).collect()
+    let sheets = sheets.into_iter().filter(|s| !covered.contains(&(s.employee_id, s.month)));
+    let (theirs, free): (Vec<_>, Vec<_>) = sheets.partition(|s| taken.contains(&s.id));
+    (free.into_iter().map(crate::attendance::Sheet::current).collect(), theirs)
 }
 
 /// Per employee of a draft run, what their approved timesheets up to the run's month suggest, leaving out the
@@ -1432,19 +1545,22 @@ async fn attendance_suggestions(
     if sheets.is_empty() {
         return Ok(Vec::new());
     }
-    let sheets = unclaimed(sheets, runs.iter().filter(|r| r.id != run.id));
+    let others = runs.iter().filter(|r| r.id != run.id);
+    let (sheets, theirs) = unclaimed(sheets, others.clone());
     Ok(run
         .data
         .lines
         .iter()
         .filter_map(|l| {
             let mine: Vec<_> = sheets.iter().filter(|s| s.employee_id == l.employee_id).collect();
-            if mine.is_empty() {
+            let mut suggested = suggest(l, &mine, &rates, runs);
+            recount(&mut suggested, l, &theirs, others.clone(), runs);
+            if mine.is_empty() && suggested.recounted.is_empty() {
                 return None;
             }
             let mut with = l.clone();
             with.take_attendance();
-            with.add_attendance(suggest(l, &mine, &rates, runs));
+            with.add_attendance(suggested);
             with.allocate(Decimal::ZERO, Decimal::ZERO);
             Some((l.employee_id, with.attendance?))
         })
@@ -1458,10 +1574,17 @@ async fn stale_attendance(st: &AppState, ctx: &CompanyCtx, run: &Run, runs: &[Ru
         return Ok(Vec::new());
     }
     let (sheets, rates) = crate::attendance::approved_until(st, ctx, run.month).await?;
+    let others = runs.iter().filter(|r| r.id != run.id);
+    let (sheets, theirs) = unclaimed(sheets, others.clone());
     let stale = |l: &RunLine| {
         l.attendance.as_ref().is_some_and(|a| {
             let mine: Vec<_> = sheets.iter().filter(|s| a.timesheets.contains(&s.id)).collect();
-            suggest(l, &mine, &rates, runs).figures() != a.figures()
+            let mut now = suggest(l, &mine, &rates, runs);
+            // What other leave recorded since changes is another suggestion, unless the line counted some already.
+            if !a.recounted.is_empty() {
+                recount(&mut now, l, &theirs, others.clone(), runs);
+            }
+            now.figures() != a.figures()
         })
     };
     Ok(run.data.lines.iter().enumerate().filter(|(_, l)| stale(l)).map(|(i, _)| i).collect())
@@ -1705,55 +1828,7 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let (start, end) = month_bounds(first);
     // Approval books the month at its end: a run for a filed or closed month could never be approved.
     crate::filings::ensure_unlocked(&st.db, ctx.id, end).await?;
-    // Those not on payroll (partners, contractors) were marked so on purpose and are never in a run.
-    let employees: Vec<Employee> = load_employees(st, ctx).await?.into_iter().filter(|e| !e.data.off_payroll).collect();
-    // People (HR) adds employees before their pay is set (docs/PEOPLE.md): nobody employed in the month is left
-    // out unseen, paid zero, or paid without a labour card number and bank details. All of them are named.
-    let missing: Vec<&str> = employees
-        .iter()
-        .filter(|e| e.data.active_in(start, end).is_some() && e.data.validate().is_err())
-        .map(|e| e.data.name.as_str())
-        .collect();
-    if !missing.is_empty() {
-        let more = if missing.len() > 20 { format!(" and {} more", missing.len() - 20) } else { String::new() };
-        return Err(AppError::conflict(
-            "payroll_details_missing",
-            format!(
-                "Not paid in a run until their salary and bank details are set in Payroll → Employees, or they are \
-                 marked not on payroll: {}{more}",
-                missing[..missing.len().min(20)].join(", ")
-            ),
-        ));
-    }
-    let (runs, loans) = (load_runs(st, ctx).await?, loans::load(st, ctx, None).await?);
-    let mut terms = provisions::Terms::load(st, ctx).await?;
-    terms.bases = pension::bases(st, ctx, &employees, &runs, start).await?;
-    let mut lines: Vec<RunLine> = employees
-        .iter()
-        .filter_map(|e| {
-            let (from, to, leave_days) = salary_period(e, &runs, start, end)?;
-            Some(RunLine { leave_days, ..new_line(e, from, to, &terms) })
-        })
-        .collect();
-    if lines.is_empty() {
-        let names: Vec<&str> = left_out_settled(&employees, &runs, start, end).into_iter().map(|x| x.1).collect();
-        if !names.is_empty() {
-            return Err(AppError::conflict(
-                "all_settled",
-                format!(
-                    "Nobody to pay: a final settlement already ended the service of {}. If they stay or came back, set \
-                     their last working day to the one settled and add them as new employees",
-                    names.join(", ")
-                ),
-            ));
-        }
-        return Err(AppError::conflict("no_employees", "No employees are employed in this month"));
-    }
-    for l in &mut lines {
-        // The instalments due, suggested: an admin removes one to skip the month, which extends the schedule.
-        l.deduction_items = loans::due(&loans, &runs, l.employee_id, start);
-        l.allocate(pension_owed(&runs, l.employee_id, end), Decimal::ZERO);
-    }
+    let lines = draft::lines(st, ctx, &load_runs(st, ctx).await?, start).await?.0;
     let (id, data) = (Uuid::now_v7(), RunData { lines, ..Default::default() });
     let mut tx = ctx.begin(&st.db).await?;
     keep_employees(&mut tx, ctx, &data.lines.iter().map(|l| l.employee_id).collect::<Vec<_>>()).await?;
@@ -1818,6 +1893,29 @@ fn set_pension(l: &mut RunLine, e: &Employee, terms: &provisions::Terms) {
     l.scheme = provisions::contribution(&data, start, end);
 }
 
+/// Keeps other approvals, and approvals taken back, waiting until the transaction ends.
+async fn lock_approvals(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, run: &Run) -> AppResult<()> {
+    // Use attendance's run lock order, then serialize across months with the same employee locks
+    // as leave changes. Read service dates and approved runs only once those approvals have committed.
+    sqlx::query("SELECT id FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(run.month)
+        .execute(&mut *conn)
+        .await?;
+    let staff: Vec<_> = run.data.lines.iter().map(|l| l.employee_id).collect();
+    sqlx::query("SELECT id FROM employees WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
+        .bind(ctx.id)
+        .bind(&staff)
+        .execute(&mut *conn)
+        .await?;
+    // One approval at a time: two could each take over the same provisions of the opening entry (`take_over`).
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("payroll_approval:{}", ctx.id))
+        .execute(&mut *conn)
+        .await?;
+    Ok(())
+}
+
 /// Approves a draft: the deductions within the Labour Law's limits, loan instalments consented and within the loan,
 /// UAE nationals paid the minimum wage unless the approver overrides it with a reason (audited). A final
 /// settlement ends the employment on its last day.
@@ -1836,24 +1934,7 @@ async fn approve_run(
     run.check_revision(revision.ok_or_else(|| AppError::field("updated_at", "required"))?)?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, run.booked_on()).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    // Use attendance's run lock order, then serialize across months with the same employee locks
-    // as leave changes. Read service dates and approved runs only once those approvals have committed.
-    sqlx::query("SELECT id FROM payroll_runs WHERE company_id = $1 AND month = $2 ORDER BY id FOR UPDATE")
-        .bind(ctx.id)
-        .bind(run.month)
-        .execute(&mut *tx)
-        .await?;
-    let staff: Vec<_> = run.data.lines.iter().map(|l| l.employee_id).collect();
-    sqlx::query("SELECT id FROM employees WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE")
-        .bind(ctx.id)
-        .bind(&staff)
-        .execute(&mut *tx)
-        .await?;
-    // One approval at a time: two could each take over the same provisions of the opening entry (`take_over`).
-    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
-        .bind(format!("payroll_approval:{}", ctx.id))
-        .execute(&mut *tx)
-        .await?;
+    lock_approvals(&mut tx, ctx, &run).await?;
     let runs = load_runs(st, ctx).await?;
     let employees = load_employees(st, ctx).await?;
     if imported(&run) {
@@ -1874,6 +1955,18 @@ async fn approve_run(
                 "Recreate the run to exclude settled salary days",
             ));
         }
+    }
+    let outdated = Box::pin(draft::outdated(st, ctx, &run, &runs, &employees)).await?;
+    let outdated: Vec<&str> = outdated.iter().filter(|x| x.1 != "pay").map(|x| x.0.data.name.as_str()).collect();
+    if !outdated.is_empty() {
+        return Err(AppError::conflict(
+            "draft_outdated",
+            format!(
+                "Who is employed this month, or insured or in a savings scheme, changed since this run was drafted: {}. \
+                 Make the draft again; what was entered for the others stays",
+                outdated.join(", ")
+            ),
+        ));
     }
     for line in &run.data.lines {
         let (from, to) = line.period();
@@ -1973,6 +2066,10 @@ async fn approve_run(
     run.status = "approved".into();
     run.data.approved_by = Some(ctx.auth.name.clone());
     run.data.approved_at = Some(rfc3339(OffsetDateTime::now_utc()));
+    // `end_employment` below sets the last day of an open employment: taking the approval back opens it again.
+    let open =
+        |s: &settlement::Settlement| employees.iter().any(|e| e.id == s.employee_id && e.data.end_date.is_none());
+    run.data.ended = run.data.settlement.as_ref().map(open);
     // Two approvals recovering the same loan: the second waits here, then sees the first's instalments.
     let lent: Vec<Uuid> = run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
     if !lent.is_empty() {
@@ -2712,7 +2809,9 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/payroll/runs", get(list_runs).post(post_run))
         .route("/api/companies/{cid}/payroll/runs/{id}", get(read_run).put(update_run).delete(delete_run))
         .route("/api/companies/{cid}/payroll/runs/{id}/approve", post(post_approve))
-        .route("/api/companies/{cid}/payroll/runs/{id}/paid", post(post_paid))
+        .route("/api/companies/{cid}/payroll/runs/{id}/redraft", post(draft::redraft))
+        .route("/api/companies/{cid}/payroll/runs/{id}/reopen", post(reopen::post_reopen))
+        .route("/api/companies/{cid}/payroll/runs/{id}/paid", post(post_paid).delete(reopen::delete_paid))
         .route("/api/companies/{cid}/payroll/runs/{id}/sif", get(get_sif))
         .route("/api/companies/{cid}/payroll/runs/{id}/bank-details", post(post_bank_details))
         .route("/api/companies/{cid}/payroll/runs/{id}/attendance", post(post_attendance))
@@ -3092,19 +3191,26 @@ async fn delete_run(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Admin)?;
     let run = load_run(&st, &ctx, id).await?;
     if run.status != "draft" {
         return Err(AppError::conflict("not_draft", "Only a draft run can be deleted"));
     }
-    // Approved or paid since it was read: its salaries are booked, so it stays.
+    if let Some(revision) = &shown.updated_at {
+        run.check_revision(revision)?;
+    }
+    // Changed, approved or paid since it was read: it stays.
     let mut tx = ctx.begin(&st.db).await?;
-    let deleted = sqlx::query("DELETE FROM payroll_runs WHERE id = $1 AND company_id = $2 AND status = 'draft'")
-        .bind(id)
-        .bind(ctx.id)
-        .execute(&mut *tx)
-        .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM payroll_runs WHERE id = $1 AND company_id = $2 AND status = 'draft' AND updated_at = $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(run.updated_at)
+    .execute(&mut *tx)
+    .await?;
     if deleted.rows_affected() == 0 {
         return Err(AppError::conflict("run_changed", "This payroll run was changed or replaced meanwhile; reload it"));
     }
@@ -3196,13 +3302,7 @@ async fn post_attendance(
     let mut changed = 0;
     let booked_on = run.booked_on();
     for (i, line) in run.data.lines.iter_mut().enumerate().filter(|(_, l)| req.employee_ids.contains(&l.employee_id)) {
-        // A line from before typed deductions has their total only: kept as one `other` deduction.
-        let total = line.deductions;
-        line.recompute();
-        if total > line.deductions {
-            let rest = Deduction { kind: "other".into(), amount: total - line.deductions, ..Default::default() };
-            line.deduction_items.push(rest);
-        }
+        line.itemise();
         line.take_attendance();
         if !req.remove {
             if let Some((_, a)) = suggested.iter().find(|(emp, _)| *emp == line.employee_id) {
@@ -3409,8 +3509,9 @@ async fn renew_details(st: &AppState, ctx: &CompanyCtx, id: Uuid, revision: &str
 /// Whether the run's WPS file was downloaded: recorded on the run; for one downloaded before that record existed, the
 /// audit log's `payroll.sif_created`; a run restored from a backup without the record counts as downloaded.
 async fn sif_downloaded(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<bool> {
-    if run.data.sif_at.is_some() {
-        return Ok(true);
+    // Taking the approval back needed the word that the bank did not get an earlier file.
+    if run.data.sif_at.is_some() || !run.data.taken_back.is_empty() {
+        return Ok(run.data.sif_at.is_some());
     }
     let created: OffsetDateTime =
         sqlx::query_scalar("SELECT created_at FROM payroll_runs WHERE id = $1 AND company_id = $2")
@@ -5117,5 +5218,99 @@ mod tests {
             balances(&run_postings(&[r], std::slice::from_ref(&employee), "1010", &roles()), Basis::Accrual)["2300"]
         };
         assert_eq!(provision(plain), provision(fined));
+    }
+
+    /// October's 15 sick days, the first of the service year, were paid in full: 9,000. Fifteen of September recorded since
+    /// make them the 16th to 30th, at half pay (Decree-Law 33/2021 Art. 31(3)): 9,000 × 15 / 60 = 2,250 is taken back by the
+    /// next run, once. September's leave cancelled after that, the same 2,250 is owed.
+    #[test]
+    fn leave_recorded_late_moves_paid_days_on() {
+        use crate::attendance::{Approved, Sheet, calc};
+        let id = Uuid::now_v7();
+        let sheet = |now: calc::Pay| {
+            let day = |n: u8| calc::DayLine {
+                date: format!("2026-10-{n:02}"),
+                leave: Some("sick".into()),
+                leave_pay: Some(calc::Pay::Full),
+                ..Default::default()
+            };
+            let days: Vec<_> = (1..=15).map(day).collect();
+            let recounted = days.iter().map(|d| (d.date.clone(), now)).collect();
+            let data = Approved { totals: calc::totals(&days, 480), days, recounted, ..Default::default() };
+            Sheet { id: Uuid::from_u128(77), employee_id: id, month: date!(2026 - 10 - 01), data }
+        };
+        let october = run_of(id, date!(2026 - 10 - 01), "9000", |l| {
+            l.attendance =
+                Some(Applied { timesheets: vec![Uuid::from_u128(77)], by_month: true, ..Default::default() });
+        });
+        let mut runs = vec![october];
+        let rates = calc::Rates::default();
+        let proposed = |runs: &[Run], month: Date, now: calc::Pay| {
+            let l = run_of(id, month, "9000", |_| ()).data.lines.remove(0);
+            let mut a = suggest(&l, &[], &rates, runs);
+            recount(&mut a, &l, &[sheet(now)], runs.iter(), runs);
+            a
+        };
+        assert_eq!(
+            proposed(&runs, date!(2026 - 11 - 01), calc::Pay::Full),
+            Applied { by_month: true, ..Default::default() }
+        );
+        let a = proposed(&runs, date!(2026 - 11 - 01), calc::Pay::Half);
+        assert_eq!((a.overpaid, a.owed, a.half_pay_days, a.recounted.len()), (d("2250"), d("0"), 15, 15));
+        // Art. 25(1)(b) lets a month give back 20% of the wage, 1,800; the other 450 is shown.
+        let mut november = run_of(id, date!(2026 - 11 - 01), "9000", |_| ());
+        november.data.approved_at = Some("2026-12-01T08:00:00Z".into());
+        november.data.lines[0].add_attendance(a);
+        november.data.lines[0].allocate(Decimal::ZERO, Decimal::ZERO);
+        let l = &november.data.lines[0];
+        assert_eq!((l.net(), l.attendance.as_ref().unwrap().unrecovered), (d("7200"), d("450")));
+        runs.push(november);
+        let a = proposed(&runs, date!(2026 - 12 - 01), calc::Pay::Half);
+        assert_eq!((a.overpaid, a.recounted.len()), (d("0"), 0), "taken back once");
+        let a = proposed(&runs, date!(2026 - 12 - 01), calc::Pay::Full);
+        assert_eq!((a.overpaid, a.owed, a.recounted.len()), (d("0"), d("2250"), 15));
+        let mut december = run_of(id, date!(2026 - 12 - 01), "9000", |_| ());
+        december.data.lines[0].add_attendance(a);
+        assert_eq!(december.data.lines[0].gross(), d("11250"));
+        december.data.lines[0].take_attendance();
+        assert_eq!(december.data.lines[0].gross(), d("9000"), "taken out exactly");
+
+        // A timesheet no run took yet is suggested at the pay of now: 15 half-pay days, not 15 paid ones.
+        let mine = sheet(calc::Pay::Half).current();
+        assert_eq!((mine.data.totals.paid_leave_days, mine.data.totals.half_pay_days), (0, 15));
+        assert_eq!((mine.data.recounted.len(), sheet(calc::Pay::Full).current().data.recounted.len()), (15, 0));
+        let l = run_of(id, date!(2026 - 10 - 01), "9000", |_| ()).data.lines.remove(0);
+        let a = suggest(&l, &[&mine], &rates, &[]);
+        assert_eq!((a.deductions, a.recounted.len()), (d("2250"), 15));
+    }
+
+    /// A day typed on September's draft that October, approved first, took back by its timesheet: refused, whatever the
+    /// order of approval (9,000 + 8,700, not 8,700 twice). October's own typed days are its own.
+    #[test]
+    fn a_day_taken_back_by_a_later_run_is_not_taken_again() {
+        let id = Uuid::now_v7();
+        let mut september = run_of(id, date!(2026 - 09 - 01), "9000", |l| l.leave_days = 1);
+        september.status = "draft".into();
+        let october = run_of(id, date!(2026 - 10 - 01), "9000", |l| {
+            l.leave_days = 1;
+            l.attendance = Some(Applied {
+                overpaid: d("300"),
+                overpaid_days: 1,
+                unpaid_on: vec!["2026-09-10".into()],
+                by_month: true,
+                ..Default::default()
+            });
+        });
+        let runs = [september, october];
+        let refused = |r: &Run| {
+            let mut e = Errors::default();
+            line_problems(r, &runs, &[], &PayrollSettings::default(), &mut e);
+            e.0
+        };
+        assert_eq!(refused(&runs[0]), [("lines.0.leave_days".to_string(), "taken_by_later_run")]);
+        assert!(refused(&runs[1]).is_empty());
+        let mut worked = runs[0].clone();
+        worked.data.lines[0].leave_days = 0;
+        assert!(refused(&worked).is_empty());
     }
 }

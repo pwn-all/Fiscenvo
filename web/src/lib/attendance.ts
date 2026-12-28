@@ -103,6 +103,8 @@ export type Shift = {
 };
 export const LEAVE_KINDS = ['annual', 'sick', 'maternity', 'parental', 'bereavement', 'study', 'national_service', 'unpaid', 'other'] as const;
 export type LeaveKind = (typeof LEAVE_KINDS)[number];
+/** Days of an approved month that leave recorded for earlier days made paid otherwise. */
+export type Moved = { month: string; days: number };
 export type Decision = { status: string; by_name: string; at: string; comment: string | null };
 export type LeaveRequest = {
 	id: string;
@@ -150,7 +152,7 @@ export type TeamRow = {
 	line: DayLine;
 	plan: DayPlan;
 };
-export type Team = { now: string; people: TeamRow[]; requests: Shift[]; leave: LeaveRequest[] };
+export type Team = { now: string; people: TeamRow[]; requests: Shift[]; leave: LeaveRequest[]; /** After leave was approved. */ moved?: Moved[] };
 export type SheetRow = { employee_id: string; name: string; department: string | null; totals: Totals; status: 'approved' | 'open' };
 
 /** Left-to-right inside translated text (a time range in Arabic). */

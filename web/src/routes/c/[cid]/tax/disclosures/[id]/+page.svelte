@@ -219,9 +219,10 @@
 	}
 
 	async function remove() {
+		const revision = d?.revision ? `?revision=${encodeURIComponent(d.revision)}` : '';
 		if (!(await ask({ title: t('vd.delete_q'), danger: true }))) return;
 		try {
-			await del(`/api/companies/${cid}/disclosures/${id}`);
+			await del(`/api/companies/${cid}/disclosures/${id}${revision}`);
 			await goto(`/c/${cid}/tax?tab=disclosures`);
 		} catch (e) {
 			toastError(e);
