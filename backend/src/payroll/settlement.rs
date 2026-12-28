@@ -100,6 +100,30 @@ pub struct Settlement {
     /// cannot be worked out again at approval.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entered: Option<usize>,
+    /// Who and what service the statement names, kept at approval; settlements approved without it print the company and the
+    /// joining date of today.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub particulars: Option<Particulars>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Particulars {
+    pub employer: String,
+    pub name: String,
+    pub person_id: String,
+    pub joining_date: String,
+}
+
+impl Particulars {
+    pub(super) async fn of(st: &AppState, ctx: &CompanyCtx, l: &RunLine, e: &Employee) -> AppResult<Self> {
+        Ok(Self {
+            employer: ctx.profile(&st.db).await?.legal_name,
+            name: l.name.clone(),
+            person_id: l.person_id.clone(),
+            joining_date: e.data.joining_date.clone(),
+        })
+    }
 }
 
 /// How many of the `dates` fall in `from`..=`to`.
@@ -890,13 +914,15 @@ async fn statement(
     let (Some(s), Some(l)) = (&run.data.settlement, run.data.lines.first()) else {
         return Err(AppError::conflict("not_settlement", "Only a final settlement has a statement"));
     };
-    let e = super::load_employee(&st, &ctx, s.employee_id).await?;
-    let company = ctx.profile(&st.db).await?.legal_name;
+    let who = match &s.particulars {
+        Some(kept) => kept.clone(),
+        None => Particulars::of(&st, &ctx, l, &super::load_employee(&st, &ctx, s.employee_id).await?).await?,
+    };
     let mut rows = vec![
-        (bi("Employer", "صاحب العمل"), company),
-        (bi("Employee", "الموظف"), e.data.name.clone()),
-        (bi("Labour card number", "رقم بطاقة العمل"), e.data.person_id.clone()),
-        (bi("Joining date", "تاريخ الانضمام"), e.data.joining_date.clone()),
+        (bi("Employer", "صاحب العمل"), who.employer),
+        (bi("Employee", "الموظف"), who.name),
+        (bi("Labour card number", "رقم بطاقة العمل"), who.person_id),
+        (bi("Joining date", "تاريخ الانضمام"), who.joining_date),
         (bi("Last working day", "آخر يوم عمل"), s.last_day.clone()),
         (bi("Reason", "السبب"), reason_label(&s.reason)),
         match s.reason.as_str() {

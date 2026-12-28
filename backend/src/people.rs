@@ -1977,7 +1977,19 @@ async fn read_me(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<
     Ok(Json(out))
 }
 
-async fn update_me(State(st): State<AppState>, ctx: CompanyCtx, Input(c): Input<Contact>) -> AppResult<Json<Value>> {
+/// The contacts as the employee sends them, with `updated_at` of the version they started from (`payroll::unchanged`).
+#[derive(Deserialize)]
+struct MeIn {
+    #[serde(flatten)]
+    contact: Contact,
+    updated_at: Option<String>,
+}
+
+async fn update_me(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Input(MeIn { contact: c, updated_at }): Input<MeIn>,
+) -> AppResult<Json<Value>> {
     let mut e = Errors::default();
     check_contact(&c, &mut e, "");
     e.finish()?;
@@ -1992,6 +2004,7 @@ async fn update_me(State(st): State<AppState>, ctx: CompanyCtx, Input(c): Input<
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(AppError::not_found)?;
+    crate::payroll::unchanged(&mut tx, &ctx, id, &updated_at).await?;
     let mut hr: HrData = enc.map(|h| open_doc(&ctx.dek, "employees-hr", id, &h)).transpose()?.unwrap_or_default();
     hr.personal = c;
     sqlx::query("UPDATE employees SET hr_enc = $2, updated_at = now() WHERE id = $1")

@@ -133,7 +133,7 @@ fn shift(d: Date, months: i32) -> Date {
 /// clipped to the range (B113).
 pub fn split(from: Date, to: Date, by: &str, years: &Years) -> Vec<(Date, Date)> {
     let after = |start: Date| {
-        let year = years.of(start).1 + Duration::days(1);
+        let year = years.next(start);
         match by {
             "month" => add_months(start, 1).min(year),
             "quarter" => add_months(start, 3).min(year),
@@ -157,7 +157,7 @@ pub fn split(from: Date, to: Date, by: &str, years: &Years) -> Vec<(Date, Date)>
 /// long as it (`previous_period`: in months when it is whole months, else in days). A whole financial year stands beside
 /// the financial years before it, however long each is (IAS 1.36, 38).
 pub fn earlier(from: Date, to: Date, by: &str, count: u8, years: &Years) -> Vec<(Date, Date)> {
-    if years.of(from) == (from, to) {
+    if years.before(to + Duration::days(1)) == (from, to) {
         let before = |year: &(Date, Date)| Some(years.before(year.0));
         return std::iter::successors(Some((from, to)), before).take(usize::from(count) + 1).collect();
     }

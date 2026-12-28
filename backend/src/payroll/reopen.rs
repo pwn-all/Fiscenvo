@@ -49,6 +49,9 @@ impl Run {
         }
         (d.approved_by, d.approved_at, d.sif_at) = (None, None, None);
         (d.minimum_wage_override, d.left_over, d.ended, d.provisions_by_date) = (None, None, None, false);
+        if let Some(s) = &mut d.settlement {
+            s.particulars = None;
+        }
         d.taken_back.push(by);
         self.status = "draft".into();
     }

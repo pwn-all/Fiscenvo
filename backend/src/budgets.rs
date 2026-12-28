@@ -106,25 +106,46 @@ pub fn add_months(d: Date, n: i32) -> Date {
     Date::from_calendar_date(m.div_euclid(12), month, 1).expect("day 1 exists")
 }
 
-/// First and last day of month `i` (0-based) of the year starting on `start`.
+/// First and last day of month `i` (0-based) of the year starting on `start`: a first Tax Period can start within a month.
 fn month_range(start: Date, i: usize) -> (Date, Date) {
     let i = i32::try_from(i).expect("small index");
-    (add_months(start, i), add_months(start, i + 1) - Duration::days(1))
+    (add_months(start, i).max(start), add_months(start, i + 1) - Duration::days(1))
 }
 
-/// Actual P&L amounts by account for each of the 12 months of the year starting on `start`, of one dimension value
-/// when `filter` names it.
-fn actuals(books: &Books, start: Date, basis: Basis, filter: Option<&Filter>) -> Vec<BTreeMap<String, Decimal>> {
+fn months_of(start: Date) -> Vec<(Date, Date)> {
+    (0..12).map(|i| month_range(start, i)).collect()
+}
+
+/// For each month of a budget starting on `start`, the same month of the financial year before it: of one longer than
+/// twelve months its last twelve; the months a shorter one does not have are empty (`from` after `to`).
+fn months_before(start: Date, years: &ledger::Years) -> Vec<(Date, Date)> {
+    let last = start - Duration::days(1);
+    let since = years.start(last);
+    (0..12)
+        .map(|i| {
+            // The days before a start within a month are of that same month.
+            let month = Some(add_months(start, i)).filter(|m| *m <= last).unwrap_or_else(|| add_months(start, i - 12));
+            (month.max(since), (add_months(month, 1) - Duration::days(1)).min(last))
+        })
+        .collect()
+}
+
+/// Actual P&L amounts by account in each of `months`, of one dimension value when `filter` names it.
+fn actuals(
+    books: &Books,
+    months: &[(Date, Date)],
+    basis: Basis,
+    filter: Option<&Filter>,
+) -> Vec<BTreeMap<String, Decimal>> {
     let postings = match filter {
         Some(f) => f.apply(books.postings(basis)),
         None => books.postings(basis),
     };
-    (0..12)
-        .map(|i| {
-            let (from, to) = month_range(start, i);
-            books.pl(&postings, from, to, basis).lines.into_iter().map(|l| (l.code, l.amount)).collect()
-        })
-        .collect()
+    let pl = |&(from, to): &(Date, Date)| match from <= to {
+        true => books.pl(&postings, from, to, basis).lines.into_iter().map(|l| (l.code, l.amount)).collect(),
+        false => BTreeMap::new(),
+    };
+    months.iter().map(pl).collect()
 }
 
 /// A budget from last year's monthly actuals, every amount changed by `percent`.
@@ -243,7 +264,7 @@ fn current_month(start: Date, today: Date) -> usize {
 }
 
 fn report(books: &Books, b: &Stored, basis: Basis, view: &str, month: Option<usize>, filter: Option<&Filter>) -> Value {
-    let actual = actuals(books, b.start, basis, filter);
+    let actual = actuals(books, &months_of(b.start), basis, filter);
     let m = month.unwrap_or_else(|| current_month(b.start, invoices::today()));
     let range = view_range(view, m);
     let account = |code: &str| {
@@ -378,7 +399,24 @@ async fn save(
     .bind(seal_doc(&ctx.dek, "budgets", id, data))
     .execute(&mut *tx)
     .await?;
+    keep_defaults(&mut tx, ctx, id).await?;
     tx.commit().await?;
+    Ok(())
+}
+
+/// Gives each year left without a default one of its budgets, the oldest but `changed`: the budget just saved as another
+/// one than the default or for another year, or deleted.
+async fn keep_defaults(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, changed: Uuid) -> AppResult<()> {
+    sqlx::query(
+        "UPDATE budgets SET is_default = true, updated_at = now() WHERE id IN ( \
+             SELECT DISTINCT ON (start_date) id FROM budgets b WHERE company_id = $1 AND NOT EXISTS ( \
+                 SELECT 1 FROM budgets d WHERE d.company_id = $1 AND d.start_date = b.start_date AND d.is_default) \
+             ORDER BY start_date, id = $2, created_at)",
+    )
+    .bind(ctx.id)
+    .bind(changed)
+    .execute(tx)
+    .await?;
     Ok(())
 }
 
@@ -390,7 +428,8 @@ pub async fn create_budget(st: &AppState, ctx: &CompanyCtx, mut req: BudgetIn) -
         let books = Books::load(st, ctx).await?;
         let s = ledger::settings(st, ctx).await?;
         let filter = req.value_id.and_then(|v| crate::dimensions::filter_of(&s.dimensions, v));
-        req.lines = from_actuals(&actuals(&books, add_months(start, -12), s.basis, filter.as_ref()), percent);
+        let months = months_before(start, &ledger::years(st, ctx).await?);
+        req.lines = from_actuals(&actuals(&books, &months, s.basis, filter.as_ref()), percent);
     }
     let id = Uuid::now_v7();
     let data = BudgetData { name: req.name, lines: req.lines, value_id: req.value_id };
@@ -399,14 +438,14 @@ pub async fn create_budget(st: &AppState, ctx: &CompanyCtx, mut req: BudgetIn) -
     Ok(id)
 }
 
-/// The budget to show when none is chosen: of the defaults, the one of the financial year of `today` while its twelve
-/// months last, else the latest that covers `today`; without one, another default, else any.
+/// The budget to show when none is chosen: the one of the financial year of `today` while its twelve months last, else the
+/// latest that covers `today`, the default of its year first; without one, another default, else any.
 fn current<'a>(all: &'a [Stored], years: &ledger::Years, today: Date) -> Option<&'a Stored> {
-    let covers = |b: &&Stored| b.is_default && b.start <= today && today < add_months(b.start, 12);
+    let covers = |b: &&Stored| b.start <= today && today < add_months(b.start, 12);
     let year = years.start(today);
     all.iter()
         .filter(covers)
-        .max_by_key(|b| (b.start == year, b.start))
+        .max_by_key(|b| (b.start == year, b.start, b.is_default))
         .or_else(|| all.iter().find(|b| b.is_default))
         .or(all.first())
 }
@@ -461,15 +500,18 @@ async fn delete(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
+    let mut tx = ctx.begin(&st.db).await?;
     let done = sqlx::query("DELETE FROM budgets WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
-        .execute(&st.db)
+        .execute(&mut *tx)
         .await?
         .rows_affected();
     if done == 0 {
         return Err(AppError::not_found());
     }
+    keep_defaults(&mut tx, &ctx, id).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "budget.deleted", json!({ "budget_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -649,6 +691,39 @@ mod tests {
         assert_eq!(current_month(date!(2027 - 04 - 01), date!(2026 - 12 - 10)), 0);
         assert_eq!(view_range("quarter", 4), 3..6);
         assert_eq!(view_range("ytd", 4), 0..5);
+        // A first Tax Period from 15 March.
+        assert_eq!(month_range(date!(2026 - 03 - 15), 0), (date!(2026 - 03 - 15), date!(2026 - 03 - 31)));
+        assert_eq!(month_range(date!(2026 - 03 - 15), 1), (date!(2026 - 04 - 01), date!(2026 - 04 - 30)));
+    }
+
+    /// The months with days, each by its place in the budget: all of a year of twelve months, the six of January to June
+    /// 2026 in the second half of a budget from July, the last twelve of a first year of sixteen, and the days of 2026
+    /// before a first Tax Period from 15 March.
+    #[test]
+    fn a_budget_takes_the_months_of_the_year_before() {
+        let taken = |start: Date, years: &ledger::Years| -> Vec<(usize, Date, Date)> {
+            let all = months_before(start, years).into_iter().enumerate();
+            all.filter(|(_, (from, to))| from <= to).map(|(i, (from, to))| (i, from, to)).collect()
+        };
+        let ends = |t: &[(usize, Date, Date)]| (t.len(), t[0].1, t[t.len() - 1].2);
+        let whole = taken(date!(2026 - 01 - 01), &ledger::Years::ending(12));
+        assert_eq!(ends(&whole), (12, date!(2025 - 01 - 01), date!(2025 - 12 - 31)));
+        let moved = ledger::Years::with(6, None, &[(date!(2026 - 01 - 01), date!(2026 - 06 - 30))]);
+        let half = taken(date!(2026 - 07 - 01), &moved);
+        assert_eq!(half[0], (6, date!(2026 - 01 - 01), date!(2026 - 01 - 31)));
+        assert_eq!(ends(&half), (6, date!(2026 - 01 - 01), date!(2026 - 06 - 30)));
+        let long = ledger::Years::with(12, Some((date!(2025 - 09 - 01), date!(2026 - 12 - 31))), &[]);
+        let last = taken(date!(2027 - 01 - 01), &long);
+        assert_eq!(ends(&last), (12, date!(2026 - 01 - 01), date!(2026 - 12 - 31)));
+        let first = ledger::Years::with(12, Some((date!(2026 - 03 - 15), date!(2026 - 12 - 31))), &[]);
+        assert_eq!(
+            taken(date!(2026 - 03 - 15), &first),
+            [
+                (0, date!(2026 - 03 - 01), date!(2026 - 03 - 14)),
+                (10, date!(2026 - 01 - 01), date!(2026 - 01 - 31)),
+                (11, date!(2026 - 02 - 01), date!(2026 - 02 - 28))
+            ]
+        );
     }
 
     /// A first year from September 2025 to December 2026 with a default budget from its start and one for 2026: the
@@ -674,6 +749,10 @@ mod tests {
         let june = ledger::Years::with(6, None, &[(date!(2026 - 01 - 01), date!(2026 - 06 - 30))]);
         let moved = [budget(2, date!(2026 - 07 - 01)), budget(1, date!(2026 - 01 - 01))];
         assert_eq!(shown(&moved, &june, date!(2026 - 12 - 15)), 2);
+        // A year left without a default still comes before the default of another year.
+        let mut left = [budget(2, date!(2026 - 01 - 01)), budget(1, date!(2025 - 01 - 01))];
+        left[0].is_default = false;
+        assert_eq!(shown(&left, &ledger::Years::ending(12), date!(2026 - 12 - 15)), 2);
         let mut other = [budget(1, date!(2026 - 01 - 01))];
         other[0].is_default = false;
         assert_eq!((shown(&other, &june, date!(2026 - 12 - 15)), shown(&[], &june, date!(2026 - 12 - 15))), (1, 0));

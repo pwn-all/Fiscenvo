@@ -559,7 +559,7 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    of it is paid or with the bank. If anything else is wrong, choose **Take back the approval** and give the reason: the run is a
    draft again and its entries leave the books. Correct it (a changed pay on the employee, with its first day in this month),
    choose **Make the draft again** and approve. That also takes loans recorded or corrected since; an instalment you changed or
-   removed yourself stays as you left it. Take back a payment marked by hand first, and a later run or settlement of the
+   removed yourself stays as you left it until you put it back. Take back a payment marked by hand first, and a later run or settlement of the
    same people before this one. It is not possible once the bank has the file or the period is closed. When people joined, left or
    were insured since the draft was made, the approval asks you to make it again; what you typed for the others stays. If your opening balances hold provisions for gratuity, leave or air tickets, the first
    approval takes them over and says so. Download also the **Pension contributions**

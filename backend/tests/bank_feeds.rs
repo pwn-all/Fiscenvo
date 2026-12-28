@@ -1726,6 +1726,34 @@ async fn a_bank_connected_again_brings_its_late_lines_once() {
     }
     assert_eq!(taken, [0, 0, 1, 0, 0]);
     assert_eq!(amounts(&mut b, &paged).await, ["-40.00", "100.00", "200.00"]);
+
+    // A line one feed notified and its statement confirmed is that feed's: another feed, with ids of its own, connected
+    // again after its first line, does not bring that day once more.
+    let switched = account(&mut b, "One feed, then another").await;
+    let id = connect(&mut b, &switched).await;
+    {
+        let mut f = fake.lock().unwrap();
+        (f.lines, f.later) = (Vec::new(), Vec::new());
+        f.queue = vec![notified("sw", "ext-aed", &day(4), "1000.00", Some("RS"))];
+    }
+    assert_eq!(sync(&mut b, &id).await, 0);
+    assert_eq!(amounts(&mut b, &switched).await, ["1000.00"], "notified");
+    fake.lock().unwrap().lines = vec![booked("sw-1", &day(4), "1000.00", "RS")];
+    assert_eq!(sync(&mut b, &id).await, 0, "confirmed");
+    let other = async |b: &mut Browser| {
+        let id = b.ok("POST", &feeds, Some(json!({ "provider": "notify" }))).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{feeds}/{id}/accounts"), None).await;
+        let mapping = json!({ "mapping": { "ext-other": switched } });
+        b.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(mapping)).await;
+        id
+    };
+    let own = [booked("o-1", &day(4), "1000.00", "OS"), booked("o-2", &day(2), "200.00", "OT")];
+    fake.lock().unwrap().lines = own.to_vec();
+    let id = other(&mut b).await;
+    assert_eq!(sync(&mut b, &id).await, 1);
+    let id = other(&mut b).await;
+    assert_eq!((sync(&mut b, &id).await, sync(&mut b, &id).await), (0, 0));
+    assert_eq!(amounts(&mut b, &switched).await, ["1000.00", "200.00"]);
 }
 
 /// A statement's ids are the bank's postings, whatever order notifications and statements come in: two postings of the

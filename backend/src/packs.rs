@@ -799,4 +799,21 @@ mod tests {
         let profit: i32 = earned.iter().filter(|(d, _)| beside.0 <= *d && *d <= beside.1).map(|x| x.1).sum();
         assert_eq!(profit, 100_000);
     }
+
+    /// The books were closed to June 2026 under a December year end, moved to June since: of 30,000 earned in February and
+    /// 70,000 in August, the pack of last year, made in December, has the 30,000, beside the whole of 2025.
+    #[test]
+    fn a_last_year_pack_ends_where_this_year_begins() {
+        let years = ledger::Years::closed_to(date!(2026 - 06 - 30), 12, 6);
+        let (from, to) = period("last_year", date!(2026 - 12 - 15), &years);
+        assert_eq!((from, to), (date!(2026 - 01 - 01), date!(2026 - 06 - 30)));
+        let earned = [(date!(2026 - 02 - 10), 30_000), (date!(2026 - 08 - 10), 70_000)];
+        let profit: i32 = earned.iter().filter(|(d, _)| from <= *d && *d <= to).map(|x| x.1).sum();
+        assert_eq!(profit, 30_000);
+        let beside = statements::earlier(from, to, "previous_period", 1, &years)[1];
+        assert_eq!(beside, (date!(2025 - 01 - 01), date!(2025 - 12 - 31)));
+        // A report of both by financial year has a column for each.
+        let columns = statements::split(from, date!(2026 - 12 - 31), "year", &years);
+        assert_eq!(columns, [(from, to), (date!(2026 - 07 - 01), date!(2026 - 12 - 31))]);
+    }
 }

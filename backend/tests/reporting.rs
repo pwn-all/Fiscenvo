@@ -477,3 +477,88 @@ async fn budgets_follow_a_long_first_year_and_a_new_year_end() {
     let edited = b.ok("PUT", &format!("{budgets}/{id}"), Some(plan("Second, edited"))).await;
     assert_eq!((&edited["name"], &edited["start"]), (&json!("Second, edited"), &json!(format!("{y}-01-01"))));
 }
+
+/// The owner of one company, and its id.
+async fn alone(tag: &str) -> Option<(Browser, String)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("{tag}-{run}@falcon.ae"), PW).await;
+    let cid = company(&mut b, "Falcon Trading LLC", "100123456700003").await;
+    Some((b, cid))
+}
+
+/// 60,000 earned in the second half of 2025 and 40,000 from January to June 2026, a financial year of its own since the
+/// year end moved to June. The budget from July 2026 takes the 40,000, March's in its March.
+#[tokio::test]
+async fn a_budget_from_last_year_takes_that_year_only() {
+    let Some((mut b, a)) = alone("half-year").await else { return };
+    let base = format!("/api/companies/{a}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 6,
+        "ct_transition_period_start": "2026-01-01", "ct_transition_period_end": "2026-06-30" });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    sell(&mut b, &a, "Oasis LLC", "100555666700003", "2025-09-15", "60000").await;
+    sell(&mut b, &a, "Oasis LLC", "100555666700003", "2026-03-15", "40000").await;
+    let plan = json!({ "name": "From July", "start": "2026-07-01", "from_actuals_percent": "0" });
+    let plan = b.ok("POST", &format!("{base}/budgets"), Some(plan)).await;
+    assert_eq!(
+        (plan["income"].as_str(), plan["lines"]["4000"][8].as_str()),
+        (Some("40000.00"), Some("40000.00")),
+        "{plan}"
+    );
+}
+
+/// The first Tax Period runs from 15 March 2026: rent of 500 on 10 March is before it, 800 in April is the only cost to
+/// April of its budget, as in the profit and loss.
+#[tokio::test]
+async fn a_budget_counts_from_the_first_day_of_its_year() {
+    let Some((mut b, a)) = alone("mid-month").await else { return };
+    let base = format!("/api/companies/{a}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2025-01-01", "ct_year_end_month": 12,
+        "ct_first_period_start": "2026-03-15", "ct_first_period_end": "2026-12-31" });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    spend(&mut b, &a, "2026-03-10", "500", "rent", None).await;
+    spend(&mut b, &a, "2026-04-20", "800", "rent", None).await;
+    let plan = json!({ "name": "First year", "start": "2026-03-15", "lines": {} });
+    let plan = b.ok("POST", &format!("{base}/budgets"), Some(plan)).await;
+    let path = format!("{base}/budgets/{}/report?view=ytd&month=2", plan["id"].as_str().unwrap());
+    let r = b.ok("GET", &path, None).await;
+    assert_eq!((r["from"].as_str(), r["to"].as_str()), (Some("2026-03-15"), Some("2026-04-30")));
+    let num = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    assert_eq!(num(&r["totals"]["operating_expenses"]["actual"]), rust_decimal::Decimal::from(800), "{r}");
+    let pl = b.ok("GET", &format!("{base}/ledger/reports/profit-and-loss?to=2026-04-30"), None).await;
+    assert_eq!(pl["from"], "2026-03-15");
+    assert_eq!(num(&pl["net_profit"]), rust_decimal::Decimal::from(-800), "{pl}");
+}
+
+/// Two budgets of 2026 beside the default of 2025: with its default deleted, or made an ordinary one, the other of the
+/// year is the default and the one shown.
+#[tokio::test]
+async fn a_year_keeps_a_default_budget() {
+    let Some((mut b, a)) = alone("default").await else { return };
+    let budgets = format!("/api/companies/{a}/budgets");
+    let y = fiscenvo::invoices::today().year();
+    let mut ids = Vec::new();
+    for (name, year) in [("Last year", y - 1), ("Plan", y), ("Stretch", y)] {
+        let plan = json!({ "name": name, "start": format!("{year}-01-01"), "lines": {} });
+        ids.push(b.ok("POST", &budgets, Some(plan)).await["id"].as_str().unwrap().to_string());
+    }
+    let marked = async |b: &mut Browser, mark: &str| -> Vec<String> {
+        let all = b.ok("GET", &budgets, None).await;
+        let rows = all.as_array().unwrap().iter().filter(|x| x[mark] == true);
+        rows.map(|x| x["name"].as_str().unwrap().to_string()).collect()
+    };
+    assert_eq!(marked(&mut b, "is_default").await, ["Plan", "Last year"]);
+    let plan = json!({ "name": "Plan", "start": format!("{y}-01-01"), "is_default": false, "lines": {} });
+    b.ok("PUT", &format!("{budgets}/{}", ids[1]), Some(plan)).await;
+    assert_eq!(marked(&mut b, "is_default").await, ["Stretch", "Last year"]);
+    b.ok("DELETE", &format!("{budgets}/{}", ids[2]), None).await;
+    assert_eq!(marked(&mut b, "is_default").await, ["Plan", "Last year"]);
+    assert_eq!(marked(&mut b, "current").await, ["Plan"]);
+}

@@ -1091,6 +1091,38 @@ async fn a_new_year_end_leaves_the_closed_years_alone() {
     assert_eq!(sheet(&mut b, "2025-12-31").await, [dec("130000"), dec("70000")]);
 }
 
+/// 30,000 earned in February 2026 and 70,000 in August, the books closed to June 2026. The year end then moves from
+/// December to June: the half year closed is a year of its own, beside the whole of 2025, and the next one has the 70,000.
+#[tokio::test]
+async fn a_year_end_moved_after_a_midyear_close_cuts_the_year_there() {
+    let Some((_, mut b, base)) = falcon("midyear-close").await else { return };
+    let calendar = |month: u32| json!({ "vat_period_months": 3, "vat_first_period_start": "2026-10-01", "ct_year_end_month": month });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(12))).await;
+    for (date, amount) in [("2025-08-10", "50000"), ("2026-02-10", "30000"), ("2026-08-10", "70000")] {
+        journal(&mut b, &base, date, "1010", "7900", amount).await;
+    }
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-06-30" }))).await;
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(6))).await;
+    let columns = async |b: &mut Browser, query: &str| -> Vec<(String, String, Decimal)> {
+        let path = format!("{base}/ledger/reports/statement?kind=profit_and_loss&{query}");
+        let s = b.ok("GET", &path, None).await;
+        let rows = s["rows"].as_array().unwrap();
+        let profit = rows.iter().rev().find(|r| r["amounts"].as_array().is_some_and(|a| !a.is_empty())).unwrap();
+        let text = |v: &Value| v.as_str().unwrap().to_string();
+        let one = |(k, c): (usize, &Value)| (text(&c["from"]), text(&c["to"]), num(&profit["amounts"][k]));
+        s["columns"].as_array().unwrap().iter().take(2).enumerate().map(one).collect()
+    };
+    let column = |from: &str, to: &str, amount: &str| (from.to_string(), to.to_string(), dec(amount));
+    assert_eq!(
+        columns(&mut b, "from=2026-01-01&to=2026-12-31&columns=year").await,
+        [column("2026-01-01", "2026-06-30", "30000"), column("2026-07-01", "2026-12-31", "70000")]
+    );
+    assert_eq!(
+        columns(&mut b, "from=2026-01-01&to=2026-06-30&compare=previous_period").await,
+        [column("2026-01-01", "2026-06-30", "30000"), column("2025-01-01", "2025-12-31", "50000")]
+    );
+}
+
 /// The same closed year when the year end of June comes with an earlier version's backup, into a company without tax
 /// settings: 30,000 of February and 70,000 of August 2025 stay one year; the open days take the new one.
 #[tokio::test]
