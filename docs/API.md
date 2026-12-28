@@ -765,7 +765,7 @@ type Line = {
   deposit_rate?: string;           // read-only: that deposit's exchange rate, set on issue (2400 leaves at it)
   deposit_aed?: string;            // read-only, set on issue: the AED left of a foreign deposit in 2400, taken by
                                    // the line that leaves nothing of it (a credit note's: of what its invoice deducted)
-  asset_id?: string;               // sells this fixed asset (the register's id): S, Z or E, once per document, not with
+  asset_id?: string;               // sells this fixed asset (the register's id): S, Z or E (O from a seller outside VAT), once per document, not with
                                    // item_id, deposits, agent or margin invoices; on issue the asset is disposed of at the
                                    // tax date with the line's net as proceeds (other income on that date), a credit note
                                    // for cancellation or return covering the sale including debit notes takes it back. Needs full

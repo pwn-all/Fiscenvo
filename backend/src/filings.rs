@@ -362,6 +362,13 @@ pub fn ct_period(s: &Settings, d: Date) -> Period {
     ct_interval(s, start, end)
 }
 
+/// The first day of the first Corporate Tax period starting on or after `day`.
+fn next_ct_start(s: &Settings, day: Date) -> Date {
+    let p = ct_period(s, day);
+    let next = if p.start == day { day } else { p.end.next_day().unwrap_or(p.end) };
+    s.ct_first.map(|(first, _)| first).filter(|first| *first >= day).map_or(next, |first| first.min(next))
+}
+
 pub(crate) fn ct_interval(s: &Settings, start: Date, end: Date) -> Period {
     // FTA Decision 7/2024 Art. 2 covers both filing and payment.
     let deadline = if s.ct_uae_formation && s.ct_first == Some((start, end)) && postponable(start, end) {
@@ -3359,6 +3366,10 @@ fn ct_compute(
     input: &mut corporate_tax::Input,
     failed: &mut Vec<Option<&'static str>>,
 ) -> (corporate_tax::Result, Option<FreeZonePeriod>) {
+    // Art. 38(1)(d): held from the start of the Tax Period in which the loss arose.
+    for t in &mut input.losses_transferred {
+        t.from = t.from.map(|day| next_ct_start(s, day));
+    }
     if !input.qualifying_free_zone {
         return (corporate_tax::compute(input), None);
     }
@@ -3569,7 +3580,7 @@ async fn ct_replay(
             rd = if filed && i > 0 { corporate_tax::rd_through(&result, &rd, q.end) } else { result.rd_after.clone() };
         }
         if result.taxable_person {
-            basis.bring_forward(&result, books, q.start, q.end);
+            basis.bring_forward(&result, books, profile, q.start, q.end);
             // So do the losses it used and transferred (Art. 37(4)).
             if !unconfirmed {
                 losses = if filed && i > 0 {
@@ -3846,6 +3857,15 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         && !market_values
     {
         check(&mut checks, "ct_connected_persons_review", "warning", vec![connected_paid.to_string()]);
+    }
+    // Which of them the figure is about only the user knows: until said, their own add-backs stay whole.
+    let typed = |k: &str| f.data.adjustments.get(k).copied();
+    if pl.tax.connected_added
+        && typed("connected_excess").is_some_and(|x| x > Decimal::ZERO)
+        && typed("connected_excess_purchases").is_none()
+    {
+        let field = vec!["connected_excess_purchases".into()];
+        check(&mut checks, "ct_connected_excess_purchases", "warning", field);
     }
     check(&mut checks, "ct_tp_ambiguous_party", "warning", ambiguous.iter().map(Uuid::to_string).collect());
     check(&mut checks, "ct_connected_untagged", "warning", untagged.iter().map(Uuid::to_string).collect());
@@ -5075,8 +5095,9 @@ fn qfzp_failure(de_minimis_met: bool, inputs: &corporate_tax::PeriodInputs) -> O
 }
 
 /// What the values recorded in a Tax Group member's own returns put on its documents (`transfer_pricing::Gaps`) in the
-/// Tax Period holding `day` and before it, without the documents the group removes (`removed`: those with another
-/// member, Art. 42(1)); manual lines stay. Then the documents the period's schedule holds early (`Schedule::across`).
+/// Tax Period holding `day` and before it, without the documents dealt inside the group (`removed`: those with another
+/// member since both were in it, Art. 42(1)); manual lines stay. Then the documents the period's schedule holds early
+/// (`Schedule::across`).
 pub(crate) async fn group_tp(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -5221,6 +5242,8 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result", "interest_inputs"),
             ("/ct_result", "qualifying_income"),
             ("/ct_result", "timing_difference"),
+            ("/ct_result", "accrual_unrealised"),
+            ("/ct_result", "transfers"),
             ("/ct_result", "basis_change"),
             ("/qfzp", "qualifying_income"),
         ] {
@@ -6814,6 +6837,12 @@ async fn update(
             e.add(field, "invalid");
         } else {
             let min = if k == "qfzp_non_qualifying_income" { -max } else { Decimal::ZERO };
+            // A part of the excess entered.
+            let max = if k == "connected_excess_purchases" {
+                req.adjustments.get("connected_excess").copied().unwrap_or_default()
+            } else {
+                max
+            };
             e.decimal(&field, *val, min, max, 2);
         }
     }
@@ -7245,7 +7274,7 @@ pub async fn approve(
             ),
         ));
     }
-    if !transfers.is_empty() && !enough_to_give(&f, &live, &require_settings(&st, &ctx).await?) {
+    if !transfers.is_empty() && !enough_to_give(&f, &live) {
         return Err(transfer_changed());
     }
     let unreviewed: Vec<&str> =
@@ -7748,16 +7777,9 @@ fn can_transfer(p: &corporate_tax::Profile) -> bool {
     p.resident && p.entity == corporate_tax::Entity::Juridical && !p.exempt && !p.qualifying_free_zone
 }
 
-fn enough_to_give(f: &Ctx, figures: &Value, cal: &Settings) -> bool {
+fn enough_to_give(f: &Ctx, figures: &Value) -> bool {
     let asked: Decimal = f.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").map(|t| t.amount).sum();
-    ct_result(figures).is_some_and(|r| {
-        r.taxable_person
-            && !r.sbr_applied
-            && r.losses_transferred >= asked
-            && corporate_tax::transfer_dates_ok(&r, f.period.end, &f.data.ct.loss_transfers, |end| {
-                ct_period(cal, end).start
-            })
-    })
+    ct_result(figures).is_some_and(|r| r.taxable_person && !r.sbr_applied && r.losses_transferred >= asked)
 }
 
 fn transfer_in_tax_group() -> AppError {
@@ -7826,10 +7848,10 @@ async fn check_transfer_partners(
         }
         let valid = if let Some(a) = &peer.data.approved {
             let corrected = ct_disclosed(st, &other, None).await?;
-            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures), &cal)
+            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures))
         } else {
             can_transfer(&corporate_tax::load_profile(st, &other).await?)
-                && (t.direction == "out" || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0, &cal))
+                && (t.direction == "out" || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0))
         };
         if !valid {
             return Err(transfer_changed());
@@ -7884,16 +7906,8 @@ pub(crate) async fn set_loss_transfer(
         {
             return Err(transfer_changed());
         }
-        let cal = require_settings(st, from).await?;
-        let live = figures(st, from, &a).await?.0;
-        if let Some(r) = ct_result(&live)
-            && !corporate_tax::transfer_dates_ok(&r, pa.end, &a.data.ct.loss_transfers, |end| {
-                ct_period(&cal, end).start
-            })
-        {
-            return Err(AppError::field("held_since", "out_of_range"));
-        }
-        if !enough_to_give(&a, &live, &cal) {
+        // Of the losses of the Tax Periods since the ownership has held (Art. 38(1)(d)).
+        if !enough_to_give(&a, &figures(st, from, &a).await?.0) {
             return Err(AppError::field("amount", "exceeds_available"));
         }
     }
@@ -8897,6 +8911,23 @@ mod tests {
         assert!(!taxed_at_once(&relief, &relief) && !taxed_at_once(&exempt, &exempt));
         assert!(!taxed_at_once(&shares, &shares));
         assert!(taxed_at_once(&relief, &whole), "a disclosure ended the relief: the whole is taxed there");
+    }
+
+    /// A holding held since a day counts for the losses of the first Tax Period starting on or after it (CT Law Art.
+    /// 38(1)(d)): with calendar years and a first period from 1 March 2024.
+    #[test]
+    fn a_holding_counts_from_the_next_tax_period() {
+        let first = Some((date!(2024 - 03 - 01), date!(2024 - 12 - 31)));
+        let s = Settings { ct_first: first, ..settings(3, date!(2024 - 01 - 01), 12) };
+        for (held, from) in [
+            (date!(2024 - 02 - 01), date!(2024 - 03 - 01)),
+            (date!(2024 - 03 - 01), date!(2024 - 03 - 01)),
+            (date!(2024 - 03 - 02), date!(2025 - 01 - 01)),
+            (date!(2025 - 01 - 01), date!(2025 - 01 - 01)),
+            (date!(2025 - 01 - 02), date!(2026 - 01 - 01)),
+        ] {
+            assert_eq!(next_ct_start(&s, held), from, "{held}");
+        }
     }
 
     /// A document billed in 2027 whose service began in 2025, and the return whose schedule holds it: the first open one

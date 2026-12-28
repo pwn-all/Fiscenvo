@@ -208,6 +208,11 @@ test('new Corporate Tax returns send foreign credits only by source', () => {
 	assert.deepEqual(ctAdjustmentEntries({ foreign_tax_credit: '20000', other_addbacks: '7' }), [['other_addbacks', '7']]);
 });
 
+test('the part of an excess about purchases is sent only once it is typed', () => {
+	assert.deepEqual(ctAdjustmentEntries({ connected_excess: '100000', connected_excess_purchases: ' ' }), [['connected_excess', '100000']]);
+	assert.deepEqual(ctAdjustmentEntries({ connected_excess_purchases: '0' }), [['connected_excess_purchases', '0']]);
+});
+
 test('Statement totals compare exact amounts regardless of scale', () => {
 	assert.ok(equalDecimals('100.00', '100'));
 	assert.ok(equalDecimals('-0.00', '0'));

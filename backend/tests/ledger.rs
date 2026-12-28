@@ -933,3 +933,63 @@ async fn the_register_holds_the_cost_the_books_hold() {
     let cost = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "1500").unwrap();
     assert_eq!(num(&cost["debit"]), dec("175000"), "{cost}");
 }
+
+/// A company outside VAT sells a van in category O (Decree-Law 8/2017 Arts. 2, 65(1)): bought for AED 120,000 on 1 January
+/// 2026 for five years and sold for 50,000 on 30 June, after 12,000 of depreciation, it loses 58,000. Category S is
+/// refused, and a registered company cannot leave the van out of scope.
+#[tokio::test]
+async fn a_company_outside_vat_sells_a_fixed_asset_out_of_scope() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("unregistered-{run}@falcon.ae"), "correct horse battery staple").await;
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    for registered in [false, true] {
+        let profile = json!({
+            "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+            "legal_id_authority": "DET", "vat_registered": registered, "trn": registered.then_some("100123456700003"),
+            "address": address, "bank": { "iban": "AE070331234567890123456" }
+        });
+        let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+        let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+        let assets = format!("{base}/ledger/fixed-assets");
+        let van = json!({ "name": "Van", "acquired": "2026-01-01", "cost": "120000", "residual": "0", "useful_life_months": 60 });
+        let van = ceo.ok("POST", &assets, Some(van)).await["id"].clone();
+        let buyer = json!({ "kind": "individual", "name": "Omar", "address": address });
+        let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await["id"].clone();
+        for category in ["S", "O"] {
+            let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-06-30", "currency": "AED",
+                "payment_means": "10", "transaction_flags": "00000000",
+                "lines": [{ "description": "Van", "item_type": "G", "hs_code": "870421", "quantity": "1", "unit_code": "H87",
+                            "unit_price": "50000", "tax_category": category, "asset_id": van }] });
+            let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+            let issue = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+            if registered == (category == "S") {
+                if !registered {
+                    ceo.ok("POST", &issue, None).await;
+                }
+                continue;
+            }
+            let (status, err) = ceo.call("POST", &issue, None).await;
+            assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{category}: {err}");
+            let why = if registered { "invalid" } else { "requires_vat_registration" };
+            assert_eq!(err["fields"]["lines.0.tax_category"], why);
+        }
+        if !registered {
+            let register = ceo.ok("GET", &assets, None).await;
+            assert_eq!(
+                (register[0]["disposed"].as_str(), num(&register[0]["proceeds"])),
+                (Some("2026-06-30"), dec("50000"))
+            );
+            let report = format!("{base}/ledger/reports/profit-and-loss?from=2026-01-01&to=2026-12-31");
+            let pl = ceo.ok("GET", &report, None).await;
+            assert_eq!((amount(&pl["lines"], "7200"), num(&pl["profit_before_tax"])), (dec("12000"), dec("-70000")));
+        }
+    }
+}

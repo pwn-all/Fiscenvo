@@ -2424,7 +2424,8 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             e.add(f("deposit_id"), "invalid");
         }
         // A fixed asset is sold on an ordinary invoice (or credited, or charged more on a debit note), once per
-        // document, as a supply of its own: standard-rated, zero-rated or exempt (a residential building, bare land).
+        // document, as a supply of its own: standard-rated, zero-rated or exempt (a residential building, bare land); out
+        // of scope from a seller outside its VAT registration (`sale_registration`) or inside a VAT group.
         if let Some(a) = l.asset_id {
             if l.item_id.is_some()
                 || l.deposit_id.is_some()
@@ -2438,7 +2439,7 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
             {
                 e.add(f("asset_id"), "invalid");
             }
-            if !["S", "Z", "E"].contains(&l.tax_category.as_str()) {
+            if !["S", "Z", "E", "O"].contains(&l.tax_category.as_str()) {
                 e.add(f("tax_category"), "invalid");
             }
         }
@@ -3350,7 +3351,9 @@ pub(crate) async fn issue_loaded(
         }
     }
     if !self_billed {
-        sale_registration(st, ctx, &s.doc.input).await?;
+        if !s.doc.intra_group {
+            sale_registration(st, ctx, &s.doc.input).await?;
+        }
         // A supply of the registration is taxed whenever it is invoiced, also once the profile says it ended; a note as
         // the invoice it corrects was.
         let on = crate::filings::tax_date(&s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
@@ -3898,23 +3901,31 @@ pub(crate) fn group_sale(
 
 /// Refuses tax on a sale supplied outside the company's VAT registration, a day of the first period not begun yet or
 /// after the last day: only a Registrant issues a tax invoice (Decree-Law Art. 65(1)) and no return could declare it.
-/// Exempt and out-of-scope lines stand. A note follows the supply it corrects, whenever it is issued (Art. 61-62), and
-/// an invoice that only gives back the tax of an advance taxed on its own day charges none.
+/// Exempt and out-of-scope lines stand, but a fixed asset sold within the registration is in scope. A note follows the
+/// supply it corrects, whenever it is issued (Art. 61-62), and an invoice that only gives back the tax of an advance taxed
+/// on its own day charges none.
 pub(crate) async fn sale_registration(st: &AppState, ctx: &CompanyCtx, input: &InvoiceInput) -> AppResult<()> {
     if input.kind == "self_billed" || input.credit() || input.debit_note.is_some() {
         return Ok(());
     }
     let taxed = |c: &str| c != "E" && c != "O";
     let Some(on) = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date)) else { return Ok(()) };
-    if !input.lines.iter().any(|l| taxed(&l.tax_category)) && !input.adjustments.iter().any(|a| taxed(&a.tax_category))
-        || crate::filings::purchase_registration(st, ctx).await?(on)
+    let unscoped = |l: &Line| l.asset_id.is_some() && l.tax_category == "O";
+    if !input.lines.iter().any(|l| taxed(&l.tax_category) || unscoped(l))
+        && !input.adjustments.iter().any(|a| taxed(&a.tax_category))
     {
         return Ok(());
+    }
+    let mut e = Errors::default();
+    if crate::filings::purchase_registration(st, ctx).await?(on) {
+        for (i, _) in input.lines.iter().enumerate().filter(|(_, l)| unscoped(l)) {
+            e.add(format!("lines.{i}.tax_category"), "invalid");
+        }
+        return e.finish();
     }
     let t = calc::compute_doc(&input.lines, &input.adjustments, &[], input.exchange_rate.unwrap_or(Decimal::ONE));
     let settled = input.lines.iter().any(|l| l.deposit_id.is_some()) && t.tax_total.is_zero() && t.margin_vat.is_zero();
     let refused = |c: &str| taxed(c) && !(settled && c == "S");
-    let mut e = Errors::default();
     for (i, _) in input.lines.iter().enumerate().filter(|(_, l)| refused(&l.tax_category)) {
         e.add(format!("lines.{i}.tax_category"), "requires_vat_registration");
     }

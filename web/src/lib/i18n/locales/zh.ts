@@ -12255,7 +12255,7 @@ export const zh: Record<string, string> = {
   "ctx.registration_waiver": "如需免除逾期注册罚款，请于 {date} 前提交首份申报表。",
   "ctx.lt_owner": "单一所有者名称",
   "ctx.lt_since": "持有 75% 所有权的起始日期",
-  "ctx.lt_since_hint": "请输入两家公司均已存在且处于该所有权之下的日期。如转让方为新设公司且自成立起即被持有，请从其设立之日起登记其首个期间。",
+  "ctx.lt_since_hint": "请输入两家公司均已存在且处于该所有权之下的日期。如转让方为新设公司且自成立起即被持有，请从其设立之日起登记其首个期间。只能转让在该日期或之后开始的纳税期间的亏损。",
   "ctx.turnover_market": "自 2026 年起，关联方交易须按独立交易价值计入。",
   "ctx.market_threshold": "按独立交易价值计算的门槛收入",
   "ctx.ftc_unused": "未使用的境外税款 {amount}",
@@ -12398,4 +12398,6 @@ export const zh: Record<string, string> = {
   "rec.past_skip": "如要跳过它们，请取消，编辑计划并更改首个日期。",
   "rec.past_make": "全部创建（{n}）",
   "rec.past_next": "从 {date} 开始",
+  "ctx.excess_purchases": "向关联人支付的超额部分中：与采购有关的金额",
+  "chk.ct_connected_excess_purchases": "向关联人的某笔采购还带有税务标签或私人使用比例：请输入超额部分中与采购有关的金额。在此之前，该采购自身的加回保持全额",
 };

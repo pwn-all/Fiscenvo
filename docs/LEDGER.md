@@ -353,7 +353,10 @@ and settlement evidence. Invoice only a separate sale. The insurer accounts for 
 
 A sale of a business asset is a supply (Federal Decree-Law No. 8 of 2017 Art. 5): it needs a tax invoice and
 its VAT. It is made on an invoice line that names the asset (`asset_id`, the register's id: a manual asset or
-a capitalised purchase), standard-rated, zero-rated or exempt (a residential building, bare land). **Sell on an
+a capitalised purchase), standard-rated, zero-rated or exempt (a residential building, bare land). A company that is not
+registered for VAT on the date of supply sells it in category O, out of scope (standard- and zero-rated lines are refused:
+`requires_vat_registration`); a registered one is refused O on issue (`lines.N.tax_category: invalid`; test
+`a_company_outside_vat_sells_a_fixed_asset_out_of_scope`). **Sell on an
 invoice** in the asset's form opens such an invoice. When the invoice is issued, in the same transaction:
 
 | Where | What |

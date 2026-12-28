@@ -12827,7 +12827,7 @@ export const es: Record<string, string> = {
   "ctx.registration_waiver": "Para que se condone la sanción por registro tardío, presente la primera declaración a más tardar el {date}.",
   "ctx.lt_owner": "Nombre del propietario único",
   "ctx.lt_since": "Participación del 75 % mantenida desde",
-  "ctx.lt_since_hint": "Introduzca la fecha desde la que ambas empresas existen bajo esta titularidad. Para una empresa transmitente nueva, participada desde su constitución, registre su primer período desde la constitución.",
+  "ctx.lt_since_hint": "Introduzca la fecha desde la que ambas empresas existen bajo esta titularidad. Para una empresa transmitente nueva, participada desde su constitución, registre su primer período desde la constitución. Solo pueden transmitirse las pérdidas de períodos impositivos que comiencen en esa fecha o después.",
   "ctx.turnover_market": "A partir de 2026, incluya las operaciones con partes vinculadas a valor de plena competencia.",
   "ctx.market_threshold": "Ingresos a efectos de los umbrales, a valor de plena competencia",
   "ctx.ftc_unused": "Impuesto extranjero no utilizado {amount}",
@@ -12970,4 +12970,6 @@ export const es: Record<string, string> = {
   "rec.past_skip": "Para omitirlos, cancele, edite la programación y cambie su primera fecha.",
   "rec.past_make": "Crear los {n}",
   "rec.past_next": "Empezar el {date}",
+  "ctx.excess_purchases": "Del exceso pagado a personas vinculadas: lo que corresponde a compras",
+  "chk.ct_connected_excess_purchases": "Una compra a una persona vinculada tiene además una etiqueta fiscal o una parte de uso privado: indique qué parte del exceso corresponde a compras. Hasta entonces, sus propios ajustes se mantienen íntegros",
 };

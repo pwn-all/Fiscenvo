@@ -26,9 +26,9 @@ export function ctExemptionAdjustment(summary: { key: string; amount: string | n
 	return sumAmounts([amount]);
 }
 
-/** An empty allocation uses the revenue share. Only a typed zero overrides it. */
+/** An empty allocation uses the revenue share, and an empty part about purchases is asked for. Only a typed zero answers. */
 export function ctAdjustmentEntries(values: Record<string, string | undefined>) {
-	return Object.entries(values).filter(([k, v]) => k !== 'foreign_tax_credit' && (!k.startsWith('qfzp_') || v?.trim()));
+	return Object.entries(values).filter(([k, v]) => k !== 'foreign_tax_credit' && ((!k.startsWith('qfzp_') && k !== 'connected_excess_purchases') || v?.trim()));
 }
 
 export const TP_TYPES = ['goods', 'services', 'intellectual_property', 'interest', 'assets', 'liabilities', 'other', 'dividends'] as const;

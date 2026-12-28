@@ -4340,6 +4340,9 @@ pub struct TaxSummary {
     pub private_use: Decimal,
     /// Costs paid to connected persons.
     pub connected_persons: Decimal,
+    /// A cost of the user's own figure (`Gaps::connected`) is also added back by its tag or its private share.
+    #[serde(skip)]
+    pub connected_added: bool,
     /// What the values recorded in the returns change (`transfer_pricing::Gaps`), before rounding. The tags and the
     /// private share are on what it leaves of a cost.
     #[serde(skip)]
@@ -4541,7 +4544,7 @@ fn tax_summary(
             costs.push((deductibility, left, tag.private_percent, gaps.connected.contains(&id), worn));
         }
     }
-    // The user's own figure of the excess is taken off the Connected Persons' costs in proportion.
+    // The user's own figure of the excess in purchases is taken off the Connected Persons' costs in proportion.
     let connected: Decimal = costs.iter().filter(|c| c.3).map(|c| c.1).sum();
     let typed = if connected > Decimal::ZERO {
         (gaps.typed_excess.max(Decimal::ZERO) / connected).min(Decimal::ONE)
@@ -4550,6 +4553,8 @@ fn tax_summary(
     };
     for (deductibility, left, private_percent, paid_to_connected, worn) in costs {
         let cost = if paid_to_connected { left - left * typed } else { left };
+        let deducted = matches!(deductibility, "normal" | "staff_entertainment" | "donation_qualifying" | "pension");
+        out.connected_added |= paid_to_connected && !left.is_zero() && (!deducted || private_percent > Decimal::ZERO);
         // The private share is added back whole; only the business share follows its category's rule.
         let private = round2(cost * private_percent / Decimal::ONE_HUNDRED);
         *out.by_deductibility.entry(deductibility.to_string()).or_default() += cost - private;
@@ -8181,6 +8186,8 @@ mod tests {
                 crate::corporate_tax::add_backs(&pl.tax, &BTreeMap::from([("connected_excess".into(), d(adj))])).total()
             };
             assert_eq!((added(&recorded, "0"), added(&typed, "60000")), (d(total), d(total)), "{tag} {private}%");
+            let pl = profit_and_loss_with(&src, &chart0(), from, to, Basis::Accrual, None, &typed);
+            assert_eq!(pl.tax.connected_added, (tag, private) != ("normal", "0"), "{tag} {private}%");
         }
     }
 
@@ -8815,6 +8822,60 @@ mod tests {
         let report = books.fx_report(day("2026-12-01"), day("2027-01-31"), Basis::Accrual, &HashMap::new());
         assert_eq!(report["currencies"][0]["realised"], json!(d("17.50")), "{report}");
         assert_eq!(report["currencies"][0]["unrealised"], json!(Decimal::ZERO), "run and reversal: {report}");
+    }
+
+    /// USD 1,000 (and 50 VAT) invoiced at 3.60 in 2026, unpaid and restated at 3.70: accrual books 3,600 and an unrealised
+    /// gain of 105, cash nothing. With the realisation basis elected the 105 were not taxed (CT Law Art. 20(3)), so a
+    /// change of basis in 2027 counts 3,600, also from returns kept before they said so.
+    #[test]
+    fn a_change_of_basis_counts_no_untaxed_unrealised_gain() {
+        use crate::corporate_tax::{self as ct, Basis as Method};
+        let mut src = sources_of(vec![usd(invoice("invoice", "2026-12-01", "1000", None, &[]), "3.60")], vec![]);
+        src.runs = vec![run_at("2026-12-31", "3.70")];
+        let books = Books { src, chart: chart0() };
+        let election = ct::Realisation { option: "fair_value".into(), from: "2026-01-01".into(), ..Default::default() };
+        let profile = ct::Profile { realisation: Some(election), ..Default::default() };
+        let kept = |basis, timing: Option<&str>, unrealised: Option<&str>| ct::Result {
+            basis,
+            timing_difference: timing.map(d),
+            accrual_unrealised: unrealised.map(d),
+            unrealised_excluded: if basis == Method::Accrual { d("105.00") } else { Decimal::ZERO },
+            ..Default::default()
+        };
+        for (r, to, adjustment) in [
+            (kept(Method::Accrual, Some("3705.00"), Some("105.00")), Method::Cash, "-3600.00"),
+            (kept(Method::Accrual, Some("3705.00"), None), Method::Cash, "-3600.00"),
+            (kept(Method::Accrual, None, None), Method::Cash, "-3600.00"),
+            (kept(Method::Cash, Some("3705.00"), Some("105.00")), Method::Accrual, "3600.00"),
+            (kept(Method::Cash, Some("3705.00"), None), Method::Accrual, "3600.00"),
+            (kept(Method::Cash, None, None), Method::Accrual, "3600.00"),
+        ] {
+            let mut history = ct::BasisHistory::default();
+            history.bring_forward(&r, &books, &profile, day("2026-01-01"), day("2026-12-31"));
+            let (mut input, _) = ct::period_input(
+                &books,
+                &profile,
+                &[],
+                day("2027-01-01"),
+                day("2027-12-31"),
+                false,
+                &ct::PeriodInputs { basis: Some(to), ..Default::default() },
+                &BTreeMap::new(),
+                Gaps::default(),
+                false,
+                vec![],
+                vec![],
+                vec![],
+            );
+            history.apply(&mut input);
+            assert_eq!(
+                input.basis_change.unwrap().adjustment,
+                d(adjustment),
+                "{:?}: {:?}",
+                r.basis,
+                r.timing_difference
+            );
+        }
     }
 
     fn run_at(date: &str, rate: &str) -> crate::fx::Run {
