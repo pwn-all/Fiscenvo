@@ -349,6 +349,11 @@ pub const SKIPPED_COLUMNS: &[(&str, &str, &str)] = &[
         "Automatic work starts paused in a restored company, until an owner or admin says it is the live one",
     ),
     ("screening_settings.list_id", "transient", "The public sanctions list the server holds: load it again"),
+    (
+        "screening_settings.screened_to",
+        "transient",
+        "How far a screening of everybody got: it starts again with the list",
+    ),
     ("companies.filed_seq", "transient", "A counter of filings that keeps writes out of a period being filed"),
     ("companies.vat_group_enc", "keys", VAT_GROUP),
     ("companies.vat_group_from", "keys", VAT_GROUP),

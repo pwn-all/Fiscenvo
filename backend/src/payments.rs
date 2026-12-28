@@ -428,6 +428,9 @@ pub async fn create_with(st: &AppState, ctx: &CompanyCtx, id: Uuid, plugin: Opti
     // The current (or a retired) link may have been paid since the last sync: record that first. It also
     // fills in the provider of links retired before it was kept, before they are carried on below.
     sync_one(st, ctx, &mut s, true).await?;
+    if let Some(customer) = s.doc.input.customer_id {
+        crate::sanctions::hold_customer(st, ctx, customer).await?;
+    }
     let due = s.doc.totals().due;
     if due <= Decimal::ZERO {
         return Err(AppError::conflict("nothing_due", "Nothing is due on this invoice"));
@@ -886,6 +889,14 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
             continue;
         }
         if let (Some(install), true) = (provider.strip_prefix("plugin:"), authorized) {
+            // Only authorised, the money is still the customer's: on hold for a sanctions match, it is not taken.
+            if let Some(customer) = s.doc.input.customer_id
+                && crate::sanctions::on_hold(st, ctx, customer).await?
+            {
+                inconclusive = true;
+                unread.insert((provider, link));
+                continue;
+            }
             // Captured only now that it passed the checks: never more than is due. Until it is, the
             // amount stays due and no new link or session is offered (a second payment).
             let currency = &s.doc.input.currency;
@@ -1389,6 +1400,9 @@ async fn start_refund(
             "currency_mismatch",
             "The credit note and the invoice are in different currencies",
         ));
+    }
+    if let Some(customer) = inv.doc.input.customer_id {
+        crate::sanctions::hold_customer(st, ctx, customer).await?; // before the provider is asked
     }
     // Never more than the payment took less its other refunds, nor than the credit left (on the credit
     // note, or paid beyond the invoice's total) less refunds of it still waiting for their provider.
@@ -2122,6 +2136,18 @@ async fn start_session(st: &AppState, install: Uuid, invoice: Uuid, token: &str,
     if due <= Decimal::ZERO {
         return Err(AppError::conflict("nothing_due", "Nothing is due on this invoice"));
     }
+    let failed = |e: AppError| {
+        tracing::warn!("payments: no session for invoice {invoice}: {e:?}");
+        AppError::new(
+            StatusCode::BAD_GATEWAY,
+            "provider_failed",
+            "The payment provider could not open a payment page. Try again later or pay another way.",
+        )
+    };
+    // On hold for a sanctions match: who pays is not told why.
+    if let Some(customer) = s.doc.input.customer_id {
+        crate::sanctions::hold_customer(st, &ctx, customer).await.map_err(failed)?;
+    }
     let link = s.doc.online_payment.clone().ok_or_else(link_gone)?;
     let recent = link
         .session_at
@@ -2133,14 +2159,6 @@ async fn start_session(st: &AppState, install: Uuid, invoice: Uuid, token: &str,
         return Ok(link.session_url);
     }
     st.guard.hit(&format!("pay-session:{invoice}"), PAY_SESSIONS, 3600).await?;
-    let failed = |e: AppError| {
-        tracing::warn!("payments: no session for invoice {invoice}: {e:?}");
-        AppError::new(
-            StatusCode::BAD_GATEWAY,
-            "provider_failed",
-            "The payment provider could not open a payment page. Try again later or pay another way.",
-        )
-    };
     let (reference, url, due) = if link.provider == "stripe" {
         let key = require_stripe(&load_settings(st, &ctx).await?)?.to_string();
         // The invoice's earlier sessions that may still be open are closed first, then counted again: none

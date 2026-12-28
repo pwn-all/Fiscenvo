@@ -366,7 +366,17 @@ single line sent is stored as the header: one-line purchases post and report the
   voucher numbers, links, the source of a rate) is dropped, and a payment in a row is checked and valued as one typed on
   the bill. Restoring a backup keeps them.
   The document reader proposes lines when a document mixes treatments.
-  On an import, put supplier cost in `net_amount` and the Art. 35 VAT base in `import_value` for
+  What a file says was paid (`paid`) or is still owed (`open`) counts against the whole document, with all its lines and the
+  VAT the file left out: net 1,000 without VAT and 450 open is 600 paid. A purchase not paid in full is a bill, due on its own
+  date when the file names no other day.
+- **Out to a file and in again.** Settings → Import / Export writes one row per purchase. `paid` is only the money that moved,
+  with its last day, its means and, in another currency, its rate; what an advance, a credit note, a loan or a cheque not cashed yet
+  settled is in `applied`. Read into another company, the bill owes that part again and the import names it: apply the advance
+  there. The day the tax invoice was received and the VAT return date go with it, so its VAT stays in its return. Several payments
+  become one, of the last day, from the company's main bank account (or cash); the lines become one. A purchase whose lines have
+  different VAT, payments by different means and a release from customs suspension cannot be said in one row: they are written as
+  `mixed` or `released` and refused on the way in. Enter them by hand, or move the company with a full backup.
+- **Import amounts.** On an import, put supplier cost in `net_amount` and the Art. 35 VAT base in `import_value` for
   each line. Map `supplier_country`, `treatment` (`import_goods`), `customs`, `permit_no` and
   `supply_date` for the declaration. Give reverse-charge VAT in its own `vat_amount` column even
   if zero. A supplier total does not include that tax.

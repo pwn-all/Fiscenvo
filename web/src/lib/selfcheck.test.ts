@@ -619,6 +619,15 @@ Text,Text LLC,DE811234567,United Arab Emirates`);
 		['1002223334', undefined, 'AE'],
 		['811234567', undefined, 'AE']
 	]);
+	// As the customers export writes them: the names a customer is screened by, and the number of its own country.
+	const own = parseCsv(`name,legal_name,kind,trn,country,legal_name_ar,foreign_tax_id
+Client 52,Nobody Else LLC,business,,AE,مجموعة زورباك كيليمان,
+Pearl,Pearl GmbH,business,100222333500003,DE,,DE811234567`);
+	const back = autoMap(own.headers, 'customers');
+	assert.deepEqual(own.rows.map((r) => mapCustomer(r.cells, back)).map((c) => [c.legal_name_ar, c.trn, c.foreign_tax_id]), [
+		['مجموعة زورباك كيليمان', undefined, undefined],
+		[undefined, '100222333500003', 'DE811234567']
+	]);
 	const bought = (supplier_trn: string, country = '') => {
 		const e = mapExpense(['2026-12-01', 'X', supplier_trn, country, '100'], { date: 0, supplier_name: 1, supplier_trn: 2, supplier_country: 3, net: 4 }, 'YMD');
 		return [e.supplier_trn, e.supplier_country];
@@ -637,13 +646,26 @@ test('a purchase file keeps what is owed, what was paid and the category', () =>
 2026-12-10,Bistro,B-2,Client dinner,entertainment,standard,AED,300,15,0,,315,2026-12-10
 2026-12-05,Desert Ink,B-3,Ink,cost_of_sales,standard,AED,200,10,100,2027-01-04,60,2026-12-20
 2026-12-06,Desert Ink,B-4,Deposit,supplier_advance,out_of_scope,AED,500,0,100,,500,2026-12-06`);
+	const said = (e: ReturnType<typeof mapExpense>) => [e.category, e.due_date, e.paid, e.open, e.paid_at, e.owed];
 	const map = autoMap(csv.headers, 'expenses');
 	assert.ok(csv.rows.every((r) => !paidUnsaid(r.cells, map)), 'nothing to ask');
-	assert.deepEqual(csv.rows.map((r) => mapExpense(r.cells, map, '')).map((e) => [e.category, e.due_date, e.payments, e.paid_at]), [
-		['office', '2027-01-17', undefined, undefined],
-		['entertainment', undefined, undefined, '2026-12-10'],
-		['cost_of_sales', '2027-01-04', [{ date: '2026-12-20', amount: '60.00', method: 'bank_transfer' }], undefined],
-		['supplier_advance', undefined, undefined, '2026-12-06']
+	// The payment itself is worked out by the server, with the document's total.
+	assert.deepEqual(csv.rows.map((r) => said(mapExpense(r.cells, map, ''))), [
+		['office', '2027-01-17', '0.00', undefined, undefined, undefined],
+		['entertainment', undefined, '315.00', undefined, '2026-12-10', undefined],
+		['cost_of_sales', '2027-01-04', '60.00', undefined, '2026-12-20', undefined],
+		['supplier_advance', undefined, '500.00', undefined, '2026-12-06', undefined]
+	]);
+	// The rest of what the export says: the rate and means of the payment, what an advance settled, and the days that place the VAT.
+	const more = parseCsv(`date,currency,net_amount,vat_amount,treatment,due_date,paid,paid_at,paid_rate,payment_method,applied,received_on,vat_date,attribution
+2026-03-30,EUR,1000,0,out_of_scope,2026-04-30,1000,2026-04-20,4.100001,cheque,,2026-04-02,,taxable
+2026-03-30,AED,1000,50,standard,2026-04-30,0,,,mixed,500,,2026-07-01,residual
+2026-03-30,AED,1000,50,standard,,1050,2026-03-30,,Visa 1234,,,,`);
+	const all = autoMap(more.headers, 'expenses');
+	assert.deepEqual(more.rows.map((r) => mapExpense(r.cells, all, '')).map((e) => [e.paid_rate, e.payment_method, e.applied, e.received_on, e.vat_date, e.attribution]), [
+		['4.100001', 'cheque', undefined, '2026-04-02', undefined, 'taxable'],
+		[undefined, 'mixed', '500.00', undefined, '2026-07-01', 'residual'],
+		[undefined, undefined, undefined, undefined, undefined, undefined]
 	]);
 	// Another app's bills: what is left of the total, and one that says nothing.
 	const bills = parseCsv(`Bill Date,Due Date,Vendor Name,Category,SubTotal,Tax Amount,Total,Balance
@@ -655,15 +677,16 @@ test('a purchase file keeps what is owed, what was paid and the category', () =>
 2026-11-06,2026-12-06,F,,100,5,105,open`);
 	const m = autoMap(bills.headers, 'expenses');
 	assert.deepEqual(bills.rows.map((r) => paidUnsaid(r.cells, m)), [false, false, false, false, true, false]);
-	const read = (owed: boolean) => bills.rows.map((r) => mapExpense(r.cells, m, '', owed)).map((e) => [e.category, e.due_date, e.payments?.[0]?.date, e.payments?.[0]?.amount]);
-	const same = [
-		['cost_of_sales', '2026-12-01', '2026-11-01', '105.00'],
-		['other', '2026-11-02', undefined, undefined],
-		['other', '2026-11-03', '2026-11-03', '59.50'],
-		['other', undefined, undefined, undefined]
-	];
-	assert.deepEqual(read(false), [...same, ['other', undefined, undefined, undefined], ['other', '2026-12-06', '2026-11-06', '#VALUE!']]);
-	assert.deepEqual(read(true)[4], ['other', '2026-11-05', undefined, undefined], 'still owed, as the person said');
+	const read = (owed: boolean) => bills.rows.map((r) => said(mapExpense(r.cells, m, '', owed)));
+	assert.deepEqual(read(false), [
+		['cost_of_sales', '2026-12-01', undefined, '0.00', undefined, undefined],
+		['other', undefined, undefined, '105.00', undefined, undefined],
+		['other', undefined, undefined, '45.50', undefined, undefined],
+		['other', undefined, undefined, '0.00', undefined, undefined],
+		['other', undefined, undefined, undefined, undefined, false],
+		['other', '2026-12-06', undefined, '#VALUE!', undefined, undefined]
+	]);
+	assert.deepEqual(read(true)[4], ['other', undefined, undefined, undefined, undefined, true], 'still owed, as the person said');
 	assert.ok(paidUnsaid(['2026-11-05', '100'], { date: 0, net: 1 }));
 });
 
@@ -1129,6 +1152,17 @@ test('XLSX: first worksheet with shared, inline and number cells', async () => {
 		i18n.locale = 'en';
 	}
 	await assert.rejects(readXlsx(new TextEncoder().encode('not a zip').buffer as ArrayBuffer));
+	// A sheet moved to the front in Excel keeps its file: the workbook's order counts, and a hidden sheet is not the first.
+	const one = (name: string) => `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>${name}</t></is></c></row></sheetData></worksheet>`;
+	const rel = (id: number, target: string) => `<Relationship Id="rId${id}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="${target}"/>`;
+	const moved = storedZip({
+		'xl/workbook.xml': '<workbook><sheets><sheet name="H" sheetId="3" state="hidden" r:id="rId3"/><sheet name="Now" sheetId="2" r:id="rId2"/><sheet name="Old" sheetId="1" r:id="rId1"/></sheets></workbook>',
+		'xl/_rels/workbook.xml.rels': `<Relationships>${rel(1, 'worksheets/sheet1.xml')}${rel(2, '/xl/worksheets/sheet2.xml')}${rel(3, 'worksheets/sheet3.xml')}</Relationships>`,
+		'xl/worksheets/sheet1.xml': one('Old'),
+		'xl/worksheets/sheet2.xml': one('Now'),
+		'xl/worksheets/sheet3.xml': one('Hidden')
+	});
+	assert.deepEqual((await readXlsx(moved)).headers, ['Now']);
 });
 
 import { neighbour, totals, type Deal, type Stage } from './crm.ts';

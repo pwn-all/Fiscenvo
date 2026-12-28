@@ -729,6 +729,13 @@ async fn finish(st: &AppState, id: Uuid, attempts: i32, outcome: Result<(), Stri
     Ok(())
 }
 
+/// Deletes finished jobs after seven days, a failed one that long after its failure.
+pub async fn prune(db: &sqlx::PgPool) -> AppResult<u64> {
+    let old = "DELETE FROM plugin_jobs WHERE state IN ('done', 'failed') \
+               AND COALESCE(error_at, created_at) < now() - interval '7 days'";
+    Ok(sqlx::query(old).execute(db).await?.rows_affected())
+}
+
 /// Runs due plugin jobs every few seconds and prunes finished ones daily. Runs on every instance.
 pub async fn worker(st: AppState) {
     let mut life = st.work();
@@ -743,11 +750,7 @@ pub async fn worker(st: AppState) {
             {
                 tracing::warn!("plugin schedules: {e:?}");
             }
-            let _ = sqlx::query(
-                "DELETE FROM plugin_jobs WHERE state IN ('done', 'failed') AND created_at < now() - interval '7 days'",
-            )
-            .execute(&st.db)
-            .await;
+            let _ = prune(&st.db).await;
         }
         round += 1;
         if crate::rest(&mut life, Duration::from_secs(5)).await {

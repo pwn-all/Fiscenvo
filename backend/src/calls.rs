@@ -867,14 +867,21 @@ async fn twilio(st: &AppState, tw: &Twilio, path: &str, form: &[(&str, &str)]) -
         })?;
     let status = res.status();
     let v: Value = res.json().await.unwrap_or_default();
-    if !status.is_success() {
+    if refused(status, &v) {
         let msg = v["message"].as_str().unwrap_or("request refused");
         return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_failed", format!("Twilio: {msg}")));
     }
-    if !v.is_object() {
-        return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_unavailable", "Twilio: an unreadable answer"));
+    if !status.is_success() || !v.is_object() {
+        let msg = format!("Twilio: an unreadable answer (HTTP {})", status.as_u16());
+        return Err(AppError::new(StatusCode::BAD_GATEWAY, "telephony_unavailable", msg));
     }
     Ok(v)
+}
+
+/// Whether an answer surely means that nothing was done: Twilio's own error (they have a `code`) with a 4xx other than a
+/// timeout. A gateway's error page, or any 5xx, may follow a call Twilio took.
+fn refused(status: StatusCode, answer: &Value) -> bool {
+    status.is_client_error() && status != StatusCode::REQUEST_TIMEOUT && answer["code"].is_number()
 }
 
 /// `X-Twilio-Signature`: base64 HMAC-SHA1 of the URL followed by the sorted form fields.
@@ -2301,6 +2308,23 @@ pub fn public_routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_twilios_own_4xx_surely_means_not_called() {
+        let own = json!({ "code": 21215, "message": "Account not authorized" });
+        for (status, answer, no_call) in [
+            (400, &own, true),
+            (401, &own, true),
+            (429, &own, true),
+            (408, &own, false),
+            (500, &own, false),
+            (504, &own, false),
+            (403, &Value::Null, false), // a proxy's page
+            (200, &own, false),
+        ] {
+            assert_eq!(refused(StatusCode::from_u16(status).unwrap(), answer), no_call, "{status} {answer}");
+        }
+    }
 
     #[test]
     fn machines_never_open_the_conversation() {

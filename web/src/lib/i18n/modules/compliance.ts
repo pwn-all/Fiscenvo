@@ -179,6 +179,10 @@ export const en = {
 	'scr.outdated': 'Load the sanctions list again: the one in use was loaded on {date}, before aliases, names in their original script and further dates of birth were read. People and businesses listed under them are not found until you do.',
 	'scr.alias': 'also known as {name}',
 	'scr.alias_low': 'also known as {name} (a weak alias: check carefully)',
+	'scr.cleared': 'Decided: not {name}. {reason}',
+	'scr.next': 'The hold goes on: this contact also matches somebody else on the list. Check that match too.',
+	'scr.invoice_hold': 'This customer is on hold for a match with the sanctions list. Take no more money from them and send them none until an owner or admin has decided about the match in Settings → Compliance. Money that arrived anyway is recorded here.',
+	'err.screening_changed': 'This match changed after you opened the page: the contact was edited, a new list was loaded or somebody else decided. Look at it again, then decide.',
 	'notice.sanctions_reload': 'The sanctions list has to be loaded again: until then some listed names are not found.',
 	'notice_cta.sanctions_reload': 'Load the list',
 };
@@ -363,6 +367,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'scr.outdated': 'أعد تحميل قائمة العقوبات: القائمة المستخدمة حُمِّلت في {date}، قبل قراءة الأسماء المستعارة والأسماء بالكتابة الأصلية وتواريخ الميلاد الإضافية. لن يُعثر على الأشخاص والمنشآت المدرجين بها حتى تقوم بذلك.',
 	'scr.alias': 'يُعرف أيضًا باسم {name}',
 	'scr.alias_low': 'يُعرف أيضًا باسم {name} (اسم مستعار ضعيف الموثوقية: تحقق بعناية)',
+	'scr.cleared': 'تقرّر: ليس {name}. {reason}',
+	'scr.next': 'يستمر التعليق: تتطابق جهة الاتصال هذه أيضًا مع شخص آخر في القائمة. تحقق من ذلك التطابق أيضًا.',
+	'scr.invoice_hold': 'هذا العميل معلّق بسبب تطابق مع قائمة العقوبات. لا تأخذ منه أي أموال أخرى ولا ترسل إليه أي أموال حتى يبتّ المالك أو المسؤول في التطابق من الإعدادات ← الامتثال. تُسجَّل هنا الأموال التي وصلت رغم ذلك.',
+	'err.screening_changed': 'تغيّر هذا التطابق بعد أن فتحت الصفحة: عُدّلت جهة الاتصال أو حُمّلت قائمة جديدة أو بتّ فيه شخص آخر. اطّلع عليه مرة أخرى ثم قرّر.',
 	'notice.sanctions_reload': 'يجب إعادة تحميل قائمة العقوبات: حتى ذلك الحين لن يُعثر على بعض الأسماء المدرجة.',
 	'notice_cta.sanctions_reload': 'تحميل القائمة',
 };

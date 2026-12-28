@@ -1313,6 +1313,7 @@ async fn record(st: &AppState, ctx: &CompanyCtx, c: &Collection, i: &Instalment)
             method: "49".into(),
             reference: Some(reference.clone()),
             account: Some(account),
+            arrived: true,
             ..Default::default()
         };
         match invoices::record_payment_on(st, ctx, s, req).await {

@@ -818,6 +818,30 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, req: &ChequeIn) -> AppResult<(
     Ok((c, amounts))
 }
 
+/// Taking a cheque of a customer on hold (`sanctions::hold_customer`), settling its invoices with it or presenting it to the
+/// bank is refused: `contact` is the customer named, `links` its documents. What the bank paid of one is recorded.
+async fn ask_hold(st: &AppState, ctx: &CompanyCtx, contact: Option<Uuid>, links: &[Uuid]) -> AppResult<()> {
+    let mut customers: Vec<Uuid> = contact.into_iter().collect();
+    for id in links {
+        match invoices::load(st, ctx, *id).await {
+            Ok(s) => customers.extend(s.doc.input.customer_id),
+            Err(AppError::Api { code: "not_found", .. }) => {} // `prepare` says which one
+            Err(e) => return Err(e),
+        }
+    }
+    customers.sort();
+    customers.dedup();
+    for c in customers {
+        crate::sanctions::hold_customer(st, ctx, c).await?;
+    }
+    Ok(())
+}
+
+/// The documents a request names.
+fn named(links: &[LinkIn]) -> Vec<Uuid> {
+    links.iter().map(|l| l.id).collect()
+}
+
 /// Inserts a prepared cheque inside `tx`: its leaf from its cheque book, and its payments on the documents it settles.
 async fn record(
     st: &AppState,
@@ -876,6 +900,9 @@ async fn refuse_repeated(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, new: &[&
 pub async fn create_cheque(st: &AppState, ctx: &CompanyCtx, req: ChequeIn) -> AppResult<Cheque> {
     ctx.require(Role::Accountant)?;
     let (mut c, amounts) = prepare(st, ctx, &req).await?;
+    if c.incoming() {
+        ask_hold(st, ctx, req.contact_id, &named(&req.links)).await?;
+    }
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;
     if !req.allow_duplicate {
@@ -944,6 +971,9 @@ async fn schedule(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input
             }
             other => other,
         })?);
+    }
+    if req.cheque.direction == "in" {
+        ask_hold(&st, &ctx, req.cheque.contact_id, &named(&req.cheque.links)).await?;
     }
     // Together they may not settle more than the document asks.
     if let Some(l) = req.cheque.links.first() {
@@ -1049,6 +1079,10 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
     e.opt_text("reason", &reason, 200);
     e.finish()?;
     let date = date.expect("validated");
+    if peek.incoming() && ["deposit", "allocate"].contains(&action) {
+        let links: Vec<Uuid> = peek.data.links.iter().map(|l| l.id).chain(named(&req.links)).collect();
+        ask_hold(st, ctx, peek.data.contact_id, &links).await?;
+    }
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;
     let mut c = lock(&mut tx, ctx, id).await?;
@@ -1357,6 +1391,9 @@ async fn replace(
         ..Default::default()
     };
     let (mut c, amounts) = prepare(&st, &ctx, &probe).await?;
+    if c.incoming() {
+        ask_hold(&st, &ctx, probe.contact_id, &named(&probe.links)).await?;
+    }
     c.data.replaces = Some(old.id);
     let mut touched = Touched::default();
     let mut tx = ctx.begin(&st.db).await?;

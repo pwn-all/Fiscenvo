@@ -458,7 +458,7 @@ pub async fn paused(db: &sqlx::PgPool, company: uuid::Uuid) -> AppResult<bool> {
 /// customer portals, automation rules, management packs.
 pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     excise::index_declarations(&mut *st.db.acquire().await?, ctx).await?;
-    crate::sanctions::catch_up(st, ctx).await?;
+    crate::sanctions::catch_up(st, ctx, std::time::Duration::from_secs(5)).await?;
     crate::tax_account::seal_existing(st, ctx).await?;
     contracts::renew(st, ctx).await?;
     if paused(&st.db, ctx.id).await? {

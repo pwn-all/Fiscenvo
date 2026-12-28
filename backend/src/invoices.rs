@@ -2799,6 +2799,11 @@ async fn read(
         _ => None,
     };
     let mut out = issued_json(&st, &ctx, &s, live.as_ref()).await?;
+    if let Some(c) = s.doc.input.customer_id
+        && crate::sanctions::known_hold(&st, &ctx, c).await?
+    {
+        out["sanctions_hold"] = json!(true);
+    }
     if s.doc.input.retention.is_some() && s.issued() {
         out = crate::retention::with_state(out, &s, &load_all(&st, &ctx).await?);
     }
@@ -3399,7 +3404,11 @@ async fn ready(
         s.doc.input.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?,
     )
     .await?;
-    crate::sanctions::hold_customer(st, ctx, customer.id).await?;
+    // A sale at the till comes with its payments: the till asked the hold before it took them (`pos::sell`), and what a
+    // card terminal took or gave back meanwhile is documented.
+    if s.doc.payments.is_empty() {
+        crate::sanctions::hold_customer(st, ctx, customer.id).await?;
+    }
     let principal = load_principal(st, ctx, s.doc.input.principal_id).await?;
     payment_fields(&mut s.doc.input); // a draft saved before the deemed-supply rules or the UAE payment means list
     // The accounts and dimensions it posts to, as they stand now: the document keeps them (B115, B116).
@@ -4917,6 +4926,10 @@ pub struct PaymentIn {
     /// Recorded by a bank reconciliation: its account and rate are the line's (any rate, also on an AED document).
     #[serde(skip)]
     pub reconciled: bool,
+    /// The bank said that the money came (a direct debit): recorded from a customer on hold too, or its invoice would
+    /// still ask for it. The invoice names the hold.
+    #[serde(skip)]
+    pub arrived: bool,
     /// The user confirmed that a payment with the date, amount and reference of a recorded one is another one.
     pub allow_duplicate: bool,
 }
@@ -5029,7 +5042,7 @@ pub(crate) async fn check_payment(
     replacing: Option<Uuid>,
 ) -> AppResult<NewPayment> {
     ctx.require(Role::Accountant)?;
-    if let Some(cid) = s.doc.input.customer_id {
+    if let Some(cid) = s.doc.input.customer_id.filter(|_| !req.arrived) {
         crate::sanctions::hold_customer(st, ctx, cid).await?;
     }
     let was_paid = replacing.is_some() && s.payment_status(&s.doc.totals()) == "paid";

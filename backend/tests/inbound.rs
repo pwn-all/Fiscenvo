@@ -911,6 +911,92 @@ async fn one_documents_error_holds_up_no_other() {
     assert_eq!(bell(&mut ceo).await, 0);
 }
 
+/// Two documents listed without their XML. The one the provider lists no more is said to be over, the other is asked for on.
+/// Another XML uploaded for it stands in for it only until it is dismissed or the provider gives the real one, which
+/// comes in beside it on the day it was first received.
+#[tokio::test]
+async fn a_document_is_over_only_when_the_provider_or_a_member_says_so() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = providers(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("over-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let fetch = format!("{buyer}/inbound/fetch");
+    fake.lock().unwrap().receipt = Some("2026-03-31T12:00:00Z".into());
+    for provider in ["acube", "http"] {
+        let xml = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Steel", "1000", "S")]).await;
+        let other = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Copper", "700", "S")]).await;
+        let (a, b) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
+        let give = |docs: Vec<(String, String)>| {
+            let mut f = fake.lock().unwrap();
+            if provider == "acube" { f.acube = docs } else { f.bridge = docs }
+        };
+        give(vec![(a.clone(), String::new()), (b.clone(), String::new())]);
+        let settings = json!({ "provider": provider, "endpoint_url": fake_url, "account": (provider == "acube").then_some("ops@oasis.ae"),
+                               "api_key": if provider == "acube" { "pw" } else { "bridge-key" }, "fetch_inbound": true });
+        ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(settings)).await;
+        let count = |fetched: u32, incomplete: u32| json!({ "fetched": fetched, "incomplete": incomplete });
+        assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 2), "{provider}");
+        // What the documents say now, by the provider's reference.
+        let says = async |ceo: &mut Browser, reference: &str| {
+            let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+            let row = rows.as_array().unwrap().iter().find(|r| r["filename"] == *reference).cloned();
+            row.map(|r| (r["error_code"].as_str().unwrap().to_string(), r["id"].as_str().unwrap().to_string()))
+        };
+        // The second is listed no more, the first at every fetch.
+        give(vec![(a.clone(), String::new())]);
+        for _ in 0..2 {
+            assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 1), "{provider}");
+            assert_eq!(says(&mut ceo, &a).await.unwrap().0, "no_xml", "{provider}");
+            assert_eq!(says(&mut ceo, &b).await.unwrap().0, "left", "{provider}");
+        }
+        let bell = ceo.ok("GET", &format!("{buyer}/notifications?notices=true"), None).await;
+        let rung = bell["notices"].as_array().unwrap().iter().find(|n| n["code"] == "einvoice_in_left").unwrap();
+        assert_eq!(rung["n"], 1, "{provider}");
+
+        // Another invoice uploaded as the first: nothing is missing, until it is dismissed.
+        let notice = says(&mut ceo, &a).await.unwrap().1;
+        let wrong = json!({ "xml": other, "filename": "wrong.xml", "notice": notice });
+        let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(wrong.clone())).await;
+        assert_eq!((up["status"].as_str(), says(&mut ceo, &a).await), (Some("ready"), None), "{provider}");
+        assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 0), "{provider}");
+        let dismiss = format!("{buyer}/inbound/{}/dismiss", up["id"].as_str().unwrap());
+        assert_eq!(ceo.call("POST", &dismiss, None).await.0, StatusCode::NO_CONTENT);
+        assert_eq!(says(&mut ceo, &a).await.unwrap(), ("no_xml".to_string(), notice), "{provider}: it is back");
+        assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 1), "{provider}");
+        // Uploaded again, and then the provider gives its own: that is the document, and the upload one of its day.
+        let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(wrong)).await;
+        give(vec![(a.clone(), xml.clone())]);
+        assert_eq!(ceo.ok("POST", &fetch, None).await, count(1, 0), "{provider}");
+        let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+        let ready: Vec<&Value> = rows.as_array().unwrap().iter().filter(|r| r["status"] == "ready").collect();
+        let steel = ready.iter().find(|r| r["total"] == "1050.00").unwrap();
+        let copper = ready.iter().find(|r| r["id"] == up["id"]).unwrap();
+        if provider == "http" {
+            assert!(steel["received_at"].as_str().unwrap().starts_with("2026-03-31T12:00:00"), "{steel}");
+            assert!(up["received_at"].as_str().unwrap().starts_with("2026-03-31T12:00:00"), "{up}");
+        }
+        assert!(!copper["received_at"].as_str().unwrap().starts_with("2026-03-31"), "{copper}");
+        for id in [steel["id"].clone(), copper["id"].clone(), json!(says(&mut ceo, &b).await.unwrap().1)] {
+            ceo.call("POST", &format!("{buyer}/inbound/{}/dismiss", id.as_str().unwrap()), None).await;
+        }
+    }
+}
+
 #[tokio::test]
 async fn received_invoices_convert_line_by_line_on_their_received_date() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

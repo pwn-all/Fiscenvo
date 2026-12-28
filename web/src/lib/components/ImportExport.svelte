@@ -5,7 +5,7 @@
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { asTyped, decimalInput } from '#lib/calc.ts';
-	import { date, today } from '#lib/format.ts';
+	import { date, money, today } from '#lib/format.ts';
 	import { autoMap, columnCells, dateOrder, INVALID_CELL, mapCustomer, mapExpense, paidUnsaid, parseCsv, readText, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
@@ -121,7 +121,7 @@
 			if (csv) mapping = autoMap(csv.headers, k);
 		});
 	});
-	const order = $derived(dateOrder(csv && kind === 'expenses' ? columnCells(csv.rows, ['date', 'supply_date', 'due_date', 'paid_at'].map((f) => mapping[f] ?? -1)) : []));
+	const order = $derived(dateOrder(csv && kind === 'expenses' ? columnCells(csv.rows, ['date', 'supply_date', 'due_date', 'paid_at', 'received_on', 'vat_date'].map((f) => mapping[f] ?? -1)) : []));
 	const dateFmt = $derived(order.proven ?? dateAnswer);
 	const unsaid = $derived(csv && kind === 'expenses' ? csv.rows.filter((r) => paidUnsaid(r.cells, mapping)).length : 0);
 	const unanswered = $derived((!!order.sample && !dateFmt) || (unsaid > 0 && !paidAnswer));
@@ -164,10 +164,6 @@
 							issue.fields[key] = 'invalid';
 						}
 					}
-					if (row.payments?.[0]?.amount === INVALID_CELL) {
-						delete issue.fields._;
-						issue.fields.paid = 'invalid';
-					}
 				}
 			}
 			csvResult = result;
@@ -187,10 +183,10 @@
 	const kinds = $derived((['customers', 'expenses'] as const).map((k) => ({ value: k, label: tc('io.kind', k) })));
 	const previewCols = $derived(
 		kind === 'customers'
-			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
+			? ['name', 'legal_name', ...['legal_name_ar'].filter((f) => mapping[f] >= 0), 'trn', 'email', 'city', 'country']
 			: [
 				'date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment', 'category', 'due_date', 'paid',
-				...['currency', 'exchange_rate', 'import_value', 'customs', 'permit_no', 'supply_date', 'recoverable_percent'].filter((f) => mapping[f] >= 0)
+				...['open', 'paid_at', 'paid_rate', 'payment_method', 'applied', 'currency', 'exchange_rate', 'import_value', 'customs', 'permit_no', 'supply_date', 'received_on', 'vat_date', 'recoverable_percent', 'attribution'].filter((f) => mapping[f] >= 0)
 			]
 	);
 	function cell(r: Record<string, any>, k: string) {
@@ -198,8 +194,8 @@
 			if (typeof r.credit_note !== 'boolean') return t('v.invalid');
 			return r.credit_note ? t('exp.credit_note') : r.debit_note ? t('io.field.debit_note') : t('io.purchase');
 		}
-		// Without a due date it was paid when bought.
-		if (k === 'paid') return r.due_date ? (r.payments?.[0]?.amount ?? '0.00') : t('io.paid_full');
+		// What a balance leaves is worked out by the check, with the document's VAT and all its lines.
+		if (k === 'paid') return r.paid ?? (r.open !== undefined ? '' : r.due_date || r.owed ? '0.00' : t('io.paid_full'));
 		return k === 'city' || k === 'country' ? (r.address?.[k] ?? '') : (r[k] ?? '');
 	}
 	const rowAt = (i: number) => (rows[i] ?? {}) as Record<string, any>;
@@ -334,6 +330,18 @@
 							{/each}
 						</ul>
 						{#if csvResult.rates.length > 50}<p class="small muted">{t('io.more_rates', { n: csvResult.rates.length - 50 })}</p>{/if}
+					</div>
+				{/if}
+				{#if csvResult?.dry_run && csvResult.applied?.length}
+					<div class="stack tight">
+						<p class="strong">{t('io.applied_title')}</p>
+						<p class="small muted">{t('io.applied_hint')}</p>
+						<ul class="errors small">
+							{#each csvResult.applied.slice(0, 50) as a (a.row)}
+								<li><span class="strong">{t('io.line', { n: lineOf(a.row) })}</span> <bdi>{rowAt(a.row).supplier_name} · {money(a.amount, a.currency)}</bdi></li>
+							{/each}
+						</ul>
+						{#if csvResult.applied.length > 50}<p class="small muted">{t('io.more_errors', { n: csvResult.applied.length - 50 })}</p>{/if}
 					</div>
 				{/if}
 				{#if csvResult?.dry_run && csvResult.duplicates?.length}

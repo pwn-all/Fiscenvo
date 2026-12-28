@@ -457,14 +457,16 @@ Members restricted from the AML area get `403`.
 
 ### Sanctions screening
 
-`backend/src/sanctions.rs`. An admin loads a list (the UN Consolidated List XML, or a spreadsheet whose first sheet has
-`name` and `dob` columns; an unpacked part over 64 MB is refused) with a version label. The rows are stored on the
+`backend/src/sanctions.rs`. An admin loads a list (the UN Consolidated List XML, or a spreadsheet whose first visible sheet, in the
+workbook's order, has `name` and `dob` columns; an unpacked part over 64 MB is refused) with a version label. The rows are stored on the
 server, but only the company that loaded a list screens with it: another company's upload never screens or holds this
 company's contacts, and two companies may give their lists the same label. Loading a list turns screening on and screens
 every customer and supplier again. A contact is also screened whenever it is written, in the same transaction, so none is
 stored without its hold: created or edited, brought in by an import (a spreadsheet, a CRM, another accounting app, open
-items) or taken out of the trash. Screening everybody after a list was loaded takes one request at a time; one that is interrupted
-(`screening_settings.screened`) is finished at the next visit. Until then an invoice, payment or direct debit first
+items) or taken out of the trash. Screening everybody after a list was loaded takes one request at a time. Names are matched
+in memory, 500 contacts at a time, and only a contact whose match changes is read again, as it is then, and written; how far it
+got is kept (`screening_settings.screened_to`). Loading a list gives it a minute, a later visit five seconds: what is left, also
+after an interruption, goes on from there at the next visit (`screened` once done). Until then an invoice, payment or direct debit first
 screens its own customer, and waits for nobody else's screening. Loading a list waits for the contacts an import is
 writing at that moment, then screens them too. A list loaded meanwhile takes over: the earlier one's screening stops. The same list can be loaded again: a decision stays
 while the contact and the listed person are the same.
@@ -479,7 +481,8 @@ list goes only when its unchanged contact matches nobody on the new one, or when
 name without an abbreviation in brackets (`FOREIGN TRADE BANK (FTB)`), and several names written in one field
 ("A; B", "A (B; C)") count one by one. A match by an alias shows it (`alias`), and says when the list calls it of low quality
 (`alias_low`): a person decides. A customer is screened by its display name, legal name and Arabic legal name, and the best
-match counts; a supplier's profile has one name. The registers of owners are not screened.
+match nobody has decided about counts; a supplier's profile has one name. Punctuation is no part of a name ("Mohammed, Shariff
+Omar"), and letters with points between them are one word ("L.L.C."). The registers of owners are not screened.
 
 **Dates of birth.** All of an entry count: a full date for that day, a year alone for any day in it, "between" for the years
 it names. A contact's date rules a match out only when it fits none of them; an approximate date, or one the list only
@@ -487,16 +490,37 @@ describes ("30-35 years old"), rules out none. Spreadsheets give one `dob` per r
 are placed by their reference, so an empty one shifts nothing.
 
 Names are folded (the same letters, Arabic letter forms, Mohamed/Muhammad, token order) and compared with Jaro-Winkler
-at 0.92, or an exact key. A potential hit holds
-issuing that customer's invoice and recording their payment (`409 sanctions_hold`) until an admin clears it as a false
-positive with a reason. A false positive covers the contact as it was cleared: a new list version, another display, legal or Arabic name or
-date of birth, or a match with another listed person opens it again (an edit of any other field keeps it). Editing a
+at 0.92, or an exact key. A potential hit holds the customer's money ("What a hold stops" below) until an admin clears it as a false
+positive with a reason. **A decision is about one listed person and the contact as it was**: a contact like several people on the
+list is held until each of them is cleared, one after the other (`cleared` lists those decided), and a new list version, another
+display, legal or Arabic name or date of birth opens the match again (an edit of any other field keeps it). The decision names the
+`revision` of the match the person saw: when the contact, the list or the decision changed since, it is refused
+(`409 screening_changed`). A confirmed hit stays about its person while that person is listed. Editing a
 contact never lifts a hold: a potential or confirmed hit stays until an admin decides, or until a new list version no
 longer has its listed person (the same name and date of birth), when it is removed. A confirmed hit also blocks
 approving a supplier payment batch. The reason is sealed; the audit stores the decision and the hit id. A potential
 match has five UAE business days (Saturday and Sunday are not business days) for the partial name match report
 (Cabinet Decision 74/2020); editing its contact does not move that deadline. Matching runs on the server: no name is
 sent anywhere, and the server never downloads a list itself.
+
+**What a hold stops.** Every way to issue to the customer, to take its money or to send it money asks the hold first and answers
+`409 sanctions_hold`:
+
+| Way | On hold |
+| --- | --- |
+| Issuing an invoice or credit note; a payment or refund entered by hand, by the assistant or a plugin | Refused |
+| A bank line matched to an invoice, by hand or a rule | Refused: the line stays in the list to reconcile, so the money is in sight |
+| A cheque received: registering it, allocating it, replacing it, depositing it | Refused |
+| A refund through the payment provider that took the money | Refused before the provider is asked |
+| A payment link; a payment page opened from a link sent earlier | Refused; whoever opens the page only reads that it could not be opened |
+| A payment a plugin's provider has authorised but not taken | Not captured while the hold lasts |
+| A direct debit: mandate, collection, sending an instalment | Refused |
+| A sale at the till to the named customer, a refund of one, in cash or by card terminal | Refused before money changes hands |
+
+Money that arrived all the same is recorded, as refusing it would only hide it, and its invoice says that the customer is on hold
+(`sanctions_hold: true`): a payment through a link sent earlier, a direct debit the bank had already collected, a cheque the bank
+paid, a till sale or refund a card terminal already completed, and the past payments of an import or a restored backup. The
+customers an import brings in are screened in the same step, so the hold stands from then on.
 
 ### UAE PASS
 
@@ -535,8 +559,8 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
 | GET | `/screening/lists` | – | `{enabled, version, loaded, complete, loaded_at, id}`: `loaded: false` with `enabled: true` in a company restored without its list, `complete: false` for a list to load again |
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: the next visit finishes it |
-| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, alias, alias_low, list_version, status, deadline, reason}]` |
-| PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason}` | `{id, status}` |
+| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, alias, alias_low, list_version, status, deadline, reason, revision, cleared: [{listed_name, reason}]}]` |
+| PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason, revision}` | `{id, status}`: `potential` after a false positive when the contact is like somebody else listed too. `409 screening_changed` when the match is not the one of `revision` any more |
 | GET/PUT | `/uaepass/settings`; public POST `/api/file-links/:id/uaepass` | see [FILES.md](FILES.md#api) | |
 
 ```ts
