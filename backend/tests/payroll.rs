@@ -2536,6 +2536,21 @@ async fn returned_salaries_and_the_payroll_tools() {
         false
     );
     assert_eq!(w.ceo.ok("GET", &w.runs(&oct), None).await["status"], "approved");
+    // A draft whose loans changed since: the assistant is told what the page shows.
+    let january = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2027-01" }))).await;
+    let ravi = january["lines"].as_array().unwrap().iter().find(|l| l["name"] == "Ravi Kumar").unwrap();
+    let loan = lend(&mut w.ceo, &base, &json!({ "id": ravi["employee_id"] }), "2026-12-01", "3000", None).await;
+    let january = w.runs(january["id"].as_str().unwrap());
+    let page = w.ceo.ok("GET", &january, None).await["outdated"].clone();
+    assert_eq!(
+        (&page[0]["why"], dec(&page[0]["amount"]), page.as_array().unwrap().len()),
+        (&json!("loan"), d("1000"), 1)
+    );
+    let summary = tool("get_payroll_summary", json!({ "month": "2027-01" })).await;
+    assert_eq!(summary["structuredContent"]["outdated"], page, "{summary}");
+    w.ceo.ok("DELETE", &january, None).await;
+    w.ceo.ok("DELETE", &p(&format!("payroll/loans/{loan}")), None).await;
+
     let both =
         tool("create_final_settlement", json!({ "employee": "a", "last_day": "2026-12-31", "reason": "resignation" }))
             .await;
@@ -5105,7 +5120,8 @@ async fn a_share_given_back_repays_what_the_leaver_owes() {
 
 /// Two people open one record. The raise of the first is not undone by the second, who read it before, in Payroll or in
 /// People; read again, both edits stand: December pays 15 of 31 days on 12,000, 5,806.45. Without a version the last write
-/// wins. Linking the login in Time is a change of the profile too.
+/// wins. Linking the login in Time is a change of the profile too, and an old copy there undoes no link made in People; nor
+/// does the employee's own page, opened before, undo the address HR corrected.
 #[tokio::test]
 async fn an_employee_is_not_overwritten_from_an_old_copy() {
     let Some(mut w) = Wps::new().await else { return };
@@ -5148,6 +5164,36 @@ async fn an_employee_is_not_overwritten_from_an_old_copy() {
     assert_eq!((status, &err["fields"]["updated_at"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")));
     w.ceo.ok("PUT", &pay, Some(with(&now, "updated_at", Value::Null))).await;
     let me = w.ceo.ok("GET", &p("members"), None).await["members"][0]["user_id"].clone();
+    let time = p(&format!("attendance/people/{id}"));
+    let in_time = async |b: &mut Browser| {
+        let all = b.ok("GET", &p("attendance/settings"), None).await;
+        all["people"].as_array().unwrap().iter().find(|x| x["employee_id"] == id.as_str()).unwrap().clone()
+    };
+    let old = in_time(&mut w.ceo).await;
+    let profile = w.ceo.ok("GET", &hr, None).await;
+    w.ceo.ok("PUT", &hr, Some(with(&profile, "user_id", me.clone()))).await;
+    changed(w.ceo.call("PUT", &time, Some(with(&old, "annual_adjustment", json!("2")))).await);
+    let now = in_time(&mut w.ceo).await;
+    assert_eq!((&now["user_id"], dec(&now["annual_adjustment"])), (&me, d("0")), "nothing of it is saved");
+    w.ceo.ok("PUT", &time, Some(with(&now, "annual_adjustment", json!("2")))).await;
+
+    let own = p("people/me");
+    let opened = w.ceo.ok("GET", &own, None).await;
+    let contact = |of: &Value| json!({ "email": of["personal"]["email"], "phone": "+971501234567", "updated_at": of["updated_at"] });
+    let mut profile = w.ceo.ok("GET", &hr, None).await;
+    profile["personal"]["email"] = json!("ravi.new@falcon.ae");
+    w.ceo.ok("PUT", &hr, Some(profile)).await;
+    changed(w.ceo.call("PUT", &own, Some(contact(&opened))).await);
+    let opened = w.ceo.ok("GET", &own, None).await;
+    let saved = w.ceo.ok("PUT", &own, Some(contact(&opened))).await;
+    assert_eq!(saved["personal"]["phone"], "+971501234567");
+    assert_eq!(w.ceo.ok("GET", &hr, None).await["personal"]["email"], "ravi.new@falcon.ae");
+
+    // The hours of a person whose login stays need no version of the profile.
+    let now = in_time(&mut w.ceo).await;
+    assert_eq!(dec(&now["annual_adjustment"]), d("2"));
+    w.ceo.ok("PUT", &time, Some(with(&old, "user_id", me.clone()))).await;
+    w.ceo.ok("PUT", &time, Some(with(&now, "user_id", Value::Null))).await;
     let profile = w.ceo.ok("GET", &hr, None).await;
     let link = json!({ "user_id": me, "overtime_exempt": false, "annual_adjustment": "0" });
     for _ in 0..2 {
@@ -5206,6 +5252,77 @@ async fn a_draft_made_again_takes_the_loans_of_now() {
     assert_eq!(named(&made), typed);
     w.ceo.approve_payroll(&path).await;
     assert_eq!(dec(&w.ceo.ok("GET", &first, None).await["balance"]), d("2500"));
+}
+
+/// November skips the only instalment of 1,000, which December's draft then has. Made again, once with that draft and once
+/// after it is deleted, November pays 10,000 both times, until the instalment is put back: 9,000. So does a loan recorded
+/// after the draft, entered by hand and taken off again.
+#[tokio::test]
+async fn an_instalment_taken_off_stays_off() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut staff = Vec::new();
+    for (name, number) in [("Asha", "816"), ("Badr", "817")] {
+        let e = person(name, number, "IN", "2024-01-01", "10000", "0", None);
+        staff.push(w.ceo.ok("POST", &p("employees"), Some(e)).await);
+    }
+    let first = lend(&mut w.ceo, &base, &staff[0], "2026-11-05", "1000", Some("2026-11")).await;
+    let nets =
+        |run: &Value| -> Vec<Decimal> { run["lines"].as_array().unwrap().iter().map(|l| dec(&l["net"])).collect() };
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    assert_eq!(nets(&run), [d("9000"), d("10000")]);
+    let path = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let items = |k: usize, loans: &[&str]| {
+        let taken = loans.iter().map(|id| json!({ "kind": "loan", "amount": "1000", "loan_id": id }));
+        json!({ "lines": [{ "employee_id": staff[k]["id"], "deduction_items": taken.collect::<Vec<_>>() }] })
+    };
+    w.ceo.ok("PUT", &path, Some(items(0, &[]))).await;
+    let second = lend(&mut w.ceo, &base, &staff[1], "2026-11-06", "1000", Some("2026-11")).await;
+    w.ceo.ok("PUT", &path, Some(items(1, &[&second]))).await;
+    assert_eq!(nets(&w.ceo.ok("PUT", &path, Some(items(1, &[]))).await), [d("10000"), d("10000")]);
+
+    let december = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    assert_eq!(nets(&december), [d("9000"), d("9000")]);
+    let redraft = format!("{path}/redraft");
+    assert_eq!(nets(&w.ceo.ok("POST", &redraft, Some(json!({}))).await), [d("10000"), d("10000")]);
+    w.ceo.ok("DELETE", &p(&format!("payroll/runs/{}", december["id"].as_str().unwrap())), None).await;
+    for _ in 0..2 {
+        assert_eq!(nets(&w.ceo.ok("POST", &redraft, Some(json!({}))).await), [d("10000"), d("10000")]);
+    }
+    w.ceo.ok("PUT", &path, Some(items(0, &[&first]))).await;
+    assert_eq!(nets(&w.ceo.ok("POST", &redraft, Some(json!({}))).await), [d("9000"), d("10000")]);
+}
+
+/// Two years on a basic of 9,000 to 30 November 2026: 9,000 / 30 x 21 x 2 = 12,600. The joining date corrected to a year
+/// later once the statement is signed, and the name, change nothing on it, also printed again.
+#[tokio::test]
+async fn a_signed_settlement_is_printed_as_signed() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let e = person("Omar", "822", "EG", "2024-12-01", "9000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(e)).await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-11-30", "reason": "resignation", "leave_days": "0" });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!((dec(&s["settlement"]["gratuity"]), dec(&s["settlement"]["years"])), (d("12600"), d("2")), "{s}");
+    let path = p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    w.ceo.approve_payroll(&path).await;
+    let statement = format!("{path}/statement");
+    let signed = bytes_of(&w.ceo, &statement).await;
+    assert_eq!(signed.0, StatusCode::OK);
+    let employee = p(&format!("employees/{}", e["id"].as_str().unwrap()));
+    let mut now = w.ceo.ok("GET", &employee, None).await;
+    (now["joining_date"], now["name"]) = (json!("2025-12-01"), json!("Omar Said"));
+    w.ceo.ok("PUT", &employee, Some(now)).await;
+    let kept =
+        json!({ "employer": "Falcon Trading LLC", "name": "Omar", "person_id": "822", "joining_date": "2024-12-01" });
+    assert_eq!(w.ceo.ok("GET", &path, None).await["settlement"]["particulars"], kept);
+    assert!(bytes_of(&w.ceo, &statement).await == signed, "the same file");
+    // Taken back, the draft follows the record again.
+    w.ceo.ok("POST", &format!("{path}/reopen"), Some(json!({ "reason": "The joining date was wrong" }))).await;
+    assert_eq!(w.ceo.ok("GET", &path, None).await["settlement"].get("particulars"), None);
 }
 
 /// An advance of 5,000 without the worker's signed consent is not deducted by itself (Art. 25(1)(a)): 18 days' leave on

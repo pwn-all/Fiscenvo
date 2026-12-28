@@ -67,7 +67,7 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
      statement still has to bring it, nor does a line entered by hand or dated after today: remove the
      entries by hand the feed brings again. The mapping shows this date as `from`.
    - **The same bank again.** The first sync asks for 5 days more, but never for a day a statement file or
-     another feed reached. When it finds the account's last line among the feed's own (a consent renewed, an
+     another feed reached; a notified line is of the feed whose statement confirmed it. When it finds the account's last line among the feed's own (a consent renewed, an
      account mapped again), on whichever page of the fetch, the feed starts with those days, so what the bank
      booked late arrives, and the lines already there are left out by their `id`. When that line comes on a
      page a later sync reads, the account is reported `incomplete` and the next sync reads the days again (test `a_bank_connected_again_brings_its_late_lines_once`).

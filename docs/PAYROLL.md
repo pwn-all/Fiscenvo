@@ -146,10 +146,12 @@ makes its lines from the staff, pay, insurance and loans of now. What was typed 
 unpaid days, deductions, encashed leave, tickets; their timesheets are added again at the
 new pay, and the claims of those who stay are still paid with it. A new pay alone is shown and does not stop the approval.
 Loan instalments are those of now: a loan recorded since is added, a corrected instalment replaces the old one. One changed
-by hand or taken out to skip the month stays so (the line keeps in `offered` what was due when it was made). Where a draft
-does not take what is due, it says so with the amount, also after it was made again, and can still be approved: `loan` (an
-instalment due that is not on the line) and `loan_amount` (there with another amount). Test
-`a_draft_made_again_takes_the_loans_of_now`.
+by hand or taken out to skip the month stays so until it is put back, however often the draft is made again and also when
+another draft had the rest of the loan meanwhile (the line keeps in `offered` what was due when it was made and what was
+taken out). Where a draft does not take what is due, it says so with the amount, also after it was made again, and can still
+be approved: `loan` (an instalment due that is not on the line) and `loan_amount` (there with another amount). The
+assistant's summary of the run and its confirmation of an approval name the same differences. Tests
+`a_draft_made_again_takes_the_loans_of_now`, `an_instalment_taken_off_stays_off`, `the_card_names_what_is_not_as_on_the_run`.
 Unpaid and half-pay days a settlement had left to the run go with that settlement: taken back, they are on their timesheet
 again, and the run is refused until its draft is made again (test `unpaid_days_of_a_settlement_taken_back_count_once`).
 An imported register pays whom the other system paid and is not compared (test
@@ -464,7 +466,10 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   opening entry included: [below](#provisions-made-before-payroll-ran-here)). On the
   cash basis the costs post on the payment date.
 - **Statement**: `GET /payroll/runs/:id/statement` is a bilingual PDF with every amount and a line for the
-  employee's signature.
+  employee's signature. Approval keeps whom and what service it names (`settlement.particulars: { employer, name, person_id,
+  joining_date }`), so it is printed again as it was signed when the employee or the company is corrected later; taking the
+  approval back lets go of them (test `a_signed_settlement_is_printed_as_signed`). A settlement approved without them prints
+  the company and the joining date of today.
 
 ## Experience certificate
 
@@ -1093,7 +1098,7 @@ salary?, components?, gratuity? }`. Payroll settings carry `minimum_wage_basis` 
 
 Assistant and MCP tools (Owner or Admin only):
 - `list_employees`;
-- `get_payroll_summary`;
+- `get_payroll_summary` (with a month, the run as `GET /payroll/runs/:id` has it: of a draft also `outdated` and `problems`);
 - `create_payroll_run`;
 - `approve_payroll_run` (critical, needs confirmation and the reviewed draft’s `updated_at` from `get_payroll_summary` or `create_payroll_run`);
 - `get_gratuity_estimate` (of one employee, the totals are that one's);

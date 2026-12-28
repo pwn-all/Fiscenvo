@@ -419,8 +419,8 @@ pub struct RunLine {
     /// attendance's half-pay days; lines from before typed deductions have none, only the total.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deduction_items: Vec<Deduction>,
-    /// The loan instalments due when the draft was made: one changed or taken out by hand differs from them
-    /// (`draft::keep_typed`).
+    /// The loan instalments due when the draft was made, and those taken out by hand: one changed or taken out differs from
+    /// them (`draft::typed_deductions`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub offered: Vec<Deduction>,
     /// The month's pension contributions (docs/PAYROLL.md "Pensions").
@@ -2243,6 +2243,10 @@ async fn approve_run(
     let open =
         |s: &settlement::Settlement| employees.iter().any(|e| e.id == s.employee_id && e.data.end_date.is_none());
     run.data.ended = run.data.settlement.as_ref().map(open);
+    if let Some(s) = &mut run.data.settlement {
+        let employee = employees.iter().find(|e| e.id == s.employee_id).ok_or_else(AppError::not_found)?;
+        s.particulars = Some(settlement::Particulars::of(st, ctx, &run.data.lines[0], employee).await?);
+    }
     // Two approvals recovering the same loan: the second waits here, then sees the first's instalments.
     let lent: Vec<Uuid> = run.data.lines.iter().flat_map(|l| &l.deduction_items).filter_map(|d| d.loan_id).collect();
     if !lent.is_empty() {
@@ -3319,13 +3323,20 @@ async fn update_run(
         }
         line.air_ticket = input.air_ticket;
         line.variable = input.variable;
-        line.deduction_items = match &input.deduction_items {
+        let items = match &input.deduction_items {
             Some(items) => items.clone(),
             None if input.deductions > Decimal::ZERO => {
                 vec![Deduction { kind: "other".into(), amount: input.deductions, loan_id: None, note: None }]
             }
             None => Vec::new(),
         };
+        // An instalment taken off that the line was not made with counts as offered: made again, it stays off.
+        for d in std::mem::replace(&mut line.deduction_items, items) {
+            let has = |items: &[Deduction]| items.iter().any(|x| x.loan_id == d.loan_id);
+            if d.loan_id.is_some() && !has(&line.deduction_items) && !has(&line.offered) {
+                line.offered.push(d);
+            }
+        }
         if line.deduction_items.len() > 20 {
             e.add(f("deduction_items"), "too_long");
         }
@@ -4077,7 +4088,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "get_payroll_summary",
-        description: "Payroll runs with gross, deductions, net and status; with a month, that run's per-employee lines.",
+        description: "Payroll runs with gross, deductions, net and status; with a month, that run's per-employee lines and, of a draft, what is not as on it now (outdated: tell the user before approving) and what approval refuses (problems).",
         access: Access::Read,
         min_role: Role::Admin,
         schema: || obj(json!({ "month": { "type": "string", "description": MONTH } }), &[]),
@@ -4226,7 +4237,37 @@ fn one_employee<'a>(employees: &'a [Employee], who: &str) -> AppResult<&'a Emplo
 pub(crate) async fn describe_approval(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<String> {
     let run = find_run_by_month(st, ctx, input["month"].as_str().unwrap_or_default()).await?;
     let net = totals(&run.data.lines).2;
-    Ok(format!("Approve payroll run: {}, {} employees, net AED {net}", month_key(run.month), run.data.lines.len()))
+    let shown = Box::pin(run_json(st, ctx, &run)).await?;
+    let (month, staff) = (month_key(run.month), run.data.lines.len());
+    Ok(format!("Approve payroll run: {month}, {staff} employees, net AED {net}{}", differences(&shown["outdated"])))
+}
+
+/// What the page warns of on a draft: whose employment, pay or loan instalments are not as on it (`run_json`).
+fn differences(outdated: &Value) -> String {
+    let rows = outdated.as_array().map_or(&[][..], Vec::as_slice);
+    if rows.is_empty() {
+        return String::new();
+    }
+    let say = |x: &Value| {
+        let (name, due) = (x["name"].as_str().unwrap_or_default(), x["amount"].as_str().unwrap_or_default());
+        let what = match x["why"].as_str().unwrap_or_default() {
+            "added" => "employed this month and not on this run".into(),
+            "left" => "the days employed this month are others than on this run".into(),
+            "coverage" => "another pension or savings scheme contribution".into(),
+            "pay" => "another pay".into(),
+            "loan" => format!("an instalment of AED {due} is due and not on this run"),
+            _ => format!("the instalment due is AED {due}, this run has another amount"),
+        };
+        format!("{name}: {what}")
+    };
+    // The card has room for this many of the longest names.
+    let named: Vec<String> = rows.iter().take(10).map(say).collect();
+    let more = if rows.len() > 10 { format!("; and {} more", rows.len() - 10) } else { String::new() };
+    format!(
+        ". Not as on this run: {}{more}. Make the draft again on the Payroll page to take what changed; an instalment \
+         changed or taken out by hand stays",
+        named.join("; ")
+    )
 }
 
 /// The card of a settlement the assistant prepared; the employee it names is written into the input.
@@ -4268,7 +4309,10 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             Ok((json!({ "employees": list }), None))
         }
         "get_payroll_summary" => match s("month") {
-            Some(m) => Ok((find_run_by_month(st, ctx, &m).await?.to_json(), None)),
+            Some(m) => {
+                let run = find_run_by_month(st, ctx, &m).await?;
+                Ok((Box::pin(run_json(st, ctx, &run)).await?, None))
+            }
             None => {
                 Ok((json!({ "runs": load_runs(st, ctx).await?.iter().map(Run::summary).collect::<Vec<_>>() }), None))
             }
@@ -4544,6 +4588,19 @@ mod tests {
     }
 
     /// 1,095 days on half the pay for half the hours, 4,000 of 8,000: half of 16,800 (Executive Regulation Art. 30(1)).
+    /// The assistant's card names what the page warns of, of ten people and how many more.
+    #[test]
+    fn the_card_names_what_is_not_as_on_the_run() {
+        assert_eq!(differences(&Value::Null), "");
+        assert_eq!(differences(&json!([])), "");
+        let loan = json!({ "name": "Asha", "why": "loan_amount", "amount": "500" });
+        let text = differences(&json!([loan, { "name": "Badr", "why": "pay" }]));
+        let said =
+            "Not as on this run: Asha: the instalment due is AED 500, this run has another amount; Badr: another pay.";
+        assert!(text.contains(said), "{text}");
+        assert!(differences(&json!(vec![loan; 12])).contains("; and 2 more."));
+    }
+
     /// The cap with 5,000 of allowances is 24 × 15,000. A run approved without the mark of `ServiceDates::on_wage` keeps
     /// what it booked, and the next one posts the difference.
     #[test]

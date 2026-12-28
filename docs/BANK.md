@@ -61,14 +61,16 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
 
 - **Balance**: the opening balance plus the account's lines up to today, in the account's currency; a line dated ahead
   counts from its day. An account in another currency also shows its value in AED at today's rate
-  ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in that
+  ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in use in that
   currency (IAS 21.23(a)). A cash float holds what the books say. An account no statement was imported into (entries by
   hand are none) shows its opening balance plus what the books moved on it since: in another currency the receipts, bill
   payments, purchases, cheques marked cleared by hand and entries in it, as a [revaluation](LEDGER.md) counts them.
   Money the line of another own account moved to it counts from that line on, at the rate the account had then, until its
   own line; a payment of a document in another currency counts at the rate the account was opened with, and
   what else the books have on it in dirhams (a journal, salaries) at today's rate. A journal with an exchange difference
-  counts when it moves money from or to another cash, bank or card account; one that only restates the account does not.
+  counts when it moves money from or to another cash, bank or card account; one that only restates the account does not,
+  nor does one that restates two accounts in other currencies against unrealised exchange differences (7310): a transfer
+  between them has a realised difference (7300) or none.
   A journal called *Opening balances*
   (or *Opening balance*), and its reversal, brings the opening balance whatever its amount; another journal of the opening
   day does when the amount is the same. A member who does not see payroll totals gets

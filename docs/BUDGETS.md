@@ -11,17 +11,20 @@ Code: `backend/src/budgets.rs`, migration `0017_reporting.sql`, UI `Accounting â
 
 - **Year.** A budget starts on the first day of a financial year, which follows the Corporate Tax year
   end in Tax settings, or with the last twelve months of a year longer than that
-  ([LEDGER.md](LEDGER.md#financial-years)). Months are counted from that day, so a year from April has April as month 1.
+  ([LEDGER.md](LEDGER.md#financial-years)). Months are counted from that day, so a year from April has April as month 1;
+  of a first Tax Period that starts within a month, that month counts from its first day.
   A budget keeps its start, and can be edited, when the financial years change after it.
 - **Amounts.** Amounts are positive for income and for costs, like the P&L. Only income and expense
   accounts can be budgeted. Accounts left at zero in every month are dropped.
   Enter a year total such as `12,000.01` to spread it across twelve months. The final month
   takes the remaining fils. Invalid totals leave the existing monthly amounts intact.
 - **Several budgets per year.** One per year is the default (the first one, until another is made
-  default). The Budgets tab and the AI assistant open the default budget of the current year while its twelve months
-  last, then the latest default whose twelve months include today (`current` in the list).
+  default). When the default is deleted, made an ordinary budget or moved to another year, the oldest other one of its year
+  takes its place. The Budgets tab and the AI assistant open the default budget of the current year while its twelve months
+  last, then the latest one whose twelve months include today (`current` in the list).
 - **Draft from last year.** Every account's monthly actual figures for the previous financial year,
-  changed by one percentage (for example +10).
+  changed by one percentage (for example +10). Each month takes the same month of that year: of a year longer than twelve
+  months its last twelve count, and the months a shorter one does not have stay empty.
 - **Variance.** Variance is actual minus budget, and the percentage is of the budget. A line is
   *adverse* (worse than plan) when income or profit is below budget, or a cost is above it.
 - **Views.** A month, its quarter, the year to date up to that month, or the full year. Group

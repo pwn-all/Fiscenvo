@@ -773,6 +773,12 @@ impl Years {
         Self { calendar: (month, first, changes), closed: Vec::new(), first_from: None }
     }
 
+    /// Closed to `until` with years ending in `was`, which end in `month` since.
+    #[cfg(test)]
+    pub(crate) fn closed_to(until: Date, was: i32, month: i32) -> Self {
+        Self { closed: vec![(until, (was, None, Vec::new()))], ..Self::with(month, None, &[]) }
+    }
+
     /// First and last day of the financial year containing `d`. The year before the first Tax Period ends the day before it.
     pub fn of(&self, d: Date) -> (Date, Date) {
         let (month, first, changes) =
@@ -785,9 +791,24 @@ impl Years {
         }
     }
 
-    /// The financial year before the one containing `d`.
+    /// The financial year before the one containing `d`. It ends the day before that one starts, also when its days were
+    /// closed as part of a longer year.
     pub fn before(&self, d: Date) -> (Date, Date) {
-        self.of(self.start(d) - Duration::days(1))
+        let last = self.start(d) - Duration::days(1);
+        (self.start(last), last)
+    }
+
+    /// The first day after `d` a financial year starts on.
+    pub fn next(&self, d: Date) -> Date {
+        let mut next = self.of(d).1 + Duration::days(1);
+        // Closed days keep a year that a later change of the year end cut short, or made longer.
+        while self.start(next - Duration::days(1)) > d {
+            next = self.start(next - Duration::days(1));
+        }
+        while self.start(next) <= d {
+            next = self.of(next).1 + Duration::days(1);
+        }
+        next
     }
 
     pub fn start(&self, d: Date) -> Date {
@@ -8466,7 +8487,12 @@ mod tests {
             (e.capitalize, e.useful_life_months) = (true, Some(10));
         });
         let scrapped = AssetData { disposed: Some("2026-12-15".into()), ..Default::default() };
-        let overlay = StoredAsset { id: Uuid::now_v7(), expense_id: Some(bill.id), data: scrapped };
+        let overlay = StoredAsset {
+            id: Uuid::now_v7(),
+            expense_id: Some(bill.id),
+            data: scrapped,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
         let mut src = sources_of(vec![], vec![advance, bill]);
         let at = |src: &Sources, to: &str| {
             let ps = derive(src, Basis::Accrual);
@@ -10045,6 +10071,8 @@ mod tests {
         assert_eq!(moved.before(day("2028-06-30")), (day("2026-09-01"), day("2027-12-31")));
         // Closed or filed to January 2027 before the books read the first Tax Period: those days stay as they were.
         first.first_from = Some(day("2027-02-01"));
+        assert_eq!(first.next(day("2026-09-01")), day("2027-01-01"));
+        assert_eq!(first.next(day("2027-01-31")), day("2028-01-01"));
         assert_eq!(
             (start(&first, "2027-01-31"), start(&first, "2027-02-01")),
             ("2027-01-01".into(), "2026-09-01".into())
@@ -10060,6 +10088,23 @@ mod tests {
         ] {
             assert_eq!((start(&recorded, d), start(&kept, d)), (with.into(), without.into()), "{d}");
         }
+
+        // Closed to June 2026 under a December year end, which then moves to June: the year before July is the half year.
+        let half = (day("2026-01-01"), day("2026-06-30"));
+        let midyear = Years::closed_to(half.1, 12, 6);
+        assert_eq!(midyear.before(day("2026-12-28")), half);
+        assert_eq!(midyear.before(day("2026-01-01")), (day("2025-01-01"), day("2025-12-31")));
+        assert_eq!(midyear.next(day("2026-01-01")), day("2026-07-01"));
+        // The same with the change recorded and only March closed.
+        let march = |change| Years {
+            closed: vec![(day("2026-03-31"), (12, None, Vec::new()))],
+            ..Years::with(6, None, &[change])
+        };
+        let longer = march((half.0, day("2027-06-30")));
+        let march = march(half);
+        assert_eq!((march.before(day("2026-12-28")), march.next(half.0)), (half, day("2026-07-01")));
+        // Made longer instead: January 2026 to June 2027.
+        assert_eq!(longer.next(half.0), day("2027-07-01"));
     }
 
     #[test]

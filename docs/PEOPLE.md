@@ -203,7 +203,8 @@ member gets **My profile** (`/c/:cid/profile`; the Employee role sees only it an
 - they read their profile, manager, contract dates, work contacts and documents; HR's own notes are left out
   (the onboarding and offboarding checklist, the last working day before HR tells them, the admin-only custom
   fields and Payroll's readiness);
-- they update their own contacts and emergency contact (`PUT /people/me`). This applies at once and is
+- they update their own contacts and emergency contact (`PUT /people/me`), unless HR changed the record since the page was
+  opened (`409 employee_changed`: the page then shows what is saved now). This applies at once and is
   audited (`people.self_updated`), without an approval step: these are their own details;
 - they upload a renewed document with its file (`POST /people/me/documents`, 30 an hour). It waits as
   **pending** until HR accepts it, which makes it current and replaces the old one, or refuses it with a
@@ -403,7 +404,7 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `PUT`, `DELETE /people/documents/:doc` | Edit (a new expiry date restarts the reminders) or delete. |
 | `GET /people/documents/:doc/file` | The file. |
 | `POST /people/documents/:doc/approve`, `/reject` | Decide an employee's upload; `reject` takes `{note}`. `409 not_pending` once decided. |
-| `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`, without `checklist`, `end_date`, `custom_fields`, `payroll_ready` and `off_payroll`; `PUT` takes the contact fields. `404 no_profile` when nothing is linked. |
+| `GET`, `PUT /people/me` | Self-service: own profile with `manager_name` and `documents`, without `checklist`, `end_date`, `custom_fields`, `payroll_ready` and `off_payroll`; `PUT` takes the contact fields and the `updated_at` read (`409 employee_changed`; left out, the last write wins). `404 no_profile` when nothing is linked. |
 | `POST /people/me/documents`, `GET /people/me/documents/:doc/file` | Upload a renewed document (`pending`, file required); read own files. |
 | `GET /people/me/payslips/:run_id` | Own salary slip (PDF) of an approved or paid run; `404` otherwise. `GET /people/me` lists them (`payslips`). |
 | `POST /people/me/certificates`, `GET /people/me/certificates/:id` | Ask for a certificate (`{kind, addressee?}`, `409 already_requested`; 10 an hour); download an issued one. `GET /people/me` lists them (`certificates`). |

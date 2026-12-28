@@ -3527,6 +3527,37 @@ async fn money_moved_to_a_foreign_account_stays_in_the_total() {
     assert_eq!(figures, ["5185.91", "19045.25", "19045.25"].map(dec), "{got}");
 }
 
+/// No rate for the euro is published: AED 1,000 put into the euro account in use, at 5, is EUR 200 for the dashboard, the
+/// list of accounts and the assistant, though an older euro account at 4 is archived.
+#[tokio::test]
+async fn an_archived_account_lends_no_rate_to_the_one_in_use() {
+    let profile = support::profile("Two Euros LLC", "يوروان", "100123456700003");
+    let Some(mut co) = support::Co::start("Sara", profile).await else { return };
+    let (app, base) = (co.app.clone(), co.base.clone());
+    let u = &mut co.owner;
+    let mut made = Vec::new();
+    for (name, rate) in [("Old euros", "4"), ("Euros", "5")] {
+        let a = json!({ "name": name, "currency": "EUR", "exchange_rate": rate });
+        made.push(u.post(&format!("{base}/bank/accounts"), a).await);
+    }
+    let old = support::id(&made[0]);
+    u.post(&format!("{base}/bank/accounts/{old}/archive"), json!({ "archived": true })).await;
+    let lines =
+        json!([{ "account": made[1]["ledger_code"], "debit": "1000" }, { "account": "3000", "credit": "1000" }]);
+    let capital = json!({ "date": "2026-12-05", "memo": "Capital paid in", "lines": lines });
+    u.post(&format!("{base}/ledger/journals"), capital).await;
+    u.put(&format!("{base}/ai/enabled"), json!({ "enabled": true, "consent": true })).await;
+    let token = json!({ "name": "Assistant", "scope": "read", "expires_days": 30 });
+    let token = u.post(&format!("{base}/tokens"), token).await["token"].as_str().unwrap().to_string();
+    let (failed, told) = mcp(&app, &token, "list_bank_accounts", json!({})).await;
+    assert!(!failed, "{told}");
+    let told: Value = serde_json::from_str(&told).unwrap();
+    for all in [u.get(&format!("{base}/bank/balances")).await, u.get(&format!("{base}/bank/accounts")).await, told] {
+        let row = all["accounts"].as_array().unwrap().iter().find(|a| a["id"] == made[1]["id"]).unwrap();
+        assert_eq!(support::d(&row["balance"]), dec("200"), "{all}");
+    }
+}
+
 /// EUR 10,000 at 4.00 and 1,000 of it spent on 30 November at 4.00: revalued at 4.10 that day, 9,000 gain 900. November is
 /// closed; the bank shows the purchase on 2 December. Its match, and the undo of it, leave November as it was closed, and
 /// from the line on the money is gone once.

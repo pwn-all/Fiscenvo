@@ -27,6 +27,8 @@ export type Person = {
 	department?: string | null;
 	end_date?: string | null;
 	user_id: string | null;
+	/** The version of the employee read, which an edit sends back: another link is saved only over it. */
+	updated_at: string;
 	schedule_id: string | null;
 	probation_end: string | null;
 	/** The end set on the People profile: it counts when none is set here. */

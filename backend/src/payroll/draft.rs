@@ -172,10 +172,11 @@ pub(super) fn instalments<'a>(
     run.data.lines.iter().flat_map(differs).collect()
 }
 
-/// The deductions of a line made again. `due`: its instalments of now; `was`: the line before. An instalment left as it was
-/// offered then is the one of now, and a loan not offered then is added; one changed or taken out by hand stays so, as do
-/// the other deductions.
-fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> Vec<Deduction> {
+/// The deductions of a line made again, and what its loans were offered at. `due`: its instalments of now; `was`: the line
+/// before. An instalment left as it was offered then is the one of now, and a loan not offered then is added; one changed
+/// or taken out by hand stays so, as do the other deductions. What such a loan was offered at is kept while it is not due
+/// (another draft has its rest), or it would come back as a new one once it is due again.
+fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> (Vec<Deduction>, Vec<Deduction>) {
     let of = |items: &[Deduction], loan: Option<Uuid>| -> Vec<Deduction> {
         items.iter().filter(|d| d.loan_id.is_some() && d.loan_id == loan).cloned().collect()
     };
@@ -196,7 +197,9 @@ fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> Vec<Deduction> {
     }
     let rest = was.deduction_items.iter().filter(|d| !left_half_pay(d) && !untouched(d.loan_id));
     out.extend(rest.filter(|d| of(&due, d.loan_id).is_empty()).cloned());
-    out
+    let kept = was.offered.iter().filter(|d| !untouched(d.loan_id) && of(&due, d.loan_id).is_empty());
+    let offered = due.iter().chain(kept).cloned().collect();
+    (out, offered)
 }
 
 /// Takes what was typed on `was` into the line made again: variable pay, deductions (`typed_deductions`), unpaid days,
@@ -207,7 +210,7 @@ fn keep_typed(l: &mut RunLine, was: &RunLine) {
     was.take_attendance();
     l.variable = was.variable;
     let (left, due): (Vec<_>, Vec<_>) = std::mem::take(&mut l.deduction_items).into_iter().partition(left_half_pay);
-    l.deduction_items = typed_deductions(due, &was);
+    (l.deduction_items, l.offered) = typed_deductions(due, &was);
     l.deduction_items.extend(left);
     // Nor are the unpaid days a settlement had left to it; without them, days typed before it can be the ones it dates.
     l.leave_days = match was.settled_on.len() as u32 {
@@ -409,10 +412,30 @@ mod tests {
             ..Default::default()
         };
         let due = of(&[(1, 500), (2, 1000), (3, 1000), (5, 200)]);
-        let made = typed_deductions(due.clone(), &was);
+        let (made, offered) = typed_deductions(due.clone(), &was);
         assert_eq!(made, [of(&[(1, 500), (2, 700), (5, 200), (6, 300)]), vec![other]].concat());
+        assert_eq!(offered, [due, of(&[(6, 1000)])].concat(), "the sixth was changed, the fourth left as offered");
         (was.offered, was.deduction_items) = (Vec::new(), of(&[(1, 1000)]));
-        assert_eq!(typed_deductions(of(&[(1, 500), (5, 200)]), &was), of(&[(1, 1000), (5, 200)]));
+        assert_eq!(typed_deductions(of(&[(1, 500), (5, 200)]), &was).0, of(&[(1, 1000), (5, 200)]));
+    }
+
+    /// An instalment of 1,000 taken off stays off while another draft has the rest of the loan, and after it; put back, it
+    /// is the one of now again.
+    #[test]
+    fn an_instalment_taken_off_stays_off_however_often_the_draft_is_made_again() {
+        let loan = |amount: i64| Deduction {
+            kind: "loan".into(),
+            amount: Decimal::from(amount),
+            loan_id: Some(Uuid::from_u128(1)),
+            note: None,
+        };
+        let mut l = RunLine { offered: vec![loan(1000)], ..Default::default() };
+        for due in [Vec::new(), vec![loan(1000)], Vec::new(), vec![loan(1000)]] {
+            (l.deduction_items, l.offered) = typed_deductions(due, &l);
+            assert_eq!((&l.deduction_items, &l.offered), (&Vec::new(), &vec![loan(1000)]));
+        }
+        l.deduction_items = vec![loan(1000)];
+        assert_eq!(typed_deductions(vec![loan(500)], &l).0, [loan(500)]);
     }
 
     /// Two unpaid days a settlement had left to the run and one typed beside them: with the settlement there are three

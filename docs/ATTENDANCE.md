@@ -30,6 +30,8 @@ timesheets suggest overtime pay and unpaid days to payroll.
   People**. A member is linked to at most one employee of a company. Employees come from Payroll.
   - The link also decides whose HR record a member's self-service (`people/me`) shows, so changing it
     needs the People area as well (`403 area_restricted` otherwise).
+  - People keeps the same link. A changed link is saved only over the version of the employee it was read with
+    (`updated_at` of the person; `409 employee_changed`, nothing saved; left out, the last write wins).
 - **Nobody decides on their own time.** Only the owner may approve or correct their own requests,
   corrections, leave or timesheet, or change their own profile (schedule, probation, exemption, leave
   adjustment, link: `409 own_request`), or link their own login to an employee. This is the same rule as
@@ -402,7 +404,7 @@ months `YYYY-MM`.
 | Method | Path | Body / result |
 | ------ | ---- | ------------- |
 | GET, PUT | `settings` | `{ version, policy: { grace_minutes, annual_leave_days, record_network, rates: { overtime, night, rest_day, holiday, basis, pay_rest_days } }, schedules, exceptions }`; GET adds `people` and `minimum`. `409 changed` on a stale version |
-| PUT | `people/:employee_id` | `{ user_id, schedule_id, probation_end, overtime_exempt, annual_adjustment }`. `422 user_id: not_member\|linked_elsewhere`; `409 own_request`; `403 area_restricted` to change `user_id` without the People area |
+| PUT | `people/:employee_id` | `{ user_id, schedule_id, probation_end, overtime_exempt, annual_adjustment, updated_at? }` (`updated_at` of the person in `GET settings`). `422 user_id: not_member\|linked_elsewhere`; `409 own_request`, `employee_changed`; `403 area_restricted` to change `user_id` without the People area |
 | GET | `holidays?year=` | Suggested public holidays `{ kind, name, from, to, moon }` |
 | GET | `team` | Today: `people` (state, since, line, plan), `requests` (edit requests), `leave` (pending) |
 | POST | `shifts` | `{ employee_id, date, punches, reason }` → `201`. `422 punches: overlap` |

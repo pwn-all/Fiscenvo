@@ -3,7 +3,7 @@
 	// calendar (public holidays confirmed each year, days off, short days, Ramadan hours, events) and who clocks as
 	// which employee on which schedule.
 	import { untrack } from 'svelte';
-	import { get, put } from '#lib/api.ts';
+	import { ApiError, get, put } from '#lib/api.ts';
 	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
@@ -146,6 +146,11 @@
 		} catch (e) {
 			personErrors[p.employee_id] = fieldErrors(e);
 			toastError(e);
+			// Linked in People since: the login there now, beside what was typed here.
+			if (e instanceof ApiError && e.error === 'employee_changed') {
+				const now = (await get<Settings>(`${base}/settings`).catch(() => null))?.people.find((x) => x.employee_id === p.employee_id);
+				if (now) Object.assign(p, { user_id: now.user_id, updated_at: now.updated_at });
+			}
 		} finally {
 			busy = false;
 		}

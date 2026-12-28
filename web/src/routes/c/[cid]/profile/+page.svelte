@@ -42,11 +42,12 @@
 		busy = 'save';
 		errors = {};
 		try {
-			me = await put<Person>(base, contact);
+			me = await put<Person>(base, { ...contact, updated_at: me?.updated_at });
 			toast(t('hr.me_saved'));
 		} catch (err) {
 			errors = fieldErrors(err);
 			toastError(err);
+			if (err instanceof ApiError && err.error === 'employee_changed') await load(); // what is saved now
 		} finally {
 			busy = '';
 		}

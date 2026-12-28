@@ -2112,6 +2112,8 @@ impl StoredMovement {
             written_down: Decimal::ZERO,
             pool: Uuid::nil(),
             priced: Vec::new(),
+            receipt: None,
+            back: Vec::new(),
             dims: m.dims.clone(),
         })
     }

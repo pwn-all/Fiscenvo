@@ -1417,13 +1417,16 @@ async fn delete_my_leave(
 
 async fn settings_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let (s, version) = load_settings(st, ctx).await?;
-    let links: HashMap<Uuid, Uuid> =
-        sqlx::query_as("SELECT id, user_id FROM employees WHERE company_id = $1 AND user_id IS NOT NULL")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?
-            .into_iter()
-            .collect();
+    let links: HashMap<Uuid, (Option<Uuid>, OffsetDateTime)> =
+        sqlx::query_as::<_, (Uuid, Option<Uuid>, OffsetDateTime)>(
+            "SELECT id, user_id, updated_at FROM employees WHERE company_id = $1",
+        )
+        .bind(ctx.id)
+        .fetch_all(&st.db)
+        .await?
+        .into_iter()
+        .map(|(id, user, at)| (id, (user, at)))
+        .collect();
     // The People profile's probation end counts where none is set here: shown to those who reach People.
     let probation = match ctx.reaches(Area::People, false) {
         true => crate::people::probation_ends(st, ctx, None).await?,
@@ -1438,7 +1441,9 @@ async fn settings_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             o["name"] = json!(e.data.name);
             o["department"] = json!(e.data.department);
             o["end_date"] = json!(e.data.end_date);
-            o["user_id"] = json!(links.get(&e.id));
+            let link = links.get(&e.id);
+            o["user_id"] = json!(link.and_then(|l| l.0));
+            o["updated_at"] = json!(link.map(|l| rfc3339(l.1)));
             o["people_probation_end"] = json!(probation.get(&e.id));
             o
         })
@@ -1534,6 +1539,8 @@ async fn put_settings(
 #[derive(Deserialize)]
 struct PersonIn {
     user_id: Option<Uuid>,
+    /// Of the employee as read: another link is saved only over that version (`payroll::unchanged`).
+    updated_at: Option<String>,
     #[serde(flatten)]
     person: Person,
 }
@@ -1549,13 +1556,6 @@ async fn put_person(
 ) -> AppResult<Json<Value>> {
     ensure_can_decide(&st, &ctx, id).await?;
     crate::payroll::load_employee(&st, &ctx, id).await?;
-    if user_of(&st, &ctx, id).await? != req.user_id {
-        ctx.need(Area::People, true)?;
-        // Linking oneself would let an admin approve their own time: the owner only (as people.rs).
-        if ctx.role != Role::Owner && req.user_id == Some(ctx.auth.user_id) {
-            return Err(AppError::conflict("own_request", "Another admin or the owner must change your own link"));
-        }
-    }
     let mut e = Errors::default();
     e.opt("probation_end", &req.person.probation_end, |d| v::parse_date(d).is_some(), "invalid_date");
     e.decimal("annual_adjustment", req.person.annual_adjustment, Decimal::from(-365), Decimal::from(365), 2);
@@ -1578,22 +1578,34 @@ async fn put_person(
     }
     s.people.insert(id, req.person);
     store_settings(&mut tx, &ctx, &s).await?;
-    // People edits the link too: another one is another version of the profile.
-    let linked = sqlx::query(
-        "UPDATE employees SET user_id = $3, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND user_id IS DISTINCT FROM $3",
-    )
-    .bind(id)
-    .bind(ctx.id)
-    .bind(req.user_id)
-    .execute(&mut *tx)
-    .await;
-    if let Err(sqlx::Error::Database(d)) = &linked {
-        if d.is_unique_violation() {
-            return Err(AppError::field("user_id", "linked_elsewhere"));
+    let link: Option<Uuid> =
+        sqlx::query_scalar("SELECT user_id FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    if link != req.user_id {
+        // People edits the link too: one made there since is not undone from an old copy, and another link is another
+        // version of the profile.
+        crate::payroll::unchanged(&mut tx, &ctx, id, &req.updated_at).await?;
+        ctx.need(Area::People, true)?;
+        // Linking oneself would let an admin approve their own time: the owner only (as people.rs).
+        if ctx.role != Role::Owner && req.user_id == Some(ctx.auth.user_id) {
+            return Err(AppError::conflict("own_request", "Another admin or the owner must change your own link"));
         }
+        let linked = sqlx::query("UPDATE employees SET user_id = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(req.user_id)
+            .execute(&mut *tx)
+            .await;
+        if let Err(sqlx::Error::Database(d)) = &linked {
+            if d.is_unique_violation() {
+                return Err(AppError::field("user_id", "linked_elsewhere"));
+            }
+        }
+        linked?;
     }
-    linked?;
     tx.commit().await?;
     ctx.audit(&st.db, "attendance.person_updated", json!({ "employee_id": id, "user_id": req.user_id })).await;
     Ok(Json(settings_json(&st, &ctx).await?))

@@ -770,12 +770,14 @@ years, the default range of the reports, the close checklist, the dashboard, bud
 
 Days of closed books keep the financial years they were closed with when the tax settings change them later; opened again,
 they take the new ones; a year end that comes with an imported backup of an earlier version keeps them too. The year before
+another one always ends the day before that one starts: closed to June under a December year end that moves to June, last year
+is January to June. The year before
 the first Tax Period ends the day before it, so reports from before the company was formed show that period whole. Days before `ledger_rules2_from` are read without the first Tax Period. A budget has twelve
 months: in a longer year it starts with the year or with its last twelve months. A consolidation uses
 its group's own year end. The web app takes the year of today and the days a budget may start on from `GET /settings`.
 Tests: `financial_years_follow_the_tax_settings`, `a_first_year_of_sixteen_months_is_one_year`,
 `a_new_year_end_leaves_the_closed_years_alone`, `an_imported_year_end_leaves_the_closed_years_alone`,
-`budgets_follow_a_long_first_year_and_a_new_year_end`.
+`budgets_follow_a_long_first_year_and_a_new_year_end`, `a_year_end_moved_after_a_midyear_close_cuts_the_year_there`.
 
 ## Closing a period
 

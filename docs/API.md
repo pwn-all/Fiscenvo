@@ -321,7 +321,7 @@ that sends back everything it read must therefore read again before each save.
 | Record | Code |
 | ------ | ---- |
 | customers, items, suppliers, invoices, quotes, purchases, deals, time entries | `customer_changed`, `item_changed`, `supplier_changed`, `invoice_changed`, `quote_changed`, `expense_changed`, `deal_changed`, `time_changed` |
-| employees (`PUT /employees/:id` and `PUT /people/:id`: one record) | `employee_changed` |
+| employees (`PUT /employees/:id`, `PUT /people/:id`, `PUT /people/me` and another login in `PUT /attendance/people/:id`: one record) | `employee_changed` |
 | a recurring invoice that is a [subscription](SALES.md) (`updated_at` is required) | `recurring_changed` |
 | sales orders, delivery notes, purchase orders, recurring invoices, bills and journals, price lists, projects, contracts, tasks, bank accounts and rules, facilities, cheques, fixed assets, new terms of a lease (`POST /ledger/leases/:id/modify`), forecast items, budgets, tracking dimensions, custom reports, report packs, automation rules, stock locations and transfers, salary advances and loans, supplier checks, files and folders, positions and applicants, outreach campaigns, the till's settings (`settings.updated_at` of `GET /pos`) | `record_changed` |
 
