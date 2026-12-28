@@ -301,7 +301,8 @@ sales. Sync the register before clearing any data.
   difference is kept on the sale (`conflicts`), shown in the sync log and counted in the Z report for the
   manager. Discount limits still apply, to the price too: the offline flag is the till's word, so a cashier's
   offline price must be within the discount limit of a price the item had since the session opened (the
-  till copies the catalogue when it opens the session; item revisions keep the earlier prices) and of an
+  till copies the catalogue when it opens the session; item revisions keep the earlier prices, each also priced at
+  the sale's price list for its quantity and day) and of an
   item that was not archived before then (`422 lines.N.unit_price: discount_limit`). A sale the server refuses (the session was closed elsewhere, a VAT
   period was filed, …) stops the queue, since later numbers depend on it; it is shown in the sync log and an
   accountant, admin or owner may drop it (it stays in the log). Dropping first voids its number on the

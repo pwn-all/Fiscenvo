@@ -935,7 +935,8 @@ async fn correct_held(
 #[serde(default)]
 struct ReissueIn {
     /// Art. 61(1) of the VAT law; default A: the supply as invoiced is cancelled and invoiced anew, so goods return
-    /// to stock with the credit note and leave again with the new invoice.
+    /// to stock with the credit note and leave again with the new invoice. Default C for goods that left on a delivery
+    /// note: they stay with the customer.
     reason_code: Option<String>,
     reason: Option<String>,
 }
@@ -970,8 +971,14 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     if orig.doc.input.reissue_blocked() {
         return Err(AppError::conflict(
             "linked_invoice",
-            "This invoice bills a delivery or sells an asset. Issue a credit note for the actual adjustment.",
+            "This invoice sells an asset. Issue a credit note for the actual adjustment.",
         ));
+    }
+    let delivered = orig.doc.input.bills_deliveries();
+    let reason_code = req.reason_code.unwrap_or_else(|| if delivered { "DL8.61.1.C" } else { "DL8.61.1.A" }.into());
+    // Goods of a delivery note that came back are not invoiced again.
+    if delivered && ["DL8.61.1.A", "DL8.61.1.D"].contains(&reason_code.as_str()) {
+        return Err(AppError::field("reason_code", "invalid"));
     }
     // Its credit note is issued at once: where this member's credit notes wait for approval, they go that way instead.
     if crate::approvals::needed(st, ctx, "credit_note", orig.doc.totals().tax_inclusive_aed).await? {
@@ -1010,7 +1017,6 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
         let _ = crate::trash::move_to_trash(st, ctx, "invoice", copy.id).await;
         return Err(e);
     }
-    let reason_code = req.reason_code.unwrap_or_else(|| "DL8.61.1.A".into());
     let issued = match invoices::credit_note_draft(st, ctx, id, None, Some(reason_code), req.reason, None).await {
         Ok((draft, _)) => {
             let issued = invoices::issue_one(st, ctx, draft.id).await;
@@ -1039,6 +1045,22 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     )
     .await;
     Ok(json!({ "credit_note": credit_note.to_json(None), "draft": copy.to_json(Some(&customer)) }))
+}
+
+/// Invoice `id` as it stands after its re-issues: the last issued copy (`InvoiceDoc::reissued_as`), itself while there is
+/// none. A debit note charging its VAT is no copy: a note of the invoice takes that back with it.
+pub(crate) fn last_issued(docs: &[Stored], id: Uuid) -> Uuid {
+    let get = |id: Uuid| docs.iter().find(move |d| d.id == id);
+    let (mut at, mut last) = (id, id);
+    for _ in 0..docs.len() {
+        let copy = get(at).and_then(|s| s.doc.reissued_as).and_then(get);
+        let Some(copy) = copy.filter(|c| c.doc.input.debit_note.is_none()) else { break };
+        at = copy.id;
+        if copy.issued() {
+            last = at;
+        }
+    }
+    last
 }
 
 /// Records (or clears) the invoice's replacement. The invoice may be written meanwhile (a payment, a status check):

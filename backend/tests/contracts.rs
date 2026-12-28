@@ -264,6 +264,54 @@ async fn contracts_files_terms_and_reminders() {
         .await;
     assert_eq!((supplier["party"].as_str(), supplier["state"].as_str()), (Some("supplier"), Some("expired")));
 
+    // --- A linked document deleted since: the contract is extended all the same, its link goes ---------
+    let expense = json!({ "date": "2026-12-01", "supplier_name": "Emaar Properties", "supplier_country": "AE",
+        "description": "Rent", "category": "rent", "currency": "AED", "net_amount": "1000", "vat_amount": "50",
+        "treatment": "standard", "recoverable_percent": "100", "payment_method": "bank_transfer" });
+    let expense = ceo.ok("POST", &format!("{base}/expenses"), Some(expense)).await["id"].clone();
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(bill(&json!(customer)))).await["id"].clone();
+    let lease = format!("{base}/contracts/{}", supplier["id"].as_str().unwrap());
+    for (path, field, gone, left, trash) in [
+        (&lease, "expense_ids", &expense, json!([]), "expenses"),
+        (&path, "invoice_ids", &draft, json!([invoice_id]), "invoices"),
+    ] {
+        let mut ids = left.as_array().unwrap().clone();
+        ids.push(gone.clone());
+        ceo.ok("PUT", path, Some(json!({ field: ids }))).await;
+        ceo.ok("DELETE", &format!("{base}/{trash}/{}", gone.as_str().unwrap()), None).await;
+        let extended = ceo.ok("PUT", path, Some(json!({ "end_date": "2027-12-31", field: ids }))).await;
+        assert_eq!((extended["end_date"].as_str(), &extended[field]), (Some("2027-12-31"), &left));
+        let (status, err) = ceo.call("PUT", path, Some(json!({ field: ids }))).await;
+        let got = (status, err["fields"][field].as_str());
+        assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "a link made now: {err}");
+    }
+
+    // --- One that renews by itself runs on by its own length, its reminders too -------------------------
+    let year = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).year();
+    let auto = json!({ "file": data_url, "filename": "care.pdf", "customer_id": customer, "title": "Maintenance",
+        "start_date": "2024-01-01", "end_date": "2024-12-31", "renewal": "auto", "notice_days": 60 });
+    let auto = ceo.ok("POST", &format!("{base}/contracts"), Some(auto)).await;
+    let (term, notice) = (format!("{year}-12-31"), format!("{year}-11-01"));
+    assert_eq!(
+        (auto["state"].as_str(), auto["end_date"].as_str(), auto["term_end"].as_str(), auto["notice_date"].as_str()),
+        (Some("active"), Some("2024-12-31"), Some(&*term), Some(&*notice))
+    );
+    let auto: uuid::Uuid = auto["id"].as_str().unwrap().parse().unwrap();
+    sqlx::query("UPDATE contracts SET end_date = DATE '2024-12-31', notice_date = DATE '2024-11-01' WHERE id = $1")
+        .bind(auto)
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let stored: (time::Date, time::Date) = sqlx::query_as("SELECT end_date, notice_date FROM contracts WHERE id = $1")
+        .bind(auto)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!((stored.0.to_string(), stored.1.to_string()), (term, notice), "moved on by the company's next visit");
+    // Out of the way of the reminders below, on whatever day this runs.
+    ceo.ok("DELETE", &format!("{base}/contracts/{auto}"), None).await;
+
     // --- Reminders: notice date within a week, once ---------------------------------------------------
     let today = time::OffsetDateTime::now_utc().date();
     let soon = today + time::Duration::days(3);

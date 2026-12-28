@@ -103,7 +103,8 @@ on the document (`credit_check`, outcome `overridden`, with who and when) and th
 **Exposure** is what the customer owes as of today in the UAE (in AED, each document at its own rate). An issued
 invoice counts from the moment it is issued, even dated ahead; credit notes, payments and write-offs lower the balance
 only from their effective dates. Add, with `include_orders`, what its confirmed sales orders still hold that no invoice bills yet
-(an order invoiced in full holds nothing, also when its goods came back and were credited; an advance credited is held again),
+(an order invoiced in full holds nothing, also when its goods came back and were credited; an advance credited, and work or
+goods a credit note gave back to be billed again, are held again until the order is closed),
 plus the new document (what it leaves owing). The limit itself is allowed (AED 1,050.00 against 1,050 passes; 1,050.01
 does not). Checked on:
 

@@ -10876,7 +10876,7 @@ export const zh: Record<string, string> = {
   "sub.cancelled_toast": "订阅已取消",
   "err.nothing_to_credit": "在抵扣之前，先开具本期的发票。",
   "sub.two_drafts": "在计划历史记录中查看两份草稿、一张发票和一张贷项通知单。",
-  "v.beyond_next_period": "请选择一个不晚于下一个计费周期结束日的日期。",
+  "v.beyond_next_period": "下一张发票就会按新价格开具。请在该发票生成后再录入此变更，或选择更早的日期。",
   "sub.report_title": "订阅",
   "sub.report_intro": "每月月底的月经常性收入（MRR，迪拉姆，不含增值税）及其变动原因。",
   "sub.from_month": "从",

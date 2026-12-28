@@ -147,8 +147,10 @@ removed. Uploads are rate limited (100 per user per hour). A contract is with a 
 
 Terms: title, parties, subject, value and currency, start and end date, renewal (`none`, `auto`,
 `manual`), notice period in days and status (`active`, `terminated`; an active contract past its end
-date reads as `expired`). Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
-contracts (each is checked to exist, at most 200). A contract and its invoices are the same customer's: another's
+date reads as `expired`). A contract with renewal `auto` stays active: its end and notice date move on by its own length
+(whole months in calendar months, else in days; it needs a start date) until the end lies ahead. `term_end` and `notice_date` give those of the
+running term, `end_date` stays as entered. The reminders follow from the company's next visit. Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
+contracts (each is checked to exist, at most 200; one from before whose document was deleted since is dropped on save). A contract and its invoices are the same customer's: another's
 invoice is refused (`422 invoice_ids: other_customer`), and a link goes when the contract or the draft invoice is given
 to another customer. An edit is partial: a field left out keeps its
 value, while `null` or an empty string clears it (the end date and notice period with their reminder).
@@ -272,7 +274,7 @@ All paths are under `/api/companies/:cid`.
 
 `Deal` adds to its fields `stage_name`, `stage_kind`, `probability` (effective),
 `probability_override`, `weighted_value`, `customer_name`, `owner_name`, `history`, `quote_ids`,
-`invoice_ids`. `Contract` adds `state`, `customer_name`, `mime`, `size`, `suggestion`.
+`invoice_ids`. `Contract` adds `state`, `term_end`, `notice_date`, `customer_name`, `mime`, `size`, `suggestion`.
 
 `Task` is `{id, title, notes, customer_id, deal_id, assignee_id, assignee_name, due_date, due_at, done,
 overdue, source, created_at}`; `due_at` (RFC 3339, `null` for a date-only task) wins over `due_date` on

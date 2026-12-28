@@ -460,6 +460,7 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     excise::index_declarations(&mut *st.db.acquire().await?, ctx).await?;
     crate::sanctions::catch_up(st, ctx).await?;
     crate::tax_account::seal_existing(st, ctx).await?;
+    contracts::renew(st, ctx).await?;
     if paused(&st.db, ctx.id).await? {
         crate::direct_debits::index_forms(st, ctx).await?;
         return Ok(json!({ "skipped": "restored" }));

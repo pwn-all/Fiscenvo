@@ -731,12 +731,16 @@ async fn deliveries_undo_bill_and_portal_follow_what_left() {
     let (status, err) = b.call("POST", &cancel(&dn1), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
     assert_eq!(b.ok("POST", &cancel(&dn2), None).await["status"], "cancelled");
-    // All delivered units are already invoiced. A second draft cannot take the delivery from the first.
+    // Credited and re-issued, the copy bills the same delivery: the goods stay with the customer.
     let invoices = format!("{base}/invoices");
-    let before = b.ok("GET", &invoices, None).await;
-    let (status, err) = b.call("POST", &format!("{invoices}/{inv2}/reissue"), Some(json!({}))).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("linked_invoice")));
-    assert_eq!(b.ok("GET", &invoices, None).await, before);
+    let (status, err) =
+        b.call("POST", &format!("{invoices}/{inv2}/reissue"), Some(json!({ "reason_code": "DL8.61.1.A" }))).await;
+    assert_eq!((status, err["fields"]["reason_code"].as_str()), (unprocessable, Some("invalid")));
+    let out = b.ok("POST", &format!("{invoices}/{inv2}/reissue"), Some(json!({}))).await;
+    assert_eq!(out["credit_note"]["credit_note"]["reason_code"], "DL8.61.1.C");
+    b.ok("POST", &format!("{invoices}/{}/issue", id(&out["draft"])), None).await;
+    let (status, err) = b.call("POST", &cancel(&dn1), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
     // Delivered at once or not at all: a refused delivery leaves no draft note behind.
     let count =
         async |b: &mut Browser| b.ok("GET", &format!("{base}/delivery-notes"), None).await.as_array().unwrap().len();
@@ -1533,4 +1537,192 @@ async fn certificates_add_up_to_the_contract() {
     let note = id(&b.ok("POST", &format!("{base}/invoices/{last}/credit-note"), None).await);
     let note = b.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
     assert_eq!((dec(&note["totals"]["tax_exclusive"]), dec(&note["totals"]["tax_total"])), (d("10.10"), d("0.50")));
+}
+
+/// Works of 100,000: certified at 60%, then 10,000 of it credited, by the quantity or as an amount. 50% is billed, and
+/// the rest of the contract is 50,000 with VAT of 2,500: the sales come to 100,000 and the VAT to 5,000.
+#[tokio::test]
+async fn what_a_credit_note_takes_off_a_certificate_is_billed_again() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    for (k, (quantity, price)) in [("0.1", "100000"), ("1", "10000")].into_iter().enumerate() {
+        let body = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+            "transaction_flags": "00000000", "lines": [{ "description": "Fit-out", "item_type": "S", "quantity": "1",
+            "unit_code": "LS", "unit_price": "100000", "tax_category": "S" }] });
+        let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+        let order = format!("{base}/sales-orders/{order}");
+        b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+        let percent = |p: &str| Some(json!({ "percent": p }));
+        let first = id(&b.ok("POST", &format!("{order}/invoice"), percent("60")).await);
+        b.ok("POST", &format!("{base}/invoices/{first}/issue"), None).await;
+        let mut note = b.ok("POST", &format!("{base}/invoices/{first}/credit-note"), None).await;
+        (note["lines"][0]["quantity"], note["lines"][0]["unit_price"]) = (json!(quantity), json!(price));
+        let path = format!("{base}/invoices/{}", id(&note));
+        b.ok("PUT", &path, Some(note)).await;
+        let note = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(dec(&note["totals"]["tax_exclusive"]), d("10000"));
+
+        let shown = b.ok("GET", &order, None).await;
+        let c = &shown["contract"];
+        assert_eq!((dec(&c["certified"]), dec(&c["percent"]), dec(&c["to_bill"])), (d("50000"), d("50"), d("50000")));
+        assert_eq!((dec(&shown["progress"][0]["invoiced"]), shown["to_invoice"].as_bool()), (d("0.5"), Some(true)));
+        let (status, err) = b.call("POST", &format!("{order}/invoice"), percent("50")).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_invoice")), "{err}");
+        let rest = id(&b.ok("POST", &format!("{order}/invoice"), percent("100")).await);
+        let rest = b.ok("POST", &format!("{base}/invoices/{rest}/issue"), None).await;
+        assert_eq!((dec(&rest["totals"]["tax_exclusive"]), dec(&rest["totals"]["tax_total"])), (d("50000"), d("2500")));
+        let c = &rest["certificate"];
+        assert_eq!((dec(&c["previous"]), dec(&c["to_date"]), c["number"].as_u64()), (d("50000"), d("100000"), Some(2)));
+        let shown = b.ok("GET", &order, None).await;
+        assert_eq!((dec(&shown["contract"]["to_bill"]), shown["invoiced"].as_str()), (d("0"), Some("full")));
+        let (status, _) = b.call("POST", &format!("{order}/invoice"), percent("100")).await;
+        assert_eq!(status, StatusCode::CONFLICT);
+        let (books, contracts) = (trial(&mut b, &base).await, Decimal::from(k as u64 + 1));
+        assert_eq!(account(&books, "4000"), d("-100000") * contracts);
+        assert_eq!(account(&books, "2100"), d("-5000") * contracts);
+    }
+}
+
+/// Ten reams at 25 delivered and invoiced; the customer refuses the invoice for its order number. Credited for its price,
+/// the delivery waits for an invoice again; the new one is taxed today, as the credit note was. Stock and cost of sales
+/// moved once. The same with credit and re-issue. Reams that come back leave the order fulfilled.
+#[tokio::test]
+async fn a_credited_delivery_is_invoiced_again_without_moving_stock() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let mut body = order_body(&oasis, &paper);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+    let order = format!("{base}/sales-orders/{order}");
+    b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let left = today() - Duration::days(2);
+    let note = json!({ "date": left.to_string(), "deliver": true });
+    let note = id(&b.ok("POST", &format!("{order}/deliver"), Some(note)).await);
+    let bill = async |b: &mut Browser| {
+        let draft = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+        b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await
+    };
+    let credit = async |b: &mut Browser, invoice: &str, reason: &str| {
+        let mut cn = b.ok("POST", &format!("{base}/invoices/{invoice}/credit-note"), None).await;
+        cn["credit_note"]["reason_code"] = json!(reason);
+        let path = format!("{base}/invoices/{}", id(&cn));
+        b.ok("PUT", &path, Some(cn)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    };
+    // On hand, cost of sales, sales; the order's invoicing and the units its delivery waits to be invoiced for.
+    let state = async |b: &mut Browser| {
+        let item = b.ok("GET", &format!("{base}/items/{paper}"), None).await;
+        let books = trial(b, &base).await;
+        let shown = b.ok("GET", &order, None).await;
+        let report = b.ok("GET", &format!("{base}/sales-orders/report?view=uninvoiced"), None).await;
+        let waits: Decimal = report["rows"].as_array().unwrap().iter().map(|r| dec(&r["quantity"])).sum();
+        let whole = |v: Decimal| i64::try_from(v).unwrap();
+        (
+            [dec(&item["stock"]["on_hand"]), account(&books, "5000"), account(&books, "4000"), waits].map(whole),
+            shown["invoiced"].as_str().unwrap().to_string(),
+            shown["deadline"].as_str().map(str::to_string),
+        )
+    };
+    let first = bill(&mut b).await;
+    assert_eq!(first["supply_date"], left.to_string());
+    let billed = ([90, 100, -250, 0], "full".to_string(), None);
+    assert_eq!(state(&mut b).await, billed);
+    credit(&mut b, &id(&first), "DL8.61.1.C").await;
+    let due = (left + Duration::days(14)).to_string();
+    assert_eq!(state(&mut b).await, ([90, 100, 0, 10], "none".to_string(), Some(due)));
+    let second = bill(&mut b).await;
+    assert_eq!(
+        (second["supply_date"].is_null(), second["delivery"]["date"].as_str(), dec(&second["totals"]["tax_exclusive"])),
+        (true, Some(&*left.to_string()), Decimal::from(250))
+    );
+    assert_eq!(state(&mut b).await, billed);
+    let out = b.ok("POST", &format!("{base}/invoices/{}/reissue", id(&second)), Some(json!({}))).await;
+    let third = b.ok("POST", &format!("{base}/invoices/{}/issue", id(&out["draft"])), None).await;
+    assert_eq!(state(&mut b).await, billed);
+    let (status, err) = b.call("POST", &format!("{base}/delivery-notes/{note}/cancel"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoiced")));
+    credit(&mut b, &id(&third), "DL8.61.1.D").await;
+    assert_eq!(state(&mut b).await, ([100, 0, 0, 0], "full".to_string(), None));
+}
+
+/// Serials X and Y of one delivery on an invoice each: once the first is credited, its new invoice names X again.
+#[tokio::test]
+async fn a_delivery_billed_again_names_its_own_serials() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let day = |n: i64| (today() - Duration::days(n)).to_string();
+    let laptop = json!({ "name": "Laptop", "item_type": "G", "unit_code": "H87", "price": "3000", "hs_code": "847130",
+                         "track_stock": true, "tracking": "serial" });
+    let laptop = id(&b.ok("POST", &format!("{base}/items"), Some(laptop)).await);
+    let both = json!([{ "lot": "X", "quantity": "1" }, { "lot": "Y", "quantity": "1" }]);
+    let receipt = json!({ "kind": "receipt", "date": day(30), "quantity": "2", "unit_cost": "2000", "lots": both });
+    b.ok("POST", &format!("{base}/items/{laptop}/movements"), Some(receipt)).await;
+    let mut body = order_body(&oasis, &laptop);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    (body["lines"][0]["quantity"], body["lines"][0]["hs_code"]) = (json!("2"), json!("847130"));
+    let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+    let order = format!("{base}/sales-orders/{order}");
+    b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let note = json!({ "date": day(3), "deliver": true, "lines": [{ "line": 0, "quantity": "2", "lots": both }] });
+    b.ok("POST", &format!("{order}/deliver"), Some(note)).await;
+    let serials = |doc: &Value| -> Vec<String> {
+        let lots = doc["lines"][0]["lots"].as_array().unwrap();
+        lots.iter().map(|l| l["lot"].as_str().unwrap().to_string()).collect()
+    };
+    let mut sold = Vec::new();
+    for lot in ["X", "Y"] {
+        let path = format!("{base}/invoices/{}", id(&b.ok("POST", &format!("{order}/invoice"), None).await));
+        let mut draft = b.ok("GET", &path, None).await;
+        draft["lines"][0]["quantity"] = json!("1");
+        b.ok("PUT", &path, Some(draft)).await;
+        let issued = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(serials(&issued), [lot], "{issued}");
+        sold.push(path);
+    }
+    let note = id(&b.ok("POST", &format!("{}/credit-note", sold[0]), None).await);
+    b.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    let again = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+    let again = b.ok("POST", &format!("{base}/invoices/{again}/issue"), None).await;
+    assert_eq!(serials(&again), ["X"], "{again}");
+}
+
+/// Ten reams delivered while a list sold them at 20, invoiced after its last day: 200, not the catalogue's 250.
+#[tokio::test]
+async fn a_delivery_note_is_priced_on_its_own_day() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let day = |n: i64| (today() - Duration::days(n)).to_string();
+    let list = json!({ "name": "Trade", "currency": "AED", "valid_from": day(30), "valid_to": day(1),
+                       "items": [{ "item_id": paper, "min_quantity": "10", "price": "20" }] });
+    let list = b.ok("POST", &format!("{base}/price-lists"), Some(list)).await["id"].clone();
+    let path = format!("{base}/customers/{oasis}");
+    let mut buyer = b.ok("GET", &path, None).await;
+    buyer["price_list_id"] = list;
+    b.ok("PUT", &path, Some(buyer)).await;
+    let note = json!({ "customer_id": oasis, "date": day(2), "lines": [{ "item_id": paper, "quantity": "10" }] });
+    let note = b.ok("POST", &format!("{base}/delivery-notes"), Some(note)).await;
+    let note = format!("{base}/delivery-notes/{}", note["id"].as_str().unwrap());
+    b.ok("POST", &format!("{note}/deliver"), Some(json!({}))).await;
+    let draft = b.ok("POST", &format!("{note}/invoice"), None).await["invoice_id"].clone();
+    let draft = b.ok("GET", &format!("{base}/invoices/{}", draft.as_str().unwrap()), None).await;
+    assert_eq!(
+        (dec(&draft["lines"][0]["unit_price"]), dec(&draft["totals"]["tax_exclusive"]), draft["supply_date"].as_str()),
+        (Decimal::from(20), Decimal::from(200), Some(&*day(2)))
+    );
 }

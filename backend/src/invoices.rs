@@ -700,9 +700,14 @@ pub(crate) fn retention_lines(lines: &[Line], r: &Retention) -> Vec<Line> {
 }
 
 impl InvoiceInput {
-    /// A replacement draft cannot take over an already billed delivery or a recorded disposal.
+    /// A replacement draft cannot take over a recorded disposal.
     pub(crate) fn reissue_blocked(&self) -> bool {
-        self.lines.iter().any(|l| l.order_line.is_some() || l.asset_id.is_some())
+        self.lines.iter().any(|l| l.asset_id.is_some())
+    }
+
+    /// Bills goods that left on a delivery note: the invoice moved no stock, so its re-issue brings none back.
+    pub(crate) fn bills_deliveries(&self) -> bool {
+        self.lines.iter().any(|l| l.order_line.is_some() && l.item_type != "S")
     }
 
     /// A percentage on the document is of the work, retention left off it included.

@@ -352,7 +352,7 @@
 									<Icon name="file" size={20} />
 									<span class="grow stack tight">
 										<span class="strong">{c.title}</span>
-										<span class="small muted">{c.filename}{#if c.end_date}{' · '}{t('ctr.until', { date: date(c.end_date) })}{/if}</span>
+										<span class="small muted">{c.filename}{#if c.term_end}{' · '}{t('ctr.until', { date: date(c.term_end) })}{/if}</span>
 									</span>
 									{#if c.suggestion}<span class="badge info">AI</span>{/if}
 									<span class="badge" class:ok={c.state === 'active'} class:warn={c.state === 'expired'}>{tc('ctr.status', c.state)}</span>
