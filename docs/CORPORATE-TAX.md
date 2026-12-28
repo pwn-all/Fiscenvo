@@ -589,7 +589,8 @@ line shows it (`recaptured`; reason `impairment_deducted` when nothing is left e
 Business Relief, or one the realisation basis leaves out, was not deducted. An approved or filed return that exempted all of
 it is named by `ct_filed_return_impairment` until a disclosure of it or a row in a later return corrects it (test
 `an_impairment_deducted_before_is_taken_back`). In a Tax Group each earlier period is worked out with the members and the
-realisation basis it had: a member that joins later does not make an impairment of a filed year exempt (test
+realisation basis it had, a filed one with the accounts the election named then (test
+`an_impairment_the_election_left_out_of_a_group_return_is_not_taken_back`): a member that joins later does not make an impairment of a filed year exempt (test
 `an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_member_joins`). Record the impairment in the return that deducts it, also while the
 holding does not qualify.
 
@@ -637,9 +638,14 @@ still change when a later acquisition needs another one.
 **Once.** An impairment or exchange difference of a participation that is both a row of the return and on an account of the
 election leaves taxable income once: as exempt when the holding qualifies (line 9; the election's line leaves it out),
 else as unrealised (line 6). The row is on those accounts when they hold its amount in the period, as one entry (whatever
-else nets the account; entries reversed in the period aside) or as the whole result of an account, alone or with the other
-rows; the line says so (`election`). Other entries there that can hold it raise `ct_participation_unrealised`: enter the row as
-booked. The user's own `exempt_income` cannot take
+else nets the account; an entry and its reversal in the period aside: the journal reversed from it, not another entry of the
+same amount) or as the whole result of an account, alone or with the other
+rows; the line says so (`election`). Other entries there that can hold it raise `ct_participation_unrealised`, for an impairment also when
+the holding does not qualify, as its later income would be taxed for it: enter the row as
+booked, and take the row of a reversed entry out. A group's report lists such holdings (`participation_unrealised`), also for
+an impairment of an earlier period not yet taken back. A group return filed before the app kept the election's accounts is
+read with those named now; when they leave out another amount than the return did, the holding is listed: name the
+accounts it was filed with as well. The user's own `exempt_income` cannot take
 out a gain the election already does. AED 900,000 of profit after an exempt impairment of 100,000 is taxed on AED 1m
 (56,250) with the row, the election or both (test `an_impairment_leaves_taxable_income_once`).
 
@@ -1392,7 +1398,7 @@ predates MD229.
 | PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED }, relief_kept?: <id>[], realisation?: { option, from, accounts, approved_ref? }, revision? }`; without `relief_kept` it stays as it is; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; PUT `422 tax_group.pre_grouping_losses.<id>: required` for a company admitted again without its figure (0 too); DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/groups/:id/tax-group/pre-grouping?company&joined_on?` | owner of the group and of `company`, session | `{ admitted_again, amount, source: own_return \| group_return \| null, period_start, period_end }`: whether a figure is required, and the latest unused Tax Losses the app has of the company before its joining day (default today), from its own last Corporate Tax return marked filed or the group's return of its earlier stay ([above](#tax-groups)); `422 joined_on: invalid_date` |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
-| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[], pre_grouping_filed[], transfers_due[], participation_clawbacks: { company, holding }[] }` or the file |
+| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[], pre_grouping_filed[], transfers_due[], participation_clawbacks: { company, holding }[], participation_unrealised: { company, holding }[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference?, revision? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future; 409 `group_changed` when the group changed while it was worked out, or with the report's `revision` once the group or its figures changed since); DELETE `?start=&revision=` → 204 (409 `disclosed`, `group_changed`) |
 | POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference, revision?, tax_assessment? }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[], revision }`; with the preview's `revision` the record is refused (`409 group_changed`) when the group changed or it no longer works out so (route and R&D credit used by later returns included); a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership, owner, held_since }[] }`; PUT `{ from, to, period_start, amount, ownership, owner, held_since, confirmed }` (amount 0 takes it back) → the same |

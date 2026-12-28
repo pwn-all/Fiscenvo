@@ -3930,7 +3930,9 @@ struct Replay {
 
 /// Passes the impairments `deducted` before their holding qualified (Art. 23(6)(b)) through the return `past`, as `kept`
 /// (its figures approved, or corrected by a disclosure) or worked out: whether what was kept exempts income that had to
-/// be taxed. `others`: the holdings of the other members of its Tax Group.
+/// be taxed. `others`: the holdings of the other members of its Tax Group. `asked`: the holdings whose impairment
+/// joins `deducted` though the realisation basis may have left it out; all of them where its accounts `changed` since.
+#[allow(clippy::too_many_arguments)]
 fn pass_impairments(
     books: &ledger::Books,
     profile: &corporate_tax::Profile,
@@ -3938,6 +3940,8 @@ fn pass_impairments(
     past: &Ctx,
     kept: Option<&Value>,
     deducted: &mut crate::participations::Deducted,
+    changed: bool,
+    asked: &mut Vec<Uuid>,
 ) -> bool {
     use crate::participations::{Line, recapture};
     let mut lines: Vec<Line> = match kept {
@@ -3947,12 +3951,15 @@ fn pass_impairments(
             corporate_tax::participation_lines(books, profile, others, (p.start, p.end), income, deducted).0
         }
     };
+    let unsure = |l: &&Line| l.kind == "impairment" && !l.exempt && !l.election && (l.unmatched || changed);
+    asked.extend(lines.iter().filter(unsure).map(|l| l.participation));
     recapture(&mut lines, deducted, true)
 }
 
 /// The impairments of a Tax Group member's holdings deducted before the period starting `before` and not yet taken back
 /// (`pass_impairments`): on its own until its stay began on `since`, from then on with the election of the group and the
-/// holdings of the other members in each of its periods (`group`).
+/// holdings of the other members in each of its periods (`group`). And the holdings the user is asked about
+/// (`pass_impairments`; `changed`: the accounts of the group's election are not those of a filed period's return).
 /// shortcut: a member that left since and is out of the user's reach is left out, keep the balances with the filed return
 /// if holdings that qualify only together with one appear in practice.
 pub(crate) async fn impairments_into(
@@ -3961,12 +3968,13 @@ pub(crate) async fn impairments_into(
     books: &ledger::Books,
     profile: &corporate_tax::Profile,
     group: impl Fn(&Period) -> (corporate_tax::Profile, Vec<crate::participations::Participation>),
+    changed: impl Fn(&Period) -> bool,
     since: Date,
     before: Date,
-) -> AppResult<crate::participations::Deducted> {
-    let mut out = crate::participations::Deducted::new();
+) -> AppResult<(crate::participations::Deducted, Vec<Uuid>)> {
+    let (mut out, mut asked) = (crate::participations::Deducted::new(), Vec::new());
     if profile.participations.is_empty() {
-        return Ok(out);
+        return Ok((out, asked));
     }
     let s = require_settings(st, ctx).await?;
     let corrected = ct_disclosed(st, ctx, None).await?;
@@ -3974,16 +3982,18 @@ pub(crate) async fn impairments_into(
         let past = load(st, ctx, "ct", q).await?;
         if q.start >= since {
             let (profile, others) = group(&q);
-            pass_impairments(books, &profile, &others.iter().collect::<Vec<_>>(), &past, None, &mut out);
+            let others = others.iter().collect::<Vec<_>>();
+            pass_impairments(books, &profile, &others, &past, None, &mut out, changed(&q), &mut asked);
             continue;
         }
         let kept = corrected.get(&q.start).or(carried_from(&past));
         // Small Business Relief deducts and exempts nothing (Art. 21(2)).
         if !kept.and_then(ct_result).map_or(past.data.sbr_elected, |r| r.sbr_applied || !r.taxable_person) {
-            pass_impairments(books, profile, &[], &past, kept, &mut out);
+            pass_impairments(books, profile, &[], &past, kept, &mut out, false, &mut asked);
         }
     }
-    Ok(out)
+    asked.retain(|id| out.get(id).is_some_and(|left| *left > Decimal::ZERO));
+    Ok((out, asked))
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
@@ -4048,7 +4058,7 @@ async fn ct_replay(
             }
             let past = load(st, ctx, "ct", q).await?;
             gaps.extend(&tp_carried(st, ctx, profile, &past, &groups, corrected, |_| false).await?);
-            pass_impairments(books, profile, &[], &past, None, &mut deducted);
+            pass_impairments(books, profile, &[], &past, None, &mut deducted, false, &mut Vec::new());
             continue;
         }
         invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, q.start));
@@ -4114,7 +4124,9 @@ async fn ct_replay(
         // Small Business Relief deducts and exempts nothing (Art. 21(2)).
         if result.taxable_person && !result.sbr_applied {
             let kept = corrected.get(&q.start).or(approved);
-            if pass_impairments(books, profile, &[], &past, kept, &mut deducted) && !corrected.contains_key(&q.start) {
+            if pass_impairments(books, profile, &[], &past, kept, &mut deducted, false, &mut Vec::new())
+                && !corrected.contains_key(&q.start)
+            {
                 impairment_missed.push(q.start);
             }
         }
@@ -4462,7 +4474,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_participation_not_exempt", "warning", not_exempt);
     // An impairment or exchange difference that may also be among those the election's accounts leave out, under another
     // amount: only the user knows.
-    let unclear = participation_lines.iter().filter(|l| l.exempt && l.unmatched).map(|l| l.name.clone()).collect();
+    let unclear = participation_lines.iter().filter(|l| l.unclear()).map(|l| l.name.clone()).collect();
     if r.basis == corporate_tax::Basis::Accrual {
         check(&mut checks, "ct_participation_unrealised", "warning", unclear);
     }

@@ -373,6 +373,8 @@ export type TaxGroupReport = {
 	transfers_due?: GroupTransfer[];
 	/** Members' holdings that fell below the minimum interest within a year (Art. 23(10)). */
 	participation_clawbacks?: { company: string; holding: string }[];
+	/** Members' holdings with an impairment or exchange difference the realisation basis may leave out too (Art. 20(3)). */
+	participation_unrealised?: { company: string; holding: string }[];
 };
 
 /** A group return's figures before or after a voluntary disclosure (backend `disclosures::shown`). */

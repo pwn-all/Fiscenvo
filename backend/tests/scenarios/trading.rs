@@ -784,7 +784,11 @@ struct InternalSale {
     co: Co,
     group: String,
     buyer: String,
+    /// The buyer as the seller's customer, and its own customer.
+    inside: String,
     outside: String,
+    /// The seller's products and the buyer's.
+    sources: Vec<String>,
     items: Vec<String>,
 }
 
@@ -804,7 +808,7 @@ impl InternalSale {
         };
         let inside = id(&u.post(&format!("{seller}/customers"), contact("Buyer LLC", b)).await);
         let outside = id(&u.post(&format!("{buyer}/customers"), contact("Client LLC", "100999888700003")).await);
-        let (mut items, mut lines) = (vec![], vec![]);
+        let (mut sources, mut items, mut lines) = (vec![], vec![], vec![]);
         for (i, cost) in costs.iter().enumerate() {
             let item = json!({"name":format!("Scanner {i}"),"sku":format!("SCAN-{i}"),"item_type":"G","unit_code":"H87","hs_code":"847130","price":"100","track_stock":true});
             let a_item = id(&u.post(&format!("{seller}/items"), item.clone()).await);
@@ -815,6 +819,7 @@ impl InternalSale {
             )
             .await;
             lines.push(Self::line(&a_item));
+            sources.push(a_item);
         }
         let invoices = format!("{seller}/invoices");
         if delivery {
@@ -847,7 +852,7 @@ impl InternalSale {
             )
             .await;
         }
-        Some(Self { co, group, buyer, outside, items })
+        Some(Self { co, group, buyer, inside, outside, sources, items })
     }
 
     fn line(item: &str) -> Value {
@@ -855,8 +860,12 @@ impl InternalSale {
     }
 
     async fn resell(&mut self, i: usize) {
+        self.resell_on(i, "2026-04-01").await;
+    }
+
+    async fn resell_on(&mut self, i: usize, day: &str) {
         let url = format!("{}/invoices", self.buyer);
-        let invoice=id(&self.co.owner.post(&url,json!({"customer_id":self.outside,"issue_date":"2026-04-01","kind":"invoice","currency":"AED","payment_means":"30",
+        let invoice=id(&self.co.owner.post(&url,json!({"customer_id":self.outside,"issue_date":day,"kind":"invoice","currency":"AED","payment_means":"30",
             "lines":[Self::line(&self.items[i])]})).await);
         self.co.owner.post(&format!("{url}/{invoice}/issue"), json!({})).await;
     }
@@ -983,6 +992,58 @@ async fn intercompany_write_down_is_limited_to_group_cost() {
     g.resell(0).await;
     assert_eq!(g.account("2026-04-30", "1200").await, Decimal::ZERO);
     assert_eq!(g.profit("2026-04-01", "2026-04-30").await, dec("20"));
+}
+
+/// The buyer resells the scanner the day before its receipt from the other member is recorded: nothing is left in the
+/// group's stock, and the group earned 100 - 80, also in its Tax Group.
+#[tokio::test]
+async fn intercompany_goods_resold_before_their_receipt_leave_nothing() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let settings = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+    for base in [&g.buyer, &g.co.base] {
+        g.co.owner.put(&format!("{base}/tax-settings"), settings.clone()).await;
+    }
+    let url = format!("/api/groups/{}", g.group);
+    let buyer = g.buyer.rsplit('/').next().unwrap();
+    let tax_group = json!({"parent":g.co.cid,"effective_from":"2026-01-01","ownership":{(buyer):"100"}});
+    g.co.owner.put(&format!("{url}/tax-group"), tax_group).await;
+    g.resell_on(0, "2026-03-01").await;
+    assert_eq!(g.account("2026-03-31", "1200").await, Decimal::ZERO);
+    assert_eq!(g.account("2026-03-31", "5000").await, dec("80"));
+    assert_eq!(g.profit("2026-03-01", "2026-03-31").await, dec("20"));
+    let r = g.co.owner.get(&format!("{url}/corporate-tax?start=2026-01-01")).await;
+    assert_eq!(d(&r["result"]["accounting_income"]), dec("20"));
+}
+
+/// A second scanner, sold inside the group for 100 (cost 80), comes in at the order's 90; both are written down from 190 to
+/// 160, and the bill then charges 100: 10 more, a loss of the buyer. The group's two scanners cost it 160 all along.
+#[tokio::test]
+async fn intercompany_bill_after_a_write_down_leaves_the_group_cost() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let (seller, buyer) = (g.co.base.clone(), g.buyer.clone());
+    let u = &mut g.co.owner;
+    let bought = json!({"date":"2026-03-03","kind":"receipt","quantity":"1","unit_cost":"80"});
+    u.post(&format!("{seller}/items/{}/movements", g.sources[0]), bought).await;
+    let sale = json!({"customer_id":g.inside,"issue_date":"2026-03-05","kind":"invoice","currency":"AED",
+        "payment_means":"30","lines":[InternalSale::line(&g.sources[0])]});
+    let invoice = id(&u.post(&format!("{seller}/invoices"), sale).await);
+    let number = u.post(&format!("{seller}/invoices/{invoice}/issue"), json!({})).await["number"].clone();
+    let mut line = InternalSale::line(&g.items[0]);
+    line["unit_price"] = json!("90");
+    let po = json!({"supplier":{"name":"Seller LLC","trn":"100123456700003"},"issue_date":"2026-03-05","currency":"AED",
+        "lines":[line]});
+    let order = format!("{buyer}/purchase-orders/{}", id(&u.post(&format!("{buyer}/purchase-orders"), po).await));
+    u.post(&format!("{order}/mark-sent"), json!({})).await;
+    u.post(&format!("{order}/receive"), json!({"date":"2026-03-05","lines":[{"line":0,"quantity":"1"}]})).await;
+    let down = json!({"date":"2026-03-06","kind":"value","value":"-30","reason":"NRV review"});
+    u.post(&format!("{buyer}/items/{}/movements", g.items[0]), down).await;
+    let bill = json!({"date":"2026-03-10","document_number":number,
+        "lines":[{"line":0,"quantity":"1","unit_price":"100"}]});
+    u.post(&format!("{order}/bill"), bill).await;
+    check_books(u, &buyer, "2026-03-31", "billed after the write-down", Expect::default()).await;
+    assert_eq!(g.account("2026-03-31", "1200").await, dec("160"));
+    assert_eq!(g.account("2026-03-31", "5100").await, Decimal::ZERO);
+    assert_eq!(g.profit("2026-03-01", "2026-03-31").await, Decimal::ZERO);
 }
 
 #[tokio::test]

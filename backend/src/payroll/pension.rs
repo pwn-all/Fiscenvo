@@ -88,7 +88,8 @@ pub struct Contribution {
 impl Contribution {
     /// What of these contributions of a month, booked by its run, a service that ended on `last` within it does not owe,
     /// below 0; `None`: nothing. Under Law 7/1999 Art. 10(b) the partial final month does not count at all, under Decree-Law
-    /// 57/2023 Art. 11(3) it counts in full, and the other funds count its days (`for_salary`).
+    /// 57/2023 Art. 11(3) it counts in full, and the other funds count its days (`for_salary`): on the pay of those days
+    /// where it changed within the line (`data`: the employee as the line paid them), unless the salary was typed.
     pub(super) fn not_owed(
         &self,
         insurance: Pension,
@@ -97,7 +98,9 @@ impl Contribution {
         last: Date,
     ) -> Option<Contribution> {
         insurance.rates().filter(|r| r.scheme == self.scheme)?;
-        let due = insurance.counting(Some(self)).for_salary(data, from, last, last).unwrap_or_default();
+        let by_days = insurance.scheme != "gpssa" && !self.typed && !data.pay_before.is_empty();
+        let insurance = if by_days { Pension { salary: None, ..insurance } } else { insurance.counting(Some(self)) };
+        let due = insurance.for_salary(data, from, last, last).unwrap_or_default();
         let back = Contribution {
             employee: due.employee - self.employee,
             employer: due.employer - self.employer,
@@ -407,9 +410,13 @@ impl Left {
         [whole.employee, whole.employer, whole.government]
     }
 
+    /// A share whose rate is zero there (no government support from AED 20,000) is used up with the others.
     fn less(&mut self, e: &Employee, c: &Contribution) {
-        for ((left, whole), x) in self.0.iter_mut().zip(Self::whole(e, c)).zip([c.employee, c.employer, c.government]) {
-            *left -= x.checked_div(whole).unwrap_or_default();
+        let mut parts = Self::whole(e, c).into_iter().zip([c.employee, c.employer, c.government]);
+        let parts: [_; 3] = std::array::from_fn(|_| parts.next().and_then(|(whole, x)| x.checked_div(whole)));
+        let most = parts.iter().flatten().copied().max_by_key(Decimal::abs).unwrap_or_default();
+        for (left, part) in self.0.iter_mut().zip(parts) {
+            *left -= part.unwrap_or(most);
         }
     }
 
@@ -545,6 +552,12 @@ mod tests {
         (run[0].end, run[0].leave_days) = ("2026-11-05".into(), 5);
         crate::payroll::once(&mut run, &[approved(vec![settled])], november, &terms);
         assert_eq!(paid(&run), [None, Some((d("550.00"), d("625.00")))]);
+        // On 20,000 the first record has no government support, and the second, on 10,000, owes none for the month either.
+        let mut raised = staff.clone();
+        raised[0].data.basic = d("20000");
+        let made = lines(&raised, november, [0, 0], &[]);
+        let all: Vec<_> = made.iter().map(|l| l.pension.as_ref().map(shares)).collect();
+        assert_eq!(all, [Some((d("2200"), d("3000"), d("0"))), None]);
         // A month later, or under the 1999 law, both records count for themselves.
         let later = [record("2024-03-01", left, "2024-03-01"), record("2026-12-01", None, "2024-03-01")];
         assert_eq!(paid(&lines(&later, november, [0, 0], &[])), [whole]);
@@ -600,6 +613,19 @@ mod tests {
         assert_eq!(back("gpssa", "2020-01-01"), Some((d("-500"), d("-1250"), d("-250"))));
         assert_eq!(back("gpssa", "2024-01-01"), None);
         assert_eq!(back("adpf", "2020-01-01"), Some((d("-166.67"), d("-500"), d("0"))));
+        // Raised to 16,000 on the 16th: booked on 13,000 (1,430 and 1,950), owed on (15 x 10,000 + 5 x 16,000) / 20 = 11,500
+        // for 20 of 30 days, 843.33 and 1,150. A salary typed for the fund stays 13,000: 953.33 and 1,300.
+        let before = vec![crate::payroll::pay::Pay { basic: d("10000"), ..Default::default() }];
+        let raised =
+            EmployeeData { pay_from: Some("2026-11-16".into()), pay_before: before, basic: d("16000"), ..data };
+        let (from, end) = (date!(2026 - 11 - 01), date!(2026 - 11 - 30));
+        let p = scheme("adpf", "2024-01-01");
+        let booked = p.for_salary(&raised, from, end, end).unwrap();
+        assert_eq!(shares(&booked), (d("1430"), d("1950"), d("0")));
+        let back =
+            |booked: Contribution| booked.not_owed(p.clone(), &raised, from, date!(2026 - 11 - 20)).map(|c| shares(&c));
+        assert_eq!(back(booked.clone()), Some((d("-586.67"), d("-800"), d("0"))));
+        assert_eq!(back(Contribution { typed: true, ..booked }), Some((d("-476.67"), d("-650"), d("0"))));
     }
 
     #[test]

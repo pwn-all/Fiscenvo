@@ -1184,11 +1184,61 @@ pub(crate) struct Held {
     pub amount: Decimal,
 }
 
-/// A receipt of goods from another member: who sold them, the margin and the invoices.
+/// A receipt of goods from another member: who sold them, the margin in the price they came in at and the invoices.
+#[derive(Default)]
 struct Internal {
     seller: usize,
     margin: Decimal,
     numbers: Vec<String>,
+    /// What the bills charged above or below that price (`Paid::change`), and how much of it is margin.
+    change: Decimal,
+    later: Decimal,
+}
+
+/// What one costing pool of the buyer (`Applied::pool`) holds of the internal margins.
+#[derive(Default)]
+struct Pool {
+    /// By receipt: the margin, and what write-downs took of it on the goods still there.
+    held: Vec<(Decimal, Decimal)>,
+    /// The group's own loss on the goods.
+    loss: Decimal,
+}
+
+impl Pool {
+    fn new(receipts: usize) -> Self {
+        Self { held: vec![Default::default(); receipts], loss: Decimal::ZERO }
+    }
+
+    /// `units` of the `of` it has go: their part of each balance, also where the margins of several receipts add up to
+    /// nothing.
+    fn take(&mut self, units: Decimal, of: Decimal) -> Self {
+        let share = |balance: Decimal| match units {
+            _ if units <= Decimal::ZERO => Decimal::ZERO,
+            _ if units >= of => balance,
+            _ => crate::calc::round2(balance * units / of),
+        };
+        let gone = parts(self.held.iter().map(|x| x.0), share);
+        let out = Self {
+            held: self.held.iter().zip(gone).map(|(x, gone)| (gone, share(x.1))).collect(),
+            loss: share(self.loss),
+        };
+        for (x, gone) in self.held.iter_mut().zip(&out.held) {
+            *x = (x.0 - gone.0, x.1 - gone.1);
+        }
+        self.loss -= out.loss;
+        out
+    }
+
+    fn add(&mut self, other: Self) {
+        for (x, new) in self.held.iter_mut().zip(other.held) {
+            *x = (x.0 + new.0, x.1 + new.1);
+        }
+        self.loss += other.loss;
+    }
+
+    fn margins(&self) -> Vec<Decimal> {
+        self.held.iter().map(|x| x.0).collect()
+    }
 }
 
 impl Eliminations {
@@ -1327,108 +1377,166 @@ impl Eliminations {
         }
     }
 
-    /// Change in group inventory. At receipt, defer the internal margin against the elimination
-    /// difference. On consumption, release it against the expense that used up the goods (IAS 2.34).
-    fn margin(&mut self, i: usize, date: Date, amount: Decimal, against: &'static str) {
-        use ledger::PostLine;
+    /// An entry of `amount` (negative: the other way round) between two accounts of member `i`.
+    fn shift(&mut self, i: usize, date: Date, debit: &'static str, credit: &'static str, amount: Decimal) {
         if amount.is_zero() {
             return;
         }
-        let (debit, credit) =
-            if amount > Decimal::ZERO { (acct::INVENTORY, against) } else { (against, acct::INVENTORY) };
         self.adjustments[i].push(Posting {
             date,
             source: "stock",
             source_id: None,
             reference: String::new(),
             memo: String::new(),
-            lines: vec![PostLine::debit(debit, amount.abs()), PostLine::credit(credit, amount.abs())],
+            lines: vec![ledger::signed(debit, amount), ledger::signed(credit, -amount)],
         });
     }
 
-    /// Follow the buyer's weighted average once per product, across all its internal receipts
-    /// (`margins`, by receipt).
+    /// Follow the buyer's weighted average in each of its costing pools, across all internal receipts of a product
+    /// (`margins`, by receipt). At receipt the margin leaves inventory against the elimination difference; on consumption
+    /// it is released against the expense that used up the goods (IAS 2.34).
     fn stock_changes(&mut self, i: usize, history: &[crate::items::Applied], margins: &HashMap<Uuid, Internal>) {
         use crate::items::EventKind;
-        let received = |seller: usize, date: Date, numbers: &[String], amount: Decimal| Held {
+        let received = |seller: usize, date: Date, numbers: &[String]| Held {
             seller,
             buyer: i,
             kind: "goods",
             number: numbers.join(", "),
             date,
-            amount,
+            amount: Decimal::ZERO,
         };
         let Some(first) = history.first() else { return };
-        // The margin still held, by receipt, and what write-downs took of it on the goods still there. The first row is the
-        // buyer's own, for a value raised before any internal receipt.
-        let mut held = vec![(received(i, first.date, &[], Decimal::ZERO), Decimal::ZERO)];
-        let mut loss = Decimal::ZERO;
+        // The first row is the buyer's own, for a value raised before any internal receipt.
+        let mut receipts = vec![received(i, first.date, &[])];
+        let mut rows = HashMap::new();
+        let mut pools = BTreeMap::from([(Uuid::nil(), Pool::new(1))]);
+        // The units at each location and on each transfer.
+        let mut units = BTreeMap::<Uuid, Decimal>::new();
         for a in history {
-            let total: Decimal = held.iter().map(|x| x.0.amount).sum();
-            if a.kind == EventKind::Receipt {
-                if let Some(x) = margins.get(&a.source_id) {
-                    self.margin(i, a.date, -x.margin, DIFFERENCES);
-                    held.push((received(x.seller, a.date, &x.numbers, x.margin), Decimal::ZERO));
+            let company = a.pool.is_nil();
+            let mut left: Decimal = units.values().filter(|q| **q > Decimal::ZERO).sum();
+            if !company
+                && left > Decimal::ZERO
+                && let Some(mut all) = pools.remove(&Uuid::nil())
+            {
+                // Costs are kept per location from here on: each takes the margin of its units.
+                for (place, q) in units.iter().filter(|(_, q)| **q > Decimal::ZERO) {
+                    pools.entry(*place).or_insert_with(|| Pool::new(receipts.len())).add(all.take(*q, left));
+                    left -= q;
                 }
-            } else if a.kind == EventKind::Value {
-                // At net realisable value, first absorb the internal profit. On a reversal
-                // restore only the loss on the group's remaining units (IAS 2.9, 33–34).
-                let release = if a.value < Decimal::ZERO { total.min(-a.value) } else { loss.min(a.value) - a.value };
-                loss -= a.value + release;
-                if release.is_zero() {
-                    continue;
+            }
+            units.insert(a.location_id, a.location_on_hand);
+            if a.kind == EventKind::Transfer {
+                *units.entry(a.source_id).or_default() -= a.quantity;
+            }
+            let before = if company { a.on_hand } else { a.location_on_hand } - a.quantity;
+            let short = (-before).clamp(Decimal::ZERO, a.quantity.abs());
+            match a.kind {
+                EventKind::Receipt => {
+                    let Some(x) = margins.get(&a.source_id) else { continue };
+                    self.shift(i, a.date, DIFFERENCES, acct::INVENTORY, x.margin);
+                    rows.insert(a.source_id, receipts.len());
+                    receipts.push(received(x.seller, a.date, &x.numbers));
+                    pools.values_mut().for_each(|p| p.held.push(Default::default()));
+                    let mut new = Pool::new(receipts.len());
+                    new.held[receipts.len() - 1].0 = x.margin;
+                    // Units sold before they arrived are gone: their margin with them, and what settles their cost is
+                    // the buyer's cost of sales, not the purchase that is taken out.
+                    let gone = new.take(short, a.quantity).margins();
+                    self.release(&receipts, &gone, a.date, acct::COST_OF_SALES);
+                    self.shift(i, a.date, acct::COST_OF_SALES, DIFFERENCES, -a.variance);
+                    pools.entry(a.pool).or_insert_with(|| Pool::new(receipts.len())).add(new);
                 }
-                // A reversal goes back to the receipts it was taken from, more than that to the latest.
-                let taken: Decimal = held.iter().map(|x| x.1).sum();
-                let (amount, of) = match a.value < Decimal::ZERO {
-                    true => (release, total),
-                    false => (release.max(-taken).min(Decimal::ZERO), taken),
-                };
-                let weights = held.iter().map(|x| if a.value < Decimal::ZERO { x.0.amount } else { x.1 });
-                let mut gone = match amount.is_zero() {
-                    true => vec![Decimal::ZERO; held.len()],
-                    false => parts(weights, |x| crate::calc::round2(amount * x / of)),
-                };
-                for (x, part) in held.iter_mut().zip(&gone) {
-                    x.1 += part;
-                }
-                *gone.last_mut().expect("the buyer's own") += release - amount;
-                self.release(&mut held, &gone, a.date, acct::STOCK_ADJUSTMENTS);
-            } else if a.quantity < Decimal::ZERO && !self.links[i].contains_key(&a.source_id) {
-                let account = match a.kind {
-                    EventKind::Sale | EventKind::Delivery => acct::COST_OF_SALES,
-                    EventKind::Adjustment => acct::STOCK_ADJUSTMENTS,
-                    _ => continue,
-                };
-                let share = |balance: Decimal| {
-                    if a.on_hand <= Decimal::ZERO {
-                        balance
-                    } else {
-                        crate::calc::round2(balance * (-a.quantity) / (a.on_hand - a.quantity))
+                EventKind::Transfer if !company => {
+                    let sent = a.quantity < Decimal::ZERO;
+                    let (from, to) = if sent { (a.pool, a.source_id) } else { (a.source_id, a.pool) };
+                    let q = a.quantity.abs();
+                    // What the pool the goods leave had before this leg.
+                    let had = if sent { before } else { units[&a.source_id] + q };
+                    let Some(mut moved) = pools.get_mut(&from).map(|p| p.take(q, had)) else { continue };
+                    if !sent {
+                        let gone = moved.take(short, q).margins();
+                        self.release(&receipts, &gone, a.date, acct::COST_OF_SALES);
                     }
-                };
-                loss -= share(loss);
-                // Each by the quantity, also where the margins of several receipts add up to nothing.
-                let gone = parts(held.iter().map(|x| x.0.amount), share);
-                for x in &mut held {
-                    x.1 -= share(x.1);
+                    pools.entry(to).or_insert_with(|| Pool::new(receipts.len())).add(moved);
                 }
-                self.release(&mut held, &gone, a.date, account);
+                // The purchase is taken out whole, with what its price changed later of goods sold or written down. The
+                // margin in that price joins the goods still held; written down, it is absorbed already.
+                EventKind::Price => {
+                    let (Some(x), Some(&row)) = (margins.get(&a.source_id), rows.get(&a.source_id)) else { continue };
+                    let margin = |amount: Decimal| {
+                        crate::calc::round2((amount * x.later).checked_div(x.change).unwrap_or_default())
+                    };
+                    for &(pool, value, written_down) in &a.priced {
+                        let on_hand = if company { a.on_hand } else { units.get(&pool).copied().unwrap_or_default() };
+                        if on_hand <= Decimal::ZERO {
+                            // Units sold short are owed at the price: the buyer's cost of sales.
+                            self.shift(i, a.date, acct::COST_OF_SALES, DIFFERENCES, -value);
+                            continue;
+                        }
+                        let Some(held) = pools.get_mut(&pool).map(|p| &mut p.held[row]) else { continue };
+                        *held = (held.0 + margin(value), (held.1 + margin(written_down)).max(Decimal::ZERO));
+                        self.shift(i, a.date, DIFFERENCES, acct::INVENTORY, margin(value));
+                    }
+                }
+                EventKind::Value => {
+                    let Some(pool) = pools.get_mut(&a.pool) else { continue };
+                    let total: Decimal = pool.held.iter().map(|x| x.0).sum();
+                    // At net realisable value, first absorb the internal profit. On a reversal
+                    // restore only the loss on the group's remaining units (IAS 2.9, 33–34).
+                    let release =
+                        if a.value < Decimal::ZERO { total.min(-a.value) } else { pool.loss.min(a.value) - a.value };
+                    pool.loss -= a.value + release;
+                    if release.is_zero() {
+                        continue;
+                    }
+                    // A reversal goes back to the receipts it was taken from, more than that to the latest.
+                    let taken: Decimal = pool.held.iter().map(|x| x.1).sum();
+                    let (amount, of) = match a.value < Decimal::ZERO {
+                        true => (release, total),
+                        false => (release.max(-taken).min(Decimal::ZERO), taken),
+                    };
+                    let weights = pool.held.iter().map(|x| if a.value < Decimal::ZERO { x.0 } else { x.1 });
+                    let mut gone = match amount.is_zero() {
+                        true => vec![Decimal::ZERO; pool.held.len()],
+                        false => parts(weights, |x| crate::calc::round2(amount * x / of)),
+                    };
+                    for (x, part) in pool.held.iter_mut().zip(&gone) {
+                        x.1 += part;
+                    }
+                    *gone.last_mut().expect("the buyer's own") += release - amount;
+                    for (x, part) in pool.held.iter_mut().zip(&gone) {
+                        x.0 -= part;
+                    }
+                    self.release(&receipts, &gone, a.date, acct::STOCK_ADJUSTMENTS);
+                }
+                EventKind::Sale | EventKind::Delivery | EventKind::Adjustment
+                    if a.quantity < Decimal::ZERO && !self.links[i].contains_key(&a.source_id) =>
+                {
+                    let Some(pool) = pools.get_mut(&a.pool) else { continue };
+                    let gone = pool.take(-a.quantity, before).margins();
+                    let used = a.kind == EventKind::Adjustment;
+                    let against = if used { acct::STOCK_ADJUSTMENTS } else { acct::COST_OF_SALES };
+                    self.release(&receipts, &gone, a.date, against);
+                }
+                _ => {}
             }
         }
-        self.held.extend(held.into_iter().map(|x| x.0).filter(|x| x.seller != i && !x.amount.is_zero()));
+        for pool in pools.values() {
+            receipts.iter_mut().zip(&pool.held).for_each(|(r, x)| r.amount += x.0);
+        }
+        self.held.extend(receipts.into_iter().filter(|x| x.seller != i && !x.amount.is_zero()));
     }
 
-    /// The realised margin (`gone`, of each row of `held`) belongs to the member that sold the goods inside the group
+    /// The realised margin (`gone`, of each receipt) belongs to the member that sold the goods inside the group
     /// (CTGTGR1 example 29).
-    fn release(&mut self, held: &mut [(Held, Decimal)], gone: &[Decimal], date: Date, against: &'static str) {
+    fn release(&mut self, receipts: &[Held], gone: &[Decimal], date: Date, against: &'static str) {
         let mut sellers = BTreeMap::<usize, Decimal>::new();
-        for ((x, _), part) in held.iter_mut().zip(gone) {
-            x.amount -= part;
+        for (x, part) in receipts.iter().zip(gone) {
             *sellers.entry(x.seller).or_default() += part;
         }
         for (seller, amount) in sellers {
-            self.margin(seller, date, amount, against);
+            self.shift(seller, date, acct::INVENTORY, against, amount);
         }
     }
 
@@ -1489,12 +1597,24 @@ impl Sold {
     }
 }
 
+/// The units and AED of a receipt one bill paid for.
+#[derive(Default, Clone, Copy)]
+struct Paid {
+    units: Decimal,
+    net: Decimal,
+    /// What the rate moved between the receipt and its bill, not in the stock (`ReceiptBill::exchange`).
+    exchange: Decimal,
+    /// What it changed of the goods' cost afterwards (`ReceiptBill::price`), and that without VAT.
+    change: Decimal,
+    later: Decimal,
+}
+
 #[derive(Default)]
 struct Stock {
     products: HashMap<Uuid, crate::items::ItemData>,
     values: HashMap<Uuid, crate::items::Valuation>,
-    // (Receipt, bill) → units and AED amount of the receipt that bill paid for, and the exchange part of that amount.
-    bills: HashMap<(Uuid, Uuid), (Decimal, Decimal, Decimal)>,
+    // (Receipt, bill) → what the bill paid for of the receipt.
+    bills: HashMap<(Uuid, Uuid), Paid>,
     // Invoice → seller's product → actual units and cost issued (including delivery notes).
     sold: HashMap<Uuid, HashMap<Uuid, Sold>>,
 }
@@ -1521,12 +1641,18 @@ impl Stock {
             for m in items::load_movements(st, ctx).await? {
                 for b in m.data.shares() {
                     let bill = bills.get(&b.expense_id);
-                    // What the rate moved between the receipt and its bill is not in the stock (`ReceiptBill::exchange`).
-                    let exchange = bill.zip(v::parse_date(&m.data.date)).and_then(|(e, d)| b.exchange(e, d));
-                    let share = stock.bills.entry((m.id, b.expense_id)).or_default();
-                    share.0 += b.quantity;
-                    share.1 += bill.map_or(b.amount, |e| b.net(&e.data));
-                    share.2 += exchange.map_or(Decimal::ZERO, |x| x.1);
+                    let dated = bill.zip(v::parse_date(&m.data.date));
+                    let exchange = dated.and_then(|(e, d)| b.exchange(e, d)).map_or(Decimal::ZERO, |x| x.1);
+                    let change = dated.and_then(|(e, d)| b.price(e, d)).map_or(Decimal::ZERO, |x| x.1);
+                    let net = bill.map_or(b.amount, |e| b.net(&e.data));
+                    let paid = stock.bills.entry((m.id, b.expense_id)).or_default();
+                    paid.units += b.quantity;
+                    paid.net += net;
+                    paid.exchange += exchange;
+                    if !change.is_zero() {
+                        paid.change += change;
+                        paid.later += net - b.amount - exchange;
+                    }
                 }
             }
         }
@@ -1670,7 +1796,7 @@ pub(crate) async fn eliminations(
                     .flatten()
             };
             let receipts: Decimal =
-                buyer.values.values().flat_map(|v| &v.history).filter_map(share).map(|(_, price, _)| price).sum();
+                buyer.values.values().flat_map(|v| &v.history).filter_map(share).map(|p| p.net).sum();
             if receipts > net
                 || net <= Decimal::ZERO
                 || net != s.doc.totals().tax_inclusive_aed - s.doc.totals().tax_total_aed
@@ -1684,12 +1810,12 @@ pub(crate) async fn eliminations(
                 let Some(product) = stock[j].product(&sold, &buyer.products[id]) else { continue };
                 let cost = sold.get_mut(&product).expect("matched product");
                 for a in buyer.values[id].history.iter() {
-                    let Some((units, price, exchange)) = share(a) else { continue };
-                    let Some(part) = cost.take(units) else { continue };
+                    let Some(paid) = share(a) else { continue };
+                    let Some(part) = cost.take(paid.units) else { continue };
                     out.links[i].insert(a.source_id, (j, false));
-                    let new = || Internal { seller: j, margin: Decimal::ZERO, numbers: Vec::new() };
-                    let x = margins.entry(*id).or_default().entry(a.source_id).or_insert_with(new);
-                    (x.seller, x.margin) = (j, x.margin + price - exchange - part);
+                    let x: &mut Internal = margins.entry(*id).or_default().entry(a.source_id).or_default();
+                    (x.seller, x.margin) = (j, x.margin + paid.net - paid.exchange - paid.later - part);
+                    (x.change, x.later) = (x.change + paid.change, x.later + paid.later);
                     x.numbers.push(number.to_owned());
                 }
             }
@@ -1855,22 +1981,15 @@ mod tests {
                 produced: false,
                 variance: Decimal::ZERO,
                 written_down: Decimal::ZERO,
+                pool: Uuid::nil(),
+                priced: Vec::new(),
                 dims: Default::default(),
             })
             .collect();
-        let margins = margins
-            .iter()
-            .map(|&(k, seller, margin)| {
-                (Uuid::from_u128(k as u128 + 1), Internal { seller, margin: d(margin), numbers: Vec::new() })
-            })
-            .collect();
-        let mut out = Eliminations {
-            links: vec![HashMap::new(); 3],
-            adjustments: vec![Vec::new(); 3],
-            capital: vec![HashMap::new(); 3],
-            held: Vec::new(),
+        let internal = |&(k, seller, margin): &(usize, usize, &str)| {
+            (Uuid::from_u128(k as u128 + 1), Internal { seller, margin: d(margin), ..Default::default() })
         };
-        out.stock_changes(2, &history, &margins);
+        let out = eliminate(&history, margins.iter().map(internal).collect());
         let stock = |p: &Posting| -> Decimal {
             p.lines.iter().filter(|l| l.account == acct::INVENTORY).map(|l| l.debit - l.credit).sum()
         };
@@ -1880,6 +1999,126 @@ mod tests {
         };
         let released = out.adjustments.iter().map(released).collect();
         (out.held.iter().map(|x| (x.seller, x.date, x.amount)).collect(), released)
+    }
+
+    fn eliminate(history: &[crate::items::Applied], margins: HashMap<Uuid, Internal>) -> Eliminations {
+        let mut out = Eliminations {
+            links: vec![HashMap::new(); 3],
+            adjustments: vec![Vec::new(); 3],
+            capital: vec![HashMap::new(); 3],
+            held: Vec::new(),
+        };
+        out.stock_changes(2, history, &margins);
+        out
+    }
+
+    /// A stock event of the day `day` of March 2026 at `place`.
+    fn event(
+        day: u8,
+        kind: crate::items::EventKind,
+        quantity: &str,
+        cost: Option<&str>,
+        place: u128,
+    ) -> crate::items::Event {
+        crate::items::Event {
+            date: date!(2026 - 03 - 01).replace_day(day).unwrap(),
+            transfer_order: None,
+            kind,
+            quantity: d(quantity),
+            unit_cost: cost.map(d),
+            written_to: None,
+            location: Uuid::from_u128(place),
+            source_id: Uuid::from_u128(100 + u128::from(day)),
+            reference: String::new(),
+            expense_linked: false,
+            produced: false,
+            lots: Vec::new(),
+            receipt: None,
+            dims: Default::default(),
+        }
+    }
+
+    /// The margin of the receipt of `day`: in the price it came in at, and what a bill of `later` more added to it.
+    fn margin_of(day: u128, margin: &str, later: &str) -> HashMap<Uuid, Internal> {
+        let x = Internal { margin: d(margin), change: d(later), later: d(later), ..Default::default() };
+        HashMap::from([(Uuid::from_u128(100 + day), x)])
+    }
+
+    /// What the eliminations change of stock, cost of sales and stock adjustments, and the margin still held.
+    fn group_effect(out: &Eliminations) -> [Decimal; 4] {
+        let of = |code: &str| {
+            let lines = out.adjustments.iter().flatten().flat_map(|p| &p.lines).filter(|l| l.account == code);
+            lines.map(|l| l.debit - l.credit).sum()
+        };
+        let held = out.held.iter().map(|x| x.amount).sum();
+        [of(acct::INVENTORY), of(acct::COST_OF_SALES), of(acct::STOCK_ADJUSTMENTS), held]
+    }
+
+    /// Five units resold before their receipt from a member is recorded: seller's cost 400,000, price 500,000. Nothing is
+    /// left in stock, and the group's cost of sales is 400,000, also where the sale was costed at 90,000 a unit
+    /// (450,000 - 50,000). Three of them sold before, two are held with 40,000 of margin.
+    #[test]
+    fn goods_resold_before_their_receipt_hold_no_margin() {
+        use crate::items::EventKind::{Receipt, Sale};
+        let early = |sold: &str, average: &str| {
+            let events = vec![event(1, Sale, sold, None, 1), event(2, Receipt, "5", Some("100000"), 1)];
+            let history = crate::items::value(events, d(average)).history;
+            group_effect(&eliminate(&history, margin_of(2, "100000", "0")))
+        };
+        assert_eq!(early("-5", "100000"), [d("0"), d("-100000"), d("0"), d("0")]);
+        assert_eq!(early("-5", "90000"), [d("0"), d("-50000"), d("0"), d("0")]);
+        assert_eq!(early("-3", "100000"), [d("-40000"), d("-60000"), d("0"), d("40000")]);
+    }
+
+    /// Costs kept per location: ten units from a member at A (500,000, margin 100,000), ten bought outside at B. A
+    /// write-down of B by 80,000 and its sale leave A's margin alone. Four units sent from A to B take 40,000 along, and
+    /// half of B's then sold release 20,000 of it.
+    #[test]
+    fn margins_stay_with_the_location_of_their_goods() {
+        use crate::items::EventKind::{Receipt, Sale, Transfer, Value};
+        let bought = [event(1, Receipt, "10", Some("50000"), 1), event(2, Receipt, "10", Some("50000"), 2)];
+        let effect = |more: &[crate::items::Event], from: Date| {
+            let events = [&bought[..], more].concat();
+            let history = crate::items::value_with(events, Decimal::ZERO, Some(from)).history;
+            group_effect(&eliminate(&history, margin_of(1, "100000", "0")))
+        };
+        let down = event(3, Value, "0", Some("-80000"), 2);
+        let untouched = [d("-100000"), d("0"), d("0"), d("100000")];
+        assert_eq!(effect(&[down.clone()], date!(2026 - 03 - 01)), untouched);
+        assert_eq!(effect(&[down.clone(), event(4, Sale, "-10", None, 2)], date!(2026 - 03 - 01)), untouched);
+        // One average for both until the 3rd: B holds half of the margin.
+        assert_eq!(effect(&[down], date!(2026 - 03 - 03)), [d("-50000"), d("0"), d("-50000"), d("50000")]);
+        let sent = event(4, Transfer, "-4", None, 1);
+        let arrived = crate::items::Event { location: Uuid::from_u128(2), quantity: d("4"), ..sent.clone() };
+        let moved = effect(&[sent, arrived, event(5, Sale, "-7", None, 2)], date!(2026 - 03 - 01));
+        assert_eq!(moved, [d("-80000"), d("-20000"), d("0"), d("80000")]);
+    }
+
+    /// Goods that cost the seller 80,000 come in at 100,000 and are billed at 120,000: they stay at 80,000 in the group,
+    /// written down to 90,000 before the bill or not, and also once the write-down is taken back. Resold before the
+    /// bill, their cost of sales is 80,000.
+    #[test]
+    fn a_dearer_bill_between_members_leaves_the_group_cost() {
+        use crate::items::EventKind::{Price, Receipt, Sale, Value};
+        let bill = crate::items::Event {
+            source_id: Uuid::from_u128(101),
+            receipt: Some(crate::items::LandedReceipt { id: Uuid::from_u128(101), largest_remainder: true }),
+            ..event(5, Price, "0", Some("20000"), 1)
+        };
+        let group = |more: &[crate::items::Event]| {
+            let events = [&[event(1, Receipt, "1", Some("100000"), 1), bill.clone()], more].concat();
+            let valued = crate::items::value(events, Decimal::ZERO);
+            let [stock, sales, adjusted, held] =
+                group_effect(&eliminate(&valued.history, margin_of(1, "20000", "20000")));
+            (valued.value + stock, sales, adjusted, held)
+        };
+        let down = event(3, Value, "0", Some("-10000"), 1);
+        assert_eq!(group(&[]), (d("80000"), d("0"), d("0"), d("40000")));
+        assert_eq!(group(&[down.clone()]), (d("80000"), d("0"), d("-10000"), d("10000")));
+        // The buyer takes back 30,000, its own 10,000 and the 20,000 of the bill: no gain of the group.
+        let up = event(6, Value, "0", Some("30000"), 1);
+        assert_eq!(group(&[down, up]), (d("80000"), d("0"), d("20000"), d("40000")));
+        assert_eq!(group(&[event(2, Sale, "-1", None, 1)]), (d("0"), d("-20000"), d("0"), d("0")));
     }
 
     /// Two members sold the third the same goods for 500,000 each, at costs of 400,000 and 600,000: margins of 100,000 and

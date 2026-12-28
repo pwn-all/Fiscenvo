@@ -579,7 +579,7 @@ impl ReceiptBill {
 
     /// What `bill` charges for the units above or below the price they came in at on `received`, from the day both are
     /// in the books, less its `exchange` part.
-    fn price(&self, bill: &StoredExpense, received: Date) -> Option<(Date, Decimal)> {
+    pub(crate) fn price(&self, bill: &StoredExpense, received: Date) -> Option<(Date, Decimal)> {
         self.billed.filter(|_| !bill.data.credit_note)?;
         let exchange = self.exchange(bill, received).map_or(Decimal::ZERO, |x| x.1);
         let difference = self.cost(bill) - self.amount - exchange;
@@ -899,6 +899,12 @@ pub struct Applied {
     /// Part of a supplier's price that changed the write-down of the units held, not their value.
     #[serde(skip)]
     pub written_down: Decimal,
+    /// The costing pool it changed (`Valuation::pools`).
+    #[serde(skip)]
+    pub pool: Uuid,
+    /// Of a supplier's price: what it changed of each pool's value and of its write-down.
+    #[serde(skip)]
+    pub priced: Vec<(Uuid, Decimal, Decimal)>,
     #[serde(skip)]
     pub dims: crate::dimensions::Dims,
 }
@@ -1388,6 +1394,7 @@ fn value_pools(
         }
         let mut variance = Decimal::ZERO;
         let mut written_down = Decimal::ZERO;
+        let mut priced = Vec::new();
         let (unit_cost, change) = match e.kind {
             EventKind::Move => (pools[&key].avg, Decimal::ZERO),
             EventKind::Transfer if !split => (pools[&key].avg, Decimal::ZERO),
@@ -1443,13 +1450,14 @@ fn value_pools(
                 let r = e.receipt.map_or(e.source_id, |r| r.id);
                 let (received, bills) = unpriced.get_mut(&r).expect("counted above");
                 let (mut through, mut change) = (Decimal::ZERO, Decimal::ZERO);
-                for p in pools.values_mut().filter(|_| *received > Decimal::ZERO) {
+                for (pool, p) in pools.iter_mut().filter(|_| *received > Decimal::ZERO) {
                     let Some(per_unit) = p.traces.get(&r).map(|t| amount * t.units / *received) else { continue };
                     // Rounded cumulatively, so that units all held take the whole amount.
                     let share = round2(through + per_unit * p.qty) - round2(through);
                     through += per_unit * p.qty;
                     let (value, loss) = p.reprice(r, per_unit, share, links.current(e.date));
                     (change, written_down) = (change + value, written_down + loss);
+                    priced.push((*pool, value, loss));
                 }
                 for (source, l) in sold.0.iter_mut().filter(|_| *received > Decimal::ZERO) {
                     let Some(t) = l.traces.get(&r).copied() else { continue };
@@ -1613,6 +1621,8 @@ fn value_pools(
             value: change + variance,
             variance,
             written_down,
+            pool: key,
+            priced,
             on_hand: qty,
             average: pools.get(&key).map_or(start_average, |p| p.avg).round_dp(4),
             location_id: e.location,

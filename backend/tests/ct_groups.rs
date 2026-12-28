@@ -5563,13 +5563,11 @@ async fn participation_thresholds_use_the_group_holdings_on_the_income_date() {
 }
 
 /// The Parent and a company that joins in 2026 hold 2% of one foreign issuer each since 2022, for 2,000,000 each: together
-/// they reach 4,000,000 (CT Law Art. 23(11)), from 2026. The group's filed 2025 return, without that company, deducted an
-/// impairment of 100,000. So 100,000 of the 150,000 dividend of 2026 stay taxed (Art. 23(6)(b)): 9% of 950,000 - 375,000.
-#[tokio::test]
-async fn an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_member_joins() {
-    let Some((mut b, _)) = owner("group-impair-join").await else { return };
-    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
-    let joining = company(&mut b, "Falcon Retail LLC", "100456456400003").await;
+/// they reach 4,000,000 (CT Law Art. 23(11)), from 2026. The Parent's 2025 books an impairment of 100,000 on 7410, its 2026
+/// a dividend of 150,000. The Parent, the company that joins, the group's report, the impairment's journal.
+async fn impaired_before_joining(b: &mut Browser) -> (String, String, String, Value) {
+    let (parent, _, report) = tax_group_pair(b, "2025-01-01", "0").await;
+    let joining = company(b, "Falcon Retail LLC", "100456456400003").await;
     let account = json!({ "code": "7410", "name": "Impairment of investments", "type": "expense" });
     b.ok("POST", &format!("/api/companies/{parent}/ledger/accounts"), Some(account)).await;
     let mut held = Vec::new();
@@ -5583,12 +5581,13 @@ async fn an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_membe
     }
     for (day, debit, credit, amount) in [
         ("2025-03-01", "1010", "4000", "1000000"),
-        ("2025-12-31", "7410", "2610", "100000"),
         ("2026-03-01", "1010", "4000", "850000"),
         ("2026-06-30", "1010", "4100", "150000"),
     ] {
-        book_member(&mut b, &parent, day, debit, credit, amount).await;
+        book_member(b, &parent, day, debit, credit, amount).await;
     }
+    let journals = format!("/api/companies/{parent}/ledger/journals");
+    let impairment = b.ok("POST", &journals, Some(journal("2025-12-31", "7410", "2610", "100000"))).await;
     for (year, kind, day, amount) in
         [("2025", "impairment", "2025-12-31", "-100000"), ("2026", "dividend", "2026-06-30", "150000")]
     {
@@ -5596,14 +5595,38 @@ async fn an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_membe
         let ct = format!("/api/companies/{parent}/filings/ct/{year}-01-01");
         b.ok("PUT", &ct, Some(json!({ "ct": { "participation_income": [row] } }))).await;
     }
+    (parent, joining, report, impairment["id"].clone())
+}
+
+/// The group's definition, `joining` in it from 2026, with the realisation basis on `accounts` (none: no election).
+async fn define_impaired(b: &mut Browser, report: &str, parent: &str, joining: Option<&str>, accounts: &[&str]) {
+    let groups = b.ok("GET", "/api/groups", None).await;
+    let companies = groups[0]["companies"].as_array().unwrap().iter().map(|c| c.as_str().unwrap().to_owned());
+    let mut tg =
+        json!({ "parent": parent, "effective_from": "2025-01-01", "ownership": {}, "pre_grouping_losses": {} });
+    for id in companies.chain(joining.map(str::to_owned)).filter(|c| c != parent) {
+        tg["ownership"][&id] = json!("100");
+        tg["pre_grouping_losses"][&id] = json!("0");
+    }
+    if let Some(id) = joining {
+        tg["joined_on"] = json!({ id: "2026-01-01" });
+    }
+    if !accounts.is_empty() {
+        tg["realisation"] = json!({ "option": "capital_account", "from": "2025-01-01", "accounts": accounts });
+    }
+    b.ok("PUT", &report.replace("corporate-tax", "tax-group"), Some(tg)).await;
+}
+
+/// The group's filed 2025 return, without the company that joins, deducted the impairment. So 100,000 of the 150,000
+/// dividend of 2026 stay taxed (Art. 23(6)(b)): 9% of 950,000 - 375,000.
+#[tokio::test]
+async fn an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_member_joins() {
+    let Some((mut b, _)) = owner("group-impair-join").await else { return };
+    let (parent, joining, report, _) = impaired_before_joining(&mut b).await;
     let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
     assert_eq!(r["result"]["income_before_losses"], "900000.00", "{}", r["members"]);
     b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-    let tg = json!({ "parent": parent, "effective_from": "2025-01-01",
-                     "ownership": { sub.clone(): "100", joining.clone(): "100" },
-                     "joined_on": { joining.clone(): "2026-01-01" },
-                     "pre_grouping_losses": { sub.clone(): "0", joining.clone(): "0" } });
-    b.ok("PUT", &report.replace("corporate-tax", "tax-group"), Some(tg)).await;
+    define_impaired(&mut b, &report, &parent, Some(&joining), &[]).await;
     let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
     assert_eq!(
         (&r["result"]["income_before_losses"], &r["result"]["tax"]),
@@ -5611,6 +5634,40 @@ async fn an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_membe
         "{}",
         r["members"]
     );
+}
+
+/// The same with 7410 on the realisation basis: 2025 leaves the impairment out (income 1,000,000), so 2026 exempts the whole
+/// dividend: 9% of 850,000 - 375,000 = 42,750. So it is when another investment gained the same 100,000 on that account
+/// (no reversal of the impairment), and when the election names another account after 2025 was filed. An impairment that was
+/// reversed left nothing out, but its row still stands: the user is asked, in 2025 and in the year that taxes for it.
+#[tokio::test]
+async fn an_impairment_the_election_left_out_of_a_group_return_is_not_taken_back() {
+    for case in ["account changed", "equal gain", "reversed"] {
+        let Some((mut b, _)) = owner("group-impair-elected").await else { return };
+        let (parent, joining, report, impairment) = impaired_before_joining(&mut b).await;
+        let base = format!("/api/companies/{parent}/ledger/journals");
+        match case {
+            "equal gain" => book_member(&mut b, &parent, "2025-06-30", "1010", "7410", "100000").await,
+            "reversed" => {
+                let undo = format!("{base}/{}/reverse", impairment.as_str().unwrap());
+                b.ok("POST", &undo, Some(json!({ "date": "2025-12-31" }))).await;
+            }
+            _ => {}
+        }
+        define_impaired(&mut b, &report, &parent, None, &["7410"]).await;
+        let asked = if case == "reversed" { json!([{ "company": parent, "holding": "North Ltd" }]) } else { json!([]) };
+        let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+        let shown = (&r["result"]["income_before_losses"], &r["participation_unrealised"]);
+        assert_eq!(shown, (&json!("1000000.00"), &asked), "{case}: {}", r["members"]);
+        let filed = json!({ "start": "2025-01-01", "filed_on": "2026-06-30" });
+        b.ok("POST", &format!("{report}/filed"), Some(filed)).await;
+        let accounts = if case == "account changed" { "7420" } else { "7410" };
+        define_impaired(&mut b, &report, &parent, Some(&joining), &[accounts]).await;
+        let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+        assert_eq!(r["participation_unrealised"], asked, "{case}");
+        let tax = if case == "reversed" { "51750.00" } else { "42750.00" };
+        assert_eq!(r["result"]["tax"], tax, "{case}: {}", r["members"]);
+    }
 }
 
 #[tokio::test]

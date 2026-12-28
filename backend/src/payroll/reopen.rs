@@ -13,7 +13,10 @@ use serde_json::{Value, json};
 use time::{Date, OffsetDateTime};
 use uuid::Uuid;
 
-use super::{Run, bank, load_employees, load_run, load_runs, month_key, run_json, save_run_in, settlement, totals};
+use super::{
+    Employee, Run, bank, load_employees, load_run, load_runs, month_key, pension, run_json, save_run_in, settlement,
+    totals,
+};
 use crate::company::{CompanyCtx, Role, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::validate::{self as v, Errors, Input};
@@ -53,13 +56,19 @@ impl Run {
 
 /// The last run approved after `run` that counts on it: it pays someone `run` pays, it was made without the leaver `run`
 /// settled, or one of the two took over provisions brought in, which every approval shares out (`provisions::take_over`).
-pub(super) fn counted_on_by<'a>(run: &Run, runs: &'a [Run]) -> Option<&'a Run> {
+/// Or it pays, for the same month, another record of someone `run` pays, `rehired` within it: the records owe the pension
+/// contribution of the month once (`pension::Left`).
+pub(super) fn counted_on_by<'a>(run: &Run, runs: &'a [Run], rehired: &[Employee]) -> Option<&'a Run> {
     let order = |r: &Run| (r.approved(), r.booked_on(), r.id);
     let staff: HashSet<Uuid> = run.data.lines.iter().map(|l| l.employee_id).collect();
+    let theirs = rehired.iter().filter(|e| staff.contains(&e.id));
+    let again: HashSet<Uuid> =
+        theirs.flat_map(|e| rehired.iter().filter(|o| e.data.one_person(&o.data).is_some())).map(|o| o.id).collect();
     let took = |r: &Run| r.taken_over().is_some() || r.data.left_over.is_some();
     let counts = |r: &&Run| {
         r.data.lines.iter().any(|l| staff.contains(&l.employee_id))
             || (run.data.settlement.is_some() && r.kind == "regular" && r.month >= run.month)
+            || (r.month == run.month && r.data.lines.iter().any(|l| again.contains(&l.employee_id)))
             || took(run)
             || took(r)
     };
@@ -136,7 +145,8 @@ async fn reopen(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReopenIn) -> App
              rejected can be taken back",
         ));
     }
-    if let Some(later) = counted_on_by(&run, &load_runs(st, ctx).await?) {
+    let rehired = pension::rehired(&load_employees(st, ctx).await?);
+    if let Some(later) = counted_on_by(&run, &load_runs(st, ctx).await?, &rehired) {
         let message = format!("{} was approved later and counts on this one: take it back first", later.label());
         return Err(AppError::conflict("later_run", message));
     }
@@ -312,7 +322,7 @@ mod tests {
         let others = run(4, date!(2027 - 01 - 01), Some("2027-01-30T08:00:00Z"), &[9]);
         let draft = run(5, date!(2027 - 02 - 01), None, &[1, 2]);
         let mut runs = vec![october, november, december, others, draft];
-        let after = |runs: &[Run], k: usize| counted_on_by(&runs[k], runs).map(|r| r.id.as_u128());
+        let after = |runs: &[Run], k: usize| counted_on_by(&runs[k], runs, &[]).map(|r| r.id.as_u128());
         assert_eq!([after(&runs, 0), after(&runs, 1), after(&runs, 2)], [Some(3), Some(3), None]);
         // Without December, October, approved the day after November, is the one that saw November's figures.
         runs.remove(2);

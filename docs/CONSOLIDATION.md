@@ -125,10 +125,15 @@ goods issued on the invoice or the deliveries it bills, earliest delivery first.
 companies need matching SKUs or unique matching product names and units. A bill received later clears the cost
 on its posting date. Each sale or delivery outside the group releases its weighted-average share of that product's
 margin against cost of sales, of each receipt and seller alike, also where a profit and a loss cancel out (test
-`margins_that_cancel_go_out_with_the_goods`). A write-off releases the same share against stock adjustments. A write-down
+`margins_that_cancel_go_out_with_the_goods`). Goods resold before their receipt is recorded hold no margin: the receipt
+releases the part of the units it settles (test `goods_resold_before_their_receipt_hold_no_margin`). Where the buyer keeps
+its costs per location, the margin stays with the goods of the location that received them and moves with their transfers
+(test `margins_stay_with_the_location_of_their_goods`). A write-off releases the same share against stock adjustments. A write-down
 to net realisable value first absorbs the deferred profit. A reversal restores only the group's loss on
 units still held (IAS 2.9, 33–34), and the deferred profit to the receipts it was taken from, on their own dates (test
-`a_write_down_taken_back_returns_to_its_receipts`). For example, writing a purchase of AED 100 down to zero when it cost
+`a_write_down_taken_back_returns_to_its_receipts`). What the seller's bill charges above or below the receipt's price
+changes the margin still held, not the group's cost: goods that cost the group AED 80,000, received at 100,000, written
+down to 90,000 and billed at 120,000, stay at 80,000 (test `a_dearer_bill_between_members_leaves_the_group_cost`). For example, writing a purchase of AED 100 down to zero when it cost
 the group AED 80 records a group loss of AED 80. The Tax Group's
 computation and accounting schedule use the same eliminations for income, cost of revenue and closing stock (CT Law
 Art. 42(1), MD 301/2024 Art. 6(2), IFRS 10.B86(c), IAS 2.34); there the released margin counts for the member that
