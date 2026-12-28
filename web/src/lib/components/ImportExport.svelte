@@ -152,7 +152,7 @@
 			for (const issue of result.errors) {
 				const row = sent[issue.row];
 				if (issue.fields._ === 'invalid' && row && 'net_amount' in row) {
-					for (const key of ['net_amount', 'vat_amount'] as const) {
+					for (const key of ['net_amount', 'vat_amount', 'exchange_rate', 'import_value', 'recoverable_percent'] as const) {
 						if (row[key] === INVALID_CELL) {
 							delete issue.fields._;
 							issue.fields[key] = 'invalid';
@@ -181,7 +181,7 @@
 			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
 			: [
 				'date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment',
-				...['import_value', 'customs', 'permit_no', 'supply_date', 'recoverable_percent'].filter((f) => mapping[f] >= 0)
+				...['currency', 'exchange_rate', 'import_value', 'customs', 'permit_no', 'supply_date', 'recoverable_percent'].filter((f) => mapping[f] >= 0)
 			]
 	);
 	function cell(r: Record<string, any>, k: string) {
@@ -300,6 +300,17 @@
 				</div>
 
 				{#if csvResult}{@render result(csvResult, lineOf)}{/if}
+				{#if csvResult?.dry_run && csvResult.rates?.length}
+					<div class="stack tight">
+						<p class="strong">{t('io.rates_title')}</p>
+						<ul class="errors small">
+							{#each csvResult.rates.slice(0, 50) as r (r.row)}
+								<li><span class="strong">{t('io.line', { n: lineOf(r.row) })}</span> <bdi>{t('io.rate_used', { currency: r.currency, rate: r.rate, date: date(r.date) })}</bdi></li>
+							{/each}
+						</ul>
+						{#if csvResult.rates.length > 50}<p class="small muted">{t('io.more_rates', { n: csvResult.rates.length - 50 })}</p>{/if}
+					</div>
+				{/if}
 				{#if csvResult?.dry_run && csvResult.duplicates?.length}
 					<fieldset class="stack tight">
 						<legend class="strong">{t('io.dup_title')}</legend>

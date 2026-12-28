@@ -6844,7 +6844,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                             id: uuid_arg(l, "id")?,
                             amount: decimal_arg(&l["amount"]),
                             employee_id: None,
-                            payment_id: str_arg(l, "payment_id").and_then(|p| p.parse().ok()),
+                            payment_id: crate::agent::tool_id(l, "payment_id", "links.payment_id")?,
                             part: str_arg(l, "part"),
                             interest: match &l["interest"] {
                                 Value::Null => None,
@@ -6876,7 +6876,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let code = str_arg(input, "account").unwrap_or_default();
                 let reason = str_arg(input, "einvoice_reason");
                 let mut split = one(&code, str_arg(input, "vat"));
-                split[0].dims = crate::dimensions::from_json(&input["dims"]);
+                split[0].dims = crate::dimensions::from_json(&input["dims"], "dims")?;
                 categorise_tx(st, ctx, &mut t, split, str_arg(input, "note"), None, reason, None, true).await?;
                 Ok((tx_json(&t), card(format!("Bank line {} {} posted to account {code}", t.date, t.data.amount))))
             }

@@ -145,21 +145,19 @@ pub fn fill(all: &[Dimension], dims: &mut Dims, defaults: &[&Dims]) {
     }
 }
 
-/// Dimension values an assistant or MCP tool passes (`{value id: percent}`, the percent a string or a number); anything
-/// else is left out, and `check` then decides.
-pub fn from_json(v: &Value) -> Dims {
-    v.as_object()
-        .into_iter()
-        .flatten()
-        .filter_map(|(k, x)| {
-            let share = match x {
-                Value::String(s) => s.trim().parse().ok()?,
-                Value::Number(n) => n.to_string().parse().ok()?,
-                _ => return None,
-            };
-            Some((k.parse().ok()?, share))
-        })
-        .collect()
+/// Dimension values an assistant or MCP tool passes (`{value id: percent}`, the percent a string or a number) for
+/// `field`; one that cannot be read is refused, never left out.
+pub fn from_json(v: &Value, field: &str) -> AppResult<Dims> {
+    let read = |(k, x): (&String, &Value)| {
+        let share = match x {
+            Value::String(s) => s.trim().parse().ok()?,
+            Value::Number(n) => n.to_string().parse().ok()?,
+            _ => return None,
+        };
+        Some((k.parse().ok()?, share))
+    };
+    let all: Option<Dims> = v.as_object().into_iter().flatten().map(read).collect();
+    all.ok_or_else(|| AppError::field(field, "invalid"))
 }
 
 /// The JSON schema of `dims` on a tool's line.

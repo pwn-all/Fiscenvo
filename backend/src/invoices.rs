@@ -3116,6 +3116,7 @@ pub(crate) async fn issue_or_submit(st: &AppState, ctx: &CompanyCtx, id: Uuid, r
 /// is of the work before retention (or of what the original took it of), and the result is checked as on entry.
 async fn reprice(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, issuing: bool) -> AppResult<Option<Stored>> {
     s.doc.credited_vat = None;
+    credits::unsettle(&mut s.doc.input);
     s.doc.input.discount_before_retention();
     if s.doc.input.credit() {
         credits::resolve_number(st, ctx, &mut s.doc.input).await?;

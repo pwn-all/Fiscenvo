@@ -31,8 +31,14 @@ Transmission](E-INVOICING.md#transmission)).
   plaintext: a provider token) and acknowledged on the next fetch, after what it gave was stored. Another
   provider, URL or account starts from the beginning; documents already here are skipped. A position the
   provider no longer knows starts over too.
-- A bridge page with a missing, blank or oversized reference (over 1,024 bytes), or missing or blank XML,
-  fails as a whole (`424 asp_error`). The cursor stays put for retry.
+- **Not brought in yet.** A document the provider lists without its XML is listed by its reference as "Not brought in"
+  (`error_code: no_xml`); the others of its page and the pages after it come in. It is asked for again at every fetch, and
+  the document takes the place of the notice once it comes. One without a usable reference (none, or over 1,024 bytes)
+  can only be counted. For Flick and the bridge the feed position stays before the first such document, at most ten
+  pages back: when more follow it, the position moves on and only the notice stays.
+- **What the last fetch could not bring in** is kept for the company (`companies.einvoice_inbound_problem`: the error's
+  code, or how many documents came incomplete, and when) and shown on Purchases → Incoming e-invoices and in the bell
+  until a fetch brings in everything.
 - The received time is the provider's when supplied (Flick or bridge), else the time it was stored.
   Matching a new reference to an upload keeps the earliest known receipt. Conversion retries if that date
   changes while booking. Earlier evidence after booking raises `earlier_receipt` for VAT review and leaves
@@ -50,7 +56,7 @@ Transmission](E-INVOICING.md#transmission)).
 
 - **Not readable.** A document that is not well-formed XML, not a UBL invoice or credit note, or lacks its number, issue
   date or supplier name is listed as invalid with the reason in English (`error`) and as a code the web shows in the
-  user's language (`error_code`: `not_xml`, `not_ubl`, `no_number`, `no_issue_date`, `no_supplier`, `too_large`).
+  user's language (`error_code`: `not_xml`, `not_ubl`, `no_number`, `no_issue_date`, `no_supplier`, `no_xml`, `too_large`).
 - **Read again once.** A ready document read by an earlier version of the reader (one that kept fewer fields: allowance
   details, item identifiers, goods types, rounding, every item classification) is read again from its XML the next
   time the inbox is listed and kept so; a booked or dismissed one stays as it was.
@@ -232,7 +238,8 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 | GET | `/api/companies/:cid/inbound/:id` | Accepts optional `category`, `treatment`, `exchange_rate` and `recoverable_percent` query parameters for the preview. Returns eligible `advances` for invoices with a prepayment, `totals_match` on purchases and `parsed` (lines, taxes, totals, UUID, profile, flags), `suggestion` (treatment, category), `preview` (the purchase lines a conversion makes) and, while ready, `line_items` (per parsed line, the company's item it is: `{id, name}` or `null`; by GTIN, BT-157, as an item's barcode, else the seller's item id, BT-155, as its SKU; archived items are not matched; [PURCHASING.md](PURCHASING.md)). |
 | GET | `/api/companies/:cid/inbound/:id/xml` | The original XML. |
 | POST | `/api/companies/:cid/inbound/:id/convert` | Accountant+. `{ category?, treatment?, exchange_rate?, recoverable_percent?, advance_id? (required for any prepayment), allow_duplicate?, confirm? }` → `{ inbound, expense }`. Errors: `409 totals_mismatch` (check the treatment, or give `confirm`: booked as the lines say), `409 not_ready` (also for a second conversion at the same time: the expense and the converted mark commit together), `409 duplicate`, `409 blocking_checks` (give `confirm`, a reason of up to 500 characters; a blank one is none). A document a customer raised for the company (`raised_by_buyer`) is booked as a sale instead (sales area, full): `{ allow_duplicate?, confirm? }` → `{ inbound, invoice: { id, number, kind } }`; `409 written_off` (reverse any remaining write-off on the original sale before crediting it), `409 customer_missing` (missing or ambiguous buyer by TIN or TRN), `409 totals_differ`, `409 unsupported` (a negative line, or a payable rounded or reduced by a prepaid amount), `409 vat_group_internal` (a supply to another member of the company's VAT group that is not all in category `O`), `409 duplicate` (booked already), `422` field errors of the draft rules. |
-| POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched }`. `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
+| POST | `/api/companies/:cid/inbound/fetch` | Accountant+ (an API token needs the `full` scope). Fetches what the provider received → `{ fetched, incomplete }` (`incomplete`: documents without their XML or reference). `409 conflict` without a provider that receives, `409 busy` while another fetch runs, `424 asp_error` when the provider does not answer. |
+| GET | `/api/companies/:cid/inbound/fetch` | All members. What the last fetch could not bring in: `{ problem: { error, at } \| { incomplete, at } \| null }`; also `einvoices_in` of `GET /notifications?notices=true` for members who see Purchases. |
 | POST | `/api/companies/:cid/inbound/:id/dismiss` | Accountant+. |
 | GET, POST, DELETE | `/api/companies/:cid/inbox` | Admin+. Status; create or replace the address (returns `{ url }` once); turn off (`409 conflict` if a delivery arrived meanwhile: retry, it is opened first). |
 | POST | `/api/inbound/:token` | Public delivery endpoint. Raw XML body. |

@@ -2837,6 +2837,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let mut data: ItemData =
                     serde_json::from_value(fields).map_err(|e| AppError::bad_request(format!("Invalid item: {e}")))?;
                 data.track_stock = input["track_stock"] == "true" || input["track_stock"] == true;
+                let mut saved = data.clone();
+                saved.normalize();
+                crate::agent::taken(&input, &saved)?;
                 let item = insert_items(st, ctx, vec![data]).await?.remove(0);
                 let summary = format!(
                     "Item {}: {} {} per {}",
@@ -2855,7 +2858,14 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "record_stock_receipt" | "adjust_stock" => {
                 let item = find_item(st, ctx, &s("item").unwrap_or_default()).await?;
                 let receipt = name == "record_stock_receipt";
-                let dec = |k: &str| s(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+                // A count's correction is signed: "-3" takes three units out.
+                let asked = s("quantity").ok_or_else(|| AppError::field("quantity", "required"))?;
+                let down = asked.strip_prefix('-').filter(|_| !receipt);
+                let units = json!({ "quantity": down.unwrap_or(&asked) });
+                let units = crate::agent::tool_decimal(&units, "quantity", "quantity")?.unwrap_or_default();
+                if s("expiry").is_some() && s("lot").is_none() {
+                    return Err(AppError::field("lot", "required"));
+                }
                 let mut lots: Vec<LotLine> = input["serials"]
                     .as_array()
                     .into_iter()
@@ -2863,17 +2873,19 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .filter_map(|x| x.as_str())
                     .map(|x| LotLine { lot: Some(x.to_string()), quantity: Decimal::ONE, ..Default::default() })
                     .collect();
-                if let Some(lot) = s("lot").filter(|_| lots.is_empty()) {
-                    let quantity = dec("quantity").unwrap_or_default().abs();
-                    lots.push(LotLine { lot: Some(lot), quantity, expiry: s("expiry"), ..Default::default() });
+                if let Some(lot) = s("lot") {
+                    if !lots.is_empty() {
+                        return Err(AppError::field("lot", "not_with_serials"));
+                    }
+                    lots.push(LotLine { lot: Some(lot), quantity: units, expiry: s("expiry"), ..Default::default() });
                 }
                 let m = MovementData {
                     lots,
                     kind: if receipt { "receipt" } else { "adjustment" }.into(),
                     date: s("date").unwrap_or_else(today),
-                    quantity: dec("quantity").unwrap_or_default(),
-                    unit_cost: dec("unit_cost"),
-                    expense_id: s("expense_id").and_then(|x| x.parse().ok()),
+                    quantity: if down.is_some() { -units } else { units },
+                    unit_cost: crate::agent::tool_decimal(&input, "unit_cost", "unit_cost")?,
+                    expense_id: crate::agent::tool_id(&input, "expense_id", "expense_id")?,
                     reason: s("reason"),
                     location_id: match s("location") {
                         Some(key) => Some(inventory::find_location(st, ctx, &key).await?),

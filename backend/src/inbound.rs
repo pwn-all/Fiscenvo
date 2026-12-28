@@ -253,6 +253,9 @@ fn party(n: Option<Node>, buyer: bool) -> PartyInfo {
     }
 }
 
+/// How the reason starts for a document the provider lists without its XML so far (`InboundDoc::awaited`).
+const NO_XML: &str = "Not brought in: the provider lists it without its XML";
+
 /// Why a stored document could not be read (`parse_ubl`, `fetch`), as the code the web translates (`inberr.<code>`). The
 /// English text is kept: rows stored before have only it.
 fn error_code(error: &str) -> Option<&'static str> {
@@ -262,6 +265,7 @@ fn error_code(error: &str) -> Option<&'static str> {
         ("The invoice number", "no_number"),
         ("The issue date", "no_issue_date"),
         ("The supplier name", "no_supplier"),
+        (NO_XML, "no_xml"),
         ("Not brought in", "too_large"),
     ]
     .into_iter()
@@ -1019,6 +1023,11 @@ impl InboundDoc {
         }
     }
 
+    /// Listed by the provider without its XML: asked for again on every fetch, and replaced by the document once it comes.
+    fn awaited(&self) -> bool {
+        self.xml.is_empty() && self.error.as_deref().is_some_and(|e| e.starts_with(NO_XML))
+    }
+
     /// A ready document read by an earlier `PARSER` (older rows kept the totals but no category detail, item
     /// identifiers, goods types or rounding: VAT Decree-Law Art. 39). Never a booked one: it stays as booked.
     fn stale(&self, status: &str) -> bool {
@@ -1409,8 +1418,39 @@ pub async fn fetch(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         return Err(AppError::conflict("busy", "Received e-invoices are being fetched right now"));
     };
     let out = fetch_held(st, ctx, &settings).await;
+    // What this fetch could not bring in, for the page and the bell (`last_problem`): kept until one brings in all.
+    let problem = match &out {
+        Ok(v) => v["incomplete"].as_u64().filter(|n| *n > 0).map(|n| json!({ "incomplete": n })),
+        Err(AppError::Api { code: "company_changed", .. }) => None,
+        Err(AppError::Api { code, .. }) => Some(json!({ "error": code })),
+        Err(_) => Some(json!({ "error": "internal" })),
+    };
+    let problem = problem.map(|mut p| {
+        p["at"] = json!(rfc3339(time::OffsetDateTime::now_utc()));
+        p
+    });
+    let kept = sqlx::query("UPDATE companies SET einvoice_inbound_problem = $2 WHERE id = $1")
+        .bind(ctx.id)
+        .bind(problem)
+        .execute(&st.db)
+        .await;
     lease.release().await;
+    kept?;
     out
+}
+
+/// What the last fetch from the provider could not bring in: `{error, at}` when it failed, `{incomplete, at}`
+/// when documents came without their XML or reference; `null` when it brought in everything.
+pub(crate) async fn last_problem(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let problem: Option<Value> = sqlx::query_scalar("SELECT einvoice_inbound_problem FROM companies WHERE id = $1")
+        .bind(ctx.id)
+        .fetch_one(&st.db)
+        .await?;
+    Ok(json!(problem))
+}
+
+async fn last_fetch(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    Ok(Json(json!({ "problem": last_problem(&st, &ctx).await? })))
 }
 
 /// The automation step (`registry::automate`): `fetch` when the company asked for it. A provider that does not answer
@@ -1439,9 +1479,11 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     // references are learned again by sender/UUID (or identical XML).
     use crate::asp::feed;
     let prefix = feed(settings);
+    let awaited: Vec<Uuid> = all.iter().filter(|s| s.doc.awaited()).map(|s| s.id).collect();
     let known: std::collections::HashSet<String> =
-        sqlx::query_scalar("SELECT unnest(array_append(asp_aliases, asp_ref)) FROM inbound_invoices WHERE company_id = $1 AND asp_ref IS NOT NULL")
+        sqlx::query_scalar("SELECT unnest(array_append(asp_aliases, asp_ref)) FROM inbound_invoices WHERE company_id = $1 AND asp_ref IS NOT NULL AND id <> ALL($2)")
             .bind(ctx.id)
+            .bind(&awaited)
             .fetch_all(&st.db)
             .await?
             .into_iter()
@@ -1472,23 +1514,43 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     };
     let mut seen: std::collections::HashMap<_, _> = all.iter().map(|s| (s.doc.identity(), s.id)).collect();
     let mut tx = ctx.begin(&st.db).await?;
-    let mut stored = 0;
+    let (mut stored, mut incomplete) = (0, 0);
     for d in docs {
         let scoped = format!("{prefix}{}", d.asp_ref);
-        // One too large to bring in (`asp::Incoming`): recorded with the reason, so it is known and the feed moves on.
-        let Some(xml) = d.xml else {
-            let error = format!(
-                "Not brought in: the provider's copy is larger than {} MB or not UTF-8 text. Open it at the provider \
-                 (reference {}).",
-                crate::asp::INBOX_XML_MAX / (1024 * 1024),
-                d.asp_ref
-            );
-            let doc = InboundDoc { error: Some(error), ..Default::default() };
-            if insert_fetched(&mut tx, ctx, &doc, &scoped, d.received_at).await?.is_some() {
-                stored += 1;
+        // Not brought in (`asp::NotBrought`): recorded by the provider's reference with the reason. A too large one is
+        // known from then on; one without its XML is asked for again.
+        let xml = match d.xml {
+            Ok(xml) => xml,
+            Err(why) => {
+                let missing = why == crate::asp::NotBrought::Missing;
+                incomplete += u32::from(missing);
+                if d.asp_ref.is_empty() {
+                    continue; // nothing to list it by: only counted
+                }
+                let error = if missing {
+                    format!("{NO_XML} (reference {}). It is asked for again at every fetch.", d.asp_ref)
+                } else {
+                    format!(
+                        "Not brought in: the provider's copy is larger than {} MB or not UTF-8 text. Open it at the \
+                         provider (reference {}).",
+                        crate::asp::INBOX_XML_MAX / (1024 * 1024),
+                        d.asp_ref
+                    )
+                };
+                let doc = InboundDoc { error: Some(error), filename: Some(d.asp_ref.clone()), ..Default::default() };
+                let new = insert_fetched(&mut tx, ctx, &doc, &scoped, d.received_at).await?.is_some();
+                stored += u32::from(new && !missing);
+                continue;
             }
-            continue;
         };
+        if !awaited.is_empty() {
+            sqlx::query("DELETE FROM inbound_invoices WHERE company_id = $1 AND asp_ref = $2 AND id = ANY($3)")
+                .bind(ctx.id)
+                .bind(&scoped)
+                .bind(&awaited)
+                .execute(&mut *tx)
+                .await?;
+        }
         let doc = InboundDoc::new(xml, None);
         let identity = doc.identity();
         if let Some(same) = seen.get(&identity) {
@@ -1525,7 +1587,7 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
     if stored > 0 {
         ctx.audit(&st.db, "inbound.fetched", json!({ "count": stored })).await;
     }
-    Ok(json!({ "fetched": stored }))
+    Ok(json!({ "fetched": stored, "incomplete": incomplete }))
 }
 
 /// A document fetched from the provider, stored once by its reference there: its id, `None` when it was already.
@@ -1762,7 +1824,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/inbound/{id}/xml", get(download))
         .route("/api/companies/{cid}/inbound/{id}/convert", post(post_convert))
         .route("/api/companies/{cid}/inbound/{id}/dismiss", post(dismiss))
-        .route("/api/companies/{cid}/inbound/fetch", post(post_fetch))
+        .route("/api/companies/{cid}/inbound/fetch", get(last_fetch).post(post_fetch))
         .route("/api/companies/{cid}/inbox", get(inbox_status).post(inbox_create).delete(inbox_delete))
 }
 
@@ -2454,6 +2516,7 @@ mod tests {
             [Some("not_xml"), Some("not_ubl"), Some("no_number"), Some("no_issue_date"), Some("no_supplier")].to_vec()
         );
         assert_eq!(error_code("Not brought in: the provider's copy is larger than 10 MB"), Some("too_large"));
+        assert_eq!(error_code(NO_XML), Some("no_xml"));
         let xxe = "<?xml version=\"1.0\"?><!DOCTYPE x [<!ENTITY e SYSTEM \"file:///etc/passwd\">]><Invoice xmlns=\"urn:oasis:names:specification:ubl:schema:xsd:Invoice-2\">&e;</Invoice>";
         assert!(parse_ubl(xxe).is_err(), "DTDs are refused");
     }

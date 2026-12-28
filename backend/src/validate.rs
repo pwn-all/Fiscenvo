@@ -202,6 +202,41 @@ pub fn fold(s: &str) -> String {
     plain.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
 }
 
+/// The zeros of the scripts' decimal digits (Unicode Nd in the basic plane, each followed by its 1 to 9): Arabic, Persian,
+/// Devanagari, Bengali, … full-width.
+const ZEROS: [u32; 36] = [
+    0x660, 0x6f0, 0x7c0, 0x966, 0x9e6, 0xa66, 0xae6, 0xb66, 0xbe6, 0xc66, 0xce6, 0xd66, 0xde6, 0xe50, 0xed0, 0xf20,
+    0x1040, 0x1090, 0x17e0, 0x1810, 0x1946, 0x19d0, 0x1a80, 0x1a90, 0x1b50, 0x1bb0, 0x1c40, 0x1c50, 0xa620, 0xa8d0,
+    0xa900, 0xa9d0, 0xa9f0, 0xaa50, 0xabf0, 0xff10,
+];
+
+/// Digits of any script as 0-9, and the Arabic decimal and thousands marks as "." and ",": how a file's numbers, dates and
+/// tax numbers are read (`normalizeDigits` on the web).
+pub fn latin_digits(s: &str) -> String {
+    let digit = |c: char| {
+        let zero = ZEROS.iter().find(|z| (**z..**z + 10).contains(&(c as u32)))?;
+        char::from_digit(c as u32 - zero, 10)
+    };
+    s.chars()
+        .map(|c| match c {
+            _ if c.is_ascii() => c,
+            '٫' => '.',
+            '٬' => ',',
+            c => digit(c).unwrap_or(c),
+        })
+        .collect()
+}
+
+/// The digits of a tax number in a file, however they are written and grouped; `Err` with the text when it gives no TRN.
+pub fn trn_in(s: &str) -> Result<Option<String>, String> {
+    let digits: String = latin_digits(s).chars().filter(char::is_ascii_digit).collect();
+    match s.trim() {
+        "" => Ok(None),
+        _ if is_trn(&digits) => Ok(Some(digits)),
+        text => Err(text.to_string()),
+    }
+}
+
 /// Strips spaces and upper-cases identifiers users like to type with separators.
 /// An Emirates ID number as written without spaces or dashes: 15 digits from 784.
 pub fn is_emirates_id(s: &str) -> bool {
@@ -385,6 +420,22 @@ mod tests {
         assert!(same("INV-7", "ＩＮＶ\u{200b}-7"), "full-width and zero-width");
         assert!(same("Café Trading", " CAFÉ\u{feff}\u{a0} trading "), "BOM, no-break space, case, spaces");
         assert!(!same("INV-7", "INV-8") && !same("Gulf Paper", "Gulf Papers"));
+    }
+
+    #[test]
+    fn digits_of_every_script_read_alike() {
+        for trn in [
+            "١٠٠٢٢٢٣٣٣٤٠٠٠٠٣",
+            "۱۰۰۲۲۲۳۳۳۴۰۰۰۰۳",
+            "१००२२२३३३४००००३",
+            "１００２２２３３３４００００３",
+            "100-2223-3340-0003",
+        ] {
+            assert_eq!(trn_in(trn), Ok(Some("100222333400003".into())), "{trn}");
+        }
+        assert_eq!(latin_digits("١٬٠٥٠٫٧٥ AED"), "1,050.75 AED");
+        assert_eq!((trn_in("  "), trn_in("N/A")), (Ok(None), Err("N/A".into())));
+        assert!(trn_in("100222333").is_err());
     }
 
     #[test]

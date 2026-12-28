@@ -324,6 +324,7 @@ async fn export_csv(
                         "import_value",
                         "document_type",
                         "original_document",
+                        "exchange_rate",
                     ],
                     &extra,
                 ),
@@ -360,6 +361,7 @@ async fn export_csv(
                                 "bill"
                             }),
                             json!(d.original_document),
+                            json!(d.exchange_rate),
                         ],
                         more,
                     ]
@@ -680,7 +682,10 @@ fn expense_row(row: Value, filed: &[(Date, Date)], restore: bool) -> AppResult<(
             return Err(AppError::field(kind, "invalid"));
         }
     }
-    let mut d: ExpenseData = serde_json::from_value(lift_custom(row)).map_err(|_| AppError::field("_", "invalid"))?;
+    let row = lift_custom(row);
+    // A purchase file may leave VAT and recovery out, as the purchase form does; a backup says what was booked.
+    let read = if restore { serde_json::from_value(row) } else { ExpenseData::asked(&row) };
+    let mut d: ExpenseData = read.map_err(|_| AppError::field("_", "invalid"))?;
     // A row-by-row merge cannot substantiate the supplier notice (VAT Decree-Law
     // Art. 64(2)) or keep both sides of an application if it skips a duplicate.
     if d.bad_debt_notice.take().is_some() && restore {
@@ -1030,6 +1035,39 @@ async fn purchase_import(
     Ok((tx, existing))
 }
 
+/// The exchange rate of a foreign-currency row (Decree-Law Art. 69), as for a purchase typed in: the file's, else the
+/// Central Bank's for its date of supply, which is returned to be shown; `published` keeps what was looked up. A row
+/// never says itself where its rate came from.
+async fn row_rate(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    row: &mut Value,
+    published: &mut HashMap<(String, String), (Option<Decimal>, Option<crate::fx::Source>)>,
+) -> AppResult<Option<Value>> {
+    let Some(o) = row.as_object_mut() else { return Ok(None) };
+    o.remove("fx_source");
+    let text = |k: &str| o.get(k).and_then(Value::as_str).map(str::to_string);
+    let currency = text("currency").unwrap_or_else(|| "AED".into()).to_ascii_uppercase();
+    let Some(day) = text("supply_date").or_else(|| text("date")).filter(|_| currency != "AED") else { return Ok(None) };
+    if let Some(given) = o.get("exchange_rate").filter(|r| !r.is_null()) {
+        if let Ok(rate) = serde_json::from_value::<Decimal>(given.clone()) {
+            let source = crate::fx::vat_rate(st, ctx, &currency, &day, &mut Some(rate)).await?;
+            o.insert("fx_source".into(), json!(source));
+        }
+        return Ok(None);
+    }
+    let key = (currency.clone(), day.clone());
+    if !published.contains_key(&key) {
+        let mut rate = None;
+        let source = crate::fx::vat_rate(st, ctx, &currency, &day, &mut rate).await?;
+        published.insert(key.clone(), (rate, source));
+    }
+    let (Some(rate), Some(source)) = &published[&key] else { return Ok(None) };
+    o.insert("exchange_rate".into(), json!(rate));
+    o.insert("fx_source".into(), json!(source));
+    Ok(Some(json!({ "currency": currency, "rate": rate, "date": source.date })))
+}
+
 async fn import_expenses(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1044,7 +1082,7 @@ async fn import_expenses(
     let registered = filings::purchase_registration(&st, &ctx).await?;
     // Every row checked like a manual entry first, before the lock below: custom fields are read from the pool,
     // which saves waiting for that lock may hold.
-    let mut rows = Vec::new();
+    let (mut rows, mut rates, mut published) = (Vec::new(), Vec::new(), HashMap::new());
     for (i, row) in group_lines(req.rows) {
         let row = match row {
             Ok(row) => row,
@@ -1053,7 +1091,12 @@ async fn import_expenses(
                 continue;
             }
         };
+        let mut row = row;
         let waits = waiting(&row);
+        if let Some(mut used) = row_rate(&st, &ctx, &mut row, &mut published).await? {
+            used["row"] = json!(i);
+            rates.push(used);
+        }
         let parsed = match expense_row(row, &filed, false) {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
                 // The accounts it names are checked against the chart, as for a purchase entered by hand.
@@ -1110,7 +1153,7 @@ async fn import_expenses(
         tx.commit().await?;
     }
     Ok(Json(json!({ "dry_run": req.dry_run, "created": { "expenses": valid.len() }, "skipped": report.skipped,
-                    "duplicates": duplicates, "errors": report.errors })))
+                    "duplicates": duplicates, "rates": rates, "errors": report.errors })))
 }
 
 #[derive(Deserialize, Default)]

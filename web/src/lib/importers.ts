@@ -1,6 +1,6 @@
 // CSV import from other apps (Zoho Books, QuickBooks, Xero, spreadsheets): parsing, header auto-mapping
 // and value normalisation. Pure functions; the server validates every row again.
-import { decimalInput, normalizeDigits, sumAmounts } from './calc.ts';
+import { decimalInput, normalizeDigits, sumAmounts, sumPurchaseVat } from './calc.ts';
 import { countryCode } from './countries.ts';
 import { CURRENCIES, type CustomerInput, type Emirate, type ExpenseInput } from './types.ts';
 
@@ -106,6 +106,7 @@ export const SYNONYMS = {
 		vat: ['vat', 'vatamount', 'tax', 'taxamount'],
 		total: ['total', 'totalamount', 'gross', 'grosstotal', 'amountinclvat'],
 		currency: ['currency', 'currencycode'],
+		exchange_rate: ['exchangerate', 'rate', 'fxrate'],
 		supplier_country: ['suppliercountry', 'vendorcountry'],
 		treatment: ['treatment', 'vattreatment'],
 		customs: ['customs', 'customstreatment'],
@@ -188,7 +189,7 @@ export type DateFormat = 'DMY' | 'MDY' | 'YMD';
 
 /** Normalises a date to YYYY-MM-DD; `fmt` decides how ambiguous dd/mm vs mm/dd input is read. */
 export function normDate(input: string, fmt: DateFormat): string | null {
-	const s = input.trim().replace(/[T ][\s\S]*$/, ''); // not .*$: a later newline made that retry from every space
+	const s = normalizeDigits(input).trim().replace(/[T ][\s\S]*$/, ''); // not .*$: a later newline made that retry from every space
 	let y: string;
 	let mo: string;
 	let d: string;
@@ -213,6 +214,11 @@ const currencyAffix = new RegExp('^(?:' + CURRENCIES.join('|') + '|\\p{Sc})|(?:'
 /** A whole spreadsheet amount, optionally signed, grouped, currency-labelled or in scientific notation.
  * Move the decimal point in text, then round once with the ordinary exact money arithmetic. */
 export function normDecimal(input: string): string | null {
+	const exact = exactDecimal(input);
+	return exact === null ? null : sumAmounts([exact]);
+}
+
+function exactDecimal(input: string): string | null {
 	const trimmed = input.trim();
 	if (!trimmed || trimmed.length > 128) return null;
 	const text = normalizeDigits(trimmed).replace(/\u2212/g, '-');
@@ -237,7 +243,7 @@ export function normDecimal(input: string): string | null {
 	const decimal = point <= 0 ? '0.' + '0'.repeat(-point) + digits
 		: point >= digits.length ? digits.padEnd(point, '0')
 		: digits.slice(0, point) + '.' + digits.slice(point);
-	return sumAmounts([negative ? '-' + decimal : decimal]);
+	return negative ? '-' + decimal : decimal;
 }
 
 const EMIRATE_NAMES: Record<string, Emirate> = {
@@ -249,6 +255,9 @@ export const emirateCode = (s: string | undefined): Emirate | undefined => EMIRA
 
 const cellOf = (cells: string[], map: Mapping) => (field: string) => (map[field] >= 0 ? (cells[map[field]] ?? '').trim() : '');
 const opt = (s: string) => s || undefined;
+/** The digits of an identifier (a TRN, a labour card), in any script and however they are grouped. A cell that says something
+ * else is an error of its row, never an identifier left out. */
+const idOf = (s: string) => (s ? normalizeDigits(s).replace(/\D/g, '') || INVALID_CELL : undefined);
 const minus = (a: string, b: string) => sumAmounts([a, b.startsWith('-') ? b.slice(1) : `-${b}`]);
 
 export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
@@ -261,9 +270,9 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 		kind: legal ? 'business' : 'individual',
 		name: get('name') || legal,
 		legal_name: opt(legal),
-		trn: opt(get('trn').replace(/\D/g, '')),
+		trn: idOf(get('trn')),
 		email: opt(get('email').toLowerCase()),
-		phone: opt(get('phone').replace(/[\s()-]/g, '')),
+		phone: opt(normalizeDigits(get('phone')).replace(/[\s()-]/g, '')),
 		address: {
 			street: get('street'),
 			city: get('city'),
@@ -276,7 +285,8 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 }
 
 /** Excel stores dates as day numbers since 1899-12-30; registers exported as XLSX keep them that way. */
-export function excelDate(s: string): string | null {
+export function excelDate(input: string): string | null {
+	const s = normalizeDigits(input);
 	if (!/^\d{5}(\.\d+)?$/.test(s)) return null;
 	const n = Math.floor(Number(s));
 	if (n < 20000 || n > 80000) return null;
@@ -293,9 +303,9 @@ export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): Payr
 	const day = (f: string) => (get(f) ? (excelDate(get(f)) ?? normDate(get(f), fmt) ?? get(f)) : undefined);
 	const row: PayrollRow = {
 		name: opt(get('name')),
-		person_id: opt(get('person_id').replace(/\D/g, '')),
-		emirates_id: opt(get('emirates_id').replace(/\D/g, '')),
-		iban: opt(get('iban').replace(/\s/g, '').toUpperCase()),
+		person_id: idOf(get('person_id')),
+		emirates_id: idOf(get('emirates_id')),
+		iban: opt(normalizeDigits(get('iban')).replace(/\s/g, '').toUpperCase()),
 		basic: amount('basic') ?? '0',
 		housing: amount('housing'),
 		transport: amount('transport'),
@@ -309,7 +319,7 @@ export function mapPayroll(cells: string[], map: Mapping, fmt: DateFormat): Payr
 		end: day('end'),
 		nationality: opt(countryCode(get('nationality')) ?? get('nationality')),
 		joining_date: day('joining_date'),
-		routing_code: opt(get('routing_code').replace(/\D/g, '')),
+		routing_code: idOf(get('routing_code')),
 		designation: opt(get('designation'))
 	};
 	// Deductions are entered as positive amounts, whatever sign the register used.
@@ -447,6 +457,7 @@ function documentKind(raw: string): 'bill' | 'credit' | 'debit' | null {
 export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | typeof INVALID_CELL } {
 	const get = cellOf(cells, map);
 	const kind = documentKind(get('credit_note'));
+	const currency = (get('currency') || 'AED').toUpperCase();
 	let net = normDecimal(get('net'));
 	let vat = normDecimal(get('vat'));
 	const total = normDecimal(get('total'));
@@ -458,15 +469,19 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit
 	// Self-assessed VAT is outside the supplier payable. Require its own
 	// column even at zero, so a missing amount cannot silently omit tax.
 	const selfAssessed = treatment === 'reverse_charge' || (treatment === 'import_goods' && (!customs || customs === 'reverse_charge'));
+	// It keeps the 5% of a foreign net exact until it is dirhams (`purchaseVatDp`).
+	const exact = selfAssessed && currency !== 'AED' ? exactDecimal(get('vat')) : null;
+	if (exact !== null) vat = sumPurchaseVat([exact]);
 	if (!selfAssessed && !get('vat') && net !== null && total !== null) vat = minus(total, net);
 	if (!get('net') && total !== null) net = !selfAssessed && vat !== null ? minus(total, vat) : total;
-	vat ??= get('vat') ? INVALID_CELL : selfAssessed ? '' : '0.00';
+	// Left out, the server works it out as the purchase form does; a total alone does not say whether VAT is in it.
+	vat ??= get('vat') ? INVALID_CELL : selfAssessed || (treatment && get('net')) ? '' : '0.00';
 	treatment ||= Number(vat) > 0 ? 'standard' : 'out_of_scope';
 	const supply = get('supply_date');
 	return {
 		date: normDate(get('date'), fmt) ?? get('date'),
 		supplier_name: supplier,
-		supplier_trn: opt(get('supplier_trn').replace(/\D/g, '')),
+		supplier_trn: idOf(get('supplier_trn')),
 		supplier_country: get('supplier_country').toUpperCase() || 'AE',
 		document_number: opt(get('document_number')),
 		credit_note: kind === null ? INVALID_CELL : kind === 'credit',
@@ -474,16 +489,18 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit
 		original_document: opt(get('original_document')),
 		description: get('description') || supplier,
 		category: 'other',
-		currency: (get('currency') || 'AED').toUpperCase(),
+		currency,
+		// Without one the server takes the Central Bank's of the day, as for a purchase typed in, and says so.
+		exchange_rate: currency === 'AED' || !get('exchange_rate') ? undefined : (exactDecimal(get('exchange_rate')) ?? INVALID_CELL),
 		net_amount: get('total') && total === null ? INVALID_CELL : (net ?? (get('net') ? INVALID_CELL : '')),
 		vat_amount: vat,
 		// Keep an unrecognised value for the server to flag in the row preview.
 		treatment: treatment as ExpenseInput['treatment'],
 		customs: opt(customs) as ExpenseInput['customs'],
-		import_value: normDecimal(base) ?? opt(base),
+		import_value: normDecimal(base) ?? (base ? INVALID_CELL : undefined),
 		permit_no: opt(get('permit_no')),
 		supply_date: normDate(supply, fmt) ?? opt(supply),
-		recoverable_percent: normDecimal(get('recoverable_percent')) ?? (get('recoverable_percent') || '100')
+		recoverable_percent: normDecimal(get('recoverable_percent')) ?? (get('recoverable_percent') ? INVALID_CELL : '')
 	};
 }
 
@@ -781,9 +798,9 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): Open
 		date: normDate(get('date'), fmt) ?? get('date'),
 		due_date: opt(normDate(get('due_date'), fmt) ?? get('due_date')),
 		contact: get('contact'),
-		trn: opt(get('trn').replace(/\D/g, '')),
+		trn: idOf(get('trn')),
 		currency: opt(get('currency').toUpperCase()),
-		rate: opt(decimalInput(get('rate'))),
+		rate: get('rate') ? (exactDecimal(get('rate')) ?? INVALID_CELL) : undefined,
 		total: get('total') && total === null ? INVALID_CELL : abs(total),
 		open: abs(open) ?? '',
 		credit

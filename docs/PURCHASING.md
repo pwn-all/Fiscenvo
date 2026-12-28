@@ -213,7 +213,8 @@ purchase (supplier, description, category, amounts, VAT treatment, currency) and
 ([SALES.md](SALES.md): weekly, monthly, quarterly or yearly, every N, first and last date, at most N times). Each run
 of the automation (`POST /automation/run`, when a member opens the app) makes the due bills, each dated on its run,
 covering its period (from that date to the day before the next one: the cost is spread over it on the accrual basis),
-due on the supplier's payment terms; missed runs are caught up (at most 36 per schedule and call), each date once even
+due on the supplier's payment terms; VAT and recovery left out are worked out as for any purchase
+([API.md](API.md#expenses-purchases-input-vat)); missed runs are caught up (at most 36 per schedule and call), each date once even
 when two runs meet (`recurring_runs`).
 
 - **Expected bills** (default): each run makes an *expected bill* (`approval: "expected"`), out of the books like one

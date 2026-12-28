@@ -18,7 +18,7 @@ use sqlx::Row;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
-use crate::agent::ChatAction;
+use crate::agent::{ChatAction, tool_decimal, tool_id};
 use crate::calc::{self, round2};
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
@@ -1922,17 +1922,15 @@ fn flag(v: &Value) -> Option<bool> {
     v.as_bool().or_else(|| v.as_str().and_then(|s| s.parse().ok()))
 }
 
-fn minutes_of(input: &Value) -> u32 {
-    let from_hours = input["hours"]
-        .as_str()
-        .map(str::to_string)
-        .or_else(|| input["hours"].as_f64().map(|h| h.to_string()))
-        .and_then(|h| h.trim().replace(',', ".").parse::<Decimal>().ok())
-        .map(|h| (h * Decimal::from(60)).round());
-    from_hours
-        .and_then(|m| m.to_u32())
-        .or_else(|| input["minutes"].as_u64().and_then(|m| u32::try_from(m).ok()))
-        .unwrap_or(0)
+/// The time a tool logs, as hours or as minutes: both could mean their sum or one said twice, so both are refused.
+fn minutes_of(input: &Value) -> AppResult<u32> {
+    let minutes = tool_decimal(input, "minutes", "minutes")?;
+    let time = match tool_decimal(input, "hours", "hours")? {
+        Some(_) if minutes.is_some() => return Err(AppError::field("minutes", "hours_or_minutes")),
+        Some(h) => (h.checked_mul(Decimal::from(60)), "hours"),
+        None => (Some(minutes.unwrap_or_default()), "minutes"),
+    };
+    time.0.and_then(|m| m.round().to_u32()).ok_or_else(|| AppError::field(time.1, "out_of_range"))
 }
 
 pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) -> ToolResult {
@@ -1947,7 +1945,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             .map(|x| x.trim().to_string())
             .filter(|x| !x.is_empty())
     };
-    let dec = |k: &str| s(k).and_then(|x| x.replace(',', "").parse::<Decimal>().ok());
+    let dec = |k: &str| tool_decimal(input, k, k);
     let link = |id: Uuid| Some(format!("/c/{}/projects/{id}", ctx.id));
     let card = |summary: String, id: Uuid| Some(ChatAction { tool: name.into(), ok: true, summary, link: link(id) });
     let result: AppResult<ToolOutput> = async {
@@ -1969,18 +1967,21 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "create_project" => {
                 let data = ProjectData {
                     name: s("name").unwrap_or_default(),
-                    customer_id: s("customer_id").and_then(|c| c.parse().ok()),
+                    customer_id: tool_id(input, "customer_id", "customer_id")?,
                     billing: s("billing").unwrap_or_else(|| "project_rate".into()),
                     currency: s("currency").unwrap_or_else(|| "AED".into()),
-                    hourly_rate: dec("hourly_rate"),
-                    fixed_fee: dec("fixed_fee"),
-                    budget_hours: dec("budget_hours"),
-                    budget_amount: dec("budget_amount"),
+                    hourly_rate: dec("hourly_rate")?,
+                    fixed_fee: dec("fixed_fee")?,
+                    budget_hours: dec("budget_hours")?,
+                    budget_amount: dec("budget_amount")?,
                     start_date: s("start_date"),
                     end_date: s("end_date"),
                     tax_category: if ctx.profile(&st.db).await?.vat_registered { "S" } else { "O" }.into(),
                     ..Default::default()
                 };
+                if data.fixed_fee.is_some() && data.billing != "fixed_fee" {
+                    return Err(AppError::field("fixed_fee", "not_with_this_billing"));
+                }
                 let p = insert_project(st, ctx, data).await?;
                 Ok((json!({ "created": { "id": p.id, "name": p.data.name } }), card(format!("Project {}", p.data.name), p.id)))
             }
@@ -1989,7 +1990,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 let req = EntryIn {
                     project_id: Some(p.id),
                     date: s("date").unwrap_or_else(|| invoices::today().to_string()),
-                    minutes: minutes_of(input),
+                    minutes: minutes_of(input)?,
                     task: s("task"),
                     description: s("description"),
                     billable: flag(&input["billable"]),
@@ -2018,7 +2019,11 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "invoice_project" => {
                 let p = find_project(st, ctx, &s("project").unwrap_or_default()).await?;
                 let entries = load_entries(st, ctx, Some(p.id)).await?;
-                let time = flag(&input["include_time"]).unwrap_or(true) && p.data.hourly();
+                let time = flag(&input["include_time"]);
+                if time == Some(true) && !p.data.hourly() {
+                    return Err(AppError::field("include_time", "not_with_this_billing"));
+                }
+                let time = time.unwrap_or(true) && p.data.hourly();
                 let req = InvoiceIn {
                     entry_ids: entries.iter().filter(|e| time && e.unbilled()).map(|e| e.id).collect(),
                     entry_versions: entries.iter().filter(|e| time && e.unbilled()).map(|e| (e.id, rfc3339(e.updated_at))).collect(),
@@ -2033,8 +2038,8 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     } else {
                         Vec::new()
                     },
-                    fixed_amount: dec("fixed_amount"),
-                    exchange_rate: dec("exchange_rate"),
+                    fixed_amount: dec("fixed_amount")?,
+                    exchange_rate: dec("exchange_rate")?,
                     issue_date: None,
                 };
                 let inv = invoice_project(st, ctx, p.id, req).await?;
@@ -2188,9 +2193,12 @@ mod tests {
         assert_eq!(elapsed_minutes(t, t + Duration::seconds(5)), 1);
         assert_eq!(elapsed_minutes(t, t + Duration::seconds(61)), 2);
         assert_eq!(elapsed_minutes(t, t + Duration::days(3)), DAY_MINUTES);
-        assert_eq!(minutes_of(&json!({ "hours": "1.5" })), 90);
-        assert_eq!(minutes_of(&json!({ "hours": 2 })), 120);
-        assert_eq!(minutes_of(&json!({ "minutes": 45 })), 45);
+        let minutes = |input: Value| minutes_of(&input).ok();
+        assert_eq!(minutes(json!({ "hours": "1.5" })), Some(90));
+        assert_eq!(minutes(json!({ "hours": 2 })), Some(120));
+        assert_eq!(minutes(json!({ "minutes": 45 })), Some(45));
+        assert_eq!(minutes(json!({ "hours": 1, "minutes": 30 })), None, "90 minutes, or an hour said twice");
+        assert_eq!(minutes(json!({ "hours": "two" })), None);
         assert_eq!(
             week_start(Date::from_calendar_date(2026, time::Month::December, 10).unwrap()).to_string(),
             "2026-12-07"

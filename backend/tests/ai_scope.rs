@@ -285,3 +285,201 @@ async fn ai_reaches_only_companies_where_it_is_switched_on() {
         .unwrap();
     assert_eq!(left, 0);
 }
+
+/// A company with AI on and a full-scope token: the browser, its path, the token and the app.
+async fn assisted(name: &str) -> Option<(Router, Browser, String, String)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return None;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = crypto::hex(&crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("{name}-{run}@falcon.ae"), "correct horse battery staple").await;
+    let base = format!("/api/companies/{}", company(&mut ceo, "Falcon").await);
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let scope = json!({ "name": "Bot", "scope": "full", "expires_days": 30 });
+    let token = ceo.ok("POST", &format!("{base}/tokens"), Some(scope)).await["token"].as_str().unwrap().to_string();
+    Some((app, ceo, base, token))
+}
+
+fn day(offset: i64) -> String {
+    let uae = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4));
+    (uae.date() + time::Duration::days(offset)).to_string()
+}
+
+fn num(v: &Value) -> rust_decimal::Decimal {
+    v.as_str().unwrap_or_else(|| panic!("{v}")).parse().unwrap()
+}
+
+/// A tool changes what it names and keeps the rest of a line: the stock item sold and returned through it moves the stock
+/// as on the page. What it does not take comes back by name, and nothing is saved.
+#[tokio::test]
+async fn a_tool_changes_what_it_names_and_nothing_else() {
+    let Some((app, mut ceo, base, token)) = assisted("aichange").await else { return };
+    let tool = async |name: &str, args: Value| {
+        let v = mcp(&app, &token, "tools/call", json!({ "name": name, "arguments": args })).await;
+        (v["result"]["isError"] == true, v["result"]["structuredContent"].clone())
+    };
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "legal_id_type": "TL", "legal_id": "CN-1", "legal_id_authority": "DED",
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let item = json!({ "name": "Paper A4", "item_type": "G", "hs_code": "480256", "unit_code": "C62", "price": "20",
+                       "currency": "AED", "tax_category": "S", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].as_str().unwrap().to_string();
+    let received = json!({ "kind": "receipt", "date": day(-1), "quantity": "100", "unit_cost": "8" });
+    ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(received)).await;
+    let stock = async |b: &mut Browser| {
+        let s = b.ok("GET", &format!("{base}/items/{item}"), None).await["stock"].clone();
+        (num(&s["on_hand"]), num(&s["value"]))
+    };
+    let d = |s: &str| s.parse::<rust_decimal::Decimal>().unwrap();
+
+    // Ten pieces, typed on the page; the assistant makes them five from the draft it read.
+    let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": day(0), "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Paper A4", "item_type": "G",
+        "hs_code": "480256", "quantity": "10", "unit_code": "C62", "unit_price": "20", "tax_category": "S", "item_id": item }] });
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let mut lines = tool("get_invoice", json!({ "invoice": draft })).await.1["lines"].clone();
+    lines[0]["quantity"] = json!("5");
+    let (failed, out) = tool("update_invoice_draft", json!({ "invoice": draft, "changes": { "lines": lines } })).await;
+    assert!(!failed && out["updated"]["total"] == "105.00" && out["updated"]["removed_lines"] == json!([]), "{out}");
+    let issued = ceo.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+    assert_eq!(issued["lines"][0]["item_id"], item.as_str(), "{issued}");
+    assert_eq!(stock(&mut ceo).await, (d("95"), d("760")), "five sold at 8 each");
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={}", day(0)), None).await;
+    let sold = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == "5000").cloned().unwrap_or_default();
+    assert_eq!(num(&sold["debit"]) - num(&sold["credit"]), d("40"), "{tb}");
+
+    // Four come back, named by the item and the quantity alone.
+    let back = json!({ "invoice": issued["number"], "reason_code": "DL8.61.1.D", "lines": [{ "item_id": item, "quantity": 4 }] });
+    let (failed, note) = tool("create_credit_note_draft", back).await;
+    assert!(!failed && note["created"]["total"] == "84.00", "{note}");
+    let note = note["created"]["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{note}/issue"), None).await;
+    assert_eq!(stock(&mut ceo).await, (d("99"), d("792")));
+    let vague = json!({ "invoice": issued["number"], "lines": [{ "description": "Sheets", "unit_price": "1" }] });
+    let (failed, out) = tool("create_credit_note_draft", vague).await;
+    assert!(failed && out["fields"]["lines.0.description"] == "matches_no_line", "{out}");
+
+    // An exempt line, changed later without losing its reason; a new line takes its item from the catalogue.
+    let rent = json!({ "customer_id": customer, "lines": [{ "description": "Flat rent", "unit_price": "5000",
+        "tax_category": "E", "exemption_code": "DL8.46.2" }, { "item_id": item, "quantity": "2" }] });
+    let (failed, out) = tool("create_invoice_draft", rent).await;
+    assert!(!failed && out["created"]["total"] == "5042.00", "5,000 exempt and 40 + 2: {out}");
+    let rent = out["created"]["id"].as_str().unwrap().to_string();
+    for (changes, field, code) in [
+        (json!({ "due": day(30) }), "changes.due", "unknown_field"),
+        (json!({ "exchange_rate": "3.67" }), "exchange_rate", "not_taken"),
+        (
+            json!({ "lines": [{ "description": "Flat rent", "tax_category": "Z", "exemption_code": "DL8.46.2" }] }),
+            "lines.0.exemption_code",
+            "not_taken",
+        ),
+        (json!({ "lines": [{ "description": "Something else" }] }), "lines.0.description", "matches_no_line"),
+    ] {
+        let before = ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await;
+        let (failed, out) = tool("update_invoice_draft", json!({ "invoice": rent, "changes": changes })).await;
+        assert!(failed && out["fields"][field] == code, "{changes}: {out}");
+        assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await, before, "nothing saved");
+    }
+    let changes = json!({ "due_date": day(30), "lines": [{ "description": "Flat rent", "unit_price": "6000" }] });
+    let (failed, out) = tool("update_invoice_draft", json!({ "invoice": rent, "changes": changes })).await;
+    assert!(!failed && out["updated"]["removed_lines"] == json!(["Paper A4"]), "{out}");
+    let after = ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await;
+    assert_eq!(
+        (
+            after["lines"][0]["exemption_code"].as_str(),
+            after["due_date"].as_str(),
+            after["totals"]["tax_inclusive"].as_str()
+        ),
+        (Some("DL8.46.2"), Some(day(30).as_str()), Some("6000.00")),
+        "{after}"
+    );
+
+    // --- Purchases: a document of two lines is changed line by line, never by a total or category it has no use for.
+    let two = json!({ "date": day(-3), "supplier_name": "Shop LLC", "supplier_trn": "100222333444003", "description": "Two", "currency": "AED",
+        "lines": [{ "description": "Paper", "category": "office", "net_amount": "100" },
+                  { "description": "Hall", "category": "rent", "net_amount": "200" }] });
+    let two = ceo.ok("POST", &format!("{base}/expenses"), Some(two)).await;
+    assert_eq!((num(&two["net_amount"]), num(&two["vat_amount"])), (d("300"), d("15")), "5 and 10 of VAT: {two}");
+    let id = two["id"].as_str().unwrap().to_string();
+    let two = ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await;
+    for (changes, field) in [
+        (json!({ "net_amount": "400", "vat_amount": "20" }), "net_amount"),
+        (json!({ "category": "entertainment", "recoverable_percent": "0" }), "category"),
+    ] {
+        let (failed, out) = tool("update_expense", json!({ "expense_id": id, "changes": changes })).await;
+        assert!(failed && out["fields"][field] == "not_taken", "{changes}: {out}");
+    }
+    assert_eq!(ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await, two, "nothing saved");
+    let changes = json!({ "lines": [{ "description": "Paper" }, { "description": "Hall", "category": "entertainment", "net_amount": 400 }] });
+    let (failed, out) = tool("update_expense", json!({ "expense_id": id, "changes": changes })).await;
+    assert!(!failed, "{out}");
+    // 5 of the paper; 20 on the 400 hall for a client dinner, none of it recovered.
+    let e = ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await;
+    assert_eq!((num(&e["vat_amount"]), num(&e["totals"]["recoverable_vat_aed"])), (d("25"), d("5")), "{e}");
+}
+
+/// A purchase gets the VAT and recovery the page fills in, whoever leaves them out: a tool, the API, a recurring bill or a
+/// row of a file.
+#[tokio::test]
+async fn vat_left_out_is_the_same_everywhere() {
+    let Some((app, mut ceo, base, token)) = assisted("aivat").await else { return };
+    let tool = async |name: &str, args: Value| {
+        let v = mcp(&app, &token, "tools/call", json!({ "name": name, "arguments": args })).await;
+        assert_eq!(v["result"]["isError"], false, "{v}");
+        v["result"]["structuredContent"].clone()
+    };
+    // (what is given, VAT in dirhams, recovered). 5% of 100.09 is 5.0045 dollars, at 3.6725 AED 18.38.
+    let usd = json!({ "treatment": "reverse_charge", "supplier_country": "US", "currency": "USD", "exchange_rate": "3.6725", "net_amount": "100.09" });
+    let goods = json!({ "treatment": "import_goods", "supplier_country": "CN", "net_amount": "10000", "import_value": "12000" });
+    for (n, (given, vat, recovered)) in [
+        (json!({ "net_amount": "1000" }), "50.00", "50.00"),
+        (json!({ "net_amount": "1000", "category": "entertainment" }), "50.00", "0.00"),
+        (goods, "600.00", "600.00"),
+        (usd, "18.38", "18.38"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let body = |by: &str| {
+            let mut b = json!({ "date": day(-3), "supplier_name": "Shop LLC", "description": "Goods", "document_number": format!("{by}-{n}") });
+            b.as_object_mut().unwrap().extend(given.as_object().unwrap().clone());
+            b
+        };
+        tool("create_expense", body("tool")).await;
+        ceo.ok("POST", &format!("{base}/expenses"), Some(body("api"))).await;
+        let file = ceo.ok("POST", &format!("{base}/import/expenses"), Some(json!({ "rows": [body("file")] }))).await;
+        assert_eq!(file["created"]["expenses"], 1, "{file}");
+        let all = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+        for by in ["tool", "api", "file"] {
+            let number = format!("{by}-{n}");
+            let e = all.as_array().unwrap().iter().find(|e| e["document_number"] == number.as_str()).unwrap();
+            let t = &e["totals"];
+            assert_eq!(
+                (t["vat_aed"].as_str(), t["recoverable_vat_aed"].as_str()),
+                (Some(vat), Some(recovered)),
+                "{number}: {e}"
+            );
+        }
+    }
+    let bill = json!({ "supplier_name": "Gym", "description": "Staff party", "net_amount": "1000", "category": "entertainment" });
+    let mut asked = bill.clone();
+    (asked["frequency"], asked["start_date"]) = (json!("monthly"), json!(day(10)));
+    let by_tool = tool("create_recurring_bill", asked).await["created"]["id"].as_str().unwrap().to_string();
+    let schedule = json!({ "frequency": "monthly", "start_date": day(10), "bill": bill });
+    let by_api =
+        ceo.ok("POST", &format!("{base}/recurring-bills"), Some(schedule)).await["id"].as_str().unwrap().to_string();
+    for id in [by_tool, by_api] {
+        let r = ceo.ok("GET", &format!("{base}/recurring-bills/{id}"), None).await;
+        assert_eq!(
+            (num(&r["bill"]["vat_amount"]), num(&r["bill"]["recoverable_percent"])),
+            (50.into(), 0.into()),
+            "{r}"
+        );
+    }
+}

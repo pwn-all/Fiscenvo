@@ -125,6 +125,9 @@ export const en = {
 	'io.dup_title': 'Possible duplicates: not imported unless you tick them',
 	'io.dup_hint': 'These rows have a supplier and document number that is already recorded, or that an earlier row of this file has. Tick a row only if it is a different document, for example when the supplier restarted its numbering.',
 	'io.dup_existing': 'already recorded on {date}',
+	'io.rates_title': 'Exchange rates of the Central Bank of the UAE used where the file has none',
+	'io.rate_used': '{currency} 1 = AED {rate}, published on {date}',
+	'io.more_rates': 'and {n} more lines',
 	'io.dup_row': 'same as line {n}'
 };
 
@@ -254,5 +257,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'io.dup_title': 'التكرارات المحتملة: لا يتم استيرادها ما لم تحددها',
 	'io.dup_hint': 'تحتوي هذه الصفوف على رقم مورد ورقم مستند مسجلين مسبقًا، أو موجودين في صف سابق من هذا الملف. لا تحدد صفًا إلا إذا كان المستند مختلفًا، على سبيل المثال عندما يعيد المورد ترقيمه.',
 	'io.dup_existing': 'مسجلة بالفعل في {date}',
+	'io.rates_title': 'أسعار صرف مصرف الإمارات العربية المتحدة المركزي المستخدمة عند خلو الملف منها',
+	'io.rate_used': '{currency} 1 = AED {rate}، المنشور في {date}',
+	'io.more_rates': 'و{n} أسطر أخرى',
 	'io.dup_row': 'مثل السطر {n}'
 };

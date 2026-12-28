@@ -294,8 +294,8 @@ struct Received {
     flick: Vec<(String, String)>,
     bridge: Vec<(String, String)>,
     asked: Vec<String>,
-    /// Flick forgets the next stored position it is asked to acknowledge (400); its XML of `pending` documents is not
-    /// ready yet (404) and with `broken` fails (500); the bridge's inbox with `bridge_down` is a proxy's page (503).
+    /// Flick forgets the next stored position it is asked to acknowledge (400); the XML of `pending` documents is not
+    /// ready yet (Flick 404, the bridge `null`) and Flick's with `broken` fails (500); the bridge's inbox with `bridge_down` is a proxy's page (503).
     forget: bool,
     pending: Vec<String>,
     broken: bool,
@@ -408,7 +408,7 @@ fn providers(fake: Shared) -> axum::Router {
                     }
                     let from: usize = after.trim_start_matches('b').parse().unwrap_or(0);
                     let docs: Vec<Value> =
-                        f.bridge.iter().skip(from).take(f.bridge_limit.unwrap_or(usize::MAX)).map(|(id, xml)| json!({ "id": id, "xml": (id != "pending").then_some(xml), "received_at": f.receipt })).collect();
+                        f.bridge.iter().skip(from).take(f.bridge_limit.unwrap_or(usize::MAX)).map(|(id, xml)| json!({ "id": id, "xml": (!f.pending.contains(id)).then_some(xml), "received_at": f.receipt })).collect();
                     Json(json!({ "documents": docs, "next": format!("b{}", from+docs.len()) })).into_response()
                 }
             }),
@@ -557,30 +557,52 @@ async fn received_from_the_provider_and_checked_before_booking() {
 
     // --- The bridge: GET /inbox?after= ------------------------------------------------------------------------
     let d = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Tin", "200", "S")]).await;
-    // No partial acknowledgement when a reference exceeds the index limit.
+    // One incomplete document holds up no other: the ones beside and after it come in, and it is asked for again.
     let long = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Lead", "150", "S")]).await;
-    fake.lock().unwrap().bridge = vec![("ac-in-3".into(), d), ("x".repeat(1025), long)];
+    let after = sale(&mut ceo, &seller, ours, "2027-01-23", "AED", &[("Brass", "120", "S")]).await;
+    {
+        let mut f = fake.lock().unwrap();
+        f.bridge = vec![("ac-in-3".into(), d), ("x".repeat(1025), long), ("later".into(), after)];
+        f.bridge_limit = Some(2);
+    }
     let bridge =
         json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
     ceo.ok("PUT", &einv, Some(bridge)).await;
     let fetch = format!("{buyer}/inbound/fetch");
+    let bell = format!("{buyer}/notifications?notices=true");
+    let asp = async |b: &mut Browser| count(&b.ok("GET", &format!("{buyer}/inbound"), None).await, "asp");
+    // A reference beyond the index limit: nothing to list it by, so it is counted.
+    assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 2, "incomplete": 1 }));
+    assert_eq!(asp(&mut ceo).await, 9);
+    // Without its XML it is listed by its reference, once.
+    {
+        let mut f = fake.lock().unwrap();
+        f.bridge[1].0 = "lead".into();
+        f.pending = vec!["lead".into()];
+    }
+    for _ in 0..2 {
+        assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 0, "incomplete": 1 }));
+        assert_eq!((asp(&mut ceo).await, not_taken(&mut ceo, "lead").await), (10, 1));
+    }
+    let last = ceo.ok("GET", &fetch, None).await["problem"].clone();
+    assert_eq!((last["incomplete"].as_u64(), last["at"].is_string()), (Some(1), true), "{last}");
+    assert_eq!(ceo.ok("GET", &bell, None).await["einvoices_in"], last);
+    // Its XML comes: the document takes the notice's place, and the feed moves on.
+    fake.lock().unwrap().pending.clear();
+    assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 1, "incomplete": 0 }));
+    assert_eq!((asp(&mut ceo).await, not_taken(&mut ceo, "lead").await), (10, 0));
+    assert_eq!(ceo.ok("GET", &fetch, None).await["problem"], Value::Null);
+    assert_eq!(ceo.ok("GET", &bell, None).await["einvoices_in"], Value::Null);
+    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 0);
+    // From the start while a document is missing, then from where the inbox ended.
+    let asked = fake.lock().unwrap().asked[4..].to_vec();
+    let round = ["bridge:", "bridge:b2", "bridge:b3"];
+    assert_eq!(asked, [&round[..], &round, &round, &round, &["bridge:b3"]].concat());
+    fake.lock().unwrap().bridge_down = true;
     assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
-    fake.lock().unwrap().bridge[1].0 = "pending".into();
-    assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
-    fake.lock().unwrap().bridge_limit = Some(1);
-    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
-    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 8);
-    assert_eq!(ceo.call("POST", &fetch, None).await.0, StatusCode::FAILED_DEPENDENCY);
-    fake.lock().unwrap().bridge[1].0 = "lead".into();
-    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1);
-    assert_eq!(ceo.ok("POST", &format!("{buyer}/inbound/fetch"), None).await["fetched"], 0);
-    // Read on to the end of the inbox, then from where it ended.
-    assert_eq!(
-        fake.lock().unwrap().asked[4..],
-        ["bridge:", "bridge:", "bridge:", "bridge:b1", "bridge:b1", "bridge:b1", "bridge:b2", "bridge:b2"]
-            .map(String::from)
-    );
-    assert_eq!(count(&ceo.ok("GET", &format!("{buyer}/inbound"), None).await, "asp"), 9);
+    let last = ceo.ok("GET", &bell, None).await["einvoices_in"].clone();
+    assert_eq!(last["error"], "asp_error", "the bell says it: {last}");
+    fake.lock().unwrap().bridge_down = false;
     let sandbox = json!({ "provider": "sandbox", "fetch_inbound": true });
     assert_eq!(ceo.ok("PUT", &einv, Some(sandbox)).await["fetch_inbound"], false, "the sandbox receives nothing");
     assert_eq!(ceo.call("POST", &format!("{buyer}/inbound/fetch"), None).await.0, StatusCode::CONFLICT);
@@ -936,7 +958,11 @@ async fn a_misbehaving_feed_loses_and_doubles_nothing() {
                         "fetch_inbound": true });
     ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(flick)).await;
     let fetch = format!("{buyer}/inbound/fetch");
-    assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1, "the second's XML is not ready yet");
+    assert_eq!(
+        ceo.ok("POST", &fetch, None).await,
+        json!({ "fetched": 1, "incomplete": 1 }),
+        "the second's XML is not ready yet"
+    );
     fake.lock().unwrap().pending.clear();
     assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1, "read again from its own event");
     assert_eq!(fake.lock().unwrap().asked, ["flick:", "flick:c1"]);

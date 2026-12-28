@@ -185,6 +185,26 @@ Checked against official documentation on 10 December 2026 unless marked otherwi
   and `"tools": [{ "type": "mcp_toolset", "mcp_server_name": "fiscenvo" }]`.
   ([docs](https://platform.claude.com/docs/en/agents-and-tools/mcp-connector))
 
+## What a tool changes
+
+- **A field it does not take is refused.** What a chat or MCP call sends a writing tool is read by the tool's schema before
+  anything is saved: `{ "error": "validation_failed", "fields": { "changes.due": "unknown_field" } }`. `not_taken` names a
+  field the record's rules would drop (an exchange rate on an AED document, an exemption code on a taxed line), `invalid` or
+  `invalid_decimal` a value that cannot be read. Nothing is saved then, and no tool answers that it changed what it did not.
+- **A change is laid over the record.** `update_expense`, `update_customer` and `update_invoice_draft` take `changes` with
+  the fields to change. The `lines` of a draft, of a credit note and of a purchase are each laid over the line they mean (the
+  same `item_id`, else the same description, else, on a draft or purchase, the same place among as many lines) and keep
+  what they do not name: the stock item, project, order line, service dates, GTIN. `new: true` adds a line; a line that
+  could be any is refused with `matches_no_line`. `removed_lines` in the answer names the lines that are gone.
+- **VAT and recovery left out** are worked out as the purchase form does ([API.md](API.md#expenses-purchases-input-vat)), by
+  `create_expense`, `create_recurring_bill` and `update_expense`. When only the amount changes and the recorded VAT is not
+  the usual 5%, the VAT is asked for (`vat_amount: required`).
+- What no tool offers (delivery and retention of a draft, a customer's payment terms, payments of a purchase) is changed on
+  the record's page.
+
+Plugins call the same operations and get `not_taken` and `invalid_decimal` too; a field an operation does not know is
+ignored there, and a credited line is taken as the plugin gives it.
+
 ## API reference
 
 | Method | Path | Auth | Notes |

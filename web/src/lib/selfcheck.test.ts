@@ -5,7 +5,7 @@ import { normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, c
 import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
-import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
+import { addMonths, expiringNotice, fetchNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
 import { editPurchaseLine, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
 
 test('Foreign tax IDs can identify private buyers and sole traders', () => {
@@ -229,7 +229,7 @@ test('Re-entered journals keep their lines but start without evidence', () => {
 	assert.equal(entry.attach.length, 1);
 });
 
-import { filingDeadlines } from './types.ts';
+import { BLOCKED_CATEGORIES, filingDeadlines } from './types.ts';
 
 test('Excise deadlines compete with VAT and Corporate Tax on dashboard and practice cards', () => {
 	const vat = { state: 'current', due_date: '2026-04-28' };
@@ -473,6 +473,56 @@ test('purchase CSV maps the customs base independently of supplier cost', () => 
 	assert.equal(payable.net_amount, '400.00');
 	const missing = mapExpense(['400','400','reverse_charge'], { total: 0, net: 1, treatment: 2 }, 'DMY');
 	assert.equal(missing.vat_amount, '');
+});
+
+test('a purchase without VAT or recovery is worked out as the form does, by the table the server is tested on', () => {
+	const cases = JSON.parse(readFileSync(new URL('../../../backend/tests/fixtures/purchase_vat.json', import.meta.url), 'utf8')) as Record<string, string>[];
+	assert.ok(cases.length > 15);
+	for (const c of cases) {
+		const vat = suggestVat(c.net!, c.treatment!, c.customs, c.currency, c.import_value);
+		assert.ok(calculate.equalDecimals(vat, c.vat), `${c.case}: ${vat}`);
+		assert.equal(BLOCKED_CATEGORIES.includes((c.category ?? 'other') as never) ? '0' : '100', c.recoverable, c.case);
+	}
+});
+
+test('a foreign purchase keeps its rate and its reverse charge on import; without a rate it is left to the server', () => {
+	const head = ['date', 'supplier_name', 'currency', 'net_amount', 'vat_amount', 'treatment', 'recoverable_percent', 'exchange_rate'];
+	const map = autoMap(head, 'expenses');
+	const row = (cells: string[]) => mapExpense(cells, map, 'YMD');
+	// USD 200 at 3.70 is AED 740.00; the 5% of USD 100.09 at 3.6725 is AED 18.38, of a rounded USD 5.00 only 18.36.
+	const plain = row(['2026-12-01', 'Cloud Inc', 'USD', '200', '0', 'out_of_scope', '100', '3.7']);
+	assert.deepEqual([plain.currency, plain.exchange_rate, plain.net_amount], ['USD', '3.7', '200.00']);
+	const reverse = row(['2026-12-01', 'Cloud Inc', 'usd', '100.09', '5.0045', 'reverse_charge', '100', '٣٫٦٧٢٥']);
+	assert.deepEqual([reverse.vat_amount, reverse.exchange_rate], ['5.0045', '3.6725']);
+	const none = row(['2026-12-01', 'Cloud Inc', 'USD', '200', '', 'standard', '', '']);
+	assert.deepEqual([none.exchange_rate, none.vat_amount, none.recoverable_percent], [undefined, '', '']);
+	assert.equal(row(['2026-12-01', 'Cloud Inc', 'USD', '200', '0', 'zero', '', 'spot']).exchange_rate, '#VALUE!');
+	assert.equal(row(['2026-12-01', 'Shop', 'AED', '200', '0', 'zero', '', '1']).exchange_rate, undefined);
+});
+
+test('digits of every script are read alike, and a cell without a number is an error of its row', () => {
+	for (const trn of ['١٠٠٢٢٢٣٣٣٤٠٠٠٠٣', '۱۰۰۲۲۲۳۳۳۴۰۰۰۰۳', '१००२२२३३३४००००३', '１００２２２３３３４００００３', '100-2223-3340-0003']) {
+		assert.equal(mapCustomer([trn], { trn: 0 }).trn, '100222333400003', trn);
+		assert.equal(mapExpense([trn], { supplier_trn: 0 }, 'DMY').supplier_trn, '100222333400003', trn);
+		assert.equal(mapOpening([trn], { trn: 0 }, 'DMY').trn, '100222333400003', trn);
+		assert.equal(mapPayroll([trn], { person_id: 0 }, 'DMY').person_id, '100222333400003', trn);
+	}
+	assert.equal(mapCustomer(['n/a'], { trn: 0 }).trn, '#VALUE!');
+	assert.equal(mapCustomer([''], { trn: 0 }).trn, undefined);
+	assert.equal(mapCustomer(['+٩٧١ ٥٠ ١٢٣ ٤٥٦٧'], { phone: 0 }).phone, '+971501234567');
+	assert.equal(normDate('٠٥/١٢/٢٠٢٦', 'DMY'), '2026-12-05');
+	assert.equal(normDecimal('१,२३४.५०'), '1234.50');
+	assert.equal(mapOpening(['३.६७२५'], { rate: 0 }, 'DMY').rate, '3.6725');
+	assert.equal(mapOpening(['spot'], { rate: 0 }, 'DMY').rate, '#VALUE!');
+});
+
+test('the bell says what the provider gave without its XML, and that a fetch failed', () => {
+	assert.equal(fetchNotice(null, '2026-12-28', '/x', 'Open'), null);
+	const failed = fetchNotice({ error: 'asp_error' }, '2026-12-28', '/x', 'Open')!;
+	assert.deepEqual([failed.code, failed.tone], ['einvoice_in_failed', 'danger']);
+	const left = fetchNotice({ incomplete: 2 }, '2026-12-28', '/x', 'Open')!;
+	assert.deepEqual([left.code, left.n], ['einvoice_in_incomplete', 2]);
+	assert.notEqual(left.key, fetchNotice({ incomplete: 3 }, '2026-12-28', '/x', 'Open')!.key, 'another one shows again');
 });
 
 test('row mapping: customers and expenses', () => {

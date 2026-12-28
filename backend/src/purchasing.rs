@@ -2502,9 +2502,12 @@ pub const TOOLS: &[Tool] = &[
                 json!({
                     "supplier_name": { "type": "string" }, "supplier_trn": { "type": "string" },
                     "description": { "type": "string" },
-                    "category": { "type": "string", "description": "expense category, e.g. rent, utilities, software, office" },
-                    "net_amount": { "type": "string" }, "vat_amount": { "type": "string" },
-                    "treatment": { "type": "string", "description": "standard (default), zero, exempt, out_of_scope, reverse_charge" },
+                    "supplier_country": { "type": "string", "description": "ISO alpha-2, default AE" },
+                    "category": { "type": "string", "enum": crate::expenses::CATEGORIES },
+                    "net_amount": { "type": "string" },
+                    "vat_amount": { "type": "string", "description": "default 5% where the treatment bears VAT" },
+                    "recoverable_percent": { "type": "string", "description": "0-100, default 100, and 0 for entertainment, vehicles and staff benefits" },
+                    "treatment": { "type": "string", "enum": crate::expenses::TREATMENTS, "description": "default standard" },
                     "currency": { "type": "string", "description": "default AED" },
                     "frequency": { "type": "string", "enum": ["weekly", "monthly", "quarterly", "yearly"] },
                     "start_date": { "type": "string", "description": "first bill YYYY-MM-DD, default today" },
@@ -2593,8 +2596,11 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 if fields["issue_date"].as_str().is_none_or(str::is_empty) {
                     fields["issue_date"] = json!(invoices::today().to_string());
                 }
-                let mut po_in: PoInput = serde_json::from_value(fields)
+                let mut po_in: PoInput = serde_json::from_value(fields.clone())
                     .map_err(|e| AppError::bad_request(format!("Invalid purchase order: {e}")))?;
+                let mut saved = po_in.clone();
+                saved.normalize();
+                crate::agent::taken(&fields, &saved)?;
                 crate::custom_fields::check(st, ctx, "purchase_order", None, &mut po_in.custom_fields).await?;
                 let po = create_po(st, ctx, po_in).await?;
                 let t = po.doc.totals();
@@ -2617,7 +2623,10 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 if !sent {
                     // The company's rules send it for approval first: a person decides, never the assistant.
                     let summary = format!("{} sent for approval", po.number);
-                    return Ok((json!({ "submitted_for_approval": true, "order": po.summary() }), card(summary, po.id)));
+                    return Ok((
+                        json!({ "submitted_for_approval": true, "order": po.summary() }),
+                        card(summary, po.id),
+                    ));
                 }
                 let summary = format!("Sent {} to {}", po.number, po.doc.sent_to.join(", "));
                 Ok((po.summary(), card(summary, po.id)))
@@ -2629,27 +2638,49 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "create_recurring_bill" => {
                 let t = |k: &str, d: &str| s(k).unwrap_or_else(|| d.to_string());
-                let bill: ExpenseData = serde_json::from_value(json!({
-                    "supplier_name": t("supplier_name", ""), "supplier_trn": s("supplier_trn"), "description": t("description", ""),
-                    "category": t("category", "other"), "net_amount": t("net_amount", "0"), "vat_amount": t("vat_amount", "0"),
-                    "treatment": t("treatment", "standard"), "currency": t("currency", "AED"),
-                }))
-                .map_err(|e| AppError::bad_request(format!("Invalid bill: {e}")))?;
+                let mut asked = serde_json::Map::new();
+                for k in [
+                    "supplier_name",
+                    "supplier_trn",
+                    "supplier_country",
+                    "description",
+                    "category",
+                    "net_amount",
+                    "vat_amount",
+                    "recoverable_percent",
+                    "treatment",
+                    "currency",
+                ] {
+                    asked.extend(s(k).map(|v| (k.to_string(), json!(v))));
+                }
+                let asked = Value::Object(asked);
+                let bill =
+                    ExpenseData::asked(&asked).map_err(|e| AppError::bad_request(format!("Invalid bill: {e}")))?;
+                let mut saved = bill.clone();
+                saved.normalize();
+                crate::agent::taken(&asked, &saved)?;
                 let data = crate::sales::RecurringData {
                     frequency: t("frequency", "monthly"),
                     start_date: t("start_date", &invoices::today().to_string()),
                     end_date: s("end_date"),
-                    max_runs: input["max_runs"].as_str().and_then(|m| m.parse().ok()),
+                    max_runs: crate::agent::tool_decimal(&input, "max_runs", "max_runs")?
+                        .and_then(|m| u32::try_from(m).ok()),
                     book: input["book"] == true || input["book"] == "true",
                     bill: Some(bill),
                     ..Default::default()
                 };
                 let r = crate::sales::insert_kind(st, ctx, data, "bill").await?;
-                let summary = format!("Recurring {} bill: {} from {}", r["frequency"].as_str().unwrap_or(""),
-                    r["name"].as_str().unwrap_or(""), r["next_run"].as_str().unwrap_or("-"));
+                let summary = format!(
+                    "Recurring {} bill: {} from {}",
+                    r["frequency"].as_str().unwrap_or(""),
+                    r["name"].as_str().unwrap_or(""),
+                    r["next_run"].as_str().unwrap_or("-")
+                );
                 let link = Some(format!("/c/{}/recurring?kind=bill", ctx.id));
-                Ok((json!({ "created": { "id": r["id"], "next_run": r["next_run"], "upcoming": r["upcoming"] } }),
-                    Some(ChatAction { tool: name.into(), ok: true, summary, link })))
+                Ok((
+                    json!({ "created": { "id": r["id"], "next_run": r["next_run"], "upcoming": r["upcoming"] } }),
+                    Some(ChatAction { tool: name.into(), ok: true, summary, link }),
+                ))
             }
             _ => Ok((json!({ "error": "unknown tool" }), None)),
         }

@@ -654,12 +654,155 @@ pub(crate) fn self_assessed_vat(net: Decimal, currency: &str) -> Decimal {
     if currency != "AED" && vat.scale() > 2 { vat } else { round2(vat) }
 }
 
+/// What the purchase form fills in for a line when nobody types it (`suggestVat` on the web; both are tested on
+/// `tests/fixtures/purchase_vat.json`): 5% of the net, of goods imported their customs value with freight, insurance and
+/// duty (Decree-Law Art. 35(1)), nothing where the treatment bears no VAT.
+fn usual_vat(l: &PurchaseLine, currency: &str) -> Decimal {
+    let base = l.import_value.filter(|_| l.treatment == "import_goods").unwrap_or(l.net_amount);
+    match (l.treatment.as_str(), l.customs.as_str()) {
+        ("import_goods", "suspended") => Decimal::ZERO,
+        ("standard", _) | ("import_goods", "paid_at_customs") => round2(base * Decimal::new(5, 2)),
+        ("reverse_charge" | "import_goods", _) => self_assessed_vat(base, currency),
+        _ => Decimal::ZERO,
+    }
+}
+
+/// Whether a line's input tax is blocked unless somebody says otherwise (Executive Regulation Art. 53(1)).
+fn usually_blocked(l: &PurchaseLine) -> bool {
+    let excepted = l.employee_benefit.as_ref().is_some_and(|b| b.exception != "none");
+    BLOCKED_CATEGORIES.contains(&l.category.as_str()) && !(l.category == "employee_benefits" && excepted)
+}
+
+/// VAT and recovery of a new line where the request (`asked`) names none.
+fn fill_line(l: &mut PurchaseLine, asked: &Value, currency: &str) {
+    if asked["vat_amount"].is_null() {
+        l.vat_amount = usual_vat(l, currency);
+    }
+    if asked["recoverable_percent"].is_null() && usually_blocked(l) {
+        l.recoverable_percent = Decimal::ZERO;
+    }
+}
+
+/// VAT and recovery of a changed line whose basis changed and which the change (`asked`) does not name. VAT somebody
+/// typed is not guessed again from another amount: it is asked for.
+fn refill_line(
+    (was, old_currency): (&PurchaseLine, &str),
+    l: &mut PurchaseLine,
+    asked: &Value,
+    currency: &str,
+    registered: bool,
+) -> Result<(), &'static str> {
+    let same_kind = (&was.treatment, &was.customs) == (&l.treatment, &l.customs);
+    let same_base = (was.net_amount, was.import_value, old_currency) == (l.net_amount, l.import_value, currency);
+    if asked["vat_amount"].is_null() && !(same_kind && same_base) {
+        let usual = usual_vat(l, currency);
+        if same_kind && !usual.is_zero() && was.vat_amount != usual_vat(was, old_currency) {
+            return Err("required");
+        }
+        l.vat_amount = usual;
+    }
+    if asked["recoverable_percent"].is_null() && usually_blocked(l) != usually_blocked(was) {
+        // A company that recovers nothing (not registered) stays at nothing.
+        l.recoverable_percent = match usually_blocked(l) {
+            true => Decimal::ZERO,
+            false if registered => Decimal::ONE_HUNDRED,
+            false => l.recoverable_percent,
+        };
+    }
+    Ok(())
+}
+
+/// A purchase from a request, with the VAT and recovery it leaves out (`fill_line`). Stored purchases are read without.
+fn filled<'de, D: serde::Deserializer<'de>>(d: D) -> Result<ExpenseData, D::Error> {
+    let asked = Value::deserialize(d)?;
+    ExpenseData::asked(&asked).map_err(serde::de::Error::custom)
+}
+
 /// VAT paid to a supplier or Customs, not self-assessed.
 fn vat_charged(treatment: &str, customs: &str) -> bool {
     treatment == "standard" || (treatment == "import_goods" && customs == "paid_at_customs")
 }
 
 impl ExpenseData {
+    /// The purchase a request describes, each line's VAT and recovery worked out where it names none.
+    pub(crate) fn asked(asked: &Value) -> serde_json::Result<Self> {
+        let mut d: Self = serde_json::from_value(asked.clone())?;
+        let currency = d.currency.to_ascii_uppercase();
+        let mut head = d.head_line();
+        fill_line(&mut head, asked, &currency);
+        (d.vat_amount, d.recoverable_percent) = (head.vat_amount, head.recoverable_percent);
+        for (i, l) in d.lines.iter_mut().enumerate() {
+            fill_line(l, &asked["lines"][i], &currency);
+        }
+        Ok(d)
+    }
+
+    /// A one-line purchase as its line (its project and dimensions stay the document's).
+    fn head_line(&self) -> PurchaseLine {
+        PurchaseLine {
+            description: self.description.clone(),
+            category: self.category.clone(),
+            account: self.account.clone(),
+            net_amount: self.net_amount,
+            vat_amount: self.vat_amount,
+            treatment: self.treatment.clone(),
+            customs: self.customs.clone(),
+            import_value: self.import_value,
+            recoverable_percent: self.recoverable_percent,
+            attribution: self.attribution.clone(),
+            deductibility: self.deductibility.clone(),
+            employee_benefit: self.employee_benefit.clone(),
+            ..Default::default()
+        }
+    }
+
+    /// Its lines, of a one-line purchase the one it is.
+    pub(crate) fn as_lines(&self) -> Vec<PurchaseLine> {
+        if self.lines.is_empty() { vec![self.head_line()] } else { self.lines.clone() }
+    }
+
+    /// The purchase with `asked` laid over it: the fields it names, `lines` each over the one of `as_lines` that `from`
+    /// says it changes (`None`: a new one), VAT and recovery following what they are worked out from (`refill_line`).
+    pub(crate) fn changed(&self, asked: &Value, from: &[Option<usize>], registered: bool) -> AppResult<Self> {
+        let invalid = |e: serde_json::Error| AppError::bad_request(format!("changes: {e}"));
+        let mut header = asked.clone();
+        let lines = header.as_object_mut().and_then(|o| o.remove("lines"));
+        let mut d: Self = crate::agent::patched(self, &header)?;
+        let (old, currency) = (self.currency.as_str(), d.currency.to_ascii_uppercase());
+        let mut e = Errors::default();
+        if let Some(lines) = lines.as_ref().and_then(Value::as_array) {
+            let old_lines = self.as_lines();
+            d.lines.clear();
+            for (i, l) in lines.iter().enumerate() {
+                let line = match from.get(i).copied().flatten().and_then(|at| old_lines.get(at)) {
+                    Some(was) => {
+                        let mut line = crate::agent::patched(was, l)?;
+                        if let Err(code) = refill_line((was, old), &mut line, l, &currency, registered) {
+                            e.add(format!("lines.{i}.vat_amount"), code);
+                        }
+                        line
+                    }
+                    None => {
+                        let mut line = serde_json::from_value(l.clone()).map_err(invalid)?;
+                        fill_line(&mut line, l, &currency);
+                        line
+                    }
+                };
+                d.lines.push(line);
+            }
+        } else if d.lines.is_empty() {
+            let mut line = d.head_line();
+            if let Err(code) = refill_line((&self.head_line(), old), &mut line, asked, &currency, registered) {
+                e.add("vat_amount", code);
+            }
+            (d.vat_amount, d.recoverable_percent) = (line.vat_amount, line.recoverable_percent);
+        } else if currency != old {
+            e.add("lines", "required"); // each line's amounts are in the document's currency
+        }
+        e.finish()?;
+        Ok(d)
+    }
+
     pub fn fx(&self) -> Decimal {
         if self.currency == "AED" { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
     }
@@ -2163,7 +2306,7 @@ pub(crate) async fn documents_locked(tx: &mut sqlx::PgConnection, ctx: &CompanyC
 /// `allow_duplicate` to record a supplier document number that is already recorded.
 #[derive(Deserialize, Default)]
 pub struct ExpenseIn {
-    #[serde(flatten)]
+    #[serde(flatten, deserialize_with = "filled")]
     pub data: ExpenseData,
     #[serde(default)]
     pub updated_at: Option<String>,
@@ -4714,6 +4857,82 @@ mod tests {
 
     fn d(s: &str) -> Decimal {
         Decimal::from_str(s).unwrap()
+    }
+
+    /// VAT and recovery a request leaves out are those the purchase form fills in: the table its test reads too.
+    #[test]
+    fn vat_left_out_is_worked_out_as_the_form_does() {
+        let cases: Vec<Value> = serde_json::from_str(include_str!("../tests/fixtures/purchase_vat.json")).unwrap();
+        assert!(cases.len() > 15);
+        for c in &cases {
+            let mut asked = json!({ "net_amount": c["net"] });
+            for k in ["treatment", "customs", "currency", "category", "import_value"] {
+                asked.as_object_mut().unwrap().extend(c.get(k).map(|v| (k.to_string(), v.clone())));
+            }
+            let expected = (d(c["vat"].as_str().unwrap()), d(c["recoverable"].as_str().unwrap()));
+            let e = ExpenseData::asked(&asked).unwrap();
+            assert_eq!((e.vat_amount, e.recoverable_percent), expected, "{c}");
+            // The same on a line of a document, and through the API's request.
+            let mut lines =
+                json!({ "currency": asked["currency"], "lines": [asked, { "net_amount": "1", "vat_amount": "0" }] });
+            lines.as_object_mut().unwrap().retain(|_, v| !v.is_null());
+            let e = ExpenseData::asked(&lines).unwrap();
+            assert_eq!((e.lines[0].vat_amount, e.lines[0].recoverable_percent), expected, "{c}");
+            assert_eq!((e.lines[1].vat_amount, e.lines[1].recoverable_percent), (d("0"), d("100")));
+            let mut body = lines["lines"][0].clone();
+            body["updated_at"] = json!("x");
+            let body: ExpenseIn = serde_json::from_value(body).unwrap();
+            assert_eq!((body.data.vat_amount, body.data.recoverable_percent), expected, "{c}");
+            assert_eq!(body.updated_at.as_deref(), Some("x"));
+        }
+        // What is said stays, zero included; a benefit with its exception recovers.
+        let said = json!({ "net_amount": "1000", "category": "entertainment", "vat_amount": "0", "recoverable_percent": "40" });
+        let e = ExpenseData::asked(&said).unwrap();
+        assert_eq!((e.vat_amount, e.recoverable_percent), (d("0"), d("40")));
+        let insured = json!({ "net_amount": "1000", "category": "employee_benefits",
+                              "employee_benefit": { "exception": "health_insurance", "children": 2 } });
+        assert_eq!(ExpenseData::asked(&insured).unwrap().recoverable_percent, d("100"));
+    }
+
+    /// A change by the assistant: VAT and recovery follow what they are worked out from, unless given; VAT somebody typed
+    /// is asked for, not guessed.
+    #[test]
+    fn a_change_moves_the_vat_with_its_basis() {
+        let plain =
+            ExpenseData::asked(&json!({ "net_amount": "1000", "category": "office", "description": "Paper" })).unwrap();
+        let change = |e: &ExpenseData, c: Value| e.changed(&c, &[], true);
+        let figures = |e: AppResult<ExpenseData>| e.map(|e| (e.vat_amount, e.recoverable_percent)).unwrap();
+        assert_eq!(figures(change(&plain, json!({ "net_amount": "2000" }))), (d("100"), d("100")));
+        assert_eq!(figures(change(&plain, json!({ "net_amount": "2000", "vat_amount": "7" }))), (d("7"), d("100")));
+        assert_eq!(figures(change(&plain, json!({ "category": "entertainment" }))), (d("50"), d("0")));
+        assert_eq!(figures(change(&plain, json!({ "category": "rent", "notes": "x" }))), (d("50"), d("100")));
+        assert_eq!(figures(change(&plain, json!({ "treatment": "exempt" }))), (d("0"), d("100")));
+        let party = change(&plain, json!({ "category": "entertainment" })).unwrap();
+        assert_eq!(figures(change(&party, json!({ "category": "office" }))), (d("50"), d("100")));
+        assert_eq!(
+            figures(party.changed(&json!({ "category": "office" }), &[], false)),
+            (d("50"), d("0")),
+            "not registered"
+        );
+        // Imported goods for 10,000 worth 12,000 at customs, then 15,000: 750.
+        let goods = json!({ "net_amount": "10000", "treatment": "import_goods", "import_value": "12000" });
+        let goods = ExpenseData::asked(&goods).unwrap();
+        assert_eq!(figures(change(&goods, json!({ "import_value": "15000" }))).0, d("750"));
+        let typed = ExpenseData { vat_amount: d("45"), ..plain.clone() };
+        assert!(matches!(change(&typed, json!({ "net_amount": "2000" })),
+            Err(AppError::Validation(f)) if f == [("vat_amount".to_string(), "required")]));
+        assert_eq!(figures(change(&typed, json!({ "notes": "kept" }))).0, d("45"));
+
+        // Two lines, 100 + 5 and 200 + 10: the second becomes a dinner and keeps its account; a third is new.
+        let two = json!({ "lines": [
+            { "description": "A", "net_amount": "100", "category": "office" },
+            { "description": "B", "net_amount": "200", "category": "office", "account": "6200" }] });
+        let two = ExpenseData::asked(&two).unwrap();
+        let lines = json!({ "lines": [{ "description": "A" }, { "category": "entertainment" }, { "description": "C", "net_amount": "10" }] });
+        let e = two.changed(&lines, &[Some(0), Some(1), None], true).unwrap();
+        let shown: Vec<_> = e.lines.iter().map(|l| (l.net_amount, l.vat_amount, l.recoverable_percent)).collect();
+        assert_eq!(shown, [(d("100"), d("5"), d("100")), (d("200"), d("10"), d("0")), (d("10"), d("0.50"), d("100"))]);
+        assert_eq!((e.lines[1].description.as_str(), e.lines[1].account.as_deref()), ("B", Some("6200")));
     }
 
     #[test]

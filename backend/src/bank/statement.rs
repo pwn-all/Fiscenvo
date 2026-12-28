@@ -5,6 +5,8 @@ use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use time::{Date, Month};
 
+use crate::validate::latin_digits;
+
 #[derive(Serialize, Clone, Debug, PartialEq)]
 pub struct Line {
     pub date: Date,
@@ -129,7 +131,8 @@ fn plain(digits: &str, point: char, group: char) -> Option<String> {
 fn decimal_comma<'a>(cells: impl Iterator<Item = &'a str>) -> Option<bool> {
     let (mut comma, mut point) = (false, false);
     for raw in cells {
-        let digits: String = raw.chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
+        let digits: String =
+            latin_digits(raw).chars().filter(|c| c.is_ascii_digit() || matches!(c, '.' | ',')).collect();
         let (c, p) = (plain(&digits, ',', '.').is_some(), plain(&digits, '.', ',').is_some());
         comma |= c && !p;
         point |= p && !c;
@@ -145,7 +148,7 @@ pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
 /// A sign, an accounting suffix and a directional column are evidence of the same direction.
 /// Compatible indicators reinforce one another. Contradictions require a human check.
 fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<Decimal> {
-    let mut s: String = raw
+    let mut s: String = latin_digits(raw)
         .chars()
         .filter(|c| !c.is_whitespace() && *c != '\'')
         .map(|c| match c {
@@ -202,7 +205,8 @@ fn ymd(y: i32, m: u8, d: u8) -> Option<Date> {
 
 /// Splits a date cell into its three parts, dropping a time of day.
 fn date_parts(raw: &str) -> Option<Vec<String>> {
-    let s = raw.trim();
+    let latin = latin_digits(raw);
+    let s = latin.trim();
     let s = match s.split_once('T') {
         Some((day, time))
             if crate::validate::parse_date(day).is_some()
@@ -918,6 +922,10 @@ mod tests {
         assert_eq!(amount("1,234.56 CR", false), Some(d("1234.56")));
         assert_eq!(amount("AED 1,050.00", false), Some(d("1050.00")));
         assert_eq!(amount("1.234,56", true), Some(d("1234.56")));
+        for raw in ["١٬٢٣٤٫٥٦", "۱٬۲۳۴٫۵۶", "१,२३४.५६", "１,２３４.５６"] {
+            assert_eq!(amount(raw, false), Some(d("1234.56")), "{raw}");
+        }
+        assert_eq!(date("٠٥/١٢/٢٠٢٦", "dmy"), date("05/12/2026", "dmy"));
         assert_eq!(amount("", false), None);
         assert_eq!(amount("1.2.3", false), None);
     }

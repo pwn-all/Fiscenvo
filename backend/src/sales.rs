@@ -2750,9 +2750,21 @@ async fn list_k<const K: usize>(State(st): State<AppState>, ctx: CompanyCtx) -> 
 async fn create_k<const K: usize>(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(d): Input<RecurringData>,
+    Input(d): Input<Value>,
 ) -> AppResult<Response> {
+    let d = schedule_in(&d)?;
     Ok((StatusCode::CREATED, Json(insert_kind(&st, &ctx, d, KINDS[K]).await?)).into_response())
+}
+
+/// A schedule from a request, its bill's VAT and recovery worked out where it names none, as for a purchase
+/// (`ExpenseData::asked`).
+fn schedule_in(asked: &Value) -> AppResult<RecurringData> {
+    let invalid = |e: serde_json::Error| AppError::bad_request(format!("Invalid request: {e}"));
+    let mut d: RecurringData = serde_json::from_value(asked.clone()).map_err(invalid)?;
+    if d.bill.is_some() {
+        d.bill = Some(ExpenseData::asked(&asked["bill"]).map_err(invalid)?);
+    }
+    Ok(d)
 }
 
 async fn read_k<const K: usize>(
@@ -2767,9 +2779,9 @@ async fn update_k<const K: usize>(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(d): Input<RecurringData>,
+    Input(d): Input<Value>,
 ) -> AppResult<Json<Value>> {
-    Ok(Json(update_kind(&st, &ctx, id, d, KINDS[K]).await?))
+    Ok(Json(update_kind(&st, &ctx, id, schedule_in(&d)?, KINDS[K]).await?))
 }
 
 async fn delete_k<const K: usize>(
@@ -3853,20 +3865,7 @@ fn obj(props: Value, required: &[&str]) -> Value {
 }
 
 pub(crate) fn lines_schema() -> Value {
-    json!({
-        "type": "array",
-        "items": obj(json!({
-            "description": { "type": "string" },
-            "quantity": { "type": "string", "description": "decimal, default 1" },
-            "unit_price": { "type": "string", "description": "decimal excluding VAT" },
-            "unit_code": { "type": "string", "description": "UN/ECE unit, default C62 (piece)" },
-            "tax_category": { "type": "string", "description": "S (5%, default when VAT registered), Z, E, O" },
-            "item_type": { "type": "string", "description": "S service (default), G goods, B both" },
-            "hs_code": { "type": "string", "description": "customs code, required for goods" },
-            "service_code": { "type": "string", "description": "service accounting code; services need one only when the company's e-invoices follow the legacy PINT AE release" },
-            "discount_percent": { "type": "string" }
-        }), &["description", "unit_price"])
-    })
+    json!({ "type": "array", "items": crate::agent::line_schema() })
 }
 
 pub const TOOLS: &[Tool] = &[
@@ -4098,38 +4097,23 @@ pub(crate) async fn describe_recurring(st: &AppState, ctx: &CompanyCtx, input: &
 
 /// Invoice input from a model's loose JSON: defaults for unit, VAT and item type, numbers as decimals.
 pub(crate) async fn input_from_tool(st: &AppState, ctx: &CompanyCtx, input: &Value) -> AppResult<InvoiceInput> {
-    let vat = ctx.profile(&st.db).await?.vat_registered;
-    let lines = input["lines"]
-        .as_array()
-        .map_or(&[][..], Vec::as_slice)
-        .iter()
-        .enumerate()
-        .map(|(i, l)| {
-            let dec = |k: &str| crate::agent::tool_decimal(l, k, &format!("lines.{i}.{k}"));
-            Ok(invoices::Line {
-                description: text(l, "description").unwrap_or_default(),
-                item_type: text(l, "item_type").unwrap_or_else(|| "S".into()),
-                hs_code: text(l, "hs_code"),
-                service_code: text(l, "service_code"),
-                quantity: dec("quantity")?.unwrap_or(Decimal::ONE),
-                unit_code: text(l, "unit_code").unwrap_or_else(|| "C62".into()),
-                unit_price: dec("unit_price")?.unwrap_or_default(),
-                discount_percent: dec("discount_percent")?,
-                tax_category: text(l, "tax_category").unwrap_or_else(|| if vat { "S".into() } else { "O".into() }),
-                ..Default::default()
-            })
-        })
-        .collect::<AppResult<_>>()?;
-    Ok(InvoiceInput {
-        customer_id: text(input, "customer_id").and_then(|c| c.parse().ok()),
+    let currency = text(input, "currency").unwrap_or_else(|| "AED".into()).to_ascii_uppercase();
+    let lines = Box::pin(crate::agent::tool_lines(st, ctx, &input["lines"], &[], true, &currency)).await?.0;
+    let draft = InvoiceInput {
+        customer_id: crate::agent::tool_id(input, "customer_id", "customer_id")?,
         issue_date: invoices::today().to_string(),
-        currency: text(input, "currency").unwrap_or_else(|| "AED".into()).to_ascii_uppercase(),
+        currency,
         exchange_rate: crate::agent::tool_decimal(input, "exchange_rate", "exchange_rate")?,
         notes: text(input, "notes"),
         terms: text(input, "terms"),
         lines,
         ..Default::default()
-    })
+    };
+    let mut saved = draft.clone();
+    invoices::normalize(&mut saved);
+    crate::agent::taken(&json!({ "exchange_rate": input["exchange_rate"] }), &saved)?;
+    crate::agent::lines_taken(&input["lines"], &saved)?;
+    Ok(draft)
 }
 
 async fn find_quote(st: &AppState, ctx: &CompanyCtx, key: &str) -> AppResult<Quote> {

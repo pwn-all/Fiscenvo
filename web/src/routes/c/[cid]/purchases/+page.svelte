@@ -20,10 +20,13 @@
 	let error = $state('');
 	let busy = $state('');
 	let picker = $state<HTMLInputElement>();
+	/** What the last fetch from the provider could not bring in (docs/INBOUND.md "From the provider"). */
+	let problem = $state<{ error?: string; incomplete?: number; at: string } | null>(null);
 
 	async function load() {
 		try {
 			items = await get<InboundSummary[]>(`${base}/inbound`);
+			problem = (await get<{ problem: typeof problem }>(`${base}/inbound/fetch`)).problem;
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -165,10 +168,10 @@
 		try {
 			const r = await post<{ fetched: number }>(`${base}/inbound/fetch`);
 			toast(t('mnd.fetched', { n: r.fetched }));
-			await load();
 		} catch (e) {
 			toastError(e);
 		} finally {
+			await load();
 			busy = '';
 		}
 	}
@@ -233,6 +236,11 @@
 	</div>
 
 	<div class="stack loose">
+		{#if problem}
+			<div class="alert {problem.error ? 'danger' : 'warn'}" role="status">
+				{problem.error ? t('inb.fetch_failed', { date: dateTime(problem.at), error: tc('err', problem.error) }) : t('inb.fetch_incomplete', { date: dateTime(problem.at), n: problem.incomplete ?? 0 })}
+			</div>
+		{/if}
 		<section class="card flush" aria-live="polite">
 			{#if error}
 				<div class="alert danger" role="alert">{error}</div>
