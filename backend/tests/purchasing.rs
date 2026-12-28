@@ -1679,7 +1679,8 @@ async fn recurring_bills_and_journals() {
     let end = |d: time::Date| format!("{base}/ledger/reports/trial-balance?as_of={d}");
     assert_eq!(tb_amount(&ceo.ok("GET", &end(month(2).1), None).await, "2500"), Decimal::from(-3000), "accrued");
     let last = ceo.ok("GET", &end(month(1).1), None).await;
-    assert_eq!(tb_amount(&last, "2500"), Decimal::from(-3000), "last month's, the earlier one reversed");
+    // Last month's, the earlier one reversed; and the 1,000 of last month's paper, billed this month.
+    assert_eq!(tb_amount(&last, "2500"), Decimal::from(-4000));
     let now = ceo.ok("GET", &end(month(0).1), None).await;
     assert_eq!(tb_amount(&now, "2500"), Decimal::ZERO, "reversed on this month's 1st");
 

@@ -153,7 +153,8 @@ async fn work_under_way_during_a_rotation_is_asked_to_try_again() {
     let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
     let cid: Uuid = made["company"]["id"].as_str().unwrap().parse().unwrap();
     let base = format!("/api/companies/{cid}");
-    let customer = json!({ "kind": "business", "name": "Palm Stores LLC", "address": address });
+    let customer = json!({ "kind": "business", "name": "Palm Stores", "legal_name": "Palm Stores LLC", "legal_id": "7",
+                           "legal_id_type": "TL", "legal_id_authority": "DET", "address": address });
     let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
     let line = json!({ "name": "Work", "quantity": "1", "unit": "C62", "unit_price": "100.00", "vat_category": "O" });
     let invoice = json!({ "customer_id": customer["id"], "lines": [line] });

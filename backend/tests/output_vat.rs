@@ -398,7 +398,9 @@ async fn bad_debt_relief_leaves_out_credit_notes_and_the_cutover() {
         .unwrap();
     let res = owner.call("POST", &off(&opening), Some(w("2026-07-31"))).await;
     assert_eq!(field(&res, "date").as_deref(), Some("before_cutover"), "{}", res.1);
-    owner.ok("POST", &off(&opening), Some(w("2026-08-01"))).await;
+    let mut settled = w("2026-08-01");
+    settled["previous_return_settled"] = json!(true);
+    owner.ok("POST", &off(&opening), Some(settled)).await;
 }
 
 /// Decree-Law Art. 48(4), Cabinet Decisions 127/2024 and 153/2025 Art. 2(3), FTA VATP047: the buyer's declarations and

@@ -584,7 +584,7 @@ async fn control(ceo: &mut Browser, base: &str, code: &str, as_of: &str) -> rust
         .map_or(rust_decimal::Decimal::ZERO, |r| dec(&r["debit"]) - dec(&r["credit"]))
 }
 
-/// A yearly schedule from `body` whose first run stops right after its draft is saved, as with a server that stops: the
+/// A yearly schedule from `body` whose first run stops right after its draft is saved, as with a server that dies: the
 /// company's next invoice number is held until then. Left paused; returns its path and the draft's id.
 async fn cut_off(ceo: &mut Browser, db: &sqlx::PgPool, base: &str, body: Value) -> (String, String) {
     let cid: uuid::Uuid = base.strip_prefix("/api/companies/").unwrap().parse().unwrap();
@@ -593,26 +593,29 @@ async fn cut_off(ceo: &mut Browser, db: &sqlx::PgPool, base: &str, body: Value) 
     let path = format!("{base}/recurring/{id}");
     let mut number = db.begin().await.unwrap();
     sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR SHARE").bind(cid).execute(&mut *number).await.unwrap();
-    let (mut tab, run) = (ceo.clone(), format!("{base}/automation/run"));
-    let visit = tokio::spawn(async move { tab.call("POST", &run, None).await });
-    let found = |sql: &'static str| {
-        let id = id.clone();
-        async move {
-            for _ in 0..1000 {
-                if sqlx::query_scalar::<_, bool>(sql).bind(&id).fetch_one(db).await.unwrap() {
-                    return;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
-            }
-            panic!("still waiting for {sql}");
+    let url = std::env::var("DATABASE_URL_TEST").unwrap();
+    let name = format!("cut-{}", &id[24..]);
+    let doomed = common::named_pool(&url, &name).await;
+    let (mut tab, run) =
+        (ceo.at(&app(AppState::new(doomed.clone(), test_config(url)))), format!("{base}/automation/run"));
+    let visit = tokio::spawn(async move { tab.call("POST", &run, None).await.0 });
+    let planned =
+        "SELECT EXISTS (SELECT 1 FROM recurring_runs WHERE recurring_id = $1::text::uuid AND plan_enc IS NOT NULL)";
+    for n in 0.. {
+        if sqlx::query_scalar::<_, bool>(planned).bind(&id).fetch_one(db).await.unwrap() {
+            break;
         }
-    };
-    found("SELECT EXISTS (SELECT 1 FROM recurring_runs WHERE recurring_id = $1::text::uuid AND plan_enc IS NOT NULL)")
-        .await;
-    visit.abort();
-    assert!(visit.await.is_err(), "the visit was cut off");
+        assert!(n < 1000, "the draft never came");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    // From here on it reaches no database any more.
+    let closed = doomed.close();
+    common::kill_blocked(db, &name).await;
+    closed.await;
+    assert!(!visit.await.unwrap().is_success(), "the visit was cut off");
     number.rollback().await.unwrap();
-    found("SELECT NOT EXISTS (SELECT 1 FROM job_leases WHERE key = 'recurring:' || $1)").await;
+    // The lease of a dead server runs out.
+    sqlx::query("DELETE FROM job_leases WHERE key = 'recurring:' || $1").bind(&id).execute(db).await.unwrap();
     ceo.ok("POST", &format!("{path}/pause"), Some(json!({ "paused": true }))).await;
     let detail = ceo.ok("GET", &path, None).await;
     assert_eq!(detail["history"][0]["status"], "draft", "{detail}");
@@ -2596,20 +2599,22 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
     assert_eq!((saved["template"]["currency"].as_str(), &saved["subscription"]["pending"]), (Some("AED"), &pending));
 }
 
-/// A run made by an accountant follows the company's approval rules as the accountant would: the recurring invoice
-/// waits as an unnumbered draft, the booked recurring bill and the journal wait unposted (nothing reaches the books)
-/// until approved; a journal without a reversal posts once. A recurring bill is never a supplier advance or a credit.
+/// What an accountant's schedule makes follows the company's approval rules as the accountant would, whoever opens the
+/// company: the recurring invoice waits as an unnumbered draft, the booked recurring bill and the journal wait unposted
+/// (nothing reaches the books) until approved; a journal without a reversal posts once. A recurring bill is never a
+/// supplier advance or a credit.
 #[tokio::test]
 async fn an_accountants_run_waits_for_approval() {
     let Some((app, _db, inbox, mut ceo, base, run)) = company("rcap").await else { return };
     outside_einvoicing(&mut ceo, &base).await;
+    let mut acct = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
     let start = month_start(0);
     let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     let template = json!({ "kind": "invoice", "customer_id": cust, "issue_date": start.to_string(), "currency": "AED",
                            "payment_means": "30", "transaction_flags": "00000000",
                            "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62",
                                        "unit_price": "1000", "tax_category": "S" }] });
-    let inv = ceo
+    let inv = acct
         .ok(
             "POST",
             &format!("{base}/recurring"),
@@ -2631,14 +2636,14 @@ async fn an_accountants_run_waits_for_approval() {
             (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid"))
         );
     }
-    let booked = ceo
+    let booked = acct
         .ok(
             "POST",
             &bills,
             Some(json!({ "frequency": "monthly", "start_date": start.to_string(), "max_runs": 1, "book": true, "bill": bill })),
         )
         .await;
-    let expected = ceo
+    let expected = acct
         .ok(
             "POST",
             &bills,
@@ -2646,7 +2651,7 @@ async fn an_accountants_run_waits_for_approval() {
         )
         .await;
     let journals = format!("{base}/ledger/recurring-journals");
-    let journal = ceo
+    let journal = acct
         .ok(
             "POST",
             &journals,
@@ -2661,8 +2666,7 @@ async fn an_accountants_run_waits_for_approval() {
     rules["journals"] = json!({ "enabled": true, "threshold_aed": null });
     ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(rules)).await;
 
-    let mut acct = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
-    let ran = acct.ok("POST", &format!("{base}/automation/run"), None).await;
+    let ran = ceo.ok("POST", &format!("{base}/automation/run"), None).await;
     assert_eq!(
         (ran["sales"]["recurring"]["created"].as_i64(), ran["sales"]["recurring"]["issued"].as_i64()),
         (Some(4), Some(0)),

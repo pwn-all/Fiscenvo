@@ -4189,12 +4189,10 @@ async fn an_approved_run_takes_corrected_bank_details() {
     assert!(second.contains("EDR,00000012345670,302620122,AE850261234567890123456,"), "{second}");
     let total = |s: &str| s.lines().last().unwrap().split(',').nth(7).unwrap().to_string();
     assert_eq!(total(&first), total(&second));
-    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE company_id = $1::uuid")
-        .bind(&w.cid)
-        .fetch_one(&w.db)
-        .await
-        .unwrap();
-    assert_eq!(files, 2, "both files are in the archive");
+    // Two files, or two versions of one when both were made in the same second (it names them).
+    let kept = "SELECT count(*) FROM file_versions v JOIN files f ON f.id = v.file_id WHERE f.company_id = $1::uuid";
+    let kept: i64 = sqlx::query_scalar(kept).bind(&w.cid).fetch_one(&w.db).await.unwrap();
+    assert_eq!(kept, 2, "both files are in the archive");
     let logged: Value = sqlx::query_scalar(
         "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = 'payroll.bank_details_renewed'",
     )

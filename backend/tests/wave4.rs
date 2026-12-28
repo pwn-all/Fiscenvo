@@ -1409,10 +1409,19 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
         .execute(&db)
         .await
         .unwrap();
-    assert_eq!(fiscenvo::aml::send_reminders(&state).await.unwrap(), 1);
-    let mail = wait_mail(&inbox, "AML case(s)").await;
-    assert!(!mail.contains("Walk-in Buyer") && !mail.contains("Local Buyer"), "no case data in the email");
-    assert_eq!(fiscenvo::aml::send_reminders(&state).await.unwrap(), 0, "the reminder is not repeated");
+    // The database is shared: other tests' companies may have cases due as well.
+    let to = format!("aml-{run}@books.test");
+    let reminded = async || {
+        fiscenvo::aml::send_reminders(&state).await.unwrap();
+        let all = inbox.lock().unwrap();
+        let ours = |m: &&String| m.contains(&to) && common::decode_mail(m).contains("AML case(s)");
+        all.iter().filter(ours).cloned().collect::<Vec<_>>()
+    };
+    let mail = reminded().await;
+    assert_eq!(mail.len(), 1);
+    let text = common::decode_mail(&mail[0]);
+    assert!(!text.contains("Walk-in Buyer") && !text.contains("Local Buyer"), "no case data in the email");
+    assert_eq!(reminded().await.len(), 1, "the reminder is not repeated");
 
     // A broker: a deal's cash part counts, and an edit before it joins a case takes the new amount.
     owner.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "broker", "enabled_on": today }))).await;

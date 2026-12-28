@@ -381,7 +381,7 @@ async fn a_tool_changes_what_it_names_and_nothing_else() {
         ),
         (json!({ "lines": [{ "description": "Something else" }] }), "lines.0.description", "matches_no_line"),
         (json!({ "lines": [] }), "lines", "required"),
-        (json!({ "lines": "Flat rent" }), "lines", "invalid"),
+        (json!({ "lines": "Flat rent" }), "changes.lines", "invalid"),
     ] {
         let before = ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await;
         let (failed, out) = tool("update_invoice_draft", json!({ "invoice": rent, "changes": changes })).await;

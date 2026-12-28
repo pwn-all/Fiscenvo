@@ -675,8 +675,8 @@ async fn stripe_disputes_follow_their_charges() {
     assert_eq!(err["fields"]["links"], "payment_not_matchable");
     check_books(&mut co.owner, &base, &end, "dispute won left for review", Expect::default()).await;
 
-    // A third charge taken back; its chargeback's reset has read the invoice when the dispute is won and booked: the
-    // reset reads the invoice again and stops, never leaving the charge paid twice.
+    // A third charge taken back; while its chargeback's reset holds the invoice, the dispute is won: the sync waits for the
+    // reset, and whichever was booked, the charge is never paid twice.
     let draft = co
         .owner
         .post(
@@ -733,7 +733,7 @@ async fn stripe_disputes_follow_their_charges() {
     let lines = co.owner.get(&format!("{bank}/transactions?account_id={stripe_id}")).await;
     let taken = lines["items"].as_array().unwrap().iter().find(|l| l["reference"] == "pi_d").unwrap();
     let reset = format!("{bank}/transactions/{}/reset", id(taken));
-    // The reset is held after reading the invoice for its removal (the till's records locked).
+    // The reset is held after taking the invoice for its removal (the till's records locked).
     let mut gate = co.db.begin().await.unwrap();
     // On a busy machine the steps below can take longer than a transaction may rest.
     sqlx::query("SET LOCAL idle_in_transaction_session_timeout = 0").execute(&mut *gate).await.unwrap();
@@ -758,24 +758,17 @@ async fn stripe_disputes_follow_their_charges() {
     }
     assert!(held, "the reset never reached the removal");
     balance.lock().unwrap().push(recent(6, "dispute_reversal", 10_500));
-    // The dispute won is recorded meanwhile; the sync's own last write (its cursor, under the company row) waits for the
-    // reset, which holds that row shared until its line is saved.
     let (mut tab, sync) = (co.owner.b.clone(), co.p("payments/balance-sync"));
     let syncing = tokio::spawn(async move { tab.call("POST", &sync, Some(json!({}))).await });
-    let mut won = false;
-    for _ in 0..1500 {
-        won = due(&mut co, &third).await.is_zero();
-        if won {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(won, "the dispute won was not recorded while the reset was held");
+    crate::common::wait_blocked(&co.db, 1, "kind <> 'self_billed' FOR UPDATE").await;
     gate.commit().await.unwrap();
+    let (status, done) = resetting.await.unwrap();
+    assert_eq!(status, axum::http::StatusCode::OK, "{done}");
     let (status, synced) = syncing.await.unwrap();
-    assert_eq!((status, synced["disputes"].as_u64()), (axum::http::StatusCode::OK, Some(1)), "{synced}");
-    let (status, err) = resetting.await.unwrap();
-    assert_eq!((status, err["error"].as_str()), (axum::http::StatusCode::CONFLICT, Some("dispute_order")), "{err}");
-    assert_eq!(due(&mut co, &third).await, Decimal::ZERO, "paid once: the charge, taken back and won back");
-    check_books(&mut co.owner, &base, &end, "chargeback reset refused under a dispute won", Expect::default()).await;
+    assert_eq!(status, axum::http::StatusCode::OK, "{synced}");
+    for step in ["a dispute won beside its chargeback's reset", "read again"] {
+        assert_eq!(due(&mut co, &third).await, Decimal::ZERO, "{step}: paid once");
+        check_books(&mut co.owner, &base, &end, step, Expect::default()).await;
+        co.owner.post(&co.p("payments/balance-sync"), json!({})).await;
+    }
 }

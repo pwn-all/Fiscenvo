@@ -281,7 +281,7 @@ async fn inbound_e_invoices() {
     ceo.ok("GET", &format!("{third}/inbound"), None).await;
     let mut kept = Value::Null;
     common::edit_sealed(&db, &third, &recovery, "inbound_invoices", &doc, |d| kept = d["parsed"].clone()).await;
-    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(3), Some("S")), "{kept}");
+    assert_eq!((kept["parser"].as_u64(), kept["lines"][0]["item_type"].as_str()), (Some(4), Some("S")), "{kept}");
 }
 
 /// What the fake providers hold for the buyer: A-Cube's incoming documents (its id and the XML), Flick's incoming
@@ -1051,7 +1051,7 @@ async fn imported_goods_and_open_currencies_are_booked_as_the_person_says() {
     // USD 1,000 without its currency, then with AED named over amounts in USD: AED 3,672.50 once the person says USD.
     let header = "<cbc:DocumentCurrencyCode>USD</cbc:DocumentCurrencyCode>";
     let aed = "<cbc:DocumentCurrencyCode>AED</cbc:DocumentCurrencyCode>";
-    for (date, named, check) in [("2027-07-01", "", "currency_missing"), ("2027-08-01", aed, "currency_conflict")] {
+    for (date, named, check) in [("2027-06-02", "", "currency_missing"), ("2027-06-03", aed, "currency_conflict")] {
         let xml = sale(&mut ceo, &seller, ours, date, "USD", &[("Services", "1000", "O")]).await;
         assert!(xml.contains(header));
         let (path, up) = upload(&mut ceo, &xml.replace(header, named)).await;

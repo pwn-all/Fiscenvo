@@ -4323,8 +4323,12 @@ async fn what_a_float_pays_is_recorded_as_cash_on_its_day() {
     let bill = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
     let paid = json!({ "date": "2027-01-20", "amount": "126000", "account": "1001" });
     let paid = b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(paid)).await;
-    assert_eq!((&paid["payments"][0]["method"], &paid["cash_blocked"]), (&json!("cash"), &json!(true)), "{paid}");
-    assert_eq!(paid["totals"]["recoverable_vat_aed"], "0.00");
+    let taken = &paid["input_vat_changes"][0];
+    assert_eq!(
+        [&paid["payments"][0]["method"], &taken["reason"], &taken["date"], &taken["box9"]],
+        [&json!("cash"), &json!("cash"), &json!("2027-01-20"), &json!("-6000.00")],
+        "{paid}"
+    );
     assert_eq!(cases(&mut b).await, 2);
 }
 

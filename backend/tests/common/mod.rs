@@ -117,6 +117,11 @@ impl Browser {
         }
     }
 
+    /// The same session at another server of the same database.
+    pub fn at(&self, app: &Router) -> Self {
+        Self { app: app.clone(), ..self.clone() }
+    }
+
     pub fn device(&self) -> Value {
         let public = self.key.verifying_key().to_sec1_point(false);
         json!({ "device_key": crypto::b64u(public.as_bytes()), "fingerprint": self.fingerprint })
