@@ -19,6 +19,8 @@ export type EmployeeInput = {
 	housing: string;
 	transport: string;
 	other_allowances: string;
+	/** The first day this pay applies on; none: since they joined. */
+	pay_from?: string | null;
 	notes?: string;
 	/** Pension insurance of a UAE or GCC national (docs/PAYROLL.md "Pensions"). */
 	pension?: Pension | null;
@@ -52,14 +54,32 @@ export type Pension = {
 export type Contribution = { scheme: string; salary: string; employee: string; employer: string; government: string; gratuity?: boolean };
 export type DeductionKind = 'loan' | 'advance' | 'absence' | 'penalty' | 'overpayment' | 'damage' | 'iloe_fine' | 'other';
 export type Deduction = { kind: DeductionKind; amount: string; loan_id?: string | null; note?: string | null };
+/** A monthly pay with the day it applies from (none: since the employee joined). */
+export type Pay = { from?: string | null; basic: string; housing: string; transport: string; other_allowances: string };
+export const fixedPay = (p: Pay) => sumAmounts([p.basic, p.housing, p.transport, p.other_allowances]);
 export type Employee = EmployeeInput & {
 	id: string;
+	/** Today's: the pay on the record can be a change still to come (`coming_pay`). */
 	fixed_monthly: string;
+	coming_pay?: { from: string; fixed_monthly: string } | null;
+	/** The pays before the one on the record, the oldest first. */
+	pay_before?: Pay[];
+	/** The first of the month being prepared: from when a change of pay saved without a day counts. */
+	next_pay_from?: string;
 	/** False for someone People (HR) added whose pay and bank details are still missing. */
 	payroll_ready?: boolean;
 	/** Unemployment insurance category by basic wage (A up to AED 16,000) and the employee's monthly premium. */
 	iloe?: { category: 'A' | 'B'; monthly_premium: string };
 };
+
+const PAY = ['basic', 'housing', 'transport', 'other_allowances'] as const;
+/** The first day the form offers for the pay in it (empty: none is asked): of a changed pay, the day of the change still to
+ * come it corrects or else the month being prepared; of the pay as saved, its own. */
+export function payFirstDay(saved: Employee | undefined, form: Pay): string {
+	if (!saved || !Number(saved.basic)) return '';
+	const changed = PAY.some((k) => Number(form[k] || 0) !== Number(saved[k] || 0));
+	return (changed ? (saved.coming_pay?.from ?? saved.next_pay_from) : saved.pay_from) ?? '';
+}
 
 /** Who a pay run for `month` (YYYY-MM) refuses until their pay is set: employed in it, on payroll, details missing. */
 export const needsPay = (list: Employee[], month: string) => list.filter((e) => !e.off_payroll && !e.payroll_ready && e.joining_date <= `${month}-31` && (!e.end_date || e.end_date >= `${month}-01`));
@@ -73,6 +93,8 @@ export type RunLine = {
 	routing_code: string;
 	iban: string;
 	fixed: string;
+	/** A pay that changed within the line's days: each from its first day; `fixed` is the last one's. */
+	pay_parts?: Pay[];
 	variable: string;
 	deductions: string;
 	leave_days: number;
@@ -171,7 +193,15 @@ export type Run = {
 	bank_file?: BankFile | null;
 	/** When its WPS file was first downloaded: it is then never sent through the bank as well. */
 	sif_at?: string | null;
+	/** Provisions made before payroll ran here which the approval took over, and what no employee has earned of them. */
+	taken_over?: Provisions | null;
+	left_over?: Provisions | null;
+	/** Draft regular runs: employees whose approved settlement ended their service before their last working day now. */
+	left_out?: { employee_id: string; name: string; last_day: string }[];
+	/** Approved runs not with the bank: employees whose bank details or labour card number changed since. */
+	details_changed?: string[];
 };
+export type Provisions = { gratuity?: string; leave?: string; ticket?: string };
 
 /** unknown: sent, no answer yet (sending again asks the bank first; the same instruction goes only when it has none). */
 export type BankFileStatus = 'unknown' | 'processing' | 'completed' | 'partial' | 'rejected';

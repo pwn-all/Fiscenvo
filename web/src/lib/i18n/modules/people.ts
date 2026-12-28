@@ -288,7 +288,10 @@ export const en = {
 	'car.closed': 'This position is no longer open.',
 	'car.rate_limited': 'Too many applications from this connection. Please try again in an hour.',
 	'car.secure': 'Your application is encrypted for the company as soon as it arrives.',
-	'car.gone': 'This careers page is not available.'
+	'car.gone': 'This careers page is not available.',
+	'hr.pay_changes': 'A change of pay applies from {date}.',
+	'hr.pay_changes_badge': 'Pay changes on {date}',
+	'hr.pay_open': 'Open the pay',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -580,5 +583,8 @@ export const ar: Record<keyof typeof en, string> = {
 	'car.closed': 'لم يعد هذا المنصب متاحًا.',
 	'car.rate_limited': 'يوجد عدد كبير جدًا من الطلبات من هذا الاتصال. يرجى المحاولة مرة أخرى بعد ساعة.',
 	'car.secure': 'يُشفَّر طلبك للشركة فور وصوله.',
-	'car.gone': 'صفحة الوظائف هذه غير متاحة.'
+	'car.gone': 'صفحة الوظائف هذه غير متاحة.',
+	'hr.pay_changes': 'يسري تغيير في الراتب اعتبارًا من {date}.',
+	'hr.pay_changes_badge': 'يتغير الراتب في {date}',
+	'hr.pay_open': 'فتح الراتب',
 };

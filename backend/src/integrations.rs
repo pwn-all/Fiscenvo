@@ -454,8 +454,8 @@ fn http_access(t: &TokenInfo, method: &Method, path: &str) -> AppResult<()> {
                 || tail == "recruitment/careers"
                 || first == "pos"
                 || tail == "marketplaces/import"
-                // Payslips go out to every employee by email.
-                || (first == "payroll" && last == "send")
+                // Payslips go out to every employee by email; new bank details decide where approved salaries go.
+                || (first == "payroll" && ["send", "bank-details"].contains(&last))
                 // Payroll through the bank calls the bank: a file pays salaries.
                 || (first == "payroll" && tail.split('/').any(|s| s == "bank"))
                 // A public link to a company file, a signature or an upload request reaches people outside.
@@ -1433,6 +1433,7 @@ mod tests {
             "/purchase-orders/x/email",
             "/payroll/runs/x/paid",
             "/payroll/runs/x/payslips/send",
+            "/payroll/runs/x/bank-details",
         ] {
             assert!(!ok(Scope::Write, Method::POST, &p(tail)), "{tail}");
             assert!(ok(Scope::Full, Method::POST, &p(tail)), "{tail}");

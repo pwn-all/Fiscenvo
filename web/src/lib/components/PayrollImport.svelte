@@ -121,7 +121,9 @@
 	}
 
 	const fieldLabel = (f: string) => tc('pim.field', f.replace(/^employee\./, ''));
-	const needs = (errors: Record<string, string>) => CREATE.filter((f) => `employee.${f}` in errors);
+	// Somebody who left before the month may be hired again: a new joining date makes the row a new employee.
+	const left = (errors: Record<string, string>) => errors.employee === 'not_active';
+	const needs = (errors: Record<string, string>) => CREATE.filter((f) => `employee.${f}` in errors || (f === 'joining_date' && left(errors)));
 	function fix(i: number, f: string, value: string) {
 		const row = { ...(fixes[i] ?? {}), [f]: f === 'nationality' ? value.toUpperCase() : value.trim() };
 		if (!row[f]) delete row[f]; // an emptied field is not sent (amounts must be numbers)
@@ -185,6 +187,7 @@
 									<td class="issues">
 										{#if Object.keys(r.errors).length}
 											<span class="small">{Object.entries(r.errors).map(([f, code]) => `${fieldLabel(f)}: ${tc('v', code)}`).join(' · ')}</span>
+											{#if left(r.errors)}<br /><span class="small muted">{t('pim.hired_again')}</span>{/if}
 											{#if needs(r.errors).length}
 												<div class="fixes">
 													{#each needs(r.errors) as f (f)}

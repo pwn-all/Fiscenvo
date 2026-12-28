@@ -21,7 +21,8 @@ working day (`?tab=runs&settle=<employee>&last_day=`).
 
 An employee's pay is monthly, in AED: the basic salary, the housing, transport and other allowances (each at most AED
 10 million with two decimals, the basic above zero), the bank routing code and the IBAN or salary card, and the
-labour card (MOHRE person) number for the WPS file. It applies from the joining date, and each change is kept in the
+labour card (MOHRE person) number for the WPS file. It applies from the joining date, a [change](#a-change-of-pay) from its
+first day, and each change is kept in the
 record's amendment history (who, when, before and after); a run keeps the pay it was made with.
 
 - **Payroll → Employees → New employee** asks for all of it. HR details (manager, contract, documents) are kept in
@@ -30,7 +31,11 @@ record's amendment history (who, when, before and after); a run keeps the pay it
   Payroll access: set now, later, or not on payroll ([PEOPLE.md](PEOPLE.md#adding-an-employee)).
 - **One person, one employee.** A labour card number (leading zeros aside) or Emirates ID that another employee has while
   both are employed is refused, in Payroll, People and Recruitment (`422 person_id: taken`, `emirates_id: taken`): the
-  person would be paid twice. Someone hired again after leaving is a new employee under the same number. A run with two lines
+  person would be paid twice. Someone hired again after leaving is a new employee under the same number. A final settlement
+  ends the service it paid out: once it is approved, a joining day or last working day that puts service after it is refused in
+  Payroll and People (`409 employee_settled`), also when a resignation is withdrawn. Keep the dates and add the person as a
+  new employee from their first day after it. A run names in `left_out` whoever has such dates all the same (a restored
+  record, say) and pays them nothing after the day settled. A run with two lines
   for one person and the same days is not approved (`409 same_person`): end or delete the extra record and create the run
   again.
 - **Pay details missing.** Someone added without pay, or whose bank details or labour card number are still missing,
@@ -40,9 +45,36 @@ record's amendment history (who, when, before and after); a run keeps the pay it
   here, and a register import refuses their row (`employee: payroll_details_missing`). Nobody is skipped silently or
   paid zero.
 - **Not on payroll** (`off_payroll`): a partner, a contractor or anyone paid outside payroll, marked so on purpose.
-  They are never in a pay run, never counted for the WPS calendar and need no pay; amounts given are still checked.
+  They are never in a pay run, never counted for the WPS calendar or for
+  [Emiratisation](PEOPLE.md#emiratisation) and need no pay; amounts given are still checked.
   A register row for them is refused (`employee: not_on_payroll`), and so are a final settlement and a salary
   certificate (`off_payroll: not_on_payroll`, `409 payroll_details_missing`). Unticking it asks for the full pay.
+
+### A change of pay
+
+A new basic salary or allowance in Payroll → Employees has a first day (`pay_from`, **This pay applies from**). The form
+offers the first of the month being prepared, the month after the last approved run that paid the employee (before any, the
+joining day); saved without a day, the pay counts from there.
+
+- **A run uses the pay of its days.** A month before the change is paid on the pay before it, whenever its run is made. A
+  month the change falls in is paid by the days of each pay, as a joiner's month is: 10,000 raised to 16,000 from 16
+  December is 10,000 × 15 / 31 + 16,000 × 16 / 31 = 13,096.77 (tests `a_change_of_pay_counts_from_its_first_day`,
+  `a_month_is_paid_by_the_days_of_each_pay`).
+- **Everything that depends on the month's pay counts on that average**: unpaid days (five of them leave 13,096.77 × 26 / 31 =
+  10,984.39), overtime and half-pay days of timesheets, the limits on deductions, pension and savings-scheme contributions,
+  the minimum wage for UAE nationals, the fixed and variable pay of the WPS file, the salary slip. The run's line shows the
+  pays (`lines[].pay_parts`).
+- **What is owed at the month end counts on the last day's pay**: the gratuity and leave provisions, encashed leave, and in a
+  final settlement gratuity, leave and notice, on the pay in force on the last working day. The settlement's salary days are
+  each paid at their own pay.
+- **A change still to come** is shown in the employees list and the form, in People as its day only, to who reaches Payroll
+  (`pay_changes_on`), and in the assistant's list; until its day, certificates and the ministry's comparison use the pay of
+  today. The same pay saved with another day moves the change. The pay before it, saved from the same day, withdraws it.
+  Another pay from a later day follows it; from an earlier day it replaces it.
+- **Approved runs keep their pay.** A change from a day in a month already approved pays nothing back: add the difference as
+  variable pay. A draft keeps the pay it was made with: delete it and create it again.
+- The pays before the present one stay on the employee (`pay_before`), taken from the version each change replaced. Who made
+  the change and when is in the amendment history.
 
 ## Pay runs
 
@@ -62,10 +94,17 @@ record's amendment history (who, when, before and after); a run keeps the pay it
    the deductions against the Labour Law's limits, the loan instalments against their loans and the
    [minimum wage for UAE nationals](#minimum-wage-for-uae-nationals); it warns about workers the
    [WPS 85% rule](#wps-payday-and-the-85-rule) may count as unpaid.
+   **Bank details corrected after approval.** A run approved with a wrong IBAN, routing code or labour card number takes the
+   employees' details of today with **Use the new details** (`POST …/runs/:id/bank-details`), while nothing of it is paid
+   (`409 not_approved`) or with the bank (`409 details_with_bank`; after the bank refused its file it can). Pay, entries and the
+   approval stay. The next WPS file, or the next file to the bank, has the new details; the one downloaded before stays in the
+   archive beside it. If you gave it to the bank, make sure first that it is not paid. Audited as
+   `payroll.bank_details_renewed` with the employees' ids; the run's history keeps both versions. An API token needs the `full`
+   scope.
 4. **Mark as paid** with the payment date, or match the WPS transfer on the bank statement to the run
    ([BANK.md](BANK.md#payroll-runs-and-returned-salaries)).
 
-Only draft runs can be edited or deleted. Employees with any run, loan, advance, attendance or leave
+Only draft runs can be edited or deleted; of an approved one only the bank details can be renewed. Employees with any run, loan, advance, attendance or leave
 record cannot be deleted. Set their last working day instead.
 
 **Attendance.** A draft run lists what each employee's approved attendance timesheets suggest: overtime
@@ -198,6 +237,10 @@ share is deducted from pay, the employer's share is a cost, the government's sha
   the contributions: they are paid outside the run. If the settlement pays the last salary days, it carries their
   share of the contribution. Earlier days on the regular run carry the remainder. A settlement without salary
   days makes no second deduction. Where pension details changed, recreate the draft before approval.
+- **Hired again within the month they left** (two records of one person): the GPSSA month counts in full on the first record,
+  so the new one's line has no contribution for that month (Decree-Law 57/2023 Art. 11(3): one insured person, one month).
+  Under Law 7/1999 the partial final month is left out and the new record's joining month counts; other funds count the days of
+  each.
 - **A share larger than half the pay** (a national who joins in the last days of a month, a month mostly on unpaid
   leave): the fund is owed the share in full, half the wage comes off the pay (Art. 25(2)), and the company pays the
   rest for the employee into 1460 (`lines[].pension_carried`). The next runs take it back beside the month's own share,
@@ -250,7 +293,7 @@ take the approved timesheets no run took, and other amounts the worker owes. Fed
 | Item | Rule |
 | ---- | ---- |
 | Gratuity | Art. 51 on the last basic wage, with the one-year minimum; nothing for UAE nationals or the time a pension insured the worker, unless the contract also promises it ([Pensions](#pensions)) |
-| Unused annual leave | days × basic / 30 (Art. 29(9); Executive Regulation Art. 19) |
+| Unused annual leave | days × basic / 30 (Art. 29(9); Executive Regulation Art. 19); for a member of DEWS work days × the [DIFC's Daily Wage](#difc-and-adgm) |
 | Pay in lieu of notice | days × full monthly wage / 30 (Art. 43), paid by the employer or deducted when the worker did not serve it; none after an Art. 44 dismissal (`422 notice_days: not_due`) |
 | Return ticket | as entered, unless the worker caused the termination: refused after an Art. 44 dismissal (`422 ticket: not_due`, Art. 13(12)) |
 | Overtime | of the approved timesheets no pay run took, at each month's pay (Art. 53) |
@@ -321,7 +364,8 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   and the month's run the first ten), or the whole last month when it pays none.
 - **Postings** on the last working day: Dr 2300 what the provision held for the employee, Dr (or Cr) 6310 the
   difference with the gratuity owed, Dr 6300 leave, notice, salary and overtime, Dr 6400 the ticket, Cr 1460 the loans
-  recovered, Cr 6300 other deductions, Cr 2200 the net. The employee's provision is then 0 and stays so. On the
+  recovered, Cr 6300 other deductions, Cr 2200 the net. The employee's provision is then 0 and stays so (provisions of an
+  opening entry included: [below](#provisions-made-before-payroll-ran-here)). On the
   cash basis the costs post on the payment date.
 - **Statement**: `GET /payroll/runs/:id/statement` is a bilingual PDF with every amount and a line for the
   employee's signature.
@@ -343,8 +387,8 @@ no_settlement`.
 **Salary slips.** Every employee of an approved or paid run has a bilingual salary slip (English and Arabic, PDF),
 made from the run line as booked, so nothing is stored twice: the period and days paid (a settlement's: its salary days,
 left out when it pays none), unpaid leave days, the basic
-salary and each allowance (housing, transport, other, as the employee's pay splits the line while it is unchanged;
-the fixed allowances together otherwise), overtime with its hours, other variable pay, leave encashed and an air
+salary and each allowance (housing, transport, other, as the line was split when it was made, whatever changed since; on lines
+from before the split was kept, as the employee's pay splits it while it is unchanged, else the fixed allowances together), overtime with its hours, other variable pay, leave encashed and an air
 ticket, gross pay, each deduction with its type and note, the pension share, half-pay sick days, total deductions,
 net pay, the payment date (or the due date) and the WPS agent and account (masked), and the unused leave the run's
 approval counted. A final settlement's slip lists its entitlements instead. The amounts add up to the line's gross,
@@ -384,7 +428,7 @@ no leave in Attendance has no leave provision. Example: basic AED 6,000 and 10 u
 The provision counts leave from the first month of service, two days for each completed month (Art. 29(1)(b)), though the
 balance shows none before six months: the obligation arises as the work is done, also while it cannot be taken yet
 (IAS 19.13(a), 19.15). Joined 1 July on 10,000: 10 days, 3,333.33, at 30 November. The salary slip shows a balance once
-the six months are over; a settlement within them releases the provision unless leave days are entered.
+the six months are over, unpaid days left out as in the balance itself (`provision.waiting` until then); a settlement within them releases the provision unless leave days are entered.
 
 **Leave encashment.** By agreement, unused leave is paid in cash during the service at the wage of the time (Executive
 Regulation, Cabinet Resolution No. 1 of 2022, Art. 19(1)): a draft line's **Leave encashed (days)** pays days × (basic
@@ -473,9 +517,33 @@ employer, and Resolution 96/2023 Art. 5(3) for the gratuity "before implementing
 employment ends. Joined 1 February 2025, enrolled 1 January 2026, left 30 November 2026, basic 10,000: 334 days,
 7,000 × 334 / 365 = 6,405.48. A pension that takes over within the first year is treated alike (Art. 51(2)–(3)).
 
-**Not modelled:** the DIFC gratuity's own day rate (annual basic / 365) and its 50% basic floor (Art. 66(3)); the top-up into
-a scheme for a UAE or GCC national whose employer pension contribution is AED 1,000 a month or more below what the scheme
-would cost (Art. 65(3)).
+### DIFC and ADGM
+
+DEWS is a scheme of DIFC employers, so an employee in it is one of the DIFC. **Unused leave** is then worth the Daily Wage for
+each work day not taken (DIFC Employment Law Arts. 19(1)(c), 28(3)): the annual wage with its allowances / 260 for five work
+days a week, else / (work days a week × 52), by the employee's schedule in Time (five without one), in the settlement and in
+the leave provision. Ten days of 20,000 a month are 20,000 × 12 / 260 × 10 = 9,230.77. The days typed in a settlement are work
+days. A balance Time counts in calendar days is turned into them: 60 calendar days at five of seven are 42.86 work days,
+39,563.08 (test `difc_leave_is_worth_the_daily_wage`). The setting for the leave provision's value does not apply to them.
+
+**Not modelled for DIFC employees**, for whom the rest of this guide's leave, sick pay and gratuity rules are the mainland's:
+- the DIFC gratuity's own day rate (annual basic / 365) and its 50% basic floor (Art. 66(3));
+- the top-up into a scheme for a UAE or GCC national whose employer pension contribution is AED 1,000 a month or more below
+  what the scheme would cost (Art. 65(3));
+- vacation leave of 20 work days a year, earned by a twelfth a month in the first year and expiring twelve months after it was
+  carried forward (Arts. 27, 30): Time earns the mainland's 30 calendar days, which are 21.4 work days. Correct the balance
+  with the person's adjustment where the contract gives the 20;
+- leave paid in cash during the service, which needs a written agreement (Art. 27(5)): a run pays fixed pay / 30 a day. Enter the
+  days that make up the amount agreed;
+- sick pay of 10 work days in full and 20 at half (Art. 35), 65 work days of maternity leave (Arts. 37, 38), pay for holidays by
+  the Daily Wage (Art. 32), and notice of 7, 30 or 90 days by length of service (Art. 62);
+- the daily penalty for final pay later than 14 days (Art. 19(2)).
+
+**Nothing marks an ADGM employee**, so all of the mainland's rules apply to them. The ADGM Employment Regulations 2024 differ,
+as the Employment Affairs Office's guidance of February 2025 states them: 20 working days of leave, paid at the end at the
+daily wage with allowances (Sections 21, 22); 10 working days of sick pay in full and 20 at half (Section 30); 65 working days of
+maternity leave (Sections 32, 33); wages due within 14 days of the pay period and no Wage Protection System (Section 12). Type
+the leave days of a settlement so that they make up the amount due.
 
 ## WPS payday and the 85% rule
 
@@ -611,7 +679,7 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
 
    | Field | Notes |
    | ----- | ----- |
-   | Employee | Matched in this order: labour card / personal number (leading zeros ignored), Emirates ID, IBAN; the exact name only when the row has none of these. A match is never a guess: an identifier or name shared by two employees is `ambiguous`, identifiers pointing at different employees are `conflicting_ids`, and a row whose identifiers match nobody is a new employee even if the name exists. An `employee_id` field (our id) is accepted through the API. |
+   | Employee | Of several records of one person, hired again after leaving, the one employed in the month (or in the row's period) is meant. Matched in this order: labour card / personal number (leading zeros ignored), Emirates ID, IBAN; the exact name only when the row has none of these. A match is never a guess: an identifier or name shared by two employees is `ambiguous`, identifiers pointing at different employees are `conflicting_ids`, and a row whose identifiers match nobody is a new employee even if the name exists. An `employee_id` field (our id) is accepted through the API. |
    | Basic, housing, transport, other allowances | The fixed pay as paid this month. It is already pro rata and net of unpaid leave, so it is not pro-rated again. The line keeps the contract's monthly pay beside it, for leave encashed, the leave provision and the minimum wage. |
    | Overtime | Overtime, bonus, commission and other variable pay. |
    | Deductions | Positive or negative in the file; always stored as a deduction. |
@@ -627,7 +695,9 @@ the run by hand. Go to **Payroll → Import from your payroll system**.
    - `exceeds_pay`;
    - `outside_month`;
    - `duplicate` (the same employee twice);
-   - `not_active` (the employee has no employment in the month) and `outside_employment` (the period
+   - `not_active` (the employee has no employment in the month: for someone hired again without a record yet, type the new
+     joining date and the row makes a new employee), `settled` (an approved final settlement paid the service out before the
+     period ends) and `outside_employment` (the period
      starts before joining or ends after leaving);
    - the validation errors for an employee who has to be created, for example an invalid IBAN or a
      missing labour card number or bank routing code. These details are required for WPS.
@@ -662,7 +732,8 @@ at AED 9,000 basic keeps AED 6,300 of gratuity even if imported pay rises to AED
 
 A gratuity accrual column is not imported. Fiscenvo calculates its own end-of-service provision from
 the contractual basic pay (see below), and booking the provider's figure as well would double it. If
-the provider's figure differs, adjust the provision with a journal.
+the provider's figure differs, adjust the provision with a journal. What the provider's books held before the first run here
+belongs in the [opening entry](#provisions-made-before-payroll-ran-here).
 
 ## Checking salary IBANs with the bank
 
@@ -771,6 +842,36 @@ affects the live entitlement estimate immediately. The next open run posts the r
 the provision they booked for part-time workers and at the cap; the next approved run re-measures it.
 The as-of report shows the provision actually held in 2300 from approved runs through that date.
 
+### Provisions made before payroll ran here
+
+A company that comes with staff brings the provisions of its old books: in its opening journal, or by a
+[move](MIGRATION.md#provisions-for-employees), as credits on 2300 (gratuity), 2330 (leave salary) and 2340 (air tickets). They
+are provisions already made. The next approved run counts them as held, posts only the difference to what the employees have
+earned, and says in one line what it took over (`taken_over`; `lines[].taken_over` per employee).
+
+- **What counts**: what entries other than payroll's put on these accounts up to the first day of the first approved run's
+  month, and a journal whose memo begins with "Opening balance" (a move's does) whatever its date, less what later entries took
+  off again. Other journals after that day that add to a provision are left alone.
+- **Never more than was earned.** Gratuity and leave are worked out in full for every employee by the runs, so the entry covers
+  up to all of it; an air ticket covers what the months since the joining day have earned of the current ticket. What is left over
+  is nobody's: the approval names it (`left_over`) and it stays on its account until you release it with a journal (Dr the
+  provision, Cr 6310, 6330 or 6340).
+- **Afterwards** each employee's provision is what the runs hold for them, so the final settlement empties it. A settlement
+  approved before any run takes the entry over for the leaver.
+- **A company whose books hold it twice**, because runs were approved before the entry was taken over, is put right by its next
+  approved run, in that run's month and once. Runs approved before keep their entries. If you took the double off with a
+  journal, nothing more comes off.
+
+Joined 1 December 2021, basic 10,000, an opening entry of 34,438.36 on 31 October 2026: November costs 589.04 and 2300 holds
+35,027.40; the settlement of 10 December (35,301.37) costs 273.97 and leaves 0 (test
+`a_provision_brought_in_is_taken_over`).
+
+**An employee who moves between two companies of one owner** and keeps their service (the joining date is entered as it was):
+the new company's first run books all of it. Take over the provision with the balance the old company owes for it. In the new
+company: before its first pay run, credit 2300 by the opening entry above; once it runs payroll, Dr the amount due from the old
+company, Cr 6310, which the run's cost then meets. In the old company, when it pays no settlement: Dr 2300, Cr the amount due to
+the new one.
+
 A final settlement releases gratuity, leave and ticket provisions held on its posting date. A later
 month-end payroll cannot accrue them again for that leaver. On the same day regular payroll posts
 first. Previously approved pairs keep their original posting order.
@@ -788,6 +889,7 @@ first. Previously approved pairs keep their original posting order.
 | Run paid (payment date) | 2200 Salaries payable | payment account when it was marked paid (default 1010 Bank) |
 | Gratuity provision rises (month end) | 6310 End-of-service gratuity | 2300 Gratuity provision |
 | Gratuity provision falls (month end) | 2300 Gratuity provision | 6310 End-of-service gratuity |
+| Provisions made before payroll ran here (the approval that takes them over) | nothing: they are on 2300, 2330 and 2340, and the month's rise is posted less them | |
 | Employer costs on imported runs (month end) | 6300 Salaries | 2500 Accrued expenses |
 | Pension, employee's share (month end) | (in 6300 gross) | 2310 Pension contributions payable |
 | Pension, employer's share (month end) | 6305 Employer pension contributions | 2310 Pension contributions payable |
@@ -826,12 +928,13 @@ All routes require Owner or Admin.
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, evp?, payment_account?, import_presets? }` (PUT keeps the presets; `evp`: write EVP records in the SIF, default `false`) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
 | POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown?, expected_run? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, expected_run: { month, id, updated_at }, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
-| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?, off_payroll?` (`422 person_id \| emirates_id: taken` when a current employee has it; with `off_payroll: true` the pay and bank details are optional; read only: `payroll_ready`, `fixed_monthly`) |
-| GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
+| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?, off_payroll?` (`422 person_id \| emirates_id: taken` when a current employee has it; with `off_payroll: true` the pay and bank details are optional; read only: `payroll_ready`, `fixed_monthly` (today's), `coming_pay: { from, fixed_monthly }`, `next_pay_from`, `pay_before: [{ from?, basic, housing, transport, other_allowances }]`) |
+| GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | PUT: also `pay_from` (`YYYY-MM-DD`, the first day of a changed pay; left out, `next_pay_from`; `422 pay_from: invalid_date`), `409 employee_settled` when the dates put service after an approved final settlement. DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
-| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay; those `off_payroll` are left out) |
+| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay, `409 all_settled` when final settlements ended everybody's service; those `off_payroll` are left out). A draft regular run's `GET` has `left_out: [{ employee_id, name, last_day }]` |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }], preview? }` (drafts only; `409 run_changed` when changed meanwhile; `preview: true` answers the run as it would be and saves nothing) |
 | POST | `/api/companies/:cid/payroll/runs/:id/paid` | `{ date }`, approved → paid |
+| POST | `/api/companies/:cid/payroll/runs/:id/bank-details` | `{ updated_at }`: an approved run, nothing of it paid or with the bank, takes its employees' routing codes, IBANs and labour card numbers of today → the run; `409 not_approved \| details_with_bank \| run_changed \| bank_file_busy`, `422 lines.N.iban \| routing_code \| person_id: invalid`; tokens need `full`. An approved run's `GET` lists who has other details now: `details_changed: [employee_id]` |
 | GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |
 | POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested, changed }]` (`changed`: the line does not have these figures) |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision; `pension` (the scheme) and `settlement_id` (settled) |
@@ -854,12 +957,14 @@ All routes require Owner or Admin.
 | POST | `/api/companies/:cid/payroll/runs/:id/payslips/send` | emails each employee an encrypted link to their slip → `{ sent, skipped: [{ employee_id, name }] }`; `409 not_approved`, `409 email_disabled`, `429` after 10 sends an hour; tokens need `full` |
 | GET | `/api/companies/:cid/payroll/runs/:id/scheme-contributions` | CSV of the run's savings-scheme contributions |
 
-Runs carry `kind` (`regular` or `settlement`), `due_on`, `late_days`, `under_85`, `wps_ratio` (percent, a string), the
+Runs carry `kind` (`regular` or `settlement`), `taken_over` and `left_over` (`{ gratuity?, leave?, ticket? }`: provisions made
+before payroll ran here), `due_on`, `late_days`, `under_85`, `wps_ratio` (percent, a string), the
 `pension_*` totals, `settlement`, `minimum_wage_override`, `bank_line`, `returns` and `bank_file` (the latest file sent
 to the bank, as above); their lines `leave_encashment {
 days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measured at approval), `scheme { scheme,
 from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered, unpaid_on }` (the
-dates of the unpaid days), `allowances` (`[housing, transport, other]` of the fixed pay),
+dates of the unpaid days), `allowances` (`[housing, transport, other]` of the fixed pay), `pay_parts` (the pays of a line whose pay changed within
+it, each with its first day), `taken_over { gratuity, leave, ticket }`,
 `hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `pension_owed` and `unpaid_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
 and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
 { amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and

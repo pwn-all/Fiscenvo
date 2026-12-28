@@ -2,7 +2,7 @@
 //! WPS salary file and ledger postings apply. The browser parses the file (CSV or XLSX) and maps the
 //! columns; here every row is matched to an employee and validated. Unknown people can be created
 //! from the register when it carries their WPS details. See docs/PAYROLL.md, "Importing a register".
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::Json;
 use axum::extract::State;
@@ -134,12 +134,28 @@ fn clean(s: &Option<String>) -> Option<String> {
     s.as_deref().map(v::compact_upper).filter(|x| !x.is_empty())
 }
 
-/// The employee a row means, by employee id, labour card (person) number, Emirates ID or IBAN; by
-/// exact name only when the row has none of those. Never a guess: identifiers that point at different
-/// employees, or a name or identifier shared by several, are an error. `Ok(None)`: nobody matches.
-fn find(employees: &[Employee], r: &RowIn) -> Result<Option<(usize, &'static str)>, &'static str> {
+/// The employee a row for the days `from`..=`to` means, by employee id, labour card (person) number, Emirates ID or IBAN;
+/// by exact name only when the row has none of those. Someone hired again has a record of each service, so of several
+/// records the ones employed in these days count first. Never a guess: identifiers that point at different
+/// employees, or a name or identifier shared by several, are an error. `Ok(None)`: nobody matches, or only somebody who
+/// left before and joined again on the row's joining date.
+fn find(
+    employees: &[Employee],
+    r: &RowIn,
+    (from, to): (time::Date, time::Date),
+) -> Result<Option<(usize, &'static str)>, &'static str> {
+    let active = |i: &usize| employees[*i].data.active_in(from, to).is_some();
     let all = |f: &dyn Fn(&Employee) -> bool| {
-        employees.iter().enumerate().filter(|(_, e)| f(e)).map(|(i, _)| i).collect::<Vec<_>>()
+        let mut hits: Vec<usize> = employees.iter().enumerate().filter(|(_, e)| f(e)).map(|(i, _)| i).collect();
+        if hits.iter().any(active) {
+            hits.retain(active);
+        }
+        hits
+    };
+    let joined = r.joining_date.as_deref().and_then(v::parse_date);
+    let again = |i: usize| {
+        let end = employees[i].data.end_date.as_deref().and_then(v::parse_date);
+        !active(&i) && end.zip(joined).is_some_and(|(end, joined)| end < joined)
     };
     if let Some(id) = r.employee_id {
         return Ok(employees.iter().position(|e| e.id == id).map(|i| (i, "employee_id")));
@@ -158,6 +174,15 @@ fn find(employees: &[Employee], r: &RowIn) -> Result<Option<(usize, &'static str
         hits.push((all(&|e| &e.data.iban == x), "iban"));
     }
     if !hits.is_empty() {
+        // An identifier only an earlier record of the same person has, an old IBAN say, says nothing against today's.
+        let now = hits.iter().flat_map(|(m, _)| m).copied().find(|i| active(i));
+        for (m, _) in &mut hits {
+            m.retain(|i| active(i) || now.is_none_or(|n| employees[n].data.one_person(&employees[*i].data).is_none()));
+        }
+        let mut found = hits.iter().flat_map(|(m, _)| m).peekable();
+        if found.peek().is_some() && found.all(|i| again(*i)) {
+            return Ok(None);
+        }
         if hits.iter().any(|(m, _)| m.len() > 1) {
             return Err("ambiguous");
         }
@@ -172,6 +197,7 @@ fn find(employees: &[Employee], r: &RowIn) -> Result<Option<(usize, &'static str
     let Some(name) = r.name.as_deref().map(str::trim).filter(|n| !n.is_empty()) else { return Ok(None) };
     match all(&|e| e.data.name.trim().eq_ignore_ascii_case(name)).as_slice() {
         [] => Ok(None),
+        some if some.iter().all(|i| again(*i)) => Ok(None),
         [i] => Ok(Some((*i, "name"))),
         _ => Err("ambiguous"),
     }
@@ -212,6 +238,9 @@ pub async fn import_register(
     }
     let mut employees = load_employees(&st, &ctx).await?;
     let known = employees.len();
+    let runs = super::load_runs(&st, &ctx).await?;
+    let settled = super::left_out_settled(&employees, &runs, start, end).into_iter();
+    let left_out: HashMap<Uuid, time::Date> = settled.map(|(id, _, last)| (id, last)).collect();
     let existing: Option<(Uuid, String, time::OffsetDateTime)> = sqlx::query_as(
         "SELECT id, status, updated_at FROM payroll_runs WHERE company_id = $1 AND month = $2 AND kind = 'regular'",
     )
@@ -252,7 +281,10 @@ pub async fn import_register(
             e.add("net", "net_mismatch");
         }
         // Who.
-        let (idx, matched) = match find(&employees, r) {
+        // The register's period, where it lies within the month, says which of two services in one month it pays.
+        let day = |d: &Option<String>| d.as_deref().and_then(v::parse_date).filter(|d| start <= *d && *d <= end);
+        let days = (day(&r.start).unwrap_or(start), day(&r.end).unwrap_or(end));
+        let (idx, matched) = match find(&employees, r, days) {
             Err(code) => {
                 e.add("employee", code);
                 (None, "unknown")
@@ -308,6 +340,12 @@ pub async fn import_register(
                 None
             }
         };
+        // Nor for days after an approved final settlement paid the service out (`payroll::ensure_not_settled`).
+        if let (Some(x), Some((_, to))) = (emp, period)
+            && left_out.get(&x.id).is_some_and(|last| to > *last)
+        {
+            e.add("employee", "settled");
+        }
         // A new employee paid for part of the month: the row is prorated, the contract comes separately.
         if let (Some(k), "new", Some(p)) = (idx, matched, period) {
             if p != (start, end) || r.leave_days > 0 {
@@ -357,6 +395,7 @@ pub async fn import_register(
             "errors": errors,
         }));
         if let (true, Some(x), Some((f, t))) = (ok, emp, period) {
+            let pay = x.data.on(t);
             lines.push(RunLine {
                 employee_id: x.id,
                 name: x.data.name.clone(),
@@ -365,9 +404,9 @@ pub async fn import_register(
                 routing_code: x.data.routing_code.clone(),
                 iban: x.data.iban.clone(),
                 // Gratuity accrues on the contractual basic, not on a month's pro-rata share.
-                basic: if x.data.basic.is_zero() { r.basic } else { x.data.basic },
+                basic: if pay.basic.is_zero() { r.basic } else { pay.basic },
                 // The contract's monthly pay too: encashed leave and the minimum wage follow it, not the month's share.
-                fixed: if x.data.fixed().is_zero() { fixed } else { x.data.fixed() },
+                fixed: if pay.fixed().is_zero() { fixed } else { pay.fixed() },
                 paid_fixed: Some(fixed),
                 variable: r.overtime,
                 deductions: r.deductions,

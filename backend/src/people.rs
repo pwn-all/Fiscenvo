@@ -670,9 +670,11 @@ pub(crate) async fn store_profile(
         None => (Uuid::now_v7(), p.new_employee()),
     };
     data.preserve_service();
+    let before = data.clone();
     p.apply(&mut data);
     crate::payroll::ensure_one_person(&everyone, existing.then_some(id), &data)?;
     if existing {
+        crate::payroll::check_service_dates(&mut *conn, ctx, id, &before, &data).await?;
         // HR changes the WPS person ID and the end date too: kept with the pay's history (B046).
         crate::revisions::track(&mut *conn, ctx, "employees", id, &data).await?;
     }
@@ -1559,10 +1561,11 @@ async fn emiratisation_at(st: &AppState, ctx: &CompanyCtx, as_of: Date) -> AppRe
         v::parse_date(&p.data.joining_date).is_some_and(|j| j <= as_of)
             && p.data.end_date.as_deref().and_then(v::parse_date).is_none_or(|end| end >= as_of)
     };
+    // Partners and contractors marked not on payroll are no employees of the company (docs/PAYROLL.md "Pay terms").
     let staff: Vec<Staff> = load_all(st, ctx)
         .await?
         .into_iter()
-        .filter(employed)
+        .filter(|p| !p.data.off_payroll && employed(p))
         .map(|p| Staff { id: p.id, skilled: p.hr.skilled, emirati: emiratis.get(&p.id).copied(), name: p.data.name })
         .collect();
     Ok(emiratisation(as_of, &staff, &load_settings(st, ctx).await?.emiratisation))
@@ -1587,6 +1590,16 @@ async fn get_emiratisation(
     Ok(Json(emiratisation_at(&st, &ctx, as_of).await?))
 }
 
+/// A profile as People shows it to this member: to who reaches payroll also the first day of a change of pay still to
+/// come, never its amounts. An employee's own profile (`read_me`) says nothing of it.
+fn shown(ctx: &CompanyCtx, p: &Person) -> Value {
+    let mut o = p.to_json();
+    if ctx.reaches(crate::access::Area::Payroll, false) {
+        o["pay_changes_on"] = json!(p.data.coming(crate::invoices::today()).map(|d| d.to_string()));
+    }
+    o
+}
+
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Admin)?;
     // Certificates employees asked for, which HR answers on their profile.
@@ -1604,7 +1617,7 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec
         people
             .iter()
             .map(|p| {
-                let mut o = p.to_json();
+                let mut o = shown(&ctx, p);
                 o["certificate_requests"] = json!(asked.get(&p.id).copied().unwrap_or(0));
                 o
             })
@@ -1618,7 +1631,7 @@ async fn read(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    let mut out = load_one(&st, &ctx, id).await?.to_json();
+    let mut out = shown(&ctx, &load_one(&st, &ctx, id).await?);
     let today = crate::invoices::today();
     out["documents"] =
         json!(load_docs(&st, &ctx, Some(id)).await?.iter().map(|d| d.to_json(today)).collect::<Vec<_>>());
@@ -1651,7 +1664,7 @@ async fn update(
     tx.commit().await?;
     ctx.audit(&st.db, "people.profile_updated", json!({ "employee_id": id, "user_id": p.user_id })).await;
     emit(&st, &ctx, id, "updated", &fields).await;
-    Ok(Json(person.to_json()))
+    Ok(Json(shown(&ctx, &person)))
 }
 
 async fn remove(

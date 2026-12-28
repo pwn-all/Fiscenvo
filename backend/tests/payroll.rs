@@ -3152,11 +3152,12 @@ async fn unpaid_days_typed_on_a_run_earn_no_annual_leave() {
         ("Typed", "472", "2024-01-01"),
         ("Recorded", "473", "2024-01-01"),
         ("Sheet", "474", "2024-01-01"),
+        ("Late", "475", "2026-06-01"),
     ] {
         let e = person(name, number, "IN", joined, "10000", "0", None);
         staff.push(w.ceo.ok("POST", &p("employees"), Some(e)).await);
     }
-    let [new, typed, recorded, sheet] = &staff[..] else { unreachable!() };
+    let [new, typed, recorded, sheet, late] = &staff[..] else { unreachable!() };
     let unpaid = json!({ "employee_id": recorded["id"], "kind": "unpaid", "from": "2026-09-01", "to": "2026-11-30" });
     w.ceo.ok("POST", &p("attendance/leave"), Some(unpaid)).await;
     timesheet(&mut w.ceo, &base, sheet, "2026-11", &[], ("2026-11-09", "2026-11-13")).await;
@@ -3171,6 +3172,7 @@ async fn unpaid_days_typed_on_a_run_earn_no_annual_leave() {
         if month == "2026-11" {
             w.ceo.ok("POST", &format!("{run}/attendance"), Some(json!({ "employee_ids": [sheet["id"]] }))).await;
             lines.push(json!({ "employee_id": sheet["id"], "leave_days": 8 }));
+            lines.push(json!({ "employee_id": late["id"], "leave_days": 30 }));
         }
         w.ceo.ok("PUT", &run, Some(json!({ "lines": lines }))).await;
         let run = w.ceo.approve_payroll(&run).await;
@@ -3179,6 +3181,11 @@ async fn unpaid_days_typed_on_a_run_earn_no_annual_leave() {
             (dec(&l["provision"]["leave_days"]), dec(&l["provision"]["leave"]))
         };
         assert_eq!(of(typed), of(recorded), "{month}");
+        // Six months in on 30 November, but one of them all unpaid: its slip shows no balance, as Time has none.
+        let waiting = |e: &Value| line_of(&run, e).1["provision"]["waiting"] == true;
+        if month == "2026-11" {
+            assert_eq!((of(late).0, waiting(late), waiting(typed)), (d("10"), true, false));
+        }
         provided.push((of(new), of(typed), of(sheet).0));
     }
     let new: Vec<_> = provided.iter().map(|x| x.0).collect();
@@ -3957,4 +3964,220 @@ async fn one_person_is_employed_once() {
     assert_eq!(run["lines"].as_array().unwrap().len(), 2);
     assert_eq!(dec(&run["totals"]["net"]), d("22500"), "13,500 and 9,000");
     w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()))).await;
+}
+
+/// The books brought in hold 34,438.36 of gratuity for Ravi, who joined on 1 December 2021 on a basic of 10,000 and has
+/// earned 35,027.40 on 30 November 2026: the first run books the 589.04 between them, and his settlement on 10 December
+/// (35,301.37) empties the account.
+#[tokio::test]
+async fn a_provision_brought_in_is_taken_over() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let ravi = person("Ravi", "601", "IN", "2021-12-01", "10000", "0", None);
+    let ravi = w.ceo.ok("POST", &p("employees"), Some(ravi)).await;
+    let opening = json!({ "date": "2026-10-31", "memo": "Opening balances", "lines": [
+        { "account": "1010", "debit": "34438.36", "credit": "0" },
+        { "account": "2300", "debit": "0", "credit": "34438.36" }] });
+    w.ceo.ok("POST", &p("ledger/journals"), Some(opening)).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    let run = w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()))).await;
+    assert_eq!((dec(&run["taken_over"]["gratuity"]), &run["left_over"]), (d("34438.36"), &Value::Null), "{run}");
+    let books = tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await;
+    assert_eq!((books["2300"], books["6310"]), (d("-35027.40"), d("589.04")));
+    let report = w.ceo.ok("GET", &p("payroll/gratuity?as_of=2026-11-30"), None).await;
+    assert_eq!(dec(&report["total_provision"]), d("35027.40"));
+    let leaving = json!({ "employee_id": ravi["id"], "last_day": "2026-12-10", "reason": "resignation",
+                          "leave_days": "0", "salary_days": 10 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
+    let books = tb_of(&mut w.ceo, &base, "2026-12-31", "accrual").await;
+    assert_eq!((books.get("2300").copied().unwrap_or_default(), books["6310"]), (d("0"), d("863.01")));
+}
+
+/// Omar's basic is 16,000 instead of 10,000 from 16 December: November is paid 10,000.00, December 10,000 × 15 / 31 +
+/// 16,000 × 16 / 31 = 13,096.77. The settlement of 20 December pays its last ten days on five days of each, 130,000 / 31 =
+/// 4,193.55, and the leave of three days on the last basic, 1,600.
+#[tokio::test]
+async fn a_change_of_pay_counts_from_its_first_day() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut omar = person("Omar", "611", "IN", "2024-01-01", "10000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(omar.clone())).await;
+    assert_eq!(e["next_pay_from"], "2024-01-01", "nothing paid yet: {e}");
+    approved_run(&mut w.ceo, &base, "2026-10").await;
+    let path = p(&format!("employees/{}", e["id"].as_str().unwrap()));
+    omar["basic"] = json!("16000");
+    omar["pay_from"] = json!("2026-12-32");
+    let (status, err) = w.ceo.call("PUT", &path, Some(omar.clone())).await;
+    assert_eq!((status, &err["fields"]["pay_from"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid_date")));
+    omar["pay_from"] = json!("2026-12-16");
+    let saved = w.ceo.ok("PUT", &path, Some(omar.clone())).await;
+    assert_eq!((&saved["next_pay_from"], &saved["pay_from"]), (&json!("2026-11-01"), &json!("2026-12-16")));
+    assert_eq!(dec(&saved["pay_before"][0]["basic"]), d("10000"));
+    let mut paid = async |month: &str| {
+        let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": month }))).await;
+        let l = run["lines"][0].clone();
+        (run["id"].as_str().unwrap().to_string(), dec(&l["fixed_paid"]), dec(&l["basic"]))
+    };
+    assert_eq!(paid("2026-11").await.1, d("10000.00"));
+    let (december, fixed, basic) = paid("2026-12").await;
+    assert_eq!((fixed, basic), (d("13096.77"), d("16000")));
+    w.ceo.ok("DELETE", &p(&format!("payroll/runs/{december}")), None).await;
+    let leaving = json!({ "employee_id": e["id"], "last_day": "2026-12-20", "reason": "resignation", "leave_days": "3",
+                          "salary_days": 10 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!((dec(&s["settlement"]["salary"]), dec(&s["settlement"]["leave_pay"])), (d("4193.55"), d("1600.00")));
+    // Saved without a day, the pay counts from the month being prepared, as if nobody had asked.
+    let lina = person("Lina", "612", "IN", "2024-01-01", "10000", "0", None);
+    let l = w.ceo.ok("POST", &p("employees"), Some(lina.clone())).await;
+    let mut raised = lina;
+    raised["basic"] = json!("12000");
+    let l = w.ceo.ok("PUT", &p(&format!("employees/{}", l["id"].as_str().unwrap())), Some(raised.clone())).await;
+    assert_eq!((dec(&l["fixed_monthly"]), l.get("pay_from")), (d("12000"), None), "{l}");
+    // A change still to come: today's pay in the lists, and its day in People, without an amount.
+    let later = (fiscenvo::invoices::today() + time::Duration::days(40)).to_string();
+    (raised["basic"], raised["pay_from"]) = (json!("15000"), json!(later));
+    let id = l["id"].as_str().unwrap();
+    let l = w.ceo.ok("PUT", &p(&format!("employees/{id}")), Some(raised)).await;
+    assert_eq!((dec(&l["fixed_monthly"]), &l["coming_pay"]["from"]), (d("12000"), &json!(later)), "{l}");
+    assert_eq!(dec(&l["coming_pay"]["fixed_monthly"]), d("15000"));
+    let profile = w.ceo.ok("GET", &p(&format!("people/{id}")), None).await;
+    assert_eq!((&profile["pay_changes_on"], profile.get("coming_pay")), (&json!(later), None));
+}
+
+/// A service an approved settlement paid out does not go on: clearing the last working day, or a new joining day after it,
+/// is refused in Payroll and in People. Everything else of the record can still be edited, and the person comes back as a
+/// new employee.
+#[tokio::test]
+async fn a_settled_service_does_not_go_on() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let back = person("Back", "621", "IN", "2023-01-01", "10000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(back.clone())).await;
+    let leaving = json!({ "employee_id": e["id"], "last_day": "2026-09-30", "reason": "resignation", "leave_days": "0",
+                          "salary_days": 30 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
+    let id = e["id"].as_str().unwrap().to_string();
+    for path in [p(&format!("employees/{id}")), p(&format!("people/{id}"))] {
+        let saved = w.ceo.ok("GET", &path, None).await;
+        assert_eq!(saved["end_date"], "2026-09-30");
+        for (joining, end) in [
+            ("2023-01-01", None),
+            ("2023-01-01", Some("2026-10-31")),
+            ("2026-10-15", None),
+            ("2026-10-15", Some("2027-01-31")),
+        ] {
+            let mut changed = saved.clone();
+            (changed["joining_date"], changed["end_date"]) = (json!(joining), json!(end));
+            let (status, err) = w.ceo.call("PUT", &path, Some(changed)).await;
+            assert_eq!((status, &err["error"]), (StatusCode::CONFLICT, &json!("employee_settled")), "{path}: {err}");
+        }
+        let mut other = saved.clone();
+        other["designation"] = json!("Senior officer");
+        assert_eq!(w.ceo.ok("PUT", &path, Some(other)).await["designation"], "Senior officer");
+    }
+    let mut again = back;
+    again["joining_date"] = json!("2026-10-15");
+    w.ceo.ok("POST", &p("employees"), Some(again)).await;
+    let october = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-10" }))).await;
+    assert_eq!((&october["lines"][0]["start"], &october["left_out"]), (&json!("2026-10-15"), &json!([])));
+}
+
+/// A wrong routing code found after approval: the run takes the employee's details of today and nothing else changes, the
+/// earlier file stays in the archive. Never once the run is paid or with the bank.
+#[tokio::test]
+async fn an_approved_run_takes_corrected_bank_details() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = w.base.clone();
+    let nov = approved_run(&mut w.ceo, &base, "2026-11").await;
+    let sif = |v: Value| v["content"].as_str().unwrap().to_string();
+    let first = sif(w.ceo.ok("GET", &w.runs(&format!("{nov}/sif")), None).await);
+    let staff = w.ceo.ok("GET", &format!("{base}/employees"), None).await;
+    let mut ravi = staff.as_array().unwrap().iter().find(|e| e["name"] == "Ravi Kumar").unwrap().clone();
+    let (id, path) = (ravi["id"].clone(), format!("{base}/employees/{}", ravi["id"].as_str().unwrap()));
+    (ravi["routing_code"], ravi["iban"], ravi["person_id"]) =
+        (json!("302620122"), json!("AE850261234567890123456"), json!("12345670"));
+    ravi["basic"] = json!("9999"); // a raise is no bank detail: the run keeps the pay it approved
+    w.ceo.ok("PUT", &path, Some(ravi.clone())).await;
+    let before = w.ceo.ok("GET", &w.runs(&nov), None).await;
+    assert_eq!(before["details_changed"], json!([id]));
+    let renew = w.runs(&format!("{nov}/bank-details"));
+    let (status, err) = w.ceo.call("POST", &renew, Some(json!({ "updated_at": "2026-01-01T00:00:00Z" }))).await;
+    assert_eq!((status, &err["error"]), (StatusCode::CONFLICT, &json!("run_changed")));
+    let after = w.ceo.ok("POST", &renew, Some(json!({ "updated_at": before["updated_at"] }))).await;
+    assert_eq!(
+        (&after["totals"], &after["approved_at"], &after["details_changed"]),
+        (&before["totals"], &before["approved_at"], &json!([]))
+    );
+    let second = sif(w.ceo.ok("GET", &w.runs(&format!("{nov}/sif")), None).await);
+    assert!(first.contains("EDR,00000012345678,803320101,AE070331234567890123456,"), "{first}");
+    assert!(second.contains("EDR,00000012345670,302620122,AE850261234567890123456,"), "{second}");
+    let total = |s: &str| s.lines().last().unwrap().split(',').nth(7).unwrap().to_string();
+    assert_eq!(total(&first), total(&second));
+    let files: i64 = sqlx::query_scalar("SELECT count(*) FROM files WHERE company_id = $1::uuid")
+        .bind(&w.cid)
+        .fetch_one(&w.db)
+        .await
+        .unwrap();
+    assert_eq!(files, 2, "both files are in the archive");
+    let logged: Value = sqlx::query_scalar(
+        "SELECT details FROM audit_log WHERE company_id = $1::uuid AND action = 'payroll.bank_details_renewed'",
+    )
+    .bind(&w.cid)
+    .fetch_one(&w.db)
+    .await
+    .unwrap();
+    assert_eq!(logged, json!({ "run_id": nov, "employees": [id] }));
+    // Paid: no more.
+    let paid = json!({ "date": "2026-11-30" });
+    let run = w.ceo.ok("POST", &w.runs(&format!("{nov}/paid")), Some(paid)).await;
+    let (_, err) = w.ceo.call("POST", &renew, Some(json!({ "updated_at": run["updated_at"] }))).await;
+    assert_eq!(err["error"], "not_approved");
+    // With the bank, or perhaps: no more; refused by the bank, the correction goes into the next file.
+    let december = approved_run(&mut w.ceo, &base, "2026-12").await;
+    w.lost(&december).await;
+    ravi["routing_code"] = json!("803320101");
+    w.ceo.ok("PUT", &path, Some(ravi)).await;
+    let renew = w.runs(&format!("{december}/bank-details"));
+    let run = w.ceo.ok("GET", &w.runs(&december), None).await;
+    let revision = Some(json!({ "updated_at": run["updated_at"] }));
+    let (_, err) = w.ceo.call("POST", &renew, revision.clone()).await;
+    assert_eq!((&err["error"], run.get("details_changed")), (&json!("details_with_bank"), None));
+    w.bank.lock().unwrap().status = Some(json!({ "status": "rejected", "code": "BAD_FILE" }));
+    w.ceo.ok("POST", &w.runs(&format!("{december}/bank/status")), None).await;
+    w.ceo.ok("POST", &renew, revision).await;
+    w.ceo.ok("POST", &w.runs(&format!("{december}/bank/submit")), Some(sandbox())).await;
+    let file = sent(&w.bank).last().unwrap().to_string();
+    assert!(file.contains("00000012345670,803320101,AE850261234567890123456"), "{file}");
+}
+
+/// In the DIFC unused leave is paid by the work day at the annual wage / 260: ten days of 20,000 a month are 9,230.77. Two
+/// years of Time's balance are 60 calendar days, 42.857 work days: a provision of 39,560.44, and 42.86 days in the
+/// settlement, 39,563.08.
+#[tokio::test]
+async fn difc_leave_is_worth_the_daily_wage() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let time =
+        json!({ "version": null, "policy": { "annual_leave_days": "calendar" }, "schedules": [], "exceptions": [] });
+    w.ceo.ok("PUT", &p("attendance/settings"), Some(time)).await;
+    let mut dina = person("Dina", "631", "IN", "2025-01-01", "10000", "10000", None);
+    dina["eos"] = json!({ "scheme": "dews", "from": "2025-01-01" });
+    let e = w.ceo.ok("POST", &p("employees"), Some(dina)).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let run = w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()))).await;
+    let provision = &run["lines"][0]["provision"];
+    assert_eq!((dec(&provision["leave_days"]), dec(&provision["leave"])), (d("60.00"), d("39560.44")), "{provision}");
+    for (typed, days, pay) in [(Some("10"), "10.00", "9230.77"), (None, "42.86", "39563.08")] {
+        let leaving =
+            json!({ "employee_id": e["id"], "last_day": "2026-12-31", "reason": "resignation", "leave_days": typed });
+        let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+        assert_eq!((dec(&s["settlement"]["leave_days"]), dec(&s["settlement"]["leave_pay"])), (d(days), d(pay)));
+        w.ceo.ok("DELETE", &p(&format!("payroll/runs/{}", s["id"].as_str().unwrap())), None).await;
+    }
 }

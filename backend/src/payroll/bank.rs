@@ -318,14 +318,19 @@ fn compare(workers: &[Value], employees: &[Employee], today: Date) -> Vec<Value>
         if eid.as_ref().is_some_and(|x| !listed.insert(x.clone())) {
             continue; // listed twice
         }
-        let person = eid.as_ref().and_then(|x| staff.iter().find(|(id, _)| id.as_ref() == Some(x)).map(|(_, e)| *e));
+        // Someone hired again has a record of each service: the one of today, else the last one.
+        let records = staff.iter().filter(|(id, _)| eid.is_some() && *id == eid).map(|(_, e)| *e);
+        let person = records.max_by_key(|e| {
+            (e.data.active_in(today, today).is_some(), v::parse_date(&e.data.joining_date).unwrap_or(Date::MIN))
+        });
         let active = person.is_some_and(|e| e.data.active_in(today, today).is_some());
         match person {
             Some(e) if active => {
                 let wage = w["wage"].as_str().and_then(|x| x.parse::<Decimal>().ok());
-                if let Some(wage) = wage.filter(|x| *x != e.data.fixed()) {
+                let here = e.data.on(today).fixed();
+                if let Some(wage) = wage.filter(|x| *x != here) {
                     out.push(json!({ "kind": "wage", "employee_id": e.id, "name": e.data.name,
-                                     "ministry": crate::calc::round2(wage), "app": e.data.fixed() }));
+                                     "ministry": crate::calc::round2(wage), "app": here }));
                 }
             }
             _ => out.push(json!({
@@ -887,6 +892,19 @@ mod tests {
             (Some("no_emirates_id"), Some("inactive"))
         );
         assert!(compare(&[], &[], today).is_empty());
+        // Fahd left in August and came back in October: the wage is compared with the record of today, though the older one
+        // comes first; before he came back, the last one says when he left.
+        let fahd = |basic, from: &str, end| {
+            let mut e = person("Fahd", Some("784199012345675"), basic, end);
+            e.data.joining_date = from.into();
+            e
+        };
+        let staff = [fahd(5000, "2023-01-01", Some("2026-08-31")), fahd(7000, "2026-10-01", None)];
+        let listed = [json!({ "emirates_id": "784199012345675", "active": true, "wage": "8500.00" })];
+        let items = compare(&listed, &staff, today);
+        assert_eq!((items.len(), &items[0]["kind"], &items[0]["app"]), (1, &json!("wage"), &json!("8000")));
+        let items = compare(&listed, &staff, date!(2026 - 09 - 15));
+        assert_eq!((items.len(), &items[0]["kind"]), (1, &json!("missing")));
     }
 
     #[test]

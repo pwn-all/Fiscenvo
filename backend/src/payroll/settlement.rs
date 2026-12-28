@@ -20,6 +20,8 @@ use serde_json::json;
 use time::{Date, Duration, OffsetDateTime};
 use uuid::Uuid;
 
+use super::pay::{Pay, weigh};
+use super::provisions::Terms;
 use super::{Deduction, Employee, Run, RunData, RunLine, gratuity_due, loans, month_bounds, new_line};
 use crate::AppState;
 use crate::attendance::{Sheet, calc};
@@ -121,20 +123,16 @@ impl Settlement {
         (self.salary_days > 0).then_some((from, last))
     }
 
-    pub(super) fn pension(
-        &self,
-        employee: &Employee,
-        terms: &super::provisions::Terms,
-    ) -> Option<super::pension::Contribution> {
+    pub(super) fn pension(&self, employee: &Employee, terms: &Terms) -> Option<super::pension::Contribution> {
         let (start, last) = self.salary_period()?;
-        terms.pension(employee)?.for_salary(&employee.data, start, last, last)
+        terms.pension(employee, start)?.for_salary(&employee.data.over(start, last), start, last, last)
     }
 
     /// The savings scheme's contribution for those days: it is pro rata in the last month, not waived (DIFC Employment
     /// Law Art. 66(7); Cabinet Resolution 96/2023 Art. 6).
     fn scheme(&self, employee: &Employee) -> Option<super::provisions::Contribution> {
         let (start, last) = self.salary_period()?;
-        super::provisions::contribution(&employee.data, start, last)
+        super::provisions::contribution(&employee.data.over(start, last), start, last)
     }
 
     /// Art. 53: within 14 days of the contract's end.
@@ -303,12 +301,12 @@ async fn draft(
             ),
         ));
     }
+    let mut terms = Terms::load(st, ctx).await?;
     let balance = crate::attendance::annual_balance(st, ctx, e, last).await?;
     let leave_days = req
         .leave_days
-        .or_else(|| balance.map(|d| round2(d.max(Decimal::ZERO))))
+        .or_else(|| balance.map(|d| round2(terms.leave_days(e, d.max(Decimal::ZERO)))))
         .ok_or_else(|| AppError::field("leave_days", "required"))?;
-    let mut terms = super::provisions::Terms::load(st, ctx).await?;
     terms.bases = super::pension::bases(st, ctx, std::slice::from_ref(e), runs, first).await?;
     let mut line = new_line(e, joining.max(first), last, &terms);
     // The month's approved run counted its unpaid days out of the service, also when it paid nothing.
@@ -346,10 +344,17 @@ async fn draft(
     line.leave_days = unpaid_on.len() as u32;
     applied.unpaid_days = line.leave_days;
     let not_service: Vec<Date> = applied.unpaid_on.iter().filter_map(|d| v::parse_date(d)).collect();
-    let mut s = compute(e, runs, req, last, joining, leave_days, &not_service);
+    // Everything owed at the end counts on the pay of the last day; the salary days on the pay of each.
+    let at_end = Employee { id, data: e.data.on(last) };
+    let mut s = compute(&at_end, runs, req, last, leave_days, &not_service, &terms);
     s.leave_balance = balance;
     s.overtime = applied.overtime;
     s.unpaid_on = unpaid_on;
+    if let Some((from, to)) = s.salary_period() {
+        let (sum, days) = weigh(&e.data.pays_in(from, to), to, Pay::fixed);
+        let month_days = Decimal::from(month_bounds(last).1.day());
+        s.salary = round2(sum * Decimal::from(req.salary_days) / (days * month_days));
+    }
     s.entered = Some(req.deductions.len());
     line.pension = s.pension(e, &terms);
     line.scheme = s.scheme(e);
@@ -389,7 +394,7 @@ async fn draft(
     }
     if s.notice_by_worker {
         let note = format!("Notice not served: {} days (Art. 43)", s.notice_days);
-        take(&mut line, &mut s, item("other", days_of(e.data.fixed(), req.notice_days.into()), &note));
+        take(&mut line, &mut s, item("other", days_of(at_end.data.fixed(), req.notice_days.into()), &note));
     }
     let earlier = std::mem::take(&mut applied.overpaid);
     take(&mut line, &mut s, item("overpayment", earlier, "Unpaid and half-pay days of earlier months"));
@@ -432,7 +437,14 @@ async fn draft(
         }
         if days > earned {
             s.overpaid_days = days - earned;
-            let owed = round2(l.fixed_paid() * Decimal::from(s.overpaid_days) / Decimal::from(days));
+            let mut owed = round2(l.fixed_paid() * Decimal::from(s.overpaid_days) / Decimal::from(days));
+            // Where the pay changed within the month, at the pay of the days after the last one.
+            let (after, end) = (last.next_day().expect("a day"), l.period().1);
+            if !l.pay_parts.is_empty() && after <= end {
+                let rest = Decimal::from((end - last).whole_days());
+                let month_days = Decimal::from(month_bounds(last).1.day());
+                owed = round2(l.fixed_over(after, end) * Decimal::from(s.overpaid_days) / (rest * month_days));
+            }
             let mut note = format!("Salary paid for {} days beyond those worked to the last day", s.overpaid_days);
             if before > 0 {
                 note.push_str(&format!(" ({before} unpaid days of the month counted before it)"));
@@ -461,10 +473,11 @@ fn compute(
     runs: &[Run],
     req: &SettlementIn,
     last: Date,
-    joining: Date,
     leave_days: Decimal,
     unpaid: &[Date],
+    terms: &Terms,
 ) -> Settlement {
+    let joining = v::parse_date(&e.data.joining_date).expect("validated employee");
     // A temporary contract under a year (Executive Regulation Art. 30(2)) is service under a year to the last day, which
     // the one-year minimum pays nothing; one the worker was kept on past is judged by the service actually given.
     let (years, gratuity, _) = gratuity_due(e, joining, last, runs, unpaid);
@@ -477,7 +490,7 @@ fn compute(
         years,
         gratuity,
         leave_days: round2(leave_days),
-        leave_pay: days_of(e.data.basic, leave_days),
+        leave_pay: terms.leave_value(e, e.data.basic, e.data.fixed(), leave_days),
         leave_balance: None,
         already_encashed: Some(encashed(runs, e.id)),
         notice_days: req.notice_days,
@@ -771,7 +784,7 @@ pub(crate) async fn certificate_fields(
         (bi("End date", "تاريخ الانتهاء"), s.last_day.clone()),
         (bi("Total length of service", "إجمالي مدة الخدمة"), service_label(service(joining, s.last_day()))),
         (bi("Job title", "المسمى الوظيفي"), e.data.designation.clone().unwrap_or_default()),
-        (bi("Last wage", "الراتب الأخير"), format!("{} / {}", aed(e.data.fixed()), bi("month", "شهر"))),
+        (bi("Last wage", "الراتب الأخير"), format!("{} / {}", aed(e.data.on(s.last_day()).fixed()), bi("month", "شهر"))),
         (bi("Reason the contract ended", "سبب إنهاء العقد"), reason_label(&s.reason)),
     ])
 }
@@ -804,37 +817,52 @@ mod tests {
     fn entitlements_follow_the_labour_law() {
         let e = leaver("IN");
         let req = SettlementIn { reason: "termination".into(), notice_days: 30, ..Default::default() };
-        let (joining, last) = (date!(2021 - 01 - 01), date!(2026 - 12 - 31));
-        let s = compute(&e, &[], &req, last, joining, d("12"), &[]);
+        let last = date!(2026 - 12 - 31);
+        let s = compute(&e, &[], &req, last, d("12"), &[], &Terms::default());
         // Art. 51 on the basic wage; 12 days' leave on the basic wage; 30 days' notice on the full wage.
         // 2,191 days: 10,000 / 30 × (21 × 5 + 30 × 366 / 365).
         assert_eq!(s.gratuity, d("45027.40"));
         assert_eq!((s.leave_pay, s.notice_pay, s.due_on()), (d("4000.00"), d("15000.00"), date!(2027 - 01 - 14)));
         // A UAE national has a pension instead of gratuity, and keeps the leave pay.
-        let s = compute(&leaver("AE"), &[], &req, last, joining, d("10"), &[]);
+        let s = compute(&leaver("AE"), &[], &req, last, d("10"), &[], &Terms::default());
         assert_eq!((s.gratuity, s.leave_pay), (d("0.00"), d("3333.33")));
         // Unless the contract promises the gratuity beside the pension.
         let mut both = leaver("AE");
         let pension = crate::payroll::pension::Pension { gratuity: true, ..Default::default() };
         both.data.pension = Some(pension);
-        let whole = compute(&both, &[], &req, last, joining, d("10"), &[]).gratuity;
-        assert_eq!(whole, compute(&e, &[], &req, last, joining, d("10"), &[]).gratuity);
+        let whole = compute(&both, &[], &req, last, d("10"), &[], &Terms::default()).gratuity;
+        assert_eq!(whole, compute(&e, &[], &req, last, d("10"), &[], &Terms::default()).gratuity);
         // 10 days on a basic wage of AED 3,000: AED 1,000.
         let mut low = leaver("IN");
         low.data.basic = d("3000");
-        assert_eq!(compute(&low, &[], &req, last, joining, d("10"), &[]).leave_pay, d("1000.00"));
+        assert_eq!(compute(&low, &[], &req, last, d("10"), &[], &Terms::default()).leave_pay, d("1000.00"));
         // 24 of 48 hours on 5,000: 15 days on the worker's own basic salary (Executive Regulation Art. 19(2)); the
         // gratuity is half of a full-timer's on 10,000 (Art. 30(1)).
         let mut half = leaver("IN");
         (half.data.basic, half.data.hours_per_week) = (d("5000"), Some(d("24")));
-        let s = compute(&half, &[], &req, last, joining, d("15"), &[]);
+        let s = compute(&half, &[], &req, last, d("15"), &[], &Terms::default());
         assert_eq!((s.leave_pay, s.gratuity), (d("2500.00"), d("22513.70")));
+        // In the DIFC a day is the annual wage / 260: (10,000 + 10,000) × 12 / 260 × 10 (Employment Law Arts. 19(1)(c),
+        // 28(3)); on the mainland the same employee's is 10,000 / 30.
+        let mut difc = leaver("IN");
+        (difc.data.housing, difc.data.transport) = (d("10000"), d("0"));
+        let leave = |e: &Employee| compute(e, &[], &req, last, d("10"), &[], &Terms::default()).leave_pay;
+        assert_eq!(leave(&difc), d("3333.33"));
+        let eos = |scheme: &str| {
+            Some(super::super::provisions::Eos { scheme: scheme.into(), from: "2021-01-01".into(), basic: None })
+        };
+        difc.data.eos = eos("savings");
+        assert_eq!(leave(&difc), d("3333.33"), "the savings scheme is a mainland one");
+        difc.data.eos = eos("dews");
+        assert_eq!(leave(&difc), d("9230.77"));
+        // Of Time's calendar days, five of seven are work days: 14 are 10.
+        assert_eq!(round2(Terms::default().leave_days(&difc, d("14"))), d("10.00"));
         // A resignation after less than a year: no gratuity (Art. 51 minimum).
-        let s = compute(&e, &[], &req, date!(2021 - 12 - 30), joining, Decimal::ZERO, &[]);
+        let s = compute(&e, &[], &req, date!(2021 - 12 - 30), Decimal::ZERO, &[], &Terms::default());
         assert_eq!(s.gratuity, d("0.00"));
         // The worker who did not serve the notice owes it: nothing is paid for it.
         let owes = SettlementIn { notice_by_worker: true, ..req };
-        assert_eq!(compute(&e, &[], &owes, last, joining, Decimal::ZERO, &[]).notice_pay, d("0.00"));
+        assert_eq!(compute(&e, &[], &owes, last, Decimal::ZERO, &[], &Terms::default()).notice_pay, d("0.00"));
     }
 
     #[test]

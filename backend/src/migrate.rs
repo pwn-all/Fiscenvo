@@ -1851,7 +1851,14 @@ fn suggest(a: &SrcAccount) -> &'static str {
             }
         }
         "liability" => {
-            if has(&["payable", "creditor"]) && !has(&["vat", "tax", "salar", "wage"]) {
+            // Before the payables: what is owed for them is payroll's, whatever the old app called it.
+            if has(&["gratuity", "end of service", "end-of-service"]) {
+                acct::GRATUITY_PROVISION
+            } else if has(&[" leave", "leave salary"]) {
+                acct::LEAVE_PROVISION
+            } else if has(&["air ticket", "airticket", "air fare", "airfare", "air passage"]) {
+                acct::TICKET_PROVISION
+            } else if has(&["payable", "creditor"]) && !has(&["vat", "tax", "salar", "wage"]) {
                 acct::PAYABLES
             } else if has(&["corporate tax", "income tax"]) {
                 acct::CORPORATE_TAX_PAYABLE
@@ -1859,8 +1866,6 @@ fn suggest(a: &SrcAccount) -> &'static str {
                 acct::VAT_OUTPUT
             } else if has(&["salar", "wage", "payroll"]) {
                 acct::SALARIES_PAYABLE
-            } else if has(&["gratuity", "end of service"]) {
-                acct::GRATUITY_PROVISION
             } else if has(&["deferred", "unearned", "advance"]) {
                 acct::DEFERRED_REVENUE
             } else if has(&["accrued", "accrual"]) {
@@ -1992,9 +1997,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let mut account_rows = Vec::new();
     let tb: HashMap<&str, Decimal> = b.balances.iter().map(|(k, x)| (k.as_str(), *x)).collect();
     for a in &b.accounts {
-        let suggested = suggest(a);
-        let chosen = mapping.accounts.get(&a.id).cloned().unwrap_or_else(|| suggested.to_string());
-        if [acct::RECEIVABLES, acct::PAYABLES].contains(&suggested)
+        // A role account keeps its own code where an account of the company's holds the reserved one.
+        let suggested = ledger::role_code(&settings.accounts, suggest(a)).unwrap_or_else(|| suggest(a).to_string());
+        let chosen = mapping.accounts.get(&a.id).cloned().unwrap_or_else(|| suggested.clone());
+        if [acct::RECEIVABLES, acct::PAYABLES].contains(&suggested.as_str())
             && chosen != suggested
             && (chosen == "new" || used.contains(&chosen))
         {
@@ -2715,6 +2721,17 @@ mod tests {
         assert_eq!(suggest(&account("expense", "Office Rent")), acct::RENT);
         assert_eq!(suggest(&account("income", "Interest income")), acct::OTHER_INCOME);
         assert_eq!(suggest(&account("asset", "Security deposit")), "new");
+        // The three provisions payroll measures, whatever the old app called them.
+        for (name, code) in [
+            ("Employee gratuity payable", "2300"),
+            ("End of service benefits", "2300"),
+            ("Leave salary provision", "2330"),
+            ("Accrued leave", "2330"),
+            ("Air ticket payable", "2340"),
+            ("Salaries payable", "2200"),
+        ] {
+            assert_eq!(suggest(&account("liability", name)), code, "{name}");
+        }
     }
 
     #[test]

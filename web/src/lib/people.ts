@@ -56,6 +56,8 @@ export type Person = {
 	payroll_ready?: boolean;
 	/** Marked not on payroll (a partner, a contractor): never in a pay run. */
 	off_payroll?: boolean;
+	/** The first day of a change of pay still to come, to who reaches payroll; the amounts are Payroll's. */
+	pay_changes_on?: string | null;
 	documents?: Doc[];
 	manager_name?: string | null;
 	/** The employee's custom fields (the same as Payroll's). */
