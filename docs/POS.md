@@ -193,7 +193,10 @@ the value is shown as it was understood.
 - One comma that cannot group thousands starts the decimals: `10,5` is 10.5, `1500,50` is 1500.50, `0,500` is 0.5.
 - `1,500` is 1500, except in Russian and Spanish, where the app itself prints a decimal comma: there it could be 1500 or
   1.5, so it is refused with a message that says how to write both.
-- One point alone is always the decimal point: `1.500` is 1.5. Several group thousands.
+- One point alone is the decimal point: `1.500` is 1.5. Several group thousands. In Russian and Spanish one point with
+  exactly three digits after one to three (`15.000`; not `0.500`) could mean either too, and is refused the same way when a
+  person typed it or a file brought it. A value the app put into the field and nobody changed is never refused, nor is a
+  number cell of an XLSX file.
 - Anything else (`1 5`, `1500,500`) stays as typed and is refused.
 
 ## Other currencies

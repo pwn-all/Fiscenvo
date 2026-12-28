@@ -1,9 +1,9 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { amountReadings, asTyped, normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
-import { autoMap, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
+import { autoMap, columnCells, dateOrder, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
 import { editPurchaseLine, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
@@ -98,6 +98,7 @@ import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
 import { readFileSync } from 'node:fs';
 import { i18n } from './i18n/index.svelte.ts';
+import { money, num } from './format.ts';
 import { en } from './i18n/dicts.ts';
 import { ru } from './i18n/locales/ru.ts';
 import { zh } from './i18n/locales/zh.ts';
@@ -462,6 +463,24 @@ test('header auto-mapping and value normalisation', () => {
 	assert.equal(emirateCode('Ras Al Khaimah'), 'RAK');
 	assert.equal(flag('AE'), '\u{1F1E6}\u{1F1EA}');
 	assert.deepEqual(countryOptions('en').slice(0, 6).map((o) => o.code), ['AE', 'SA', 'QA', 'KW', 'BH', 'OM']);
+});
+
+test('the order of a file’s dates is the one a date proves, for every row; without proof a person is asked', () => {
+	const read = (dates: string[]) => {
+		const rows = dates.map((d, i) => ({ line: i + 2, cells: [d, '100'] }));
+		const order = dateOrder(columnCells(rows, [0, -1]));
+		return { ...order, dates: rows.map((r) => mapExpense(r.cells, { date: 0, net: 1 }, order.proven ?? '').date) };
+	};
+	assert.deepEqual(read(['05/11/2026', '06/11/2026', '25/11/2026', '12/11/2026']),
+		{ proven: 'DMY', sample: '25/11/2026', dates: ['2026-11-05', '2026-11-06', '2026-11-25', '2026-11-12'] });
+	assert.deepEqual(read(['11/05/2026 10:30', '11-25-26']), { proven: 'MDY', sample: '11-25-26', dates: ['2026-11-05', '2026-11-25'] });
+	// Nothing read before the answer.
+	assert.deepEqual(read(['05/11/2026', '5/5/2026', '2026-11-25']), { proven: null, sample: '05/11/2026', dates: ['05/11/2026', '2026-05-05', '2026-11-25'] });
+	assert.equal(mapExpense(['05/11/2026'], { date: 0 }, 'MDY').date, '2026-05-11');
+	const mixed = read(['25/11/2026', '11/25/2026', '05/11/2026']);
+	assert.deepEqual([mixed.proven, mixed.sample], [null, '05/11/2026'], 'dates that contradict each other prove nothing');
+	assert.deepEqual(dateOrder(['25/11/2026', '11/25/2026']), { proven: null, sample: '25/11/2026' });
+	assert.deepEqual(dateOrder(['2026-11-05', '05/05/2026', '46000', '', 'total']), { proven: null, sample: '' }, 'no doubt');
 });
 
 test('purchase CSV maps the customs base independently of supplier cost', () => {
@@ -1608,6 +1627,12 @@ test('a pasted loan schedule: amounts keep their thousands, and a line that cann
 		{ date: '2026-04-30', principal: '1500', interest: '0' }
 	]);
 	assert.equal(parseSchedule('2026-01-31,1,500.50,20')[0]!.principal, '1,500.50,20', 'no number');
+	i18n.locale = 'es';
+	try {
+		assert.equal(isDecimal(parseSchedule('2026-01-31;15.000;20')[0]!.principal, 2), false, 'fifteen thousand or fifteen');
+	} finally {
+		i18n.locale = 'en';
+	}
 });
 
 test('text files: one reader for UTF-8, UTF-16 and the Windows encodings of Arabic and Western Excel', async () => {
@@ -1683,6 +1708,44 @@ test('decimal input: thousands and decimals are read however they are written, a
 		i18n.locale = 'en';
 	}
 	assert.equal(sumAmounts(['2,000.00', '-60.00']), '1940.00', 'cash count difference');
+});
+
+test('decimal input: what the app prints in any language is read back as the same number, or refused', () => {
+	const values = ['0.5', '0.125', '1.5', '1.234', '3.6725', '9.999', '15', '999.999', '1000', '1500.125', '1500.1234', '15000', '15000.125', '60000', '99999', '100000.5', '1234567', '1234567.891', '1234567.8912', '9999999.99'];
+	const refused: string[] = [];
+	let read = 0;
+	try {
+		for (const locale of ['en', 'ar', 'ru', 'zh', 'hi', 'es'] as const) {
+			i18n.locale = locale;
+			for (const v of values.flatMap((x) => [x, `-${x}`])) {
+				const number = decimalInput(asTyped(num(v)));
+				if (!/^-?\d+(\.\d+)?$/.test(number)) refused.push(`${locale} ${num(v)}`);
+				else assert.equal(Number(number), Number(v), `${locale} ${num(v)}`), read++;
+				for (const [printed, was] of [[num(v), Number(v)], [money(v), Number(Number(v).toFixed(2))], [money(v, 'USD', 4), Number(v)]] as const) {
+					const amount = normDecimal(printed.replace(/[\u200e\u200f]/g, ''));
+					if (amount !== null) assert.ok(Math.abs(Number(amount) - was) < 0.0101, `${locale} ${printed} as ${amount}`), read++;
+				}
+			}
+			assert.equal(decimalInput(asTyped('15.000')), locale === 'ru' || locale === 'es' ? asTyped('15.000') : '15.000');
+			assert.equal(normDecimal('15.000'), locale === 'ru' || locale === 'es' ? null : '15.00');
+			// The app put it there and nobody changed it; or it means one thing only.
+			for (const clear of ['15.000', '-1.500']) assert.deepEqual([decimalInput(clear), unclearAmount(clear)], [clear, false]);
+			for (const clear of ['0.500', '15.0', '1500.000', '15.0000', '1.234.567', '15.000,00']) assert.ok(!unclearAmount(asTyped(clear)), clear);
+		}
+		assert.ok(refused.includes('es 60.000') && refused.includes('es 1,234') && refused.includes('ru 1,234') && read > 700, String(read));
+		assert.ok(!refused.some((r) => /^(en|zh|hi)/.test(r)), 'a point is the decimal point there');
+		// Each spelling the message proposes means only that.
+		for (const [typed, whole, part] of [['15.000', '15000', '15.0'], ['1.500', '1500', '1.5'], ['-1,250', '-1250', '-1.25'], ['3.673', '3673', '3.6730']] as const) {
+			const says = amountReadings(asTyped(typed));
+			assert.deepEqual([says.typed, decimalInput(asTyped(says.whole)), decimalInput(asTyped(says.part))], [typed, whole, part]);
+		}
+		assert.deepEqual(amountReadings('15.000'), { typed: '15.000', whole: '15000', part: '15,0' });
+		// Changed after it was refused: read again, nothing of the refusal left.
+		assert.equal(decimalInput(asTyped('15.000').slice(0, -1)), '15.00');
+		assert.equal(isDecimal(decimalInput(asTyped('15.000')), 4), false);
+	} finally {
+		i18n.locale = 'en';
+	}
 });
 
 test('annual budget spreads formatted totals exactly and rejects invalid input', () => {
@@ -2470,6 +2533,9 @@ test('modals: a tap on the backdrop dismisses, a drag out of the box does not; t
 	fire('pointerdown', 10, 10);
 	fire('click', 10, 10);
 	assert.equal(closed, 1, 'pressed and released on the backdrop');
+	fire('pointerdown', 10, 10);
+	d.dispatchEvent(Object.assign(new Event('click'), { clientX: 10, clientY: 10, detail: 2 }));
+	assert.equal(closed, 1, 'the second click of a double click on the button that opened it');
 	fire('pointerdown', 150, 150);
 	fire('click', 10, 10);
 	assert.equal(closed, 1, 'pressed inside, released on the backdrop');

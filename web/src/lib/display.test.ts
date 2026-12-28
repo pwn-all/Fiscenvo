@@ -29,6 +29,10 @@ const receivables = await import('./receivables.ts');
 const reports = await import('./reports.ts');
 const { settingsTabs } = await import('./settings.ts');
 const { app } = await import('./state.svelte.ts');
+const { addMonths } = await import('./notices.ts');
+const { uaeToday } = await import('./dates.ts');
+const { dueRuns, firstDate, resumeIsRight } = await import('./schedules.ts');
+const { date } = format;
 const { setTheme, startTheme, ui } = await import('./theme.svelte.ts');
 const { askBeforeLeaving, guardUnsaved, hasUnsaved, noteEdit } = await import('./unsaved.ts');
 
@@ -336,4 +340,63 @@ test('A record the server questions as repeated is sent again only once the user
 	assert.equal(await answer(true), 'saved');
 	assert.deepEqual(sent, [undefined, true]);
 	await assert.rejects(askDuplicate(async () => Promise.reject(new ApiError(422, 'validation_failed', 'No')), ''), { status: 422 });
+});
+
+test('A schedule’s past dates are counted as the server makes them', () => {
+	const s = (start_date: string, frequency = 'monthly', more = {}) => ({ start_date, frequency, interval: 1, ...more });
+	const today = '2026-12-28';
+	const rent = dueRuns(s('2026-01-01'), today);
+	assert.deepEqual([rent.due.length, rent.due[0], rent.due[11], rent.next], [12, '2026-01-01', '2026-12-01', '2027-01-01']);
+	assert.deepEqual(dueRuns(s('2026-01-31'), '2026-04-30'), { due: ['2026-01-31', '2026-02-28', '2026-03-31', '2026-04-30'], next: '2026-05-31' });
+	assert.deepEqual(dueRuns(s('2026-11-15', 'quarterly', { interval: 2 }), today), { due: ['2026-11-15'], next: '2027-05-15' });
+	assert.deepEqual(dueRuns(s('2024-02-29', 'yearly'), today), { due: ['2024-02-29', '2025-02-28', '2026-02-28'], next: '2027-02-28' });
+	assert.deepEqual(dueRuns(s('2026-12-14', 'weekly'), today), { due: ['2026-12-14', '2026-12-21', '2026-12-28'], next: '2027-01-04' });
+	assert.deepEqual(dueRuns(s('2026-10-15', 'monthly', { end_date: '2026-11-15' }), today), { due: ['2026-10-15', '2026-11-15'], next: null });
+	assert.equal(dueRuns(s('2026-01-01', 'monthly', { max_runs: 5 }), today).due.length, 5);
+	// Changed after runs up to 1 October: only what is left.
+	assert.deepEqual(dueRuns(s('2026-01-01', 'monthly', { max_runs: 11 }), today, '2026-10-01', 10), { due: ['2026-11-01'], next: '2027-01-01' });
+	assert.deepEqual(dueRuns(s('2027-01-01'), today), { due: [], next: '2027-01-01' });
+	assert.deepEqual(dueRuns(s(''), today), { due: [], next: null });
+});
+
+test('Saving a schedule with past dates asks once: make them, start with the next date, or neither', async () => {
+	const today = uaeToday();
+	const first = `${addMonths(today, -14).slice(0, 7)}-01`; // more than a year ago: still one question
+	const s = { start_date: first, frequency: 'monthly', interval: 1 };
+	const { due, next } = dueRuns(s, today);
+	assert.equal(due.length, 15);
+	assert.equal(next, `${addMonths(today, 1).slice(0, 7)}-01`);
+	for (const [answer, saved] of [[true, next], ['other', first], [false, null]] as const) {
+		const start = firstDate(s, 'send');
+		const asked = dialog.current!;
+		assert.equal(asked.title, 'Make 15 invoices for past dates?');
+		assert.match(asked.body!, /issued with their numbers and emailed to the customer/);
+		assert.ok(asked.body!.includes(date(first)) && asked.body!.includes(date(due[14])));
+		assert.deepEqual([asked.confirm, asked.other], [`Start with ${date(next)}`, 'Make all 15']);
+		dialog.current = null;
+		asked.resolve(answer);
+		assert.equal(await start, saved);
+		assert.equal(dialog.current, null, 'no second question');
+	}
+	// Nothing comes after the end: make them or not.
+	const ended = firstDate({ ...s, end_date: today }, 'booked');
+	assert.deepEqual([dialog.current!.confirm, dialog.current!.other], ['Make all 15', undefined]);
+	dialog.current!.resolve(true);
+	assert.equal(await ended, first);
+	const long = firstDate({ start_date: addMonths(today, -12), frequency: 'weekly', interval: 1 }, 'draft');
+	assert.match(dialog.current!.body!, /makes 36 at a time/);
+	dialog.current!.resolve(false);
+	assert.equal(await long, null);
+
+	dialog.current = null;
+	assert.equal(await firstDate({ ...s, start_date: today }, 'issue'), today, 'one document, of today');
+	assert.equal(await firstDate(s, 'issue', { start_date: first, paused: false, runs: 15, history: [{ run_date: due[14]! }] }), first, 'all made already');
+	assert.equal(await firstDate(s, 'issue', { start_date: first, paused: true, runs: 0 }), first, 'paused: asked when it is resumed');
+	assert.equal(dialog.current, null);
+	const resumed = resumeIsRight({ ...s, next_run: due[12]!, runs: 12 }, 'posted');
+	assert.equal(dialog.current!.title, 'Make 3 journal entries for past dates?');
+	dialog.current!.resolve(false);
+	assert.equal(await resumed, false);
+	assert.equal(await resumeIsRight({ ...s, next_run: next, runs: 15 }, 'posted'), true);
+	dialog.current = null;
 });

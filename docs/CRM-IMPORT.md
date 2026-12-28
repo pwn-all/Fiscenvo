@@ -33,7 +33,7 @@ words), XLSX
 taken, the rest ignored). Each file is recognised by its name and columns as companies, people, deals,
 notes and logged activities, tasks and planned activities, users (to read owner ids as emails) or stages
 (to read stage ids, and which are won or lost). The user can change what a file holds, which column feeds
-which field, and the date format. When a mapped cell is empty, another column that fits the same field is
+which field, and the order of day and month when the dates of the files do not show it themselves. When a mapped cell is empty, another column that fits the same field is
 used (Salesforce `Phone` empty, `MobilePhone` filled). Only the mapped records are sent, in one request
 of up to 8 MB; a larger CRM is imported in turns (companies and people first, then deals, then notes and
 tasks): later files link to what earlier runs brought.

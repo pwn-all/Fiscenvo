@@ -4,6 +4,8 @@ export type Ask = {
 	body?: string;
 	confirm?: string;
 	danger?: boolean;
+	/** Another way to go on, beside `confirm`; resolves with 'other'. */
+	other?: string;
 	/** Ask for the user's password; resolves with it. */
 	password?: boolean;
 	/** Ask for a reason (this label, at least 3 characters); resolves with it. */
@@ -23,7 +25,7 @@ export const modals = $state<{ open: HTMLDialogElement[]; refused: number; field
 /** Why the session ended while the page stays open (SignInAgain.svelte asks over it); null while signed in. */
 export const signedOut = $state<{ reason: string | null }>({ reason: null });
 
-/** Resolves `false` on cancel, the password, the reason or the date when asked for, otherwise `true`. */
+/** Resolves `false` on cancel, 'other' for the other way, the password, the reason or the date when asked for, otherwise `true`. */
 export function ask(opts: Ask): Promise<string | boolean> {
 	dialog.current?.resolve(false);
 	return new Promise((resolve) => (dialog.current = { ...opts, resolve }));

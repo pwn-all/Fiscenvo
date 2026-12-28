@@ -719,7 +719,8 @@
 			busy = false;
 			return;
 		}
-		if (!(await dateIsRight(inv.issue_date, invoice?.issue_date)) || !(await dateIsRight(inv.supply_date, invoice?.supply_date))) return void (busy = false);
+		// A template's first date has its own question (schedules.ts).
+		if (mode !== 'template' && (!(await dateIsRight(inv.issue_date, invoice?.issue_date)) || !(await dateIsRight(inv.supply_date, invoice?.supply_date)))) return void (busy = false);
 		error = '';
 		try {
 			let to: string | undefined;

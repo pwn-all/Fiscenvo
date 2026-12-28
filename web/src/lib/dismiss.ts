@@ -28,7 +28,8 @@ export function lightDismiss(dialog: HTMLDialogElement, dismiss: () => void): ()
 	// `click` comes after pointerup at the common target of both ends: a drag that starts inside the box and ends
 	// outside does not count, and the page behind never gets the tap.
 	const click = (e: MouseEvent) => {
-		if (fromBackdrop && outside(e)) dismiss();
+		// The second click of a double click on the button that opened the dialog lands on its backdrop.
+		if (fromBackdrop && outside(e) && !(e.detail > 1)) dismiss();
 		fromBackdrop = false;
 	};
 	const on: [string, EventListener][] = [

@@ -43,6 +43,7 @@
 	let till = $state<Till | null>(null);
 	let queued = $state(0);
 	let offline = $state(false); // the last request found no network
+	const noNetwork = $derived(offline || !app.online);
 	let syncing = $state(false);
 	let logOpen = $state(false);
 	let log = $state<LogEntry[]>([]);
@@ -901,9 +902,9 @@
 			<span class="strong">{t('pos.title')}</span>
 			{#if session}<span class="muted small">{zNumber(session.number)}{session.register ? ` · ${session.register}` : ''}{session.location != null ? ` · ${session.location || t('stk.main')}` : ''} · {session.cashier}</span>{/if}
 		</div>
-		{#if session && (offline || queued || syncFailed)}
-			<button class="badge {syncFailed ? 'danger' : offline ? 'warn' : 'info'} sync" onclick={showLog} aria-live="polite">
-				<Icon name={offline ? 'offline' : 'refresh'} size={14} />{offline ? t('pos.offline') : t('pos.online')}{queued ? ` · ${t('pos.queued_n', { n: queued })}` : ''}
+		{#if noNetwork || (session && (queued || syncFailed))}
+			<button class="badge {syncFailed ? 'danger' : noNetwork ? 'warn' : 'info'} sync" onclick={showLog} aria-live="polite">
+				<Icon name={noNetwork ? 'offline' : 'refresh'} size={14} />{noNetwork ? t('pos.offline') : t('pos.online')}{queued ? ` · ${t('pos.queued_n', { n: queued })}` : ''}
 			</button>
 		{/if}
 		{#if unused.length}
@@ -1332,12 +1333,14 @@
 		inset: 0;
 		z-index: 40;
 		display: grid;
-		grid-template-rows: auto 1fr;
+		grid-template-columns: minmax(0, 1fr); /* never as wide as the title on one line */
+		grid-template-rows: auto minmax(0, 1fr);
 		background: var(--bg);
 		overflow: hidden;
 	}
 	.bar {
 		display: flex;
+		flex-wrap: wrap;
 		align-items: center;
 		gap: var(--s1);
 		padding: 10px var(--s2);
@@ -1350,6 +1353,7 @@
 	}
 	.title {
 		display: flex;
+		flex: 1 1 12rem;
 		flex-direction: column;
 		min-width: 0;
 	}
@@ -1360,6 +1364,7 @@
 	}
 	.center {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		place-items: center;
 		padding: var(--s3) var(--s2);
 		overflow-y: auto;
@@ -1573,8 +1578,8 @@
 	}
 	@media (max-width: 899px) {
 		.till {
-			grid-template-columns: 1fr;
-			grid-template-rows: 1fr auto;
+			grid-template-columns: minmax(0, 1fr);
+			grid-template-rows: minmax(0, 1fr) auto;
 		}
 		.only-sm {
 			display: inline-flex;
@@ -1594,6 +1599,16 @@
 		}
 		.hide-sm {
 			display: none;
+		}
+	}
+	@media (max-width: 639px) {
+		/* The way out and the title, then the buttons. */
+		.title {
+			flex-basis: calc(100% - 60px);
+		}
+		.sync {
+			white-space: normal;
+			text-align: start;
 		}
 	}
 </style>

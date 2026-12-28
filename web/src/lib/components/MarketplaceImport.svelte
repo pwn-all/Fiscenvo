@@ -5,8 +5,9 @@
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date as day, money, today } from '#lib/format.ts';
-	import { mapSettlement, normDecimal, parseCsv, presetKind, readText, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
+	import { columnCells, dateOrder, mapSettlement, normDecimal, parseCsv, presetKind, readText, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
 	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
+	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
@@ -36,7 +37,9 @@
 
 	const profile = $derived(overview.profiles[marketplace]);
 	const plugin = $derived(marketplace === 'amazon' && overview.amazon_plugin);
-	const mapped = $derived(file ? mapSettlement(file, mapping, preset) : null);
+	const order = $derived(dateOrder(file ? columnCells(file.rows, [...mapping.date, mapping.payout_date]) : []));
+	const read = $derived({ ...mapping, date_format: order.proven ?? mapping.date_format });
+	const mapped = $derived(file ? mapSettlement(file, read, preset) : null);
 	const feeCredit = $derived(Number(sumOf((mapped?.rows ?? []).filter((r) => r.kind === 'fee_vat').map((r) => r.amount))) > 0);
 	const feeOptions = $derived(overview.settlements.filter((s) => s.status === 'booked' && s.marketplace === marketplace)
 		.flatMap((s) => s.documents.filter((d) => d.kind === 'expense' && !!d.id && Number(d.vat) > 0)
@@ -73,7 +76,7 @@
 		const saved = profile?.mapping;
 		const restored = saved && saved.preset === preset ? restoreMapping(saved, file.headers) : null;
 		remembered = !!restored;
-		mapping = restored ?? settlementMapping(file.headers, preset);
+		mapping = restored ?? { ...settlementMapping(file.headers, preset), date_format: '' }; // the file or the person says it
 	}
 
 	async function pick(e: Event) {
@@ -102,7 +105,6 @@
 
 	// --- Columns -------------------------------------------------------------------------------------
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(file?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
-	const dateFmts = $derived((['DMY', 'MDY', 'YMD'] as const).map((f) => ({ value: f, label: tc('io.date', f) })));
 	const amountKinds = $derived([...SETTLEMENT_KINDS, 'type' as const].map((k) => ({ value: k, label: tc('mkt.kind', k) })));
 	const rowKinds = $derived(ROW_KINDS.map((k) => ({ value: k, label: tc('mkt.kind', k) })));
 	// Two date columns and up to three type columns, edited as fixed slots.
@@ -142,7 +144,7 @@
 			supplier_trn: supplierTrn.replace(/\s/g, '') || undefined,
 			orders_invoiced: ordersInvoiced,
 			overlap_ok: form.overlapOk,
-			mapping: file ? saveMapping(mapping, file.headers, preset) : undefined
+			mapping: file ? saveMapping(read, file.headers, preset) : undefined
 		};
 	}
 
@@ -192,7 +194,7 @@
 	const bookedAlready = $derived(plan?.duplicate?.status === 'booked');
 	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate));
 	const warning = (w: string) => (w.startsWith('period_locked:') ? t('mkt.w.period_locked', { date: day(w.slice(14)) }) : tc('mkt.w', w));
-	const canNext = $derived(step === 1 ? !!file : step === 2 ? mapping.date.length > 0 && mapping.amounts.length > 0 && !!mapped?.rows.length : true);
+	const canNext = $derived(step === 1 ? !!file : step === 2 ? mapping.date.length > 0 && mapping.amounts.length > 0 && !!mapped?.rows.length && (!order.sample || !!read.date_format) : true);
 	function jump(n: number) {
 		if (n === 4) return enterCheck();
 		if (n <= step || canNext) step = n;
@@ -235,7 +237,7 @@
 			<div class="grid c3">
 				<Field id="mkt-date" label={t('mkt.col.date')} bind:value={() => slot(mapping.date, 0), (v) => ((mapping.date = setSlot(mapping.date, 0, v)), changed())} options={columnOpts} />
 				<Field id="mkt-date2" label={t('mkt.col.date2')} bind:value={() => slot(mapping.date, 1), (v) => ((mapping.date = setSlot(mapping.date, 1, v)), changed())} options={columnOpts} />
-				<Field id="mkt-date-fmt" label={t('mkt.date_format')} bind:value={mapping.date_format} options={dateFmts} oninput={changed} />
+				<DateOrder id="mkt-date-fmt" label={t('mkt.date_format')} {order} bind:value={mapping.date_format} oninput={changed} />
 				<Field id="mkt-order" label={t('mkt.col.order')} bind:value={mapping.order} options={columnOpts} oninput={changed} />
 				<Field id="mkt-emirate" label={t('mkt.col.emirate')} bind:value={mapping.emirate} options={columnOpts} oninput={changed} />
 				<Field id="mkt-reference" label={t('mkt.col.reference')} bind:value={mapping.reference} options={columnOpts} oninput={changed} />

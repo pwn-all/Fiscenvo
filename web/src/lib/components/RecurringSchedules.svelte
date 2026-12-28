@@ -8,6 +8,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
+	import { firstDate, resumeIsRight, type Makes } from '#lib/schedules.ts';
 	import { accountName, type Account } from '#lib/ledger.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -85,7 +86,7 @@
 		lines: blankLines()
 	});
 	let form = $state(blank());
-	let editing = $state<string | null>(null);
+	let editing = $state<Schedule | null>(null);
 	let open = $state(false);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state('');
@@ -97,7 +98,7 @@
 
 	async function edit(s: Schedule | null) {
 		errs = {};
-		editing = s?.id ?? null;
+		editing = s;
 		if (kind === 'journal' && !accounts.length) accounts = await get<Account[]>(`/api/companies/${cid}/ledger/accounts`).catch(() => []);
 		if (!s) {
 			form = blank();
@@ -129,18 +130,20 @@
 		open = true;
 	}
 
+	const makes = (s: { book: boolean; reverse: boolean }): Makes => (kind === 'bill' ? (s.book ? 'booked' : 'expected') : s.reverse ? 'reversed' : 'posted');
 	async function save(e: SubmitEvent) {
 		e.preventDefault();
+		if (busy) return;
 		busy = 'save';
 		errs = {};
 		const f = form;
+		const schedule = { frequency: f.frequency, interval: Number(f.interval) || 1, end_date: f.end_date || null, max_runs: f.max_runs ? Number(f.max_runs) : null };
+		const start = await firstDate({ ...schedule, start_date: f.start_date }, makes(f), editing);
+		if (!start) return void (busy = '');
 		const body = {
 			name: f.name.trim(),
-			frequency: f.frequency,
-			interval: Number(f.interval) || 1,
-			start_date: f.start_date,
-			end_date: f.end_date || null,
-			max_runs: f.max_runs ? Number(f.max_runs) : null,
+			...schedule,
+			start_date: start,
 			...(kind === 'bill'
 				? {
 						book: f.book,
@@ -161,7 +164,7 @@
 					})
 		};
 		try {
-			if (editing) await put(`${url}/${editing}`, body);
+			if (editing) await put(`${url}/${editing.id}`, body);
 			else await post(url, body);
 			open = false;
 			toast(t('wf.rec.saved'));
@@ -186,7 +189,7 @@
 		}
 	}
 	async function pause(paused: boolean) {
-		if (!shown) return;
+		if (!shown || (!paused && !(await resumeIsRight({ ...shown, start_date: shown.start_date ?? '' }, makes(shown))))) return;
 		busy = 'pause';
 		try {
 			shown = await post<Schedule>(`${url}/${shown.id}/pause`, { paused });

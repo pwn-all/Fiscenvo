@@ -2,7 +2,7 @@
 // HTML ".xls", Salesforce's ZIP), recognising each file and its columns by preset, and turning the rows
 // into the bundle POST /crm/import takes. Pure functions; the server checks everything again.
 import { countryCode } from './countries.ts';
-import { INVALID_CELL, decode, elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
+import { INVALID_CELL, columnCells, decode, elements, excelDate, normDate, normDecimal, parseCsv, readXlsx, unzip, xmlText, type Csv, type DateFormat } from './importers.ts';
 
 export type CrmSource = 'salesforce' | 'hubspot' | 'zoho' | 'pipedrive' | 'dynamics' | 'freshsales' | 'bitrix24' | 'kommo' | 'other';
 export const CRM_SOURCES: CrmSource[] = ['salesforce', 'hubspot', 'zoho', 'pipedrive', 'dynamics', 'freshsales', 'bitrix24', 'kommo', 'other'];
@@ -418,7 +418,7 @@ export function currencyCode(raw: string): string {
 }
 
 /** A date to YYYY-MM-DD, a timestamp kept as it is (the server reads RFC 3339), anything else left for the server to refuse. */
-function day(s: string, fmt: DateFormat): string {
+function day(s: string, fmt: DateFormat | ''): string {
 	if (!s) return '';
 	if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/.test(s)) return s;
 	return excelDate(s) ?? normDate(s, fmt) ?? s;
@@ -438,8 +438,12 @@ function status(r: Row): string {
 /** The first id of a "1;2;3" list (HubSpot's associations). */
 const first = (s: string) => s.split(/[;,]/)[0]!.trim();
 
+/** The date cells `toBundle` reads, for `dateOrder`: the files of one app write dates one way. */
+export const bundleDates = (files: CrmFile[]): string[] =>
+	files.flatMap((f) => (f.kind === 'skip' ? [] : columnCells(f.csv.rows, ['close_date', 'created', 'date'].flatMap((k) => [f.mapping[k] ?? -1, ...(f.alt[k] ?? [])]))));
+
 /** Every row of the files as the bundle POST /crm/import takes. Columns not mapped are left out. */
-export function toBundle(files: CrmFile[], fmt: DateFormat): Bundle {
+export function toBundle(files: CrmFile[], fmt: DateFormat | ''): Bundle {
 	const out: Bundle = { accounts: [], contacts: [], deals: [], notes: [], tasks: [], users: [], stages: [] };
 	for (const f of files) {
 		if (f.kind === 'skip') continue;

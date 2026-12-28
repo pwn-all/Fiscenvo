@@ -60,7 +60,7 @@ export type SavedMapping = {
 	amounts: { column: string; kind: SettlementKind | 'type' }[];
 	kinds: Record<string, RowKind>;
 	fees_positive: boolean;
-	date_format: DateFormat;
+	date_format: DateFormat | '';
 };
 export type Profile = { supplier_name?: string | null; supplier_trn?: string | null; orders_invoiced: boolean; mapping?: SavedMapping | null };
 export type Overview = { settlements: Settlement[]; profiles: Record<Marketplace, Profile>; amazon_plugin: boolean };
@@ -124,6 +124,6 @@ export function restoreMapping(s: SavedMapping, headers: string[]): SettlementMa
 		amounts: s.amounts.map((a) => ({ col: at(a.column), kind: a.kind })),
 		kinds: s.kinds ?? {},
 		fees_positive: !!s.fees_positive,
-		date_format: s.date_format
+		date_format: s.date_format === 'YMD' ? '' : s.date_format // no answer for a file that writes the day or the month first
 	};
 }

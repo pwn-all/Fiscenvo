@@ -6,7 +6,8 @@
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money, today } from '#lib/format.ts';
-	import { autoMap, mapOpening, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
+	import { autoMap, columnCells, dateOrder, mapOpening, parseCsv, readText, readXlsx, SYNONYMS, type Csv, type DateFormat, type Mapping } from '#lib/importers.ts';
+	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Stepper from './Stepper.svelte';
@@ -25,7 +26,7 @@
 	let step = $state(1);
 	let kind = $state<'invoices' | 'bills'>('invoices');
 	let cutover = $state(today());
-	let dateFmt = $state<DateFormat>('DMY');
+	let dateAnswer = $state<DateFormat | ''>('');
 	let file = $state<(Csv & { name: string }) | null>(null);
 	let mapping = $state<Mapping>({});
 	let done = $state<Report | null>(null);
@@ -35,6 +36,8 @@
 
 	const fields = Object.keys(SYNONYMS.opening);
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(file?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
+	const order = $derived(dateOrder(file ? columnCells(file.rows, [mapping.date ?? -1, mapping.due_date ?? -1]) : []));
+	const dateFmt = $derived(order.proven ?? dateAnswer);
 	const rows = $derived(file ? file.rows.map((r) => mapOpening(r.cells, mapping, dateFmt)) : []);
 	// A preview belongs to exactly one mapped request, including the company.
 	// Replacing any input also invalidates a response still on its way.
@@ -57,6 +60,7 @@
 			if (!parsed.headers.length || !parsed.rows.length) throw new Error(t('io.empty_csv'));
 			file = { ...parsed, name: f.name };
 			mapping = autoMap(parsed.headers, 'opening');
+			dateAnswer = '';
 			step = 3;
 		} catch (err) {
 			file = null;
@@ -145,19 +149,6 @@
 		<div class="row end"><button class="btn primary" onclick={() => (step = 2)}>{t('common.next')}</button></div>
 	{:else if step === 2}
 		<p class="small muted">{t('ob.file_hint')}</p>
-		<div class="grid c2">
-			<Field
-				id="ob-date"
-				disabled={busy}
-				label={t('io.date_format')}
-				bind:value={dateFmt}
-				options={[
-					{ value: 'DMY', label: 'DD/MM/YYYY' },
-					{ value: 'MDY', label: 'MM/DD/YYYY' },
-					{ value: 'YMD', label: 'YYYY-MM-DD' }
-				]}
-			/>
-		</div>
 		<div class="row">
 			<label class="btn primary">
 				<Icon name="upload" size={18} />{t('ob.pick')}
@@ -171,6 +162,7 @@
 				<Field id="ob-map-{f}" label={tc('ob.field', f)} bind:value={mapping[f]} options={columnOpts} disabled={busy} />
 			{/each}
 		</div>
+		<DateOrder id="ob-date" {order} bind:value={dateAnswer} disabled={busy} />
 		<div class="table-wrap">
 			<table class="table small">
 				<thead><tr><th>{t('ob.field.number')}</th><th>{t('ob.field.contact')}</th><th>{t('ob.field.date')}</th><th>{t('ob.field.due_date')}</th><th class="num">{t('ob.field.open')}</th></tr></thead>
@@ -187,7 +179,7 @@
 				</tbody>
 			</table>
 		</div>
-		<div class="row end"><button class="btn primary" onclick={() => send('preview')} disabled={busy}>{busy ? t('common.loading') : t('ob.check')}</button></div>
+		<div class="row end"><button class="btn primary" onclick={() => send('preview')} disabled={busy || (!!order.sample && !dateFmt)}>{busy ? t('common.loading') : t('ob.check')}</button></div>
 	{:else if step === 4 && report}
 		<div class="stack tight">
 			<p>{t('ob.preview', { n: report.new, customers: report.customers_new, already: report.already, amount: money(report.amount) })}</p>

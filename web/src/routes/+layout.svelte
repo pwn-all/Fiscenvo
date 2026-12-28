@@ -3,6 +3,7 @@
 	import type { Snippet } from 'svelte';
 	import { onMount } from 'svelte';
 	import { onNavigate } from '$app/navigation';
+	import { page } from '$app/state';
 	import { applyLocale, t } from '#lib/i18n/index.svelte.ts';
 	import { startTheme } from '#lib/theme.svelte.ts';
 	import { app, loadResidency, toast } from '#lib/state.svelte.ts';
@@ -14,7 +15,7 @@
 	import { signedInElsewhere } from '#lib/auth.ts';
 	import { signedOut } from '#lib/dialog.svelte.ts';
 	import { askBeforeLeaving, noteEdit } from '#lib/unsaved.ts';
-	import { decimalInput, normalizeDigits, unclearAmount } from '#lib/calc.ts';
+	import { amountReadings, asTyped, decimalInput, unclearAmount } from '#lib/calc.ts';
 
 	let { children }: { children: Snippet } = $props();
 
@@ -35,19 +36,24 @@
 	});
 
 	// Every decimal field: "2,000.00" and "2000,00" become "2000.00" when the value is committed (leaving the field or
-	// Enter), so the person sees how it was understood and the server receives the same.
+	// Enter), so the person sees how it was understood and the server receives the same. What a person changed is read as
+	// typed (`asTyped`), what the app put there is not.
+	const changed = new WeakSet<EventTarget>();
 	function commitDecimal(e: Event) {
 		const el = e.target;
-		if (!(el instanceof HTMLInputElement) || el.inputMode !== 'decimal') return;
-		if (e instanceof KeyboardEvent && e.key !== 'Enter') return;
-		if (unclearAmount(el.value)) {
-			const typed = normalizeDigits(el.value).trim();
-			toast(t('form.unclear_amount', { typed, whole: typed.replace(',', ''), part: typed.replace(',', '.') }), 'err');
-		}
-		const v = decimalInput(el.value);
+		if (!(el instanceof HTMLInputElement) || el.inputMode !== 'decimal' || el.type === 'number') return;
+		const enter = e instanceof KeyboardEvent;
+		if (enter && e.key !== 'Enter') return;
+		const typed = changed.delete(el);
+		const v = decimalInput(typed ? asTyped(el.value) : el.value);
+		if ((typed || enter) && unclearAmount(v)) toast(t('form.unclear_amount', amountReadings(v)), 'err');
 		if (v === el.value) return;
 		el.value = v;
 		el.dispatchEvent(new Event('input', { bubbles: true }));
+	}
+	function edited(e: Event) {
+		if (e.isTrusted && e.target) changed.add(e.target);
+		noteEdit(e);
 	}
 
 	onMount(() => {
@@ -64,9 +70,10 @@
 </script>
 
 <svelte:window onstorage={signedInElsewhere} />
-<svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} oninputcapture={noteEdit} onchangecapture={noteEdit} />
+<svelte:document onfocusoutcapture={commitDecimal} onkeydowncapture={commitDecimal} oninputcapture={edited} onchangecapture={(e) => (commitDecimal(e), noteEdit(e))} />
 
-{#if !app.online}
+<!-- The till sells without the network and has its own badge. -->
+{#if !app.online && page.route.id !== '/c/[cid]/pos'}
 	<div class="offline no-print" role="status">
 		<Icon name="offline" size={18} />
 		{t('offline.banner')}

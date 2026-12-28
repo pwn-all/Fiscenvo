@@ -16,8 +16,26 @@ export function normalizeDigits(s: string): string {
 		.replace(/٬/g, ','); // Arabic thousands separator
 }
 
-/** "1,500" where the app itself prints a decimal comma: 1500 or 1.5, so it is refused and never guessed. */
-export const unclearAmount = (input: string): boolean => ['ru', 'es'].includes(i18n.locale) && /^-?[1-9]\d{0,2},\d{3}$/.test(normalizeDigits(input).trim());
+/** Before an amount a person typed or a file brought: invisible, it stays with the text through every form, so "15.000" typed
+ * is told from a stored quantity the app put into the field itself. */
+const TYPED = '\u2060';
+const bare = (s: string) => normalizeDigits(s).replaceAll(TYPED, '').trim();
+export const asTyped = (input: string): string => TYPED + input.replaceAll(TYPED, '');
+
+/** "1,500", or "15.000" typed (`asTyped`), where the app itself prints a decimal comma: fifteen hundred or one and a half, so it
+ * is refused and never guessed. */
+export function unclearAmount(input: string): boolean {
+	const mark = input.includes(TYPED) ? '[.,]' : ',';
+	return ['ru', 'es'].includes(i18n.locale) && new RegExp(`^-?[1-9]\\d{0,2}${mark}\\d{3}$`).test(bare(input));
+}
+
+/** Both readings of an unclear amount, each written so that it means only that. */
+export function amountReadings(input: string): { typed: string; whole: string; part: string } {
+	const typed = bare(input);
+	const [int, decimals = ''] = typed.split(/[.,]/);
+	const short = decimals.replace(/0{1,2}$/, '');
+	return { typed, whole: int + decimals, part: `${int},${short.length === 3 ? short + '0' : short}` };
+}
 
 /** Grouped by thousands, or the Indian way (12,34,567), which many accountants here write. */
 const GROUPED = /^[1-9]\d{0,2}(?:,\d{3})+$|^[1-9]\d?(?:,\d{2})+,\d{3}$/;
@@ -30,10 +48,11 @@ function wholeNumber(s: string): string | null {
 /** A typed or pasted amount as the server reads it ("1500.50"), however its thousands and decimals are written (docs/POS.md
  * "Amounts"). What is no number, or could be two, comes back as typed, with Latin digits, and is refused like other text. */
 export function decimalInput(input: string): string {
-	const text = normalizeDigits(input).trim();
+	const text = bare(input);
+	if (unclearAmount(input)) return input.includes(TYPED) ? asTyped(text) : text;
 	const [, sign, typed] = /^(-?)(\d[\d.,\s]*)$/.exec(text) ?? [];
-	// One point alone is always the decimal point.
-	if (!typed || /^\d+(?:\.\d+)?$/.test(typed) || unclearAmount(text)) return text;
+	// One point alone is the decimal point.
+	if (!typed || /^\d+(?:\.\d+)?$/.test(typed)) return text;
 	const body = typed.replace(/\s/g, ' ');
 	const whole = wholeNumber(body);
 	if (whole) return sign + whole;

@@ -248,7 +248,8 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
   leaving it, look first whether the record is there. If the AI provider stops in the middle of a request to the assistant,
   the chat shows what was already done.
 - **Amounts** can be typed as `1500.50`, `1,500.50`, `1500,50` or `1 500,50`; when you leave the field you see how the amount
-  was read. In Russian and Spanish `1,500` could mean two amounts, so the app asks you to write it another way.
+  was read. In Russian and Spanish `1,500` and `15.000` could mean two amounts, so the app asks you to write them another
+  way: `15000`, or `15,0`.
 - **Dates.** Saving a document dated more than a year from today asks **Is 27 Dec 2062 right?**, because the document counts
   in the period of its date.
 - **Theme.** Fiscenvo follows your device's light or dark setting and switches when the device does. To keep one,
@@ -1152,6 +1153,9 @@ A **supplier payment batch** can pay by cheque: one cheque per supplier, issued 
 
 Each run creates an invoice dated on its run date. Runs happen when a member opens the company (or a
 program calls the automation); missed dates are caught up then, and no date is ever billed twice.
+When you save a schedule, or resume a paused one, that would make several documents for past dates at once, the app
+first says how many, for which dates, and whether they are issued and emailed. Make them all, start with the next date,
+or cancel (on a paused schedule: resume or cancel; to leave past dates out, move its first date).
 Deleting a schedule keeps the invoices it created. When invoices need approval (5.4), an invoice a schedule
 issues on its own waits for it too. A schedule never repeats the customs details of one shipment: an import
 invoice excluded from e-invoicing stays a draft until you enter its own clearance.
