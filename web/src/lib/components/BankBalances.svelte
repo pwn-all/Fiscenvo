@@ -3,7 +3,7 @@
 	// in AED. The books' figure shows only where it differs, so an account that is reconciled has nothing to explain.
 	// `compact`: the totals alone, above the Bank page's own list of accounts.
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import { date, money } from '#lib/format.ts';
+	import { date, isolated, money } from '#lib/format.ts';
 	import { equalDecimals } from '#lib/calc.ts';
 	import type { BankBalances } from '#lib/bank.ts';
 	import Amount from './Amount.svelte';
@@ -56,7 +56,7 @@
 							<span class="icon"><Icon name={ICONS[a.kind]!} size={18} /></span>
 							<span class="stack tiny grow">
 								<span class="name">{a.name}</span>
-								<span class="small muted">{[a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, a.unmatched ? t('bank.to_reconcile', { n: a.unmatched }) : a.last_date ? t('bank.last_line', { date: date(a.last_date) }) : a.kind === 'cash' ? null : t(a.from_books ? 'dash.bank_from_books' : 'dash.bank_no_statement')].filter(Boolean).join(' · ')}</span>
+								<span class="small muted">{[a.bank || null, a.iban ? `•••• ${a.iban.slice(-4)}` : null, a.unmatched ? t('bank.to_reconcile', { n: a.unmatched }) : a.from_books && a.kind !== 'cash' ? t('dash.bank_from_books') : a.last_date ? t('bank.last_line', { date: date(a.last_date) }) : a.kind === 'cash' ? null : t('dash.bank_no_statement')].filter((x) => x != null).map(isolated).join(' · ')}</span>
 							</span>
 							<span class="stack tiny figures">
 								<span class="strong">{money(owed(a.kind, a.balance), a.currency)}</span>

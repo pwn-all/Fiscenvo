@@ -45,9 +45,10 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
 - **Balance**: the opening balance plus the account's lines up to today, in the account's currency; a line dated ahead
   counts from its day. An account in another currency also shows its value in AED at today's rate
   ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in that
-  currency (IAS 21.23(a)). A cash float holds what the books say. An account without any line (no statement imported)
-  shows its opening balance plus what the books moved on it since: in another currency the receipts and bill payments
-  recorded in it, as a [revaluation](LEDGER.md) counts them.
+  currency (IAS 21.23(a)). A cash float holds what the books say. An account no statement was imported into (entries by
+  hand are none) shows its opening balance plus what the books moved on it since: in another currency the receipts, bill
+  payments and entries in it, as a [revaluation](LEDGER.md) counts them. A member who does not see payroll totals gets
+  their own books' figure, salaries left out, as the notice above the figures says.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
@@ -570,7 +571,8 @@ Each bank account has its own ledger code (1010, 1011, …, skipping codes of cu
 allocated one creation at a time). The codes are part of the chart: manual journals (e.g. an opening
 balance) and fixed assets can use them, they are listed with their balances, and a custom account
 cannot take one (`422 code: taken`).
-Opening balances belong in the opening journal, dated the account's opening day or before it. Archive an account with ledger activity. Even a reversed
+Opening balances belong in the opening journal, dated the account's opening day or before it, or in the week after it
+when the bank's closing balance of 31 December opens books that begin on 1 January. Archive an account with ledger activity. Even a reversed
 journal or a zero balance preserves the account and its code (`409 lines_kept`, Cabinet Decision 74/2023
 Arts. 2–3). An account added later skips codes retained by earlier journals or postings. Payments made
 without specifying an account still use the built-in Bank code 1010.
