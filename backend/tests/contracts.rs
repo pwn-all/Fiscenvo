@@ -282,11 +282,15 @@ async fn contracts_files_terms_and_reminders() {
         ceo.ok("DELETE", &format!("{base}/{trash}/{}", gone.as_str().unwrap()), None).await;
         let extended = ceo.ok("PUT", path, Some(json!({ "end_date": "2027-12-31", field: ids }))).await;
         assert_eq!((extended["end_date"].as_str(), &extended[field]), (Some("2027-12-31"), &json!(ids)));
-        sqlx::query(if trash == "expenses" { "DELETE FROM expenses WHERE id = $1::uuid" } else { "DELETE FROM invoices WHERE id = $1::uuid" })
-            .bind(gone.as_str().unwrap())
-            .execute(&db)
-            .await
-            .unwrap();
+        sqlx::query(if trash == "expenses" {
+            "DELETE FROM expenses WHERE id = $1::uuid"
+        } else {
+            "DELETE FROM invoices WHERE id = $1::uuid"
+        })
+        .bind(gone.as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
         let extended = ceo.ok("PUT", path, Some(json!({ "end_date": "2028-12-31", field: ids }))).await;
         assert_eq!((extended["end_date"].as_str(), &extended[field]), (Some("2028-12-31"), &left));
         let (status, err) = ceo.call("PUT", path, Some(json!({ field: ids }))).await;

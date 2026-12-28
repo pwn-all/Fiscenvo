@@ -12731,7 +12731,11 @@ export const zh: Record<string, string> = {
   "reg.unexplained": "公司 {percent}% 的权益止于 {name}，其背后没有填写任何人。请录入其所有者：通过它持有 25% 或以上的人即为受益所有人。",
   "aml.not_reportable": "关闭：无需报告",
   "aml.not_reportable_title": "不报告就关闭此案例？",
-  "aml.not_reportable_body": "是否需要报告由您决定；如有疑问（例如阿联酋境内的银行转账），请咨询该部的监管人员。案例和您的理由会保留在记录中。",
+  "aml.not_reportable_body": "例如，购买的并非金属或宝石、同一集团内部的转账、信用证、以金换金，以及已报告发票的后续分期付款，均无需报告。案例和您的理由会保留在记录中。",
   "aml.reason": "无需报告的理由",
   "aml.status.not_reportable": "已关闭，无需报告",
+  "aml.transfers": "阿联酋境内的银行转账",
+  "aml.transfers_hint": "最近三个月与公司之间金额达 55,000 阿联酋迪拉姆（AED）及以上的转账。阿联酋境内两家银行之间的转账无需报告；转自或转往境外账户，或通过兑换所办理的转账需要报告：请在此选择。",
+  "aml.transfer_count": "境外账户或兑换所",
+  "aml.fiu": "阿联酋金融情报中心：常见问题",
 };

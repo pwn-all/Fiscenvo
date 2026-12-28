@@ -726,7 +726,9 @@ async fn update(
         .await?
         .ok_or_else(AppError::not_found)?;
         crate::sanctions::screen_supplier(&mut tx, &ctx, id, &data.name).await?;
-        if old.data.individual() != data.individual() {
+        // Whether its transfers count may have changed.
+        let who = |s: &SupplierData| (s.individual(), s.country != "AE");
+        if who(&old.data) != who(&data) {
             crate::expenses::recount(&st, &mut tx, &ctx, id).await?;
         }
         tx.commit().await?;

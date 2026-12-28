@@ -383,14 +383,27 @@ Repeating a copy preserves edits, and adds nothing below a folder closed to the 
 Optional (`backend/src/aml.rs`): `none` until an owner or admin chooses `dpms` (dealer in precious metals and stones) or
 `broker` (real estate). Movements dated before the day it was turned on are ignored. Amounts are compared in AED at
 the rate the money was worth (the payment's rate, else the document's). AED 55,000 is the threshold (MoE Circular
-08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3); 54,999 is under it. A card never counts; a cheque
-counts as cash. The means of an invoice's payment count by their code (10 cash, 20 and 21 cheque, 30 credit transfer, 48, 54
+08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3); 54,999 is under it. A card and a cheque never
+count. The means of an invoice's payment count by their code (10 cash, 20 and 21 cheque, 30 credit transfer, 48, 54
 and 55 card), and a payment recorded by matching a bank line, a cash float's entry or a cheque of the register counts as
 one entered by hand: at a cash float it is cash, on the float's day, and needs the customer's identification, also when a
 receipt recorded before is moved there. A purchase
-counts on the day it was paid. A dealer counts cash paid by or to individuals, and cash or a wire paid by or to businesses,
-transfers inside the UAE included; a broker counts cash and the
-virtual-asset part of a property deal (the deal's `property_cash` and `property_virtual_asset`, in AED).
+counts on the day it was paid. A broker counts cash and the virtual-asset part of a property deal (the deal's
+`property_cash` and `property_virtual_asset`, in AED). A dealer counts what the FIU asks for in its
+[frequently asked questions](https://uaefiu.gov.ae/en/policies-guidance/frequently-asked-questions/) ("What are the DPMSR
+reporting requirements?"), received and paid alike:
+
+| Paid by or to | Cash | Cheque, card | Bank transfer inside the UAE | From or to another country, or through an exchange house |
+| ------------- | ---- | ------------ | ---------------------------- | --------------------------------------------------------- |
+| An individual | counts | no | no | no |
+| A company | counts | no | no | counts |
+
+A transfer counts when the company's address is outside the UAE. That one with a company inside the UAE came from or went
+to an account abroad, or went through an exchange house, the app cannot see: `GET /aml/transfers` and the page list those of
+the last three months that reach the threshold within the window, and `POST /aml/transfers/:id/count` counts one. The FIU
+answers both ways on transfers in US dollars between two banks of the UAE, so those are decided in that list too. Its closing
+words "All international wire transfers need to be reported in DPMSR" are read as being about companies: the circular asks for
+cash alone from individuals, and the same answer leaves their bank transactions out.
 
 A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more is refused until the
 customer has identification under due diligence (`409 cdd_required`): an ID number for an individual, a trade licence
@@ -399,8 +412,8 @@ open a case, but is never refused: the seller's identification is kept outside t
 entered: by hand, from a scanned document or a received e-invoice, an import, a bank line, a cheque, an approved expense
 claim (what an employee paid out of pocket counts as cash, as the claim does not say how), a recurring bill, or by the
 assistant. A supplier with a TRN, a trade licence or a legal form in its name (LLC, FZE, Ltd, ذ.م.م and the like) is a business. For any
-other the supplier page asks a dealer whether it is a company or an individual (`kind`), and until that is said a wire to it
-counts; saying *individual* takes its wires out again, but for those already in a case. Movements of one contact
+other the supplier page asks a dealer whether it is a company or an individual (`kind`), and until that is said it is
+taken for a company; saying *individual* takes its transfers out again, but for those already in a case. Movements of one contact
 within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due 14 days after the
 movement that reached it, and the linked movements join it. The order they are recorded in does not matter: a receipt
 recorded late, dated before others already recorded, links with them too, and brings an open case's due date forward when
@@ -417,8 +430,9 @@ opened again.
 
 Filing a case needs an evidence note (`409 evidence_required`). The goAML reference is kept. A case can also be closed as
 not reportable (`status: "not_reportable"`) with a reason the member types (`reason`, `422 reason: required`); it is kept as a
-filed one is. The app does not decide what has to be reported: whether a bank transfer inside the UAE does is for the
-company to settle with the Ministry's supervisor.
+filed one is. That fits a purchase that is no metal or stone and, by the FIU's answers, transfers inside one group, letters
+of credit, gold for gold, margin calls and loans of a bank, trade with banks abroad, and further instalments of an invoice
+already reported.
 Cases stay out of the 30-day trash. Before a filed or not reportable case can be deleted, an admin must record when
 the relationship ended or the one-off transaction was completed. Record the latest applicable account closure, inspection
 or investigation completion date, or final judgment too. Keep the case through the fifth calendar anniversary of the
@@ -428,8 +442,8 @@ cases with no end date and cases on legal hold cannot be deleted. Reopening clea
 deletes the movements recorded in it too (their retention ends with the case).
 
 The XML and the CSV are a data pack in the app's own layout, not a goAML
-schema. The [FIU filing guide](https://www.uaefiu.gov.ae/media/vmuh0d3q/5-goaml-web-pnmr-ffr-submission-guide-v1-3-20-07-2022.pdf#page=8)
-describes web reporting and compliant XML. No public UAE validation XSD was located (searched on 15 December
+schema. The FIU's page [How to submit a report](https://uaefiu.gov.ae/en/policies-guidance/how-to-submit-a-report/) leads to
+the portal and its guides. No public UAE validation XSD was located (searched on 15 December
 2026: uaefiu.gov.ae's guides answer 403 to automated access and name no schema; the UNODC goAML site publishes none;
 a DFSA circular said to attach "XSD (XML Schema)" is not reachable; the goAML 5.0.2 schemas Malta's FIAU and
 Switzerland's fedpol publish carry their own report types and code lists, so XML valid against them would not be a
@@ -497,6 +511,8 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
 | GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at, ended_on, last_action_on, on_hold, reason}]` |
+| GET | `/aml/transfers` | – | a dealer's bank transfers with companies inside the UAE that reach the threshold, in no case: `[{id, name, date, amount}]` |
+| POST | `/aml/transfers/:id/count` | – | its account is abroad or it went through an exchange house: `{case_id}` (the case it is in, or null under the threshold) |
 | PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete"\|"not_reportable", evidence?, reason?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |

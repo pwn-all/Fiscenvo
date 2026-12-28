@@ -474,6 +474,7 @@ const FIXED: &[(&str, &str)] = &[
     ("close/", "2025-12-31"),
     ("cheques/{id}/", "deposit"),
     ("aml/cases/", "00000000-0000-0000-0000-000000000000"),
+    ("aml/transfers/", "00000000-0000-0000-0000-000000000000"),
     ("registers/shareholders/", "00000000-0000-0000-0000-000000000000"),
     ("review/", "invoice"),
     ("review/{kind}/", "00000000-0000-0000-0000-000000000000"),
@@ -520,6 +521,7 @@ pub const UNSEEDED: &[&str] = &[
 /// Every key the routes need (`route_inventory` checks this list against the source).
 pub const KEYS: &[&str] = &[
     "aml/cases/",
+    "aml/transfers/",
     "attendance/leave/",
     "attendance/me/leave/",
     "attendance/people/",

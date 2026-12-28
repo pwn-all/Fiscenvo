@@ -13303,7 +13303,11 @@ export const es: Record<string, string> = {
   "reg.unexplained": "El {percent}% de la empresa termina en {name}, sin ninguna persona detrás. Introduzca sus propietarios: quien posea el 25% o más a través de ella es beneficiario final.",
   "aml.not_reportable": "Cerrar como no declarable",
   "aml.not_reportable_title": "¿Cerrar este caso sin declararlo?",
-  "aml.not_reportable_body": "Usted decide si hay que declararlo; en caso de duda, por ejemplo sobre una transferencia bancaria dentro de los EAU, consulte al supervisor del Ministerio. El caso y su motivo quedan registrados.",
+  "aml.not_reportable_body": "No se declaran, por ejemplo, una compra que no es de metales ni piedras, una transferencia dentro de un mismo grupo, una carta de crédito, un cambio de oro por oro ni otro pago de una factura ya declarada. El caso y su motivo quedan registrados.",
   "aml.reason": "Por qué no es declarable",
   "aml.status.not_reportable": "Cerrado, no declarable",
+  "aml.transfers": "Transferencias bancarias dentro de los EAU",
+  "aml.transfers_hint": "Transferencias con empresas de 55 000 AED o más en los últimos tres meses. Una transferencia entre dos bancos de los EAU no se declara. La que vino de una cuenta en el extranjero, fue a una o pasó por una casa de cambio sí se declara: elíjala aquí.",
+  "aml.transfer_count": "Cuenta en el extranjero o casa de cambio",
+  "aml.fiu": "UIF de los EAU: preguntas frecuentes",
 };

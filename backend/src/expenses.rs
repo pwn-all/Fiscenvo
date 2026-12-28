@@ -3638,7 +3638,7 @@ fn moved(id: Uuid, d: &ExpenseData) -> Vec<crate::aml::Event> {
             source_id,
             on: day?,
             entity: true, // unless its profile says the supplier is an individual
-            foreign: false,
+            foreign: d.supplier_country != "AE" && !d.supplier_country.is_empty(),
         })
     };
     let bought = d

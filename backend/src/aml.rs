@@ -1,7 +1,8 @@
 //! Opt-in AML thresholds for designated non-financial businesses (DPMS and real-estate brokers).
 //!
-//! A cash, cheque or (for an entity) wire movement of AED 55,000 or more, and linked movements of the
-//! same customer or supplier inside the window (30 days unless the company sets another), open one case. A card
+//! A dealer reports cash of AED 55,000 or more, and a company's bank transfer of that much from or to another country or
+//! through an exchange house; a broker reports cash and virtual assets. Linked movements of the same customer or supplier
+//! inside the window (30 days unless the company sets another) add up and open one case. A card or cheque
 //! payment never does. Circular 08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3 and
 //! Decree-Law 10/2025. The profile is the gate, and only movements on or after `enabled_on` count, so
 //! history already in the books does not become a case. The server does not submit to goAML.
@@ -43,6 +44,7 @@ pub struct Event {
     pub on: Date,
     /// business or government, as opposed to an individual; a customer's or supplier's own record comes first.
     pub entity: bool,
+    /// The party is outside the UAE; its own record comes first here too.
     pub foreign: bool,
 }
 
@@ -57,6 +59,16 @@ struct Settings {
     window_days: i32,
     enabled_on: Option<Date>,
     data: SettingsData,
+}
+
+impl Settings {
+    fn window(&self) -> Duration {
+        Duration::days(i64::from(self.window_days))
+    }
+
+    fn report(&self) -> &'static str {
+        if self.profile == "broker" { "rear" } else { "dpmsr" }
+    }
 }
 
 async fn settings(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Settings> {
@@ -75,8 +87,7 @@ async fn settings(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<
     })
 }
 
-/// The method a payment form uses (on invoices its UNTDID 4461 code), as the detector names it. A cheque counts as cash
-/// later.
+/// The method a payment form uses (on invoices its UNTDID 4461 code), as the detector names it.
 pub fn money_method(m: &str) -> String {
     match m {
         "cash" | "10" => "cash",
@@ -92,12 +103,15 @@ pub fn money_method(m: &str) -> String {
 }
 
 /// Whether this movement counts for the profile. A card never does. A cheque counts as cash.
-pub fn counts(profile: &str, entity: bool, method: &str) -> bool {
-    let cash = matches!(method, "cash" | "cheque" | "check");
+/// A dealer's bank transfer with a company inside the UAE. It is listed (`transfers`), and counts once somebody says that
+/// its account is abroad or that it went through an exchange house (`count_transfer`): then it is [`ABROAD`].
+const LOCAL: &str = "wire_local";
+const ABROAD: &str = "wire_abroad";
+
+pub fn counts(profile: &str, entity: bool, foreign: bool, method: &str) -> bool {
     match profile {
-        "dpms" if entity => cash || method == "wire" || method == "transfer",
-        "dpms" => cash,
-        "broker" => cash || method == "virtual_asset",
+        "dpms" => method == "cash" || (method == "wire" && entity && foreign),
+        "broker" => matches!(method, "cash" | "virtual_asset"),
         _ => false,
     }
 }
@@ -111,13 +125,20 @@ fn has_cdd(c: &CustomerData) -> bool {
     }
 }
 
-/// A customer's (entity, has due diligence). `None` for no customer: a supplier profile (it keeps no due-diligence
-/// record here), or none named.
-async fn customer(
-    db: impl sqlx::PgExecutor<'_>,
-    ctx: &CompanyCtx,
-    id: Option<Uuid>,
-) -> AppResult<Option<(bool, bool)>> {
+/// The other party of a movement.
+struct Party {
+    entity: bool,
+    foreign: bool,
+    /// Identified under due diligence; a supplier's identification is not kept here.
+    cdd: bool,
+}
+
+fn foreign(country: &str) -> bool {
+    !country.is_empty() && country != "AE"
+}
+
+/// `None` for no customer: a supplier, or none named.
+async fn customer(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<Option<Party>> {
     let Some(id) = id else { return Ok(None) };
     let sealed: Option<Vec<u8>> =
         sqlx::query_scalar("SELECT data FROM customers WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL")
@@ -127,23 +148,27 @@ async fn customer(
             .await?;
     let Some(sealed) = sealed else { return Ok(None) };
     let c: CustomerData = open_doc(&ctx.dek, "customers", id, &sealed)?;
-    Ok(Some((c.kind != "individual", has_cdd(&c))))
+    Ok(Some(Party { entity: c.kind != "individual", foreign: foreign(&c.address.country), cdd: has_cdd(&c) }))
 }
 
-/// Whether the contact is a supplier who is an individual.
-async fn individual(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<bool> {
+/// Who a supplier is: (an individual, outside the UAE). `None` when the contact is no supplier on file.
+async fn supplier(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+) -> AppResult<Option<(bool, bool)>> {
     let sealed: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM suppliers WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .fetch_optional(db)
         .await?;
-    let supplier = |s: Vec<u8>| open_doc::<crate::suppliers::SupplierData>(&ctx.dek, "suppliers", id?, &s).ok();
-    Ok(sealed.and_then(supplier).is_some_and(|s| s.individual()))
+    let open = |s: Vec<u8>| open_doc::<crate::suppliers::SupplierData>(&ctx.dek, "suppliers", id?, &s).ok();
+    Ok(sealed.and_then(open).map(|s| (s.individual(), foreign(&s.country))))
 }
 
-/// Whether transfers to a company count: the supplier page then asks what a supplier is.
+/// Whether a company's transfers matter: the supplier page then asks what a supplier is.
 pub(crate) async fn counts_wires(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
-    Ok(counts(&settings(&st.db, ctx).await?.profile, true, "wire"))
+    Ok(counts(&settings(&st.db, ctx).await?.profile, true, true, "wire"))
 }
 
 /// A purchase (a bill or its payment): recorded and linked, never refused here, since the seller's identification
@@ -157,7 +182,7 @@ fn purchase(ev: &Event) -> bool {
 pub async fn walk_in_cash_limit(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Decimal>> {
     let s = settings(&st.db, ctx).await?;
     let on = s.enabled_on.is_none_or(|d| d <= crate::invoices::today());
-    Ok((on && counts(&s.profile, false, "cash")).then(threshold))
+    Ok((on && counts(&s.profile, false, false, "cash")).then(threshold))
 }
 
 /// Refuses a sale's single movement at the threshold when the customer has no due-diligence record, or when no
@@ -169,11 +194,11 @@ pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResu
         return Ok(());
     }
     let found = customer(&st.db, ctx, ev.contact_id).await?;
-    let entity = found.map_or(ev.entity, |(entity, _)| entity);
-    if !counts(&s.profile, entity, &ev.method) || ev.amount < threshold() {
+    let (entity, foreign) = found.as_ref().map_or((ev.entity, ev.foreign), |p| (p.entity, p.foreign));
+    if !counts(&s.profile, entity, foreign, &ev.method) || ev.amount < threshold() {
         return Ok(());
     }
-    if !found.is_some_and(|(_, cdd)| cdd) {
+    if !found.is_some_and(|p| p.cdd) {
         return Err(AppError::conflict(
             "cdd_required",
             "AED 55,000 or more needs the customer's identification before it can be saved",
@@ -219,12 +244,16 @@ async fn lock_group(tx: &mut sqlx::PgConnection, company: Uuid, contact: Uuid, r
 /// movement itself, so neither stands without the other.
 pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
     let s = settings(&mut *tx, ctx).await?;
-    let entity = match customer(&mut *tx, ctx, ev.contact_id).await? {
-        Some((entity, _)) => entity,
-        None => ev.entity && !individual(&mut *tx, ctx, ev.contact_id).await?,
+    let (entity, foreign) = match customer(&mut *tx, ctx, ev.contact_id).await? {
+        Some(p) => (p.entity, p.foreign),
+        None => match supplier(&mut *tx, ctx, ev.contact_id).await? {
+            Some((individual, foreign)) => (ev.entity && !individual, foreign),
+            None => (ev.entity, ev.foreign),
+        },
     };
-    if ev.amount <= Decimal::ZERO || s.enabled_on.is_some_and(|d| ev.on < d) || !counts(&s.profile, entity, &ev.method)
-    {
+    let local = s.profile == "dpms" && entity && !foreign && ev.method == "wire";
+    let counted = local || counts(&s.profile, entity, foreign, &ev.method);
+    if ev.amount <= Decimal::ZERO || s.enabled_on.is_some_and(|d| ev.on < d) || !counted {
         sqlx::query(
             "DELETE FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL",
         )
@@ -235,9 +264,9 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
         .await?;
         return Ok(());
     }
-    let report = if s.profile == "broker" { "rear" } else { "dpmsr" };
+    let method = if local { LOCAL } else { ev.method.as_str() };
     if let Some(contact) = ev.contact_id {
-        lock_group(tx, ctx.id, contact, report).await?;
+        lock_group(tx, ctx.id, contact, s.report()).await?;
     }
     let id = Uuid::now_v7();
     let inserted = sqlx::query(
@@ -248,15 +277,15 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
     .bind(ctx.id)
     .bind(ev.contact_id)
     .bind(ev.on)
-    .bind(&ev.method)
+    .bind(method)
     .bind(&ev.source_kind)
     .bind(ev.source_id)
     .bind(seal_doc(&ctx.dek, "aml_events", id, &Amount { amount: ev.amount }))
     .execute(&mut *tx)
     .await?
     .rows_affected();
-    let (id, on) = if inserted == 1 {
-        (id, ev.on)
+    let (id, on, local) = if inserted == 1 {
+        (id, ev.on, local)
     } else {
         let Some(existing) = sqlx::query_scalar::<_, Uuid>(
             "SELECT id FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 AND case_id IS NULL FOR UPDATE",
@@ -269,30 +298,56 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
         else {
             return Ok(()); // already in a case
         };
-        // A deal names no day of its money: its movement stays on the day it was first entered.
-        let on: Date = sqlx::query_scalar(
-            "UPDATE aml_events SET contact_id = $2, method = $3, data = $4, \
+        // A deal names no day of its money: its movement stays on the day it was first entered. What somebody said of a
+        // transfer stays said.
+        let (on, method): (Date, String) = sqlx::query_as(
+            "UPDATE aml_events SET contact_id = $2, data = $4, \
+             method = CASE WHEN method = 'wire_abroad' AND $3 = 'wire_local' THEN method ELSE $3 END, \
              occurred_on = CASE WHEN source_kind LIKE 'deal%' THEN occurred_on ELSE $5 END WHERE id = $1 \
-             RETURNING occurred_on",
+             RETURNING occurred_on, method",
         )
         .bind(existing)
         .bind(ev.contact_id)
-        .bind(&ev.method)
+        .bind(method)
         .bind(seal_doc(&ctx.dek, "aml_events", existing, &Amount { amount: ev.amount }))
         .bind(ev.on)
         .fetch_one(&mut *tx)
         .await?;
-        (existing, on)
+        (existing, on, method == LOCAL)
     };
-    let window = Duration::days(i64::from(s.window_days));
-    // The first and the last window holding this movement that reach the threshold: each ends on this movement or on a
-    // later one already recorded (a movement recorded late completes the windows of those dated after it).
-    let reached = match ev.contact_id {
-        None => (ev.amount >= threshold()).then_some((on, on)),
+    if !local {
+        link(tx, ctx, &s, ev.contact_id, (id, on, ev.amount)).await?;
+    }
+    Ok(())
+}
+
+/// The first and the last window holding a movement of `on` that reach the threshold: each ends on it or on a later one of
+/// `moves` (a movement recorded late completes the windows of those dated after it).
+fn reached(moves: &[(Date, Decimal)], on: Date, window: Duration) -> Option<(Date, Date)> {
+    let mut ends: Vec<Date> = moves.iter().map(|m| m.0).filter(|d| *d >= on && *d <= on + window).collect();
+    ends.sort();
+    ends.retain(|t| {
+        moves.iter().filter(|(d, _)| *d >= *t - window && d <= t).map(|m| m.1).sum::<Decimal>() >= threshold()
+    });
+    ends.first().copied().zip(ends.last().copied())
+}
+
+/// Adds a stored movement to the contact's others that count: a window that reaches the threshold opens a case, or its
+/// movements join the open one. The case, if any.
+async fn link(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    s: &Settings,
+    contact_id: Option<Uuid>,
+    (id, on, amount): (Uuid, Date, Decimal),
+) -> AppResult<Option<Uuid>> {
+    let (window, report) = (s.window(), s.report());
+    let reached = match contact_id {
+        None => (amount >= threshold()).then_some((on, on)),
         Some(contact) => {
             let rows = sqlx::query(
                 "SELECT id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
-                 AND occurred_on >= $3 AND occurred_on <= $4",
+                 AND occurred_on >= $3 AND occurred_on <= $4 AND method NOT IN ('wire_local', 'cheque')",
             )
             .bind(ctx.id)
             .bind(contact)
@@ -307,17 +362,12 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
                     open_doc::<Amount>(&ctx.dek, "aml_events", eid, r.get::<Vec<u8>, _>("data").as_slice())?.amount;
                 moves.push((r.get::<Date, _>("occurred_on"), amount));
             }
-            let mut ends: Vec<Date> = moves.iter().map(|m| m.0).filter(|d| *d >= on).collect();
-            ends.sort();
-            ends.retain(|t| {
-                moves.iter().filter(|(d, _)| *d >= *t - window && d <= t).map(|m| m.1).sum::<Decimal>() >= threshold()
-            });
-            ends.first().copied().zip(ends.last().copied())
+            reached(&moves, on, window)
         }
     };
-    let Some((end, last)) = reached else { return Ok(()) };
+    let Some((end, last)) = reached else { return Ok(None) };
     let due = end + Duration::days(DUE_DAYS);
-    let open: Option<Uuid> = match ev.contact_id {
+    let open: Option<Uuid> = match contact_id {
         None => None,
         Some(contact) => {
             sqlx::query_scalar(
@@ -349,7 +399,7 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
             )
             .bind(cid)
             .bind(ctx.id)
-            .bind(ev.contact_id)
+            .bind(contact_id)
             .bind(report)
             .bind(due)
             .bind(seal_doc(&ctx.dek, "aml_cases", cid, &CaseData::default()))
@@ -362,17 +412,89 @@ pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Even
     // The linked movements of those windows join the case with this one.
     sqlx::query(
         "UPDATE aml_events SET case_id = $2 WHERE company_id = $1 AND case_id IS NULL AND (id = $3 OR (contact_id = $4 \
-         AND occurred_on >= $5 AND occurred_on <= $6))",
+         AND occurred_on >= $5 AND occurred_on <= $6 AND method NOT IN ('wire_local', 'cheque')))",
     )
     .bind(ctx.id)
     .bind(case_id)
     .bind(id)
-    .bind(ev.contact_id)
+    .bind(contact_id)
     .bind(end - window)
     .bind(last)
     .execute(&mut *tx)
     .await?;
-    Ok(())
+    Ok(Some(case_id))
+}
+
+/// A dealer's bank transfers with companies inside the UAE of the last three months that reach the threshold within the
+/// window. One between two banks of the UAE is not reported; whether its account is abroad or it went through an exchange
+/// house the app cannot see.
+async fn transfers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
+    ctx.require(Role::Viewer)?;
+    ctx.need(crate::access::Area::Aml, false)?;
+    let window = settings(&st.db, &ctx).await?.window();
+    let rows = sqlx::query(
+        "SELECT id, contact_id, occurred_on, data FROM aml_events WHERE company_id = $1 AND method = $2 \
+         AND case_id IS NULL AND occurred_on > $3 ORDER BY occurred_on DESC, id DESC",
+    )
+    .bind(ctx.id)
+    .bind(LOCAL)
+    .bind(crate::invoices::today() - Duration::days(92))
+    .fetch_all(&st.db)
+    .await?;
+    let mut all: Vec<(Uuid, Option<Uuid>, Date, Decimal)> = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let a: Amount = open_doc(&ctx.dek, "aml_events", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        all.push((id, r.get("contact_id"), r.get("occurred_on"), a.amount));
+    }
+    let large = |x: &&(Uuid, Option<Uuid>, Date, Decimal)| match x.1 {
+        None => x.3 >= threshold(),
+        Some(_) => {
+            let same: Vec<(Date, Decimal)> = all.iter().filter(|y| y.1 == x.1).map(|y| (y.2, y.3)).collect();
+            reached(&same, x.2, window).is_some()
+        }
+    };
+    let names = names(&st, &ctx).await?;
+    let row = |x: &(Uuid, Option<Uuid>, Date, Decimal)| json!({ "id": x.0, "name": x.1.and_then(|c| names.get(&c)), "date": x.2.to_string(), "amount": x.3 });
+    Ok(Json(all.iter().filter(large).map(row).collect()))
+}
+
+/// Somebody says that a transfer's account is abroad or that it went through an exchange house: it counts like cash.
+async fn count_transfer(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    ctx.need(crate::access::Area::Aml, true)?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let s = settings(&mut *tx, &ctx).await?;
+    let contact: Option<Uuid> =
+        sqlx::query_scalar("SELECT contact_id FROM aml_events WHERE id = $1 AND company_id = $2 AND method = $3")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(LOCAL)
+            .fetch_optional(&mut *tx)
+            .await?
+            .filter(|_| s.profile == "dpms")
+            .ok_or_else(AppError::not_found)?;
+    if let Some(contact) = contact {
+        lock_group(&mut tx, ctx.id, contact, s.report()).await?;
+    }
+    let row = sqlx::query(
+        "UPDATE aml_events SET method = $2 WHERE id = $1 AND method = $3 AND case_id IS NULL RETURNING occurred_on, data",
+    )
+    .bind(id)
+    .bind(ABROAD)
+    .bind(LOCAL)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or_else(AppError::not_found)?;
+    let a: Amount = open_doc(&ctx.dek, "aml_events", id, row.get::<Vec<u8>, _>("data").as_slice())?;
+    let case = link(&mut tx, &ctx, &s, contact, (id, row.get("occurred_on"), a.amount)).await?;
+    ctx.audit_tx(&mut tx, "aml.transfer_counted", json!({ "movement_id": id, "case_id": case })).await?;
+    tx.commit().await?;
+    Ok(Json(json!({ "case_id": case })))
 }
 
 /// A payment removed or replaced before it joined a case is no longer a movement.
@@ -458,6 +580,14 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     })))
 }
 
+/// What customers and suppliers are called.
+async fn names(st: &AppState, ctx: &CompanyCtx) -> AppResult<BTreeMap<Uuid, String>> {
+    let mut names: BTreeMap<Uuid, String> =
+        customers::load_all(&st.db, ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect();
+    names.extend(crate::suppliers::load_all(st, ctx).await?.into_iter().map(|p| (p.id, p.data.name)));
+    Ok(names)
+}
+
 async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Viewer)?;
     ctx.need(crate::access::Area::Aml, false)?;
@@ -468,9 +598,7 @@ async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    let mut names: BTreeMap<Uuid, String> =
-        customers::load_all(&st.db, &ctx).await?.into_iter().map(|c| (c.id, c.data.name)).collect();
-    names.extend(crate::suppliers::load_all(&st, &ctx).await?.into_iter().map(|p| (p.id, p.data.name)));
+    let names = names(&st, &ctx).await?;
     Ok(Json(
         rows.iter()
             .map(|r| -> AppResult<Value> {
@@ -789,6 +917,8 @@ pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/api/companies/{cid}/aml/settings", get(get_settings).put(put_settings))
         .route("/api/companies/{cid}/aml/cases", get(list_cases))
+        .route("/api/companies/{cid}/aml/transfers", get(transfers))
+        .route("/api/companies/{cid}/aml/transfers/{id}/count", axum::routing::post(count_transfer))
         .route("/api/companies/{cid}/aml/cases/{id}", axum::routing::put(update_case).delete(remove_case))
         .route("/api/companies/{cid}/aml/cases/{id}/goaml.xml", get(goaml))
         .route("/api/companies/{cid}/aml/cases/{id}/pack", get(pack))
@@ -803,14 +933,22 @@ mod tests {
         let t = threshold();
         assert!(Decimal::from(54_999) < t);
         assert!(Decimal::from(55_000) >= t);
-        assert!(!counts("dpms", false, "card"));
-        assert!(!counts("dpms", true, "card"));
-        assert!(counts("dpms", false, "cash") && counts("dpms", false, "cheque"));
-        assert!(!counts("dpms", false, "wire"));
-        assert!(counts("dpms", true, "wire"));
-        assert!(counts("broker", false, "cash") && counts("broker", true, "virtual_asset"));
-        assert!(!counts("broker", true, "wire"));
-        assert!(!counts("none", true, "cash"));
+        for (profile, method, person, company, abroad) in [
+            // The person inside the UAE or abroad, the company inside, the company abroad.
+            ("dpms", "cash", true, true, true),
+            ("dpms", "cheque", false, false, false),
+            ("dpms", "card", false, false, false),
+            ("dpms", "wire", false, false, true),
+            ("broker", "cash", true, true, true),
+            ("broker", "virtual_asset", true, true, true),
+            ("broker", "cheque", false, false, false),
+            ("broker", "wire", false, false, false),
+            ("none", "cash", false, false, false),
+        ] {
+            let of = [(false, false), (false, true), (true, false), (true, true)];
+            let got = of.map(|(entity, foreign)| counts(profile, entity, foreign, method));
+            assert_eq!(got, [person, person, company, abroad], "{profile} {method}");
+        }
         // An invoice's payment names its means by code: 10 cash, 20 cheque, 30 credit transfer, 55 debit card.
         assert_eq!(["10", "20", "30", "55"].map(money_method), ["cash", "cheque", "wire", "card"]);
     }

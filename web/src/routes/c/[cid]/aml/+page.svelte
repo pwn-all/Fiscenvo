@@ -1,10 +1,10 @@
 <script lang="ts">
 	// Opt-in AML profile. Cases stay on this server; the pack is a file, not a filing to goAML.
 	import { page } from '$app/state';
-	import { get, put } from '#lib/api.ts';
+	import { get, post, put } from '#lib/api.ts';
 	import { downloadBlob, getBlob } from '#lib/api.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { date, today } from '#lib/format.ts';
+	import { date, money, today } from '#lib/format.ts';
 	import { errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
@@ -12,6 +12,9 @@
 	type Settings = { profile: string; window_days: number; enabled_on: string | null };
 	type Retention = { ended_on: string; last_action_on: string; on_hold: boolean };
 	type Case = { id: string; name: string | null; report_kind: string; status: string; due_on: string; goaml_ref: string | null; ended_on: string | null; last_action_on: string | null; on_hold: boolean; reason: string | null };
+
+	type Transfer = { id: string; name: string | null; date: string; amount: string };
+	const FIU = 'https://uaefiu.gov.ae/en/policies-guidance/frequently-asked-questions/';
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}/aml`);
@@ -23,15 +26,19 @@
 	let retention = $state<Record<string, Retention>>({});
 	let error = $state('');
 	let busy = $state(false);
+	let transfers = $state<Transfer[]>([]);
 	const profiles = ['none', 'dpms', 'broker'];
 
 	async function load() {
 		try {
-			const [s, list] = await Promise.all([get<Settings>(`${base}/settings`), get<Case[]>(`${base}/cases`)]);
+			const [s, list, local] = await Promise.all([
+				get<Settings>(`${base}/settings`), get<Case[]>(`${base}/cases`), get<Transfer[]>(`${base}/transfers`)
+			]);
 			settings = s;
 			profile = s.profile;
 			enabled = s.enabled_on ?? '';
 			cases = list;
+			transfers = local;
 			retention = Object.fromEntries(list.map((c) => [c.id, {
 				ended_on: c.ended_on ?? '', last_action_on: c.last_action_on ?? '', on_hold: c.on_hold
 			}]));
@@ -78,6 +85,19 @@
 		try {
 			await put(`${base}/cases/${c.id}`, { status: 'not_reportable', reason });
 			await load();
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function count(x: Transfer) {
+		busy = true;
+		try {
+			await post(`${base}/transfers/${x.id}/count`);
+			await load();
+			toast(t('common.saved'));
 		} catch (err) {
 			toastError(err);
 		} finally {
@@ -184,4 +204,19 @@
 			</ul>
 		{/if}
 	</section>
+
+	{#if transfers.length}
+		<section class="card stack">
+			<h2>{t('aml.transfers')}</h2>
+			<p class="small muted">{t('aml.transfers_hint')} <a href={FIU} target="_blank" rel="noreferrer">{t('aml.fiu')}</a></p>
+			<ul class="list">
+				{#each transfers as x (x.id)}
+					<li class="row between wrap">
+						<span>{#if x.name}<strong><bdi>{x.name}</bdi></strong>{' · '}{/if}{date(x.date)}{' · '}<bdi>{money(x.amount)}</bdi></span>
+						{#if isAdmin()}<button class="btn sm" type="button" disabled={busy} onclick={() => count(x)}>{t('aml.transfer_count')}</button>{/if}
+					</li>
+				{/each}
+			</ul>
+		</section>
+	{/if}
 </div>

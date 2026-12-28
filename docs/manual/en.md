@@ -1473,17 +1473,25 @@ that day. When you reopen an order, its unbilled balance counts against the limi
 ### 4.13 AML and sanctions screening (optional)
 
 Only for a dealer in precious metals and stones or a real-estate broker: an owner or admin turns the
-profile on under **Compliance → AML**. From then on a sale paid in cash (or by cheque) of AED 55,000 or
+profile on under **Compliance → AML**. From then on a sale paid in cash of AED 55,000 or
 more is refused until the customer has its identification under **Due diligence** on the customer, and
 cash payments from one customer that add up to AED 55,000 within 30 days (in whatever order you record them) open a
-case due in 14 days, as
-does a bank transfer from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
-Purchases are recorded the same way but never refused: a dealer's bank transfers to a company count too, inside the UAE as
-well. A TRN, a trade licence or a legal form in the name tells the app that a supplier is a company; otherwise the supplier's
+case due in 14 days. So does the cash or virtual-asset part of a property deal for a broker, and for a dealer a bank
+transfer with a company in another country. Purchases are recorded the same way but never refused.
+
+A dealer does not report cheques, cards and transfers between two banks in the UAE. A transfer with a company in the UAE
+from or to an account abroad, or through an exchange house, is reported, and the app cannot see that: **Bank transfers
+inside the UAE** on the same page lists the large ones of the last three months. Choose **Account abroad or exchange
+house** beside one, and it counts. The UAE FIU's
+[frequently asked questions](https://uaefiu.gov.ae/en/policies-guidance/frequently-asked-questions/) say what has to be
+reported; attach the invoice and the identification there, for a transfer from abroad the trade licence, the company's name
+and the ID of its local representative.
+
+A TRN, a trade licence or a legal form in the name tells the app that a supplier is a company; otherwise the supplier's
 page asks **Company or individual**, and until you answer it is taken for a company. Mark a case filed with an evidence
 note after you filed the report in goAML yourself: the app prepares a data pack and sends nothing. If a case does not have
-to be reported, choose **Close as not reportable** and type why. That is your decision: agree with the Ministry's supervisor
-how to treat bank transfers inside the UAE.
+to be reported, choose **Close as not reportable** and type why, for example a purchase that is no metal or stone, a
+transfer inside one group, a letter of credit, gold for gold, or another instalment of an invoice already reported.
 
 Under **Record retention**, leave the end date blank for an ongoing relationship. For a filed
 case, record when the relationship ended or the one-off transaction was completed. Record the

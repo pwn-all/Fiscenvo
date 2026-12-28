@@ -1239,9 +1239,10 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     let sale = issue_invoice(&mut owner, &base, invoice(&unknown, "AED", "120000")).await;
     let (status, body) = pay(&mut owner, &sale, json!({ "date": today, "amount": "54999", "method": "cash" })).await;
     assert!(status.is_success(), "{body}");
-    let (status, refused) =
-        pay(&mut owner, &sale, json!({ "date": today, "amount": "55000", "method": "cheque" })).await;
-    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "a cheque counts as cash");
+    let (status, refused) = pay(&mut owner, &sale, json!({ "date": today, "amount": "55000", "method": "cash" })).await;
+    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")));
+    let (status, body) = pay(&mut owner, &sale, json!({ "date": today, "amount": "55000", "method": "cheque" })).await;
+    assert!(status.is_success(), "a cheque is not reported: {body}");
     // The threshold is in AED: USD 14,970 at 3.6725 is AED 54,977.33; USD 15,000 is AED 55,087.50.
     let usd = issue_invoice(&mut owner, &base, invoice(&unknown, "USD", "40000")).await;
     let (status, body) =
@@ -2087,14 +2088,12 @@ async fn aml_movements_follow_every_purchase_and_deal() {
     owner.ok("POST", &reverse, Some(json!({ "replacement": bill }))).await;
     assert_eq!(loose().await, 1, "nothing was paid");
 
-    // A customer's cheque in the register counts as one entered on the invoice: 55,000 needs the customer's
-    // identification first, then opens the case.
+    // A customer's cheque of 55,000 in the register is no cash: it needs no identification and opens no case.
     let buyer = |name: &str, cdd: Value| {
         json!({ "kind": "individual", "name": name, "cdd": cdd,
                 "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
     };
     for (n, cdd) in [("1", json!({})), ("2", json!({ "id_number": "784-1" }))] {
-        let known = cdd["id_number"].is_string();
         let customer = buyer(&format!("Cheque Buyer {n}"), cdd);
         let customer = owner.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
         let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": today, "currency": "AED",
@@ -2103,14 +2102,9 @@ async fn aml_movements_follow_every_purchase_and_deal() {
         let sale = issue_invoice(&mut owner, &base, sale).await;
         let cheque = json!({ "direction": "in", "number": format!("00070{n}"), "bank": "ADCB", "contact_id": customer,
             "amount": "55000", "date": today, "cheque_date": today, "links": [{ "id": sale["id"] }] });
-        let (status, body) = owner.call("POST", &format!("{base}/cheques"), Some(cheque)).await;
-        if known {
-            assert!(status.is_success(), "{body}");
-        } else {
-            assert_eq!((status, err(&body)), (StatusCode::CONFLICT, Some("cdd_required")));
-        }
+        owner.ok("POST", &format!("{base}/cheques"), Some(cheque)).await;
     }
-    assert_eq!((count(&mut owner).await, loose().await), (4, 1));
+    assert_eq!((count(&mut owner).await, loose().await), (3, 1));
 
     // A broker's deal whose 30,000 in cash became 25,000 in virtual assets moved 25,000.
     owner.ok("PUT", &format!("{base}/aml/settings"), Some(on("broker"))).await;
@@ -2120,9 +2114,9 @@ async fn aml_movements_follow_every_purchase_and_deal() {
     let made = owner.ok("POST", &format!("{base}/crm/deals"), Some(deal("30000", "0"))).await;
     let path = format!("{base}/crm/deals/{}", made["id"].as_str().unwrap());
     owner.ok("PUT", &path, Some(deal("0", "25000"))).await;
-    assert_eq!((count(&mut owner).await, loose().await), (4, 2), "the cash is gone, the virtual assets count");
+    assert_eq!((count(&mut owner).await, loose().await), (3, 2), "the cash is gone, the virtual assets count");
     owner.ok("DELETE", &path, None).await;
-    assert_eq!((count(&mut owner).await, loose().await), (4, 1), "a deleted deal moved nothing");
+    assert_eq!((count(&mut owner).await, loose().await), (3, 1), "a deleted deal moved nothing");
     // Two deals of 25,000 on the two days before; today the first is corrected to 30,000: 55,000 since yesterday.
     let mut first = None;
     for days in [2, 1] {
@@ -2137,7 +2131,7 @@ async fn aml_movements_follow_every_purchase_and_deal() {
         first.get_or_insert(id);
     }
     owner.ok("PUT", &format!("{base}/crm/deals/{}", first.unwrap()), Some(deal("30000", "0"))).await;
-    assert_eq!((count(&mut owner).await, loose().await), (5, 1));
+    assert_eq!((count(&mut owner).await, loose().await), (4, 1));
     let due: time::Date =
         sqlx::query_scalar("SELECT due_on FROM aml_cases WHERE company_id = $1::uuid AND report_kind = 'rear'")
             .bind(&cid)
@@ -2286,10 +2280,12 @@ async fn a_receipt_of_a_deleted_purchase_is_used_again() {
     assert_eq!(owner.call("POST", &restore, None).await.0, StatusCode::CONFLICT, "its document number is taken");
 }
 
-/// A dealer's purchase of AED 60,000 by transfer opens a case as his sale by transfer does, inside the UAE too; one from a
-/// person does not once the profile says so. A case is closed as not reportable only with a reason, which it keeps.
+/// By the FIU's answers a dealer reports a company's transfer from or to another country or through an exchange house, not
+/// one between two banks of the UAE, and of an individual only cash. A transfer to a company of the UAE is listed once those of
+/// the window reach AED 55,000; one that somebody says went through an exchange house counts. A case is closed as not
+/// reportable only with a reason, which it keeps.
 #[tokio::test]
-async fn transfers_to_a_dealers_suppliers_count() {
+async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
     let Some((_db, app)) = boot().await else { return };
     let mut owner = user(&app, "Nora", &format!("aml-wire-{}@books.test", uuid::Uuid::new_v4())).await;
     let cid = company(&mut owner, "Bullion LLC").await;
@@ -2300,46 +2296,79 @@ async fn transfers_to_a_dealers_suppliers_count() {
     let suppliers = format!("{base}/suppliers");
     let buy = |supplier: &Value, number: &str, amount: &str, method: &str| {
         json!({ "date": today, "supplier_name": supplier["name"], "supplier_trn": supplier["trn"], "supplier_id": supplier["id"],
-                "document_number": number, "description": "Gold bars", "category": "cost_of_sales", "currency": "AED",
-                "net_amount": amount, "vat_amount": "0", "treatment": "exempt", "payment_method": method })
+                "supplier_country": supplier["country"], "document_number": number, "description": "Gold bars",
+                "category": "cost_of_sales", "currency": "AED", "net_amount": amount, "vat_amount": "0", "treatment": "exempt",
+                "payment_method": method })
     };
     let expenses = format!("{base}/expenses");
     let cases =
         async |b: &mut Browser| b.ok("GET", &format!("{base}/aml/cases"), None).await.as_array().unwrap().clone();
+    let listed = async |b: &mut Browser| -> Vec<(String, String)> {
+        let list = b.ok("GET", &format!("{base}/aml/transfers"), None).await;
+        let text = |x: &Value, k: &str| x[k].as_str().unwrap().to_string();
+        list.as_array().unwrap().iter().map(|x| (text(x, "id"), text(x, "amount"))).collect()
+    };
 
-    let deira = json!({ "name": "Deira Bullion LLC", "trn": "100222333444003" });
+    let deira = json!({ "name": "Deira Bullion LLC", "trn": "100222333444003", "country": "AE" });
     let deira = owner.ok("POST", &suppliers, Some(deira)).await;
     let page = owner.ok("GET", &format!("{suppliers}/{}", deira["id"].as_str().unwrap()), None).await;
     assert_eq!(page["ask_kind"], false, "its TRN says what it is");
     owner.ok("POST", &expenses, Some(buy(&deira, "D-1", "60000", "card"))).await;
-    assert!(cases(&mut owner).await.is_empty(), "a card never counts");
     owner.ok("POST", &expenses, Some(buy(&deira, "D-2", "30000", "bank_transfer"))).await;
-    assert!(cases(&mut owner).await.is_empty(), "30,000 of 55,000");
-    owner.ok("POST", &expenses, Some(buy(&deira, "D-3", "30000", "bank_transfer"))).await;
+    assert!(listed(&mut owner).await.is_empty(), "30,000 of 55,000");
+    let bought = owner.ok("POST", &expenses, Some(buy(&deira, "D-3", "56000", "bank_transfer"))).await;
+    let list = listed(&mut owner).await;
+    assert_eq!(list.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["56000", "30000"]);
+    assert!(cases(&mut owner).await.is_empty(), "inside the UAE");
+    let counted = |id: &str| format!("{base}/aml/transfers/{id}/count");
+    let case = owner.ok("POST", &counted(&list[0].0), None).await["case_id"].clone();
     let open = cases(&mut owner).await;
-    assert_eq!((open.len(), open[0]["name"].as_str()), (1, Some("Deira Bullion LLC")), "{open:?}");
+    assert_eq!(
+        (open.len(), &open[0]["id"], open[0]["name"].as_str()),
+        (1, &case, Some("Deira Bullion LLC")),
+        "{open:?}"
+    );
+    let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", case.as_str().unwrap())).await;
+    let pack = String::from_utf8(pack).unwrap();
+    assert!(pack.contains(",56000") && !pack.contains(",30000"), "the other one went from bank to bank: {pack}");
+    let (status, _) = owner.call("POST", &counted(&list[0].0), None).await;
+    assert_eq!(status, StatusCode::NOT_FOUND, "once");
+    assert!(listed(&mut owner).await.is_empty(), "30,000 are left there");
+    let mut noted = owner.ok("GET", &format!("{expenses}/{}", bought["id"].as_str().unwrap()), None).await;
+    noted["notes"] = json!("Paid at the exchange house");
+    owner.ok("PUT", &format!("{expenses}/{}", bought["id"].as_str().unwrap()), Some(noted)).await;
+    assert_eq!(cases(&mut owner).await.len(), 1, "an edit keeps what was said");
 
-    // Huda is a person: 40,000 transferred before the profile said so no longer counts, nor do 60,000 after it; 55,000
-    // in cash do.
-    let huda = owner.ok("POST", &suppliers, Some(json!({ "name": "Huda Saleh" }))).await;
+    // A refinery abroad: 55,000 by transfer.
+    let refinery = json!({ "name": "Ticino Refinery SA", "kind": "business", "country": "CH" });
+    let refinery = owner.ok("POST", &suppliers, Some(refinery)).await;
+    owner.ok("POST", &expenses, Some(buy(&refinery, "T-1", "54999", "bank_transfer"))).await;
+    assert_eq!(cases(&mut owner).await.len(), 1);
+    owner.ok("POST", &expenses, Some(buy(&refinery, "T-2", "1", "bank_transfer"))).await;
+    assert_eq!(cases(&mut owner).await.len(), 2);
+
+    // Huda is a person: only cash counts, 55,000 of it.
+    let huda = owner.ok("POST", &suppliers, Some(json!({ "name": "Huda Saleh", "country": "AE" }))).await;
     let path = format!("{suppliers}/{}", huda["id"].as_str().unwrap());
     assert_eq!(owner.ok("GET", &path, None).await["ask_kind"], true);
-    owner.ok("POST", &expenses, Some(buy(&huda, "H-1", "40000", "bank_transfer"))).await;
-    owner.ok("PUT", &path, Some(json!({ "name": "Huda Saleh", "kind": "individual" }))).await;
+    owner.ok("POST", &expenses, Some(buy(&huda, "H-1", "56000", "bank_transfer"))).await;
+    assert_eq!(listed(&mut owner).await.len(), 1, "taken for a company until it is said");
+    owner.ok("PUT", &path, Some(json!({ "name": "Huda Saleh", "country": "AE", "kind": "individual" }))).await;
+    assert!(listed(&mut owner).await.is_empty());
     owner.ok("POST", &expenses, Some(buy(&huda, "H-2", "60000", "bank_transfer"))).await;
-    assert_eq!(cases(&mut owner).await.len(), 1);
+    assert_eq!((cases(&mut owner).await.len(), listed(&mut owner).await.len()), (2, 0));
     owner.ok("POST", &expenses, Some(buy(&huda, "H-3", "55000", "cash"))).await;
-    assert_eq!(cases(&mut owner).await.len(), 2);
+    assert_eq!(cases(&mut owner).await.len(), 3);
 
     let case = format!("{base}/aml/cases/{}", open[0]["id"].as_str().unwrap());
     let close = |reason: Value| json!({ "status": "not_reportable", "reason": reason });
     let (status, e) = owner.call("PUT", &case, Some(close(Value::Null))).await;
     assert_eq!((status, e["fields"]["reason"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
-    owner.ok("PUT", &case, Some(close(json!("Transfer inside the UAE, agreed with the supervisor")))).await;
+    owner.ok("PUT", &case, Some(close(json!("Transfer inside one group")))).await;
     let closed = cases(&mut owner).await.into_iter().find(|c| c["id"] == open[0]["id"]).unwrap();
     assert_eq!(
         (closed["status"].as_str(), closed["reason"].as_str()),
-        (Some("not_reportable"), Some("Transfer inside the UAE, agreed with the supervisor"))
+        (Some("not_reportable"), Some("Transfer inside one group"))
     );
     let (status, e) = owner.call("DELETE", &case, None).await;
     assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("aml_retained")), "kept like a filed one");
