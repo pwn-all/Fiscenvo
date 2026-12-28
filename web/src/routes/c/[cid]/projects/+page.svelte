@@ -109,7 +109,7 @@
 				<a class="card project fade-in" href="/c/{cid}/projects/{p.id}">
 					<div class="row between">
 						<span class="stack tiny grow">
-							<span class="strong name">{p.name}</span>
+							<span class="strong name" dir="auto">{p.name}</span>
 							<span class="small muted">{p.customer_name ?? t('pj.customer_none')} · {tc('pj.billing', p.billing)}</span>
 						</span>
 						{#if p.status !== 'active'}<span class="badge">{tc('pj.status', p.status)}</span>{/if}

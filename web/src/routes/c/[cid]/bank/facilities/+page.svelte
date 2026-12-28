@@ -346,8 +346,8 @@
 						<span class="badge">{tc('tr.f_kind', f.kind)}{#if f.kind === 'guarantee'}{' · '}{tc('tr.f_dir', f.direction ?? '')}{/if}</span>
 						<span class="badge {f.status === 'open' ? 'ok' : ''}">{tc('tr.f_status', f.status)}</span>
 					</span>
-					<span class="strong ellipsis">{f.name}</span>
-					<span class="small muted ellipsis">{[f.bank, f.reference, f.counterparty].filter(Boolean).join(' · ')}</span>
+					<span class="strong ellipsis" dir="auto">{f.name}</span>
+					<span class="small muted ellipsis" dir="auto">{[f.bank, f.reference, f.counterparty].filter(Boolean).join(' · ')}</span>
 					<span class="small muted">{fig.label}</span>
 					<span class="balance"><Amount value={fig.value} currency={fig.currency} /></span>
 					{#if f.kind === 'line'}

@@ -3111,6 +3111,12 @@ async fn balances_total_every_account_in_use() {
         "lines": [{ "account": code, "debit": "100" }, { "account": "3000", "credit": "100" }] });
     u.post(&format!("{base}/ledger/journals"), opening).await;
     assert_eq!(row(u).await, (dec("360"), true, dec("1110")));
+    // Emptied, it holds nothing, not its opening balance again.
+    let out = |amount: &str| json!({ "date": today, "amount": amount, "description": "Withdrawn", "account": "3200" });
+    u.post(&format!("{bank}/accounts/{savings}/entries"), out("-360")).await;
+    assert_eq!(row(u).await, (dec("0"), true, dec("750")));
+    u.post(&format!("{bank}/accounts/{savings}/entries"), out("360")).await;
+    assert_eq!(row(u).await, (dec("360"), true, dec("1110")));
     // One in dollars: the 1,000 it opened with and the 300 received in it, 1,101.75 in the books, as a revaluation has it.
     let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-12-01", "currency": "USD",
         "exchange_rate": "3.6725", "payment_means": "30", "transaction_flags": "00000000",
@@ -3127,6 +3133,16 @@ async fn balances_total_every_account_in_use() {
     assert_eq!(held["from_books"], true);
     let figures = [&held["balance"], &held["balance_aed"], &held["books"], &now["totals"]["bank"]].map(support::d);
     assert_eq!(figures, ["1300", "4774.25", "1101.75", "2211.75"].map(dec));
+    // An entry by hand is no statement: a fee of 10 comes off what the books hold, one dated ahead waits for its day.
+    let fee = |date: &str| json!({ "date": date, "amount": "-10", "description": "Bank fee", "account": "7100" });
+    for (date, held) in [(&today, "350"), (&later, "350")] {
+        u.post(&format!("{bank}/accounts/{savings}/entries"), fee(date)).await;
+        assert_eq!(row(u).await, (dec(held), true, dec("2201.75")), "{date}");
+    }
+    u.post(&format!("{bank}/accounts/{}/entries", ids[0]), fee(&today)).await;
+    let now = u.get(&balances).await;
+    let held = now["accounts"].as_array().unwrap().iter().find(|a| a["name"] == "Dollars").unwrap();
+    assert_eq!((support::d(&held["balance"]), &held["from_books"]), (dec("1290"), &json!(true)), "{held}");
 
     // No account on 1010: what was recorded there is named and stays in the books' total.
     let Some(mut other) =
@@ -3146,6 +3162,30 @@ async fn balances_total_every_account_in_use() {
     assert_eq!(got["accounts"], json!([]));
     assert_eq!([&got["unassigned"], &got["books"]["bank"]].map(support::d), [dec("1050"); 2]);
     assert_eq!(support::d(&got["totals"]["bank"]), dec("0"));
+}
+
+/// An account no statement was imported into: an accountant without payroll totals sees what their own books hold on it, the
+/// salaries left out as everywhere else, before and after 10,500 of salaries leave the 1,050 received.
+#[tokio::test]
+async fn an_accountant_keeps_the_balance_once_salaries_are_paid() {
+    let Some((mut co, _, _, inv)) = falcon_co("Falcon Payday LLC").await else { return };
+    let base = co.base.clone();
+    let balances = format!("{base}/bank/balances");
+    let paid = json!({ "date": "2026-12-05", "amount": "1050", "method": "30" });
+    co.owner.post(&format!("{base}/invoices/{inv}/payments"), paid).await;
+    let mut omar = co.member("Omar Haddad", "accountant", None).await;
+    let seen = |v: &Value| (support::d(&v["totals"]["bank"]), v["accounts"][0]["from_books"].as_bool().unwrap());
+    assert_eq!(seen(&omar.get(&balances).await), (dec("1050"), true));
+    let employee = json!({ "name": "Lina Haddad", "nationality": "JO", "person_id": "12345679", "joining_date": "2025-06-01",
+        "routing_code": "302620101", "iban": "AE070331234567890123456", "basic": "7000", "housing": "3000",
+        "transport": "500", "other_allowances": "0" });
+    co.owner.post(&format!("{base}/employees"), employee).await;
+    let run = support::id(&co.owner.post(&format!("{base}/payroll/runs"), json!({ "month": "2026-11" })).await);
+    co.owner.b.approve_payroll(&format!("{base}/payroll/runs/{run}")).await;
+    co.owner.post(&format!("{base}/payroll/runs/{run}/paid"), json!({ "date": "2026-11-28" })).await;
+    let (whole, own) = (co.owner.get(&balances).await, omar.get(&balances).await);
+    assert_eq!((seen(&whole), seen(&own)), ((dec("-9450"), true), (dec("1050"), true)), "{own}");
+    assert_eq!(own["books"], Value::Null);
 }
 
 /// What a bank line refuses before anything posts: categorisations that would overflow, split a transfer, or pay a

@@ -122,7 +122,7 @@
 				<span class="label">{t('tr.rec_unmatched')}</span>
 				<ul class="list items">
 					{#each items(preview.unmatched) as i, n (n)}
-						<li class="row between small"><span class="ellipsis">{date(i.date)} · {i.description} <span class="badge">{tc('bank.status', i.kind)}</span></span><span class="num">{money(String(-Number(i.amount)), account.currency)}</span></li>
+						<li class="row between small"><span class="ellipsis" dir="auto">{date(i.date)} · {i.description} <span class="badge">{tc('bank.status', i.kind)}</span></span><span class="num">{money(String(-Number(i.amount)), account.currency)}</span></li>
 					{/each}
 				</ul>
 			{/if}
@@ -130,7 +130,7 @@
 				<span class="label">{t('tr.rec_outstanding')}</span>
 				<ul class="list items">
 					{#each items(preview.outstanding) as i, n (n)}
-						<li class="row between small"><span class="ellipsis">{date(i.date)} · {i.reference ? `${i.reference} · ` : ''}{i.description}</span><span class="num">{money(i.amount, account.currency)}</span></li>
+						<li class="row between small"><span class="ellipsis" dir="auto">{date(i.date)} · {i.reference ? `${i.reference} · ` : ''}{i.description}</span><span class="num">{money(i.amount, account.currency)}</span></li>
 					{/each}
 				</ul>
 			{/if}

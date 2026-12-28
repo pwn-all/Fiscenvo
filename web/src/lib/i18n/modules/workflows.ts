@@ -218,7 +218,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'wf.rec.invoices': 'الفواتير',
 	'wf.rec.title_bills': 'فواتير الموردين المتكررة',
 	'wf.rec.title_journals': 'القيود المتكررة',
-	'wf.rec.bills': 'الفواتير',
+	'wf.rec.bills': 'فواتير الموردين',
 	'wf.rec.journals': 'قيود اليومية',
 	'wf.rec.bills_intro': 'الإيجار والاشتراكات والمرافق: فاتورة واحدة لكل فترة تغطيها، وتستحق السداد وفقًا لشروط المورد.',
 	'wf.rec.journals_intro': 'المستحقات والتخصيصات: قيد واحد لكل فترة، مع إمكانية عكسه اختياريًا في الأول من الشهر التالي.',

@@ -377,7 +377,7 @@
 	<header class="top no-print" class:compact bind:this={topBar}>
 		<button type="button" class="company" popovertarget="company-menu" aria-label={t('nav.switch_company')}>
 			{@render brandMark()}
-			<span class="cname">{name}</span>
+			<span class="cname" dir="auto">{name}</span>
 			<Icon name="down" size={16} />
 		</button>
 
@@ -426,14 +426,14 @@
 		<div class="menu-head">
 			{@render brandMark()}
 			<div class="grow">
-				<div class="strong ellipsis">{name}</div>
+				<div class="strong ellipsis" dir="auto">{name}</div>
 				{#if app.company}<div class="small muted">{tc('role', app.company.role)}</div>{/if}
 			</div>
 		</div>
 		{#if others.length}
 			<p class="menu-label">{t('nav.switch_company')}</p>
 			{#each others as c (c.id)}
-				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
+				<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis" dir="auto">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
 			{/each}
 			<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>
 		{/if}
@@ -445,8 +445,8 @@
 			<div class="menu-head">
 				<span class="avatar static">{initials}</span>
 				<div class="grow">
-					<div class="strong ellipsis">{app.me.user.name}</div>
-					<div class="small muted ellipsis">{app.me.user.email}</div>
+					<div class="strong ellipsis" dir="auto">{app.me.user.name}</div>
+					<div class="small muted ellipsis" dir="auto">{app.me.user.email}</div>
 				</div>
 			</div>
 		{/if}
@@ -553,7 +553,7 @@
 			</div>
 			<div class="sheet-list">
 				{#each others as c (c.id)}
-					<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
+					<a class="menu-item" href="/c/{c.id}"><Icon name="building" /><span class="grow ellipsis" dir="auto">{c.name}</span><span class="badge">{tc('role', c.role)}</span></a>
 				{/each}
 				{#if others.length}<a class="menu-item" href="/c/{cid}/practice"><Icon name="clipboard" />{t('pr.menu')}</a>{/if}
 				<a class="menu-item" href="/onboarding"><Icon name="plus" />{t('nav.create_company')}</a>

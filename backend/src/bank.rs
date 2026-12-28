@@ -1572,9 +1572,14 @@ fn moved_in_books(postings: &[Posting], a: &AccountData, to: Date) -> Decimal {
 }
 
 /// Whether `p` is the journal that brought the account's opening balance into the books (`x` on its code): dated the opening
-/// day it stands for the balance the day began with, not for money of that day.
+/// day it stands for the balance the day began with, not for money of that day. Against equity it may also be dated in the
+/// week after: the bank's closing balance of 31 December is entered in books that begin on 1 January.
 fn opens(a: &AccountData, p: &Posting, x: Decimal, since: Option<Date>) -> bool {
-    p.source == "journal" && !x.is_zero() && x == a.opening_balance && since.is_none_or(|s| p.date <= s)
+    let equity = || p.lines.iter().any(|l| ledger::kind_by_code(&l.account) == ledger::AccountType::Equity);
+    p.source == "journal"
+        && !x.is_zero()
+        && x == a.opening_balance
+        && since.is_none_or(|s| p.date <= s || (p.date - s).whole_days() <= 7 && equity())
 }
 
 /// Compare only the same account, currency and Dubai day. An absent observation
@@ -1639,7 +1644,8 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
 /// What each account in use holds and the totals in AED, for the dashboard and the Bank page (docs/BANK.md "Balances and
 /// totals"). Money in another currency is worth today's rate (IAS 21.23(a)), the account's own rate when none was
 /// published. `books`, the ledger balance of the account's code, is for members who read the whole ledger: without
-/// payroll totals the salaries paid would be missing from it.
+/// payroll totals the salaries paid would be missing from it. An account without a statement shows such a member what their
+/// own books hold, like the other figures of the dashboard, whose notice says that payroll is left out.
 async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let today = crate::filings::today();
     let mut accounts = load_accounts(&st, &ctx).await?;
@@ -1647,7 +1653,8 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
     let owned = accounts.iter().any(|(_, a)| a.ledger_code == acct::BANK);
     accounts.retain(|(_, a)| !a.archived);
     let txs = load_txs(&st, &ctx, None, None).await?;
-    let whole = ctx.reaches(Area::Accounting, false) && !crate::payroll::hidden(&st, &ctx).await?;
+    let reads = ctx.reaches(Area::Accounting, false);
+    let whole = reads && !crate::payroll::hidden(&st, &ctx).await?;
     let unassigned = whole && !owned;
     let codes: Vec<String> = accounts
         .iter()
@@ -1656,16 +1663,29 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         .chain(unassigned.then(|| acct::BANK.into()))
         .collect();
     // Only the floats when the member's books are not whole. Salaries paid count for everyone, as in `float_balances`.
-    let (mut postings, mut foreign) = (Vec::new(), Vec::new());
-    if !codes.is_empty() {
-        let basis = ledger::settings(&st, &ctx).await?.basis;
-        let src = ledger::sources(&st, &CompanyCtx { payroll_totals: true, ..ctx.clone() }).await?;
-        postings = ledger::derive(&src, basis);
-        if whole && accounts.iter().any(|(id, a)| a.currency != AED && txs.iter().all(|t| t.account_id != *id)) {
-            foreign = fx_accounts(&st, &ctx, Some(&src)).await?;
-        }
-    }
+    let basis = ledger::settings(&st, &ctx).await?.basis;
+    let full = CompanyCtx { payroll_totals: true, ..ctx.clone() };
+    let src = if codes.is_empty() { None } else { Some(ledger::sources(&st, &full).await?) };
+    let postings = src.as_ref().map_or_else(Vec::new, |s| ledger::derive(s, basis));
     let books = code_balances(&postings, &codes, today);
+    // Accounts nothing was imported into show what the books moved: the member's own books. An entry by hand is no
+    // statement: it is in the books beside whatever else was recorded on the account.
+    let idle: Vec<&AccountData> = accounts
+        .iter()
+        .filter(|(id, a)| reads && !a.cash() && txs.iter().all(|t| t.account_id != *id || t.data.manual))
+        .map(|(_, a)| a)
+        .collect();
+    let own = if whole || idle.is_empty() { None } else { Some(ledger::sources(&st, &ctx).await?) };
+    let own_postings = own.as_ref().map(|s| ledger::derive(s, basis));
+    let entries = own_postings.as_ref().unwrap_or(&postings);
+    let moved: HashSet<&str> = (entries.iter().filter(|p| p.date <= today))
+        .flat_map(|p| p.lines.iter().map(|l| l.account.as_str()))
+        .filter(|code| idle.iter().any(|a| a.ledger_code == *code))
+        .collect();
+    let foreign = match own.as_ref().or(src.as_ref()) {
+        Some(s) if idle.iter().any(|a| a.currency != AED) => fx_accounts(&st, &ctx, Some(s)).await?,
+        _ => Vec::new(),
+    };
     // One rate per currency: today's, else the first account's own.
     let mut rates: HashMap<&str, Decimal> = HashMap::new();
     let mut totals: BTreeMap<&str, Decimal> =
@@ -1681,15 +1701,12 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         let booked = books.get(&a.ledger_code).copied();
         // Nothing imported yet: what the books moved since the account was opened, once something is booked on it; in
         // another currency the receipts and payments recorded in it, as a revaluation counts them.
-        let native = foreign.iter().find(|f: &&FxAccount| f.code == a.ledger_code);
-        let unseen = lines.is_empty()
-            && whole
-            && (a.currency == AED || native.is_some())
-            && booked.is_some_and(|b| !b.is_zero());
+        let native = foreign.iter().find(|f| f.code == a.ledger_code);
+        let unseen = moved.contains(a.ledger_code.as_str()) && (a.currency == AED || native.is_some());
         let held = match (booked, native) {
             (Some(b), _) if a.cash() => b,
             (_, Some(f)) if unseen => f.balance(today),
-            _ if unseen => balance(a, &lines, today) + moved_in_books(&postings, a, today),
+            _ if unseen => balance(a, &[], today) + moved_in_books(entries, a, today),
             _ => balance(a, &lines, today),
         };
         let aed = round2(held * rates.get(a.currency.as_str()).copied().unwrap_or(Decimal::ONE));
@@ -7437,6 +7454,36 @@ mod tests {
         let urgent = RuleData { priority: 5, ..broad };
         let rules = ordered(vec![(Uuid::from_u128(2), dewa), (Uuid::from_u128(3), urgent)]);
         assert_eq!(rules[0].0, Uuid::from_u128(3), "higher priority");
+    }
+
+    /// The bank's closing balance of 31 December and the opening journal of 1 January are one balance of 100,000. Money of
+    /// the same amount is money: from a customer the next day, from an owner weeks later, or a second time.
+    #[test]
+    fn an_opening_journal_of_the_next_days_is_no_money_received() {
+        let day = |s: &str| v::parse_date(s).unwrap();
+        let hundred = Decimal::from(100_000);
+        let a = AccountData {
+            ledger_code: "1010".into(),
+            opening_balance: hundred,
+            opening_date: Some("2025-12-31".into()),
+            ..Default::default()
+        };
+        let journal = |date: &str, other: &str| Posting {
+            date: day(date),
+            source: "journal",
+            source_id: None,
+            reference: String::new(),
+            memo: String::new(),
+            lines: vec![PostLine::debit("1010", hundred), PostLine::credit(other, hundred)],
+        };
+        let moved = |entries: &[Posting]| moved_in_books(entries, &a, day("2026-12-31"));
+        for date in ["2025-12-31", "2026-01-01", "2026-01-07"] {
+            assert_eq!(moved(&[journal(date, "3000")]), Decimal::ZERO, "{date}");
+        }
+        for (date, other) in [("2026-01-01", "4000"), ("2026-02-01", "3000")] {
+            assert_eq!(moved(&[journal(date, other)]), hundred, "{date} {other}");
+        }
+        assert_eq!(moved(&[journal("2026-01-01", "3000"), journal("2026-01-02", "3000")]), hundred);
     }
 
     /// B077: a split line posts one balanced entry, each account its share (the last taking the rounding); a match's

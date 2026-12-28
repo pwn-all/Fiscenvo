@@ -140,7 +140,7 @@
 			{#each rows as r (r.id)}
 				<li class="card stack tight">
 					<div class="row between wrap">
-						<a class="name row" href="/c/{r.id}"><Icon name="building" size={18} /><strong class="ellipsis">{r.name}</strong></a>
+						<a class="name row" href="/c/{r.id}"><Icon name="building" size={18} /><strong class="ellipsis" dir="auto">{r.name}</strong></a>
 						<span class="row">
 							<span class="badge">{tc('role', r.role)}</span>
 							{#if r.ai_enabled}<span class="badge info">{t('pr.ai')}</span>{/if}

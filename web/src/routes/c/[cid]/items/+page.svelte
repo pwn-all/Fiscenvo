@@ -168,7 +168,7 @@
 						<button type="button" class="list-item row-btn" onclick={() => open(i.id)}>
 							<span class="mono-icon" class:svc={i.item_type === 'S'} aria-hidden="true">{initials(i.name)}</span>
 							<span class="grow stack tiny">
-								<span class="strong name">{i.name}</span>
+								<span class="strong name" dir="auto">{i.name}</span>
 								<span class="small muted">
 									{tc('item', i.item_type)}{#if i.sku}{' · '}<span class="mono">{i.sku}</span>{/if}{' · '}{tc('tax', i.tax_category)}
 								</span>

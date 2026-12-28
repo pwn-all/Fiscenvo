@@ -285,7 +285,7 @@
 									<a href={it.href}>
 										<span class="mono-icon" class:exp={it.kind === 'expense'}>{initials(it.name) || '•'}</span>
 										<span class="grow stack tiny">
-											<span class="feed-name">{it.name}</span>
+											<span class="feed-name" dir="auto">{it.name}</span>
 											<span class="small muted">{it.sub}</span>
 										</span>
 										<span class="feed-amount" class:pos={it.amount > 0}><Amount value={it.amount} signed /></span>

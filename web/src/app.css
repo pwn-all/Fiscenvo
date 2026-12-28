@@ -437,6 +437,13 @@ a:hover > .go,
 .card:hover .go svg {
 	transform: translate(2px, -2px);
 }
+/* A name cut to its place keeps the direction of its own script, so that its beginning stays visible, on the page's side. */
+[dir='rtl'] :is(.ellipsis, .name, .cname, .feed-name, .desc)[dir='auto'] {
+	text-align: right;
+}
+[dir='ltr'] :is(.ellipsis, .name, .cname, .feed-name, .desc)[dir='auto'] {
+	text-align: left;
+}
 [dir='rtl'] .go svg {
 	transform: scaleX(-1);
 }

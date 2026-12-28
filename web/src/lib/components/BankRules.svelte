@@ -301,7 +301,7 @@
 					<span class="strong">{t('tr.tried', { n: tried.matched })}</span>
 					<ul class="list">
 						{#each tried.lines.slice(0, 8) as l (l.id)}
-							<li class="row between small"><span class="ellipsis">{date(l.date)} · {l.description}</span><span class="row"><span class="badge">{tc('bank.status', l.status)}</span><Amount value={l.amount} currency="AED" signed /></span></li>
+							<li class="row between small"><span class="ellipsis" dir="auto">{date(l.date)} · {l.description}</span><span class="row"><span class="badge">{tc('bank.status', l.status)}</span><Amount value={l.amount} currency="AED" signed /></span></li>
 						{/each}
 					</ul>
 				</div>

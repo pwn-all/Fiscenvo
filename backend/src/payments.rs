@@ -1317,6 +1317,8 @@ async fn reverse_refund(
             ..r.clone()
         };
         let recorded = r.recorded;
+        let (action, ids) =
+            ("payments.refund_reversed", json!({ "credit_note_id": cn_id, "invoice_id": inv_id, "refund_id": rid }));
         match cn_id {
             Some(c) => {
                 let mut cn = invoices::load(&st, &ctx, c).await?;
@@ -1336,16 +1338,13 @@ async fn reverse_refund(
                 });
                 back.recorded = Some(pid);
                 inv.doc.online_refunds.push(back);
-                invoices::save_all(&st, &ctx, &mut [&mut inv, &mut cn]).await?;
+                invoices::save_with(&st, &ctx, &mut [&mut inv, &mut cn], action, ids).await
             }
             None => {
                 inv.doc.online_refunds.push(back);
-                invoices::save(&st, &ctx, &mut inv).await?;
+                invoices::save_with(&st, &ctx, &mut [&mut inv], action, ids).await
             }
         }
-        let ids = json!({ "credit_note_id": cn_id, "invoice_id": inv_id, "refund_id": rid });
-        ctx.audit(&st.db, "payments.refund_reversed", ids).await;
-        Ok(())
     };
     crate::with_lease(&st.db, &format!("refund:{inv_id}"), work)
         .await?

@@ -16,12 +16,13 @@
 	$effect(() => {
 		const dialog = el;
 		dialog.showModal();
-		return () => dialog.close(); // gives the focus back to the field it was in
+		return () => dialog.close();
 	});
 
 	async function signedIn(user: User) {
 		if (user.id === owner) {
 			await loadMe().catch(() => {}); // the page goes on with what it knew
+			el.close(); // while it is on the page: the focus goes back to the field it was in
 			signedOut.reason = null;
 			return;
 		}

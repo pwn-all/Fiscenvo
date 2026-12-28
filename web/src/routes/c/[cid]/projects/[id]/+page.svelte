@@ -184,7 +184,7 @@
 							<button type="button" class="list-item row-btn" disabled={!editable(e)} onclick={() => ((entry = e), (entryOpen = true))}>
 								<span class="when small muted">{date(e.date)}</span>
 								<span class="grow stack tiny">
-									<span class="strong ellipsis">{[e.task, e.description].filter(Boolean).join(' · ') || p.name}</span>
+									<span class="strong ellipsis" dir="auto">{[e.task, e.description].filter(Boolean).join(' · ') || p.name}</span>
 									<span class="small muted">{e.user_name ?? ''}</span>
 								</span>
 								{#if e.running_since}<span class="badge accent">{t('pj.running')}</span>
@@ -212,7 +212,7 @@
 						{#each p.expenses as x (x.id + (x.invoice_id ?? ''))}
 							<li>
 								<a class="list-item row-btn" href="/c/{cid}/expenses?open={x.id}">
-									<span class="grow stack tiny"><span class="strong ellipsis">{x.supplier_name}</span><span class="small muted ellipsis">{date(x.date)} · {x.description}</span></span>
+									<span class="grow stack tiny"><span class="strong ellipsis" dir="auto">{x.supplier_name}</span><span class="small muted ellipsis" dir="auto">{date(x.date)} · {x.description}</span></span>
 									{#if x.invoice_id}<span class="badge ok">{t('pj.billed')}</span>{/if}
 									<span class="num">{money(x.net_aed)}</span>
 								</a>
