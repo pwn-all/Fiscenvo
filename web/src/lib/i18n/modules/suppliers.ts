@@ -252,6 +252,9 @@ export const en = {
 	'sup.office_dealt_hint': 'The address this purchase was dealt with; the purchase keeps a copy.',
 	'spay.bills_total': 'Bills',
 	'spay.credits_off': 'Credit notes set off',
+	'sup.same_trn': '{name} has this TRN',
+	'sup.same_trn_body': 'Members of a VAT group share one TRN. Is the new supplier another company, with bank details of its own? Cancel opens the profile that is already there.',
+	'sup.same_trn_new': 'Another company',
 } as const;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -505,4 +508,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'sup.office_dealt_hint': 'العنوان الذي تمت معالجة عملية الشراء من خلاله؛ ويحتفظ الشراء بنسخة منه.',
 	'spay.bills_total': 'الفواتير',
 	'spay.credits_off': 'تسوية إشعارات دائنة',
+	'sup.same_trn': 'لدى {name} رقم التسجيل الضريبي هذا',
+	'sup.same_trn_body': 'يتشارك أعضاء المجموعة الضريبية رقم تسجيل ضريبي واحدًا. هل المورد الجديد شركة أخرى لها بيانات مصرفية خاصة بها؟ يؤدي الإلغاء إلى فتح الملف الموجود بالفعل.',
+	'sup.same_trn_new': 'شركة أخرى',
 };

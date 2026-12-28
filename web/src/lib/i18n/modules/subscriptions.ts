@@ -41,7 +41,9 @@ export const en = {
 	'sub.list': 'Subscriptions',
 	'sub.none': 'No subscription yet: on a recurring invoice, tick A subscription.',
 	'pt.subscriptions': 'Your subscriptions',
-	'pt.sub_next': 'Next invoice {date}'
+	'pt.sub_next': 'Next invoice {date}',
+	'err.pending_currency': 'A plan change still waits for the next invoice in the present currency. Change the currency once that invoice is made.',
+	'err.credit_exceeds_period': 'The issued invoices of this period come to less than this change takes back. Issue the invoice of the last change first, or change the plan without billing the difference.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -85,5 +87,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'sub.list': 'الاشتراكات',
 	'sub.none': 'لا يوجد اشتراك حتى الآن: في الفاتورة المتكررة، ضع علامة على «اشتراك».',
 	'pt.subscriptions': 'اشتراكاتك',
-	'pt.sub_next': 'الفاتورة التالية {date}'
+	'pt.sub_next': 'الفاتورة التالية {date}',
+	'err.pending_currency': 'لا يزال هناك تغيير في الخطة ينتظر الفاتورة التالية بالعملة الحالية. غيّر العملة بعد إنشاء تلك الفاتورة.',
+	'err.credit_exceeds_period': 'مجموع الفواتير الصادرة لهذه الفترة أقل مما يعيده هذا التغيير. أصدر فاتورة التغيير الأخير أولًا، أو غيّر الخطة دون فوترة الفرق.',
 };

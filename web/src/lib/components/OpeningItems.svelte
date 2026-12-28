@@ -20,6 +20,8 @@
 		customers_new: number;
 		already: number;
 		amount: string;
+		/** Contacts found by TRN whose customer goes by another name. */
+		matched?: { contact: string; customer: string | null }[];
 		checks: { account: string; journal: string; documents: string; difference: string; matches: boolean };
 	};
 
@@ -212,6 +214,9 @@
 				<dd class="num"><span class="badge {report.checks.matches ? 'ok' : 'warn'}">{money(report.checks.difference)}</span></dd>
 			</dl>
 			{#if !report.checks.matches}<p class="alert warn small">{t('ob.mismatch')}</p>{/if}
+			{#if report.matched?.length}
+				<ul class="alert warn small">{#each report.matched as m (m.contact)}<li>{t('ob.matched', { contact: m.contact, customer: m.customer ?? '' })}</li>{/each}</ul>
+			{/if}
 			<p class="small muted">{t('ob.safeguards')}</p>
 		</div>
 		<div class="row end">

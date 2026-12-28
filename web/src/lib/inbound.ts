@@ -1,4 +1,9 @@
-// Inbound supplier e-invoice API types (backend/src/inbound.rs).
+// Inbound supplier e-invoice API types (backend/src/inbound.rs) and what the form sends of them.
+import { decimalInput } from './calc.ts';
+import { isDecimal } from './validators.ts';
+import type { Dims } from './dimensions.ts';
+import type { EmployeeBenefit } from './types.ts';
+
 export type InboundStatus = 'ready' | 'invalid' | 'converted' | 'dismissed';
 export type InboundSummary = {
 	id: string;
@@ -66,5 +71,69 @@ export type InboundDetail = InboundSummary & {
 	/** Open orders of this supplier to choose from, when its reference names none of ours. */
 	order_choices?: OrderMatch[];
 	/** The expected bill of a recurring schedule it most likely is: converting it with `replaces` books it instead. */
-	expected_bill?: { id: string; date: string; description: string; net_amount: string; currency: string } | null;
+	expected_bill?: { id: string; date: string; description: string; supplier_name: string; net_amount: string; currency: string; kept: Kept } | null;
+	/** The document names no currency, or its amounts are in another one: the user says which (`ConvertChoices.currency`). */
+	currency_unsure?: boolean;
 };
+
+/** What a person had confirmed about the expected bill: the invoice that replaces it takes it over (inbound.rs `Kept`). */
+export type Kept = {
+	service_start: string | null;
+	service_end: string | null;
+	project_id: string | null;
+	dims: Dims;
+	private_percent: string;
+	connected_person: boolean;
+	intended_payment_method: string | null;
+	custom_fields: Record<string, unknown>;
+	/** One for each line of the invoice, or one for all. */
+	lines: {
+		category: string | null;
+		account: string | null;
+		project_id: string | null;
+		dims: Dims;
+		deductibility: string | null;
+		attribution: string | null;
+		recoverable_percent: string | null;
+		employee_benefit: EmployeeBenefit | null;
+	}[];
+};
+
+const blanks = <T extends object>(o: T, from: unknown, to: unknown) =>
+	Object.fromEntries(Object.entries(o).map(([k, v]) => [k, v === from ? to : v])) as T;
+/** For the form, whose empty fields are '' and not null; `keptInput` turns them back. */
+export const keptForm = (k: Kept): Kept => ({ ...blanks(k, null, ''), lines: k.lines.map((l) => ({ ...blanks(l, null, ''), employee_benefit: l.employee_benefit })) });
+export const keptInput = (k: Kept): Kept => ({
+	...blanks(k, '', null),
+	private_percent: decimalInput(k.private_percent).trim() || '0',
+	lines: k.lines.map((l) => ({ ...blanks(l, '', null), recoverable_percent: decimalInput(l.recoverable_percent ?? '').trim() || null }))
+});
+
+export type ConvertChoices = { category: string; treatment: string; exchange_rate: string; customs: string; import_value: string; currency: string };
+
+/** A rate or value that reads as no number (yet): nothing is booked with it. */
+export const unreadable = (c: ConvertChoices) =>
+	[c.exchange_rate, c.treatment === 'import_goods' ? c.import_value : ''].some((v) => v.trim() && !isDecimal(decimalInput(v).trim(), 12));
+
+/** What the form says about the purchase, for its preview and its conversion alike: a rate or value still being typed is
+ * left out, and so is what the document says itself. */
+export function convertChoices(c: ConvertChoices, d: InboundDetail): Record<string, string> {
+	const out: Record<string, string> = {};
+	const currency = c.currency || d.parsed?.currency;
+	if (d.currency_unsure && c.currency) out.currency = c.currency;
+	const rate = decimalInput(c.exchange_rate).trim();
+	if (currency !== 'AED' && isDecimal(rate, 12) && Number(rate) !== Number(d.parsed?.exchange_rate ?? 0)) out.exchange_rate = rate;
+	// A document our customer raised for us is booked as our sale: no purchase options apply.
+	if (d.raised_by_buyer) return out;
+	if (c.category) out.category = c.category;
+	if (c.treatment) out.treatment = c.treatment;
+	if (c.treatment === 'import_goods') {
+		if (c.customs && c.customs !== 'reverse_charge') out.customs = c.customs;
+		const value = decimalInput(c.import_value).trim();
+		if (c.customs !== 'suspended' && isDecimal(value, 12)) out.import_value = value;
+	}
+	return out;
+}
+
+/** A failed check, or lines that do not come to the supplier's totals: booked only with a reason. */
+export const needsReason = (d: InboundDetail) => !!d.blocking?.length || d.totals_match === false;

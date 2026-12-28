@@ -158,12 +158,12 @@ export function fitsBill(p: Pick<Supplier, 'name' | 'trn'>, b: { supplier_name: 
 	return p.trn && b.supplier_trn ? p.trn === b.supplier_trn : fold(p.name) === fold(b.supplier_name);
 }
 
-/** The profiles an order's supplier can be: the one with its TRN, else those of its name (`suppliers::order_profiles`). */
+/** The profiles an order's supplier can be; just the one with its TRN and name where there is one (`suppliers::order_profiles`). */
 export function orderProfiles(profiles: Supplier[], s: { name: string; trn?: string | null }): Supplier[] {
 	const saved = profiles.filter((p) => p.id);
 	const trn = s.trn?.replace(/\s/g, '');
-	const own = trn ? saved.filter((p) => p.trn === trn) : [];
-	return own.length ? own : saved.filter((p) => fitsBill(p, { supplier_name: s.name, supplier_trn: trn || null }));
+	const own = saved.filter((p) => trn && p.trn === trn && fold(p.name) === fold(s.name));
+	return own.length === 1 ? own : saved.filter((p) => fitsBill(p, { supplier_name: s.name, supplier_trn: trn || null }));
 }
 
 /** A bill's payee: linked to an existing profile, or else the profiles an admin may link it to. */

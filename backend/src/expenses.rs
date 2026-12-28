@@ -679,7 +679,7 @@ pub(crate) fn self_assessed_vat(net: Decimal, currency: &str) -> Decimal {
 /// What the purchase form fills in for a line when nobody types it (`suggestVat` on the web; both are tested on
 /// `tests/fixtures/purchase_vat.json`): 5% of the net, of goods imported their customs value with freight, insurance and
 /// duty (Decree-Law Art. 35(1)), nothing where the treatment bears no VAT.
-fn usual_vat(l: &PurchaseLine, currency: &str) -> Decimal {
+pub(crate) fn usual_vat(l: &PurchaseLine, currency: &str) -> Decimal {
     let base = l.import_value.filter(|_| l.treatment == "import_goods").unwrap_or(l.net_amount);
     match (l.treatment.as_str(), l.customs.as_str()) {
         ("import_goods", "suspended") => Decimal::ZERO,
@@ -690,7 +690,7 @@ fn usual_vat(l: &PurchaseLine, currency: &str) -> Decimal {
 }
 
 /// Whether a line's input tax is blocked unless somebody says otherwise (Executive Regulation Art. 53(1)).
-fn usually_blocked(l: &PurchaseLine) -> bool {
+pub(crate) fn usually_blocked(l: &PurchaseLine) -> bool {
     let excepted = l.employee_benefit.as_ref().is_some_and(|b| b.exception != "none");
     BLOCKED_CATEGORIES.contains(&l.category.as_str()) && !(l.category == "employee_benefits" && excepted)
 }
@@ -3137,7 +3137,8 @@ async fn confirm(
 }
 
 /// The expected bill a supplier invoice most likely is (same supplier: TRN, else name; same currency; net within 1%,
-/// at least 1.00), for the incoming e-invoice to replace.
+/// at least 1.00), for the incoming e-invoice to replace. Members of a VAT group share a TRN: one of the invoice's name
+/// comes first.
 pub async fn expected_for(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3145,7 +3146,7 @@ pub async fn expected_for(
     name: &str,
     currency: &str,
     net: Decimal,
-) -> AppResult<Option<Value>> {
+) -> AppResult<Option<StoredExpense>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'expected' \
          ORDER BY date LIMIT 200"
@@ -3154,22 +3155,17 @@ pub async fn expected_for(
     .fetch_all(&st.db)
     .await?;
     let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
-    let mut best: Option<(Decimal, StoredExpense)> = None;
+    let mut best: Option<((bool, Decimal), StoredExpense)> = None;
     for r in &rows {
         let e = decode(ctx, r)?;
-        let same = match (trn, e.data.supplier_trn.as_deref()) {
-            (Some(a), Some(b)) => a == b,
-            _ => v::fold(&e.data.supplier_name) == v::fold(name),
-        };
+        let same = crate::suppliers::same(trn, name, e.data.supplier_trn.as_deref(), &e.data.supplier_name);
         let gap = (e.data.net_amount - net).abs();
-        if same && e.data.currency == currency && gap <= tolerance && best.as_ref().is_none_or(|(g, _)| gap < *g) {
-            best = Some((gap, e));
+        let rank = (v::fold(&e.data.supplier_name) != v::fold(name), gap);
+        if same && e.data.currency == currency && gap <= tolerance && best.as_ref().is_none_or(|(b, _)| rank < *b) {
+            best = Some((rank, e));
         }
     }
-    Ok(best.map(|(_, e)| {
-        json!({ "id": e.id, "date": e.data.date, "description": e.data.description, "net_amount": e.data.net_amount,
-                "currency": e.data.currency, "service_start": e.data.service_start, "service_end": e.data.service_end })
-    }))
+    Ok(best.map(|(_, e)| e))
 }
 
 /// `409 period_locked` unless every date `data` posts on is open: its date and, on either basis, its payment and

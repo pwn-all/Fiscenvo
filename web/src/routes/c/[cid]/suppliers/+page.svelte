@@ -8,7 +8,8 @@
 	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import type { Supplier } from '#lib/suppliers.ts';
+	import { fold, type Supplier } from '#lib/suppliers.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -63,7 +64,11 @@
 	async function create(body: Draft, fields?: Values) {
 		busy = true;
 		try {
-			const made = await post<Supplier>(`/api/companies/${cid}/suppliers`, { ...body, trn: body.trn?.trim() || null, custom_fields: fields });
+			const send = (allow_duplicate: boolean) =>
+				post<Supplier>(`/api/companies/${cid}/suppliers`, { ...body, trn: body.trn?.trim() || null, custom_fields: fields, allow_duplicate });
+			let made = await send(false);
+			// The profile with this TRN goes by another name: the same company, or another member of its VAT group.
+			if (body.trn?.trim() && fold(made.name) !== fold(body.name) && (await ask({ title: t('sup.same_trn', { name: made.name }), body: t('sup.same_trn_body'), confirm: t('sup.same_trn_new') }))) made = await send(true);
 			pending = null;
 			await goto(`/c/${cid}/suppliers/${made.id}`);
 		} catch (e) {

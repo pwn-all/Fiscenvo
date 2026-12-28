@@ -148,9 +148,11 @@ removed. Uploads are rate limited (100 per user per hour). A contract is with a 
 Terms: title, parties, subject, value and currency, start and end date, renewal (`none`, `auto`,
 `manual`), notice period in days and status (`active`, `terminated`; an active contract past its end
 date reads as `expired`). Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
-contracts (each is checked to exist, at most 200). An edit is partial: a field left out keeps its
+contracts (each is checked to exist, at most 200). A contract and its invoices are the same customer's: another's
+invoice is refused (`422 invoice_ids: other_customer`), and a link goes when the contract or the draft invoice is given
+to another customer. An edit is partial: a field left out keeps its
 value, while `null` or an empty string clears it (the end date and notice period with their reminder).
-An invoice a customer contract links takes, when issued, the contract's title as its contract reference and its
+An invoice linked to a contract of its customer takes, when issued, the contract's title as its contract reference and its
 value when in the invoice's currency (PINT AE IBT-012 and BTAE-05, [E-INVOICING.md](E-INVOICING.md#continuous-supplies-and-summary-invoices)),
 unless its draft names a contract; keep the value current after a change of the contract (MoF guidelines §12.2(18)).
 

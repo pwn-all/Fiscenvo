@@ -165,7 +165,7 @@ pub struct Parsed {
 }
 
 /// Raised whenever `parse_ubl` reads or checks more: a ready document read before is read again once (`InboundDoc::refresh`).
-const PARSER: u16 = 3;
+const PARSER: u16 = 4;
 
 impl Parsed {
     /// Its date of supply (IBT-007) when an invoice states one before its issue date; a credit note counts on its own
@@ -275,6 +275,18 @@ fn error_code(error: &str) -> Option<&'static str> {
 /// Parses a UBL 2.1 invoice or credit note (PINT AE or any UBL profile) and checks its arithmetic.
 /// The XML parser refuses DTDs, so external entities can never be fetched.
 pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
+    parse_ubl_in(xml, None)
+}
+
+/// The document names no currency, or its amounts are in another one: a person says which it is (`parse_ubl_in`).
+const CURRENCY_CHECKS: [&str; 2] = ["currency_missing", "currency_conflict"];
+
+fn currency_unsure(p: &Parsed) -> bool {
+    p.checks.iter().any(|c| CURRENCY_CHECKS.contains(&c.as_str()))
+}
+
+/// `parse_ubl` with the currency a person said its amounts are in (`said`).
+fn parse_ubl_in(xml: &str, said: Option<&str>) -> Result<Parsed, String> {
     let doc = v::xml(xml).map_err(|e| format!("Not well-formed XML: {e}"))?;
     let root = doc.root_element();
     // A Peppol delivery as received (Flick's inbound XML) wraps the document in a Standard Business Document.
@@ -298,8 +310,26 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     let issue_date = text(at(root, "cbc:IssueDate"))
         .filter(|d| v::parse_date(d).is_some())
         .ok_or("The issue date is missing or invalid")?;
-    let currency =
-        text(at(root, "cbc:DocumentCurrencyCode")).map(|c| c.to_ascii_uppercase()).unwrap_or_else(|| "AED".into());
+    // What the amounts themselves say (`currencyID`), but for the VAT and line totals PINT AE also gives in AED.
+    let labels: std::collections::BTreeSet<String> =
+        el(root, CAC, "LegalMonetaryTotal")
+            .into_iter()
+            .flat_map(|t| t.children())
+            .chain(els(root, CAC, "AllowanceCharge").filter_map(|a| at(a, "cbc:Amount")))
+            .chain(els(root, CAC, line_tag).flat_map(|l| {
+                [at(l, "cbc:LineExtensionAmount"), at(l, "cac:Price/cbc:PriceAmount")].into_iter().flatten()
+            }))
+            .filter_map(|n| n.attribute("currencyID"))
+            .map(|c| c.trim().to_ascii_uppercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+    let stated =
+        said.map(str::to_string).or_else(|| text(at(root, "cbc:DocumentCurrencyCode"))).map(|c| c.to_ascii_uppercase());
+    // Without one it is shown in the currency its amounts agree on, and waits for a person.
+    let currency = stated
+        .clone()
+        .or_else(|| labels.first().filter(|_| labels.len() == 1).cloned())
+        .unwrap_or_else(|| "AED".into());
     let supplier = party(at(root, "cac:AccountingSupplierParty/cac:Party"), false);
     if supplier.name.is_empty() {
         return Err("The supplier name is missing".into());
@@ -340,10 +370,18 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     let mut tax = None;
     let mut tax_aed = None;
     let mut taxes = Vec::new();
+    let tax_currency = |t: Node| {
+        let label = el(t, CBC, "TaxAmount").and_then(|a| a.attribute("currencyID"));
+        label.unwrap_or(&currency).to_ascii_uppercase()
+    };
+    // The VAT of the document is the one in its currency, else (its amounts name another) the one labelled as they are.
+    let own = els(root, CAC, "TaxTotal").map(tax_currency).find(|c| *c == currency || labels.contains(c));
+    let own =
+        if els(root, CAC, "TaxTotal").any(|t| tax_currency(t) == currency) { Some(currency.clone()) } else { own };
     for t in els(root, CAC, "TaxTotal") {
         let total = el(t, CBC, "TaxAmount");
-        let cur = total.and_then(|a| a.attribute("currencyID")).unwrap_or(&currency).to_ascii_uppercase();
-        if cur == currency && tax.is_none() {
+        let cur = tax_currency(t);
+        if Some(&cur) == own.as_ref() && tax.is_none() {
             tax = amount(total);
             taxes = els(t, CAC, "TaxSubtotal")
                 .map(|s| TaxLine {
@@ -415,6 +453,8 @@ pub fn parse_ubl(xml: &str) -> Result<Parsed, String> {
     flag(supplier.trn.as_deref().is_some_and(|t| !v::is_trn(t)), "supplier_trn_invalid");
     flag(supplier.trn.is_none() && tax > Decimal::ZERO, "supplier_trn_missing");
     flag(currency != "AED" && exchange_rate.is_none(), "exchange_rate_missing");
+    flag(stated.is_none(), "currency_missing");
+    flag(said.is_none() && labels.iter().any(|l| *l != currency), "currency_conflict");
     let type_code = text(el(root, CBC, type_tag));
     let profile = text(at(root, "cbc:CustomizationID"));
     // PINT AE documents (urn:peppol:pint:billing-1@ae-1, selfbilling-1@ae-1) have the UAE's types only; any other
@@ -538,9 +578,12 @@ fn blocking_error(p: &Parsed, blocked: &[String]) -> AppError {
 }
 
 /// The checks that stop a conversion until a person confirms it with a reason (docs/INBOUND.md "Checks"): amounts
-/// that do not add up, a buyer that is not this company, a PINT AE document of a type it does not have. The others
+/// that do not add up, a buyer that is not this company, a PINT AE document of a type it does not have, a currency that is
+/// missing or contradicts the amounts (a person says which it is: `ConvertIn::currency`). The others
 /// (`supplier_trn_*`, `exchange_rate_missing`, `not_pint_ae`) are for review.
-pub const BLOCKING: [&str; 10] = [
+pub const BLOCKING: [&str; 12] = [
+    "currency_missing",
+    "currency_conflict",
     "lines_total",
     "tax_base",
     "tax_exclusive",
@@ -945,6 +988,33 @@ fn purchase_lines(
         .collect()
 }
 
+/// Goods booked as imported: the VAT the company accounts for itself on their customs value (Decree-Law Art. 35, 48), the
+/// invoice's own amounts without one, and none while customs holds them (`customs` "suspended"). The supplier is owed
+/// what it invoiced: VAT paid to customs is a purchase of its own, a release (`ExpenseData::customs_release`).
+fn imported(data: &mut ExpenseData, customs: Option<&str>, value: Option<Decimal>) {
+    let currency = data.currency.clone();
+    let mut lines = data.as_lines();
+    let goods = |l: &expenses::PurchaseLine| l.treatment == "import_goods";
+    let whole: Decimal = lines.iter().filter(|l| goods(l)).map(|l| l.net_amount).sum();
+    let mut share = crate::calc::running_shares(value.unwrap_or_default(), whole);
+    let mut first = true;
+    for l in lines.iter_mut().filter(|l| goods(l)) {
+        l.customs = customs.unwrap_or("reverse_charge").into();
+        // Shared by what the lines cost; goods sent free of charge have a value all the same, on the first line.
+        l.import_value = value.filter(|_| l.customs != "suspended").map(|v| match whole.is_zero() {
+            true if first => v,
+            true => Decimal::ZERO,
+            false => share(l.net_amount),
+        });
+        l.vat_amount = expenses::usual_vat(l, &currency);
+        first = false;
+    }
+    if !first {
+        data.lines = lines;
+        data.normalize();
+    }
+}
+
 /// The purchase a parsed supplier e-invoice records: supplier, TRN, number, amounts and VAT treatment, with the
 /// category and treatment suggested unless given. Also books the self-billed invoices the company raises for
 /// its suppliers (`invoices::issue_in_series`).
@@ -1016,6 +1086,7 @@ pub fn expense_from(
         data.vat_amount = Decimal::ZERO;
     }
     data.normalize();
+    imported(&mut data, None, None);
     data
 }
 
@@ -1122,6 +1193,16 @@ impl InboundDoc {
             return (uuid.clone(), Some(endpoint.clone()));
         }
         (crypto::hex(&crypto::sha256(self.xml.as_bytes())), None)
+    }
+
+    /// The document read in the currency a person said, when it does not say itself.
+    fn read_in(&self, currency: Option<&str>) -> AppResult<Parsed> {
+        let p = self.parsed.clone().ok_or_else(AppError::not_found)?;
+        match currency.map(|c| c.trim().to_ascii_uppercase()).filter(|c| !c.is_empty()) {
+            Some(c) if currency_unsure(&p) => parse_ubl_in(&self.xml, Some(&c)).map_err(AppError::internal),
+            Some(c) if c != p.currency => Err(AppError::field("currency", "invalid")),
+            _ => Ok(p),
+        }
     }
 
     fn status(&self) -> &'static str {
@@ -1245,23 +1326,22 @@ impl Stored {
     }
 
     fn detail(&self, dup: Option<Duplicate>, us: &Us) -> Value {
-        self.preview(dup, us, ConvertIn::default())
+        self.preview(dup, us, &ConvertIn::default())
     }
 
-    fn preview(&self, dup: Option<Duplicate>, us: &Us, choices: ConvertIn) -> Value {
+    fn preview(&self, dup: Option<Duplicate>, us: &Us, choices: &ConvertIn) -> Value {
         let mut o = self.summary(dup, us);
-        o["parsed"] = json!(self.doc.parsed);
-        o["tax_base_gaps"] = json!(self.doc.parsed.as_ref().map(tax_base_gaps));
+        let read = self.doc.read_in(choices.currency.as_deref()).ok();
+        o["parsed"] = json!(read);
+        o["tax_base_gaps"] = json!(read.as_ref().map(tax_base_gaps));
+        o["currency_unsure"] = json!(self.doc.parsed.as_ref().is_some_and(currency_unsure));
+        if let Some(checks) = read.as_ref().filter(|_| choices.currency.is_some()).map(|p| checks(p, us)) {
+            (o["blocking"], o["checks"]) = (json!(blocking(&checks)), json!(checks));
+        }
         // A document a customer raised for us is booked as our sale: no purchase to preview.
-        if let Some(p) = self.doc.parsed.as_ref().filter(|p| !raised_by_buyer(p, us)) {
+        if let Some(p) = read.as_ref().filter(|p| !raised_by_buyer(p, us)) {
             o["suggestion"] = json!({ "treatment": suggest_treatment(p), "category": suggest_category(p) });
-            let data = expense_from(
-                p,
-                choices.treatment,
-                choices.category,
-                choices.recoverable_percent,
-                choices.exchange_rate,
-            );
+            let data = choices.purchase(p);
             o["totals_match"] = json!(reconcile(p, &data).is_ok());
             let lines = data.parts();
             o["preview"] = json!(
@@ -1692,7 +1772,7 @@ async fn insert_fetched(
     Ok((done.rows_affected() > 0).then_some(id))
 }
 
-#[derive(Deserialize, Default)]
+#[derive(Deserialize, Default, Clone)]
 #[serde(default)]
 struct ConvertIn {
     category: Option<String>,
@@ -1706,8 +1786,170 @@ struct ConvertIn {
     /// The expected bill (a recurring bill's, `expenses::expected_for`) this invoice is: it goes to the trash as the
     /// invoice is booked, so the cost and its VAT are there once.
     replaces: Option<Uuid>,
+    /// What it takes over from that bill, as the person left it; absent: all the person had confirmed about the bill.
+    kept: Option<Kept>,
+    /// Goods booked as imported: "reverse_charge" (default) or "suspended", and their value for customs in the
+    /// document's currency (`imported`).
+    customs: Option<String>,
+    import_value: Option<Decimal>,
+    /// The currency of a document that names none or whose amounts are in another (`currency_unsure`).
+    currency: Option<String>,
     /// Why it is booked although a blocking check failed (`BLOCKING`): a person's decision, kept in the notes.
     confirm: Option<String>,
+}
+
+impl ConvertIn {
+    /// The choices themselves, before they are worked with.
+    fn check(&self) -> AppResult<()> {
+        let mut e = v::Errors::default();
+        e.opt_text("confirm", &self.confirm, 500);
+        e.opt("currency", &self.currency, |c| v::is_currency(&c.trim().to_ascii_uppercase()), "invalid");
+        if self.exchange_rate.is_some_and(|r| exchange_rate_ok(r).is_none()) {
+            e.add("exchange_rate", "out_of_range");
+        }
+        if let Some(r) = self.recoverable_percent {
+            e.decimal("recoverable_percent", r, Decimal::ZERO, Decimal::ONE_HUNDRED, 2);
+        }
+        let goods = self.treatment.as_deref() == Some("import_goods");
+        // VAT paid at customs is not the supplier's: `imported`.
+        if self.customs.as_deref().is_some_and(|c| !goods || !["reverse_charge", "suspended"].contains(&c)) {
+            e.add("customs", "invalid");
+        }
+        if let Some(value) = self.import_value {
+            e.decimal("import_value", value, Decimal::ZERO, Decimal::from(1_000_000_000), 2);
+            if !goods {
+                e.add("import_value", "invalid");
+            }
+        }
+        e.finish()
+    }
+
+    /// The purchase of `p` with these choices.
+    fn purchase(&self, p: &Parsed) -> ExpenseData {
+        let (treatment, category) = (self.treatment.clone(), self.category.clone());
+        let mut data = expense_from(p, treatment, category, self.recoverable_percent, self.exchange_rate);
+        imported(&mut data, self.customs.as_deref(), self.import_value);
+        data
+    }
+}
+
+/// What a person had confirmed about an expected bill that is not in the supplier's document: the period its cost covers,
+/// where the cost belongs and how it counts for tax. The document that takes the bill's place takes it over (`replaces`).
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct Kept {
+    service_start: Option<String>,
+    service_end: Option<String>,
+    project_id: Option<Uuid>,
+    dims: crate::dimensions::Dims,
+    private_percent: Decimal,
+    connected_person: bool,
+    intended_payment_method: Option<String>,
+    custom_fields: crate::custom_fields::Values,
+    /// One for every line of the document, or one for all of them.
+    lines: Vec<KeptLine>,
+}
+
+/// `None`: as the document's line suggests.
+#[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
+#[serde(default, deny_unknown_fields)]
+struct KeptLine {
+    category: Option<String>,
+    account: Option<String>,
+    project_id: Option<Uuid>,
+    dims: crate::dimensions::Dims,
+    deductibility: Option<String>,
+    attribution: Option<String>,
+    recoverable_percent: Option<Decimal>,
+    employee_benefit: Option<expenses::EmployeeBenefit>,
+}
+
+impl Kept {
+    /// Of the bill `old`, for a document of `lines` lines (its rounding aside): line by line when both have as many,
+    /// else what all lines of the bill agree on.
+    fn of(old: &ExpenseData, lines: usize) -> Self {
+        let line = |l: expenses::PurchaseLine| {
+            let taxed =
+                ExpenseData { treatment: l.treatment.clone(), customs: l.customs.clone(), ..Default::default() };
+            KeptLine {
+                category: Some(l.category),
+                account: l.account,
+                project_id: l.project_id,
+                dims: l.dims,
+                deductibility: l.deductibility,
+                attribution: Some(l.attribution),
+                recoverable_percent: taxed.claims_vat().then_some(l.recoverable_percent),
+                employee_benefit: l.employee_benefit,
+            }
+        };
+        let mut all: Vec<KeptLine> = old.as_lines().into_iter().map(line).collect();
+        if all.len() != lines
+            && let Some(mut one) = all.first().cloned()
+        {
+            for l in &all[1..] {
+                one.category = one.category.filter(|x| Some(x) == l.category.as_ref());
+                one.account = one.account.filter(|x| Some(x) == l.account.as_ref());
+                one.project_id = one.project_id.filter(|x| Some(*x) == l.project_id);
+                one.deductibility = one.deductibility.filter(|x| Some(x) == l.deductibility.as_ref());
+                one.attribution = one.attribution.filter(|x| Some(x) == l.attribution.as_ref());
+                one.recoverable_percent = one.recoverable_percent.filter(|x| Some(*x) == l.recoverable_percent);
+                one.employee_benefit = one.employee_benefit.filter(|x| Some(x) == l.employee_benefit.as_ref());
+                if one.dims != l.dims {
+                    one.dims.clear();
+                }
+            }
+            all = vec![one];
+        }
+        Self {
+            service_start: old.service_start.clone(),
+            service_end: old.service_end.clone(),
+            project_id: old.project_id,
+            dims: old.dims.clone(),
+            private_percent: old.private_percent,
+            connected_person: old.connected_person,
+            intended_payment_method: old.intended_payment_method.clone(),
+            custom_fields: old.custom_fields.clone(),
+            lines: all,
+        }
+    }
+
+    /// Lays it over the purchase `data` of `p`; a category or share chosen for the document (`opts`) stands.
+    fn apply(self, data: &mut ExpenseData, p: &Parsed, opts: &ConvertIn) -> AppResult<()> {
+        let mut lines = data.as_lines();
+        let own = own_lines(lines.len(), p);
+        if ![0, 1, own].contains(&self.lines.len()) {
+            return Err(AppError::field("kept.lines", "invalid"));
+        }
+        let one = self.lines.len() == 1;
+        for (i, l) in lines.iter_mut().enumerate() {
+            let Some(k) = self.lines.get(if one { 0 } else { i }).cloned() else { continue };
+            if let Some(c) = k.category.filter(|_| opts.category.is_none()) {
+                l.category = c;
+            }
+            (l.account, l.project_id, l.dims) = (k.account, k.project_id, k.dims);
+            (l.deductibility, l.employee_benefit) = (k.deductibility, k.employee_benefit);
+            if let Some(a) = k.attribution {
+                l.attribution = a;
+            }
+            if opts.recoverable_percent.is_none() {
+                let usual = if expenses::usually_blocked(l) { Decimal::ZERO } else { Decimal::ONE_HUNDRED };
+                l.recoverable_percent = k.recoverable_percent.unwrap_or(usual);
+            }
+        }
+        data.lines = lines;
+        (data.service_start, data.service_end) = (self.service_start, self.service_end);
+        (data.project_id, data.dims) = (self.project_id, self.dims);
+        (data.private_percent, data.connected_person) = (self.private_percent, self.connected_person);
+        data.intended_payment_method = self.intended_payment_method;
+        data.custom_fields = self.custom_fields;
+        data.normalize();
+        Ok(())
+    }
+}
+
+/// The purchase lines of `p` that are its own: all but the rounding of the amount payable, the last one.
+fn own_lines(lines: usize, p: &Parsed) -> usize {
+    lines - usize::from(!round2(p.rounding).is_zero())
 }
 
 async fn convert(
@@ -1717,6 +1959,7 @@ async fn convert(
     opts: ConvertIn,
 ) -> AppResult<(Stored, expenses::StoredExpense)> {
     ctx.require(Role::Accountant)?;
+    opts.check()?;
     let (all, expenses_list) = with_duplicates(st, ctx).await?;
     let pos = all.iter().position(|s| s.id == id).ok_or_else(AppError::not_found)?;
     let item = &all[pos];
@@ -1726,7 +1969,10 @@ async fn convert(
             "Only a readable invoice that is not converted yet can become an expense",
         ));
     }
-    let p = item.doc.parsed.as_ref().expect("ready documents are parsed");
+    let p = &item.doc.read_in(opts.currency.as_deref())?;
+    if currency_unsure(p) {
+        return Err(AppError::field("currency", "required"));
+    }
     let us = Us::load(st, ctx).await?;
     if raised_by_buyer(p, &us) {
         return Err(AppError::conflict(
@@ -1744,7 +1990,6 @@ async fn convert(
         None
     };
     let mut blocked = blocking(&checks(p, &us));
-    e_reason(&opts.confirm)?;
     // A reason, not a blank: the person's decision is what the notes and the audit trail keep.
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     if !blocked.is_empty() && confirm.is_none() {
@@ -1753,7 +1998,24 @@ async fn convert(
     if !opts.allow_duplicate && item.duplicate(&all, &expenses_list).is_some() {
         return Err(AppError::conflict("duplicate", "This invoice looks like one that is already recorded"));
     }
-    let mut data = expense_from(p, opts.treatment, opts.category, opts.recoverable_percent, opts.exchange_rate);
+    let mut data = opts.purchase(p);
+    let old = match opts.replaces {
+        Some(old) => match expenses::load_one(st, ctx, old).await {
+            Ok(e) if e.approval.as_deref() == Some("expected") => Some(e),
+            Ok(_) | Err(AppError::Api { code: "not_found", .. }) => {
+                return Err(AppError::field("replaces", "invalid"));
+            }
+            Err(e) => return Err(e),
+        },
+        None => None,
+    };
+    if let Some(old) = &old {
+        let kept = opts.kept.clone().unwrap_or_else(|| Kept::of(&old.data, own_lines(data.as_lines().len(), p)));
+        kept.apply(&mut data, p, &opts)?;
+        if data.custom_fields != old.data.custom_fields {
+            crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+        }
+    }
     // Lines that do not add up to the supplier's totals (a rounding of its own, a treatment chosen here): booked as the
     // lines say only with an accountant's reason, kept in the notes and the audit trail like a failed check's.
     if reconcile(p, &data).is_err() {
@@ -1813,6 +2075,13 @@ async fn convert(
     } else {
         None
     };
+    // Kept as it was read with the currency a person named.
+    let resolved = item
+        .doc
+        .parsed
+        .as_ref()
+        .is_some_and(currency_unsure)
+        .then(|| InboundDoc { parsed: Some(p.clone()), ..item.doc.clone() });
     let (mut expense, mut tx) = expenses::insert_tx(st, ctx, data, date, file, opts.allow_duplicate).await?;
     if let Some(credit) = advance {
         let (after, pid) = expenses::apply_in(st, &mut tx, ctx, expense.id, credit, Some(p.prepaid), true).await?;
@@ -1825,26 +2094,29 @@ async fn convert(
         expense = after;
     }
     let done = sqlx::query(
-        "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now() \
+        "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now(), data = coalesce($5, data) \
          WHERE id = $1 AND company_id = $2 AND status = 'ready' AND received_at = $4",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(expense.id)
     .bind(item.received_at)
+    .bind(resolved.as_ref().map(|doc| seal_doc(&ctx.dek, "inbound_invoices", id, doc)))
     .execute(&mut *tx)
     .await?;
     if done.rows_affected() == 0 {
         return Err(AppError::conflict("not_ready", "This invoice was converted or dismissed meanwhile"));
     }
-    if let Some(old) = opts.replaces {
+    if let Some(old) = old {
+        // The version its details were taken from.
         let gone = sqlx::query(
             "UPDATE expenses SET deleted_at = now(), deleted_by = $3 WHERE id = $1 AND company_id = $2 \
-             AND approval = 'expected' AND deleted_at IS NULL",
+             AND approval = 'expected' AND deleted_at IS NULL AND updated_at = $4",
         )
-        .bind(old)
+        .bind(old.id)
         .bind(ctx.id)
         .bind(ctx.auth.user_id)
+        .bind(old.updated_at)
         .execute(&mut *tx)
         .await?;
         if gone.rows_affected() == 0 {
@@ -1855,7 +2127,7 @@ async fn convert(
             "UPDATE recurring_runs SET invoice_id = $2 WHERE invoice_id = $1 \
              AND recurring_id IN (SELECT id FROM recurring WHERE company_id = $3)",
         )
-        .bind(old)
+        .bind(old.id)
         .bind(expense.id)
         .bind(ctx.id)
         .execute(&mut *tx)
@@ -1878,13 +2150,8 @@ async fn convert(
     let mut item = all.into_iter().nth(pos).expect("position is valid");
     item.status = "converted".into();
     item.expense_id = Some(expense.id);
+    item.doc = resolved.unwrap_or(item.doc);
     Ok((item, expense))
-}
-
-fn e_reason(confirm: &Option<String>) -> AppResult<()> {
-    let mut e = v::Errors::default();
-    e.opt_text("confirm", confirm, 500);
-    e.finish()
 }
 
 // ---------------------------------------------------------------------------
@@ -1953,7 +2220,8 @@ async fn read(
     let (all, exp) = with_duplicates(&st, &ctx).await?;
     let s = all.iter().find(|s| s.id == id).ok_or_else(AppError::not_found)?;
     let us = Us::load(&st, &ctx).await?;
-    let mut out = s.preview(s.duplicate(&all, &exp), &us, choices);
+    choices.check()?;
+    let mut out = s.preview(s.duplicate(&all, &exp), &us, &choices);
     if s.status == "ready" {
         advances(&mut out, &exp, &s.doc);
         // The items are the sales area's: a member without it is not shown their names.
@@ -1977,7 +2245,14 @@ async fn read(
         // The expected bill of a recurring schedule it most likely is (B090): converting it with `replaces` books it
         // in its place.
         let (trn, name) = (p.supplier.trn.as_deref(), &p.supplier.name);
-        out["expected_bill"] = json!(expenses::expected_for(&st, &ctx, trn, name, &p.currency, p.tax_exclusive).await?);
+        let expected = expenses::expected_for(&st, &ctx, trn, name, &p.currency, p.tax_exclusive).await?;
+        out["expected_bill"] = json!(expected.map(|e| {
+            let d = &e.data;
+            json!({ "id": e.id, "date": d.date, "description": d.description, "supplier_name": d.supplier_name,
+                    "net_amount": d.net_amount, "currency": d.currency,
+                    // What converting it with `replaces` takes over (`Kept`), to be looked at first.
+                    "kept": Kept::of(d, own_lines(choices.purchase(p).as_lines().len(), p)) })
+        }));
     }
     Ok(Json(out))
 }
@@ -2068,16 +2343,19 @@ async fn convert_sale(
 ) -> AppResult<(Stored, invoices::Stored)> {
     ctx.require(Role::Accountant)?;
     ctx.need(crate::access::Area::Sales, true)?;
+    opts.check()?;
     let (all, expenses_list) = with_duplicates(st, ctx).await?;
     let pos = all.iter().position(|s| s.id == id).ok_or_else(AppError::not_found)?;
     let item = &all[pos];
     if item.status != "ready" {
         return Err(AppError::conflict("not_ready", "Only a readable document that is not booked yet can be booked"));
     }
-    let p = item.doc.parsed.as_ref().expect("ready documents are parsed");
+    let p = &item.doc.read_in(opts.currency.as_deref())?;
+    if currency_unsure(p) {
+        return Err(AppError::field("currency", "required"));
+    }
     let us = Us::load(st, ctx).await?;
     let blocked = blocking(&checks(p, &us));
-    e_reason(&opts.confirm)?;
     let confirm = opts.confirm.as_deref().map(str::trim).filter(|c| !c.is_empty()).map(str::to_string);
     if !blocked.is_empty() && confirm.is_none() {
         return Err(blocking_error(p, &blocked));
@@ -2094,7 +2372,7 @@ async fn convert_sale(
         AppError::conflict("customer_missing", "Identify a single customer with the buyer's TIN or TRN, then book it")
     })?;
     let mut sale = invoices::received_sale(st, ctx, id, p, customer, opts.exchange_rate).await?;
-    let mut doc = item.doc.clone();
+    let mut doc = InboundDoc { parsed: Some(p.clone()), ..item.doc.clone() };
     doc.invoice_id = Some(sale.id);
     doc.confirmed = confirm.clone().filter(|_| !blocked.is_empty());
     let mut tx = ctx.begin(&st.db).await?;
@@ -2258,7 +2536,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "import_inbound_invoice",
-        description: "Turn a received supplier e-invoice into an expense with the XML attached. It bills the open purchase order the invoice names; when `purchase_order_not_matched` is true, tell the user it was booked without one. VAT treatment and category are suggested unless given.",
+        description: "Turn a received supplier e-invoice into an expense with the XML attached. It bills the open purchase order the invoice names; when `purchase_order_not_matched` is true, tell the user it was booked without one. VAT treatment and category are suggested unless given. When several documents have the number, `matches` lists them and nothing is booked: ask the user which one and give its id.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -2267,7 +2545,10 @@ pub const TOOLS: &[Tool] = &[
                 "properties": {
                     "invoice": { "type": "string", "description": "Inbound id or the supplier's invoice number" },
                     "category": { "type": "string", "enum": expenses::CATEGORIES },
-                    "treatment": { "type": "string", "enum": expenses::TREATMENTS }
+                    "treatment": { "type": "string", "enum": expenses::TREATMENTS },
+                    "import_value": { "type": "string", "description": "only with treatment import_goods: the goods' value for customs in the document's currency, when not the invoice's own amount" },
+                    "customs": { "type": "string", "enum": ["reverse_charge", "suspended"], "description": "only with treatment import_goods: suspended for goods customs still holds (no VAT yet)" },
+                    "currency": { "type": "string", "description": "only as the user said it, when the document names no currency or its amounts are in another one (`currency: required`)" }
                 },
                 "required": ["invoice"]
             })
@@ -2316,13 +2597,15 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
         "import_inbound_invoice" => {
             let key = s("invoice").unwrap_or_default();
             let all = load_all(st, ctx).await?;
-            let found = all
-                .iter()
-                .find(|x| {
-                    x.id.to_string() == key
-                        || x.doc.parsed.as_ref().is_some_and(|p| p.number.eq_ignore_ascii_case(&key))
-                })
-                .ok_or_else(AppError::not_found)?;
+            let found = match named(&all, &key)?.as_slice() {
+                [one] => *one,
+                several => {
+                    let us = Us::load(st, ctx).await?;
+                    let matches: Vec<Value> = several.iter().take(20).map(|x| x.summary(None, &us)).collect();
+                    let why = "Several received documents have this number: ask the user which one, then give its id";
+                    return Ok((json!({ "error": "ambiguous", "message": why, "matches": matches }), None));
+                }
+            };
             // The order the supplier named is billed with it. A similar amount alone names none.
             let chosen = found.doc.purchase_order_id;
             let named = found.doc.parsed.as_ref().filter(|p| {
@@ -2339,6 +2622,11 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 category: s("category"),
                 treatment: s("treatment"),
                 purchase_order_id: order.as_ref().map(|o| o.id),
+                import_value: s("import_value")
+                    .map(|x| x.parse().map_err(|_| AppError::field("import_value", "invalid")))
+                    .transpose()?,
+                customs: s("customs"),
+                currency: s("currency"),
                 ..Default::default()
             };
             let (item, expense) = convert(st, ctx, found.id, opts).await?;
@@ -2354,6 +2642,22 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             Ok((out, Some(card)))
         }
         _ => Ok((json!({ "error": "unknown tool" }), None)),
+    }
+}
+
+/// The received documents a person named by id or by the supplier's number, which is no supplier's alone. One dismissed
+/// counts only when it is all there is.
+fn named<'a>(all: &'a [Stored], key: &str) -> AppResult<Vec<&'a Stored>> {
+    if let Some(x) = all.iter().find(|x| x.id.to_string() == key) {
+        return Ok(vec![x]);
+    }
+    let number = |x: &&Stored| x.doc.parsed.as_ref().is_some_and(|p| v::fold(&p.number) == v::fold(key));
+    let found: Vec<&Stored> = all.iter().filter(number).collect();
+    let open: Vec<&Stored> = found.iter().copied().filter(|x| x.status != "dismissed").collect();
+    match (open.is_empty(), found.is_empty()) {
+        (_, true) => Err(AppError::not_found()),
+        (true, _) => Ok(found),
+        _ => Ok(open),
     }
 }
 
@@ -2805,6 +3109,107 @@ mod tests {
             assert_eq!(bill.lines.len(), 2);
             p.lines.reverse();
         }
+    }
+
+    /// Of a bill with other lines than the invoice only what all its lines agree on is taken over; what the person chose
+    /// for the document stands.
+    #[test]
+    fn an_expected_bill_passes_on_what_fits_the_invoice() {
+        let line = |category: &str, account: &str, share: i64| expenses::PurchaseLine {
+            description: category.into(),
+            category: category.into(),
+            account: Some(account.into()),
+            net_amount: dec("50"),
+            recoverable_percent: share.into(),
+            attribution: "residual".into(),
+            ..Default::default()
+        };
+        let old = ExpenseData {
+            service_start: Some("2027-01-01".into()),
+            service_end: Some("2027-03-31".into()),
+            lines: vec![line("rent", "6100", 100), line("utilities", "6100", 40)],
+            ..Default::default()
+        };
+        let invoice = |n: usize| parse_ubl(&invoice_of(&vec![("100.00", "S", "5"); n], "")).unwrap();
+        let taken = |p: &Parsed, opts: &ConvertIn| {
+            let mut data = opts.purchase(p);
+            Kept::of(&old, own_lines(data.as_lines().len(), p)).apply(&mut data, p, opts).unwrap();
+            data.validate().unwrap();
+            data
+        };
+        let two = taken(&invoice(2), &ConvertIn::default());
+        let of = |d: &ExpenseData| {
+            d.as_lines().iter().map(|l| (l.category.clone(), l.recoverable_percent)).collect::<Vec<_>>()
+        };
+        assert_eq!(of(&two), [("rent".to_string(), dec("100")), ("utilities".to_string(), dec("40"))]);
+        let three = taken(&invoice(3), &ConvertIn::default());
+        assert!(of(&three).iter().all(|l| *l == ("other".to_string(), dec("100"))), "the bill's lines differ");
+        assert!(three.lines.iter().all(|l| l.account.as_deref() == Some("6100") && l.attribution == "residual"));
+        assert_eq!(three.service_end.as_deref(), Some("2027-03-31"));
+        let chosen = ConvertIn { category: Some("office".into()), ..Default::default() };
+        assert!(of(&taken(&invoice(2), &chosen)).iter().all(|l| l.0 == "office"));
+        // The rounding of the amount payable is no line of its own to give a tag to.
+        let mut rounded = invoice(2);
+        rounded.rounding = dec("0.01");
+        assert_eq!(of(&taken(&rounded, &ConvertIn::default())).len(), 3);
+    }
+
+    #[test]
+    fn goods_imported_bear_vat_on_their_value_for_customs() {
+        let p = parse_ubl(&invoice_of(&[("7500.00", "O", "0"), ("2500.00", "O", "0")], "")).unwrap();
+        let of = |customs: Option<&str>, value: Option<&str>| {
+            let opts = ConvertIn {
+                treatment: Some("import_goods".into()),
+                recoverable_percent: Some(Decimal::from(60)),
+                customs: customs.map(str::to_string),
+                import_value: value.map(dec),
+                ..Default::default()
+            };
+            opts.check().unwrap();
+            let d = opts.purchase(&p);
+            assert!(reconcile(&p, &d).is_ok() && d.validate().is_ok());
+            let t = d.totals();
+            (t.vat_aed, t.recoverable_vat_aed, t.total_aed)
+        };
+        assert_eq!(of(None, None), (dec("500"), dec("300"), dec("10000")));
+        assert_eq!(of(None, Some("12000")), (dec("600"), dec("360"), dec("10000")));
+        assert_eq!(of(Some("suspended"), None), (dec("0"), dec("0"), dec("10000")));
+        // Goods sent free of charge have a value for customs all the same.
+        let mut free = parse_ubl(&invoice_of(&[("100.00", "O", "0")], "")).unwrap();
+        (free.lines[0].net, free.tax_exclusive, free.tax_inclusive) = (dec("0"), dec("0"), dec("0"));
+        let opts =
+            ConvertIn { treatment: Some("import_goods".into()), import_value: Some(dec("400")), ..Default::default() };
+        assert_eq!(opts.purchase(&free).totals().vat_aed, dec("20"));
+        for wrong in [
+            ConvertIn { customs: Some("paid_at_customs".into()), ..opts.clone() },
+            ConvertIn { treatment: None, ..opts.clone() },
+            ConvertIn { import_value: Some(Decimal::MAX), ..opts.clone() },
+        ] {
+            assert!(wrong.check().is_err());
+        }
+    }
+
+    #[test]
+    fn a_number_names_a_received_document_only_when_it_is_the_only_one() {
+        let stored = |id: u128, number: &str, status: &str| Stored {
+            id: Uuid::from_u128(id),
+            source: "upload".into(),
+            status: status.into(),
+            expense_id: None,
+            received_at: time::OffsetDateTime::UNIX_EPOCH,
+            doc: InboundDoc::new(SAMPLE.replace("SUP-001", number), None),
+        };
+        let all = [
+            stored(1, "47", "ready"),
+            stored(2, "47", "ready"),
+            stored(3, "A-1", "dismissed"),
+            stored(4, "a-1", "ready"),
+        ];
+        let ids = |key: &str| named(&all, key).map(|v| v.iter().map(|x| x.id.as_u128()).collect::<Vec<_>>()).ok();
+        assert_eq!(ids("47"), Some(vec![1, 2]));
+        assert_eq!(ids(&all[1].id.to_string()), Some(vec![2]), "an id first");
+        assert_eq!(ids("A-1"), Some(vec![4]), "a dismissed one is not meant");
+        assert_eq!(ids("48"), None);
     }
 
     #[test]

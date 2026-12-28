@@ -804,6 +804,9 @@ fn state(s: &Stored, due: Option<Date>, today: Date, now: OffsetDateTime) -> Opt
             "to_send"
         });
     }
+    if !e.handed_over() {
+        return Some("refused"); // the FTA has it, the buyer's side refused it
+    }
     let reported = e.reporting.as_ref().is_some_and(|r| ["reported", "not_required"].contains(&r.status.as_str()));
     // Sent with no time kept: by a version before it was, so long before now.
     (!reported && transmitted_at(s).is_none_or(|t| now - t >= Duration::hours(48))).then_some("unconfirmed")

@@ -92,6 +92,14 @@ export const en = {
 	'err.duplicate': 'This invoice looks like one that is already recorded.',
 	'inb.dismiss_q': 'Dismiss this received document?',
 	'inb.dismiss_body': 'It stays in the list as dismissed and can no longer be booked. Dismiss only a duplicate or a document that is not for you.',
+	'inbchk.currency_missing': 'The document does not say its currency.',
+	'inbchk.currency_conflict': 'The amounts are in another currency than the one the document names.',
+	'inb.currency_ask': 'Which currency are the amounts in?',
+	'inb.currency_hint': 'Check the invoice itself or ask the supplier. The document is booked only once you say it.',
+	'inb.kept_title': 'Taken over from the expected bill',
+	'inb.kept_hint': 'You entered these for the expected bill. Change what does not fit this invoice.',
+	'inb.kept_from': 'The cost covers from',
+	'inb.kept_to': 'The cost covers to',
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -187,4 +195,12 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.duplicate': 'تبدو هذه الفاتورة مسجلة من قبل.',
 	'inb.dismiss_q': 'هل تريد تجاهل هذا المستند المستلم؟',
 	'inb.dismiss_body': 'يظل في القائمة كمستند مستبعد ولا يمكن تسجيله بعد ذلك. لا تستبعد إلا المستند المكرر أو المستند الذي لا يخصك.',
+	'inbchk.currency_missing': 'لا يذكر المستند عملته.',
+	'inbchk.currency_conflict': 'المبالغ بعملة غير العملة التي يذكرها المستند.',
+	'inb.currency_ask': 'ما هي عملة المبالغ؟',
+	'inb.currency_hint': 'راجع الفاتورة نفسها أو اسأل المورد. لا يُسجل المستند إلا بعد أن تحددها.',
+	'inb.kept_title': 'مأخوذ من الفاتورة المتوقعة',
+	'inb.kept_hint': 'أدخلت هذه البيانات للفاتورة المتوقعة. غيّر ما لا يناسب هذه الفاتورة.',
+	'inb.kept_from': 'تغطي التكلفة من',
+	'inb.kept_to': 'تغطي التكلفة إلى',
 };

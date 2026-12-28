@@ -373,6 +373,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
     // What the open items already here and the rows to bring in add to the control account, in AED.
     let (mut already, mut brought, mut new) = (0usize, round2(Decimal::ZERO), round2(Decimal::ZERO));
     let mut problems = Errors::default();
+    let mut matched: Vec<Value> = Vec::new();
     if bills {
         let existing: Vec<expenses::StoredExpense> =
             expenses::load_range_all(st, ctx, None, None).await?.into_iter().filter(|x| x.imported.is_some()).collect();
@@ -446,8 +447,19 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
             };
             c.normalize();
             let customer = match index.find(&c) {
-                Some(id) => id,
-                None => {
+                Err(_) => {
+                    problems.add(format!("rows.{i}.contact"), "several_customers");
+                    continue;
+                }
+                Ok(Some(id)) => {
+                    // Found by its TRN under another name: shown, so a person sees whose it becomes.
+                    if index.renamed(id, &c.name) && !matched.iter().any(|m: &Value| m["contact"] == c.name) {
+                        let name = snapshots.get(&id).map(|s| &s.name);
+                        matched.push(json!({ "contact": c.name, "customer": name }));
+                    }
+                    id
+                }
+                Ok(None) => {
                     let id = Uuid::now_v7();
                     index.add(&c, id);
                     snapshots.insert(id, c.clone());
@@ -511,7 +523,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
     p.report = json!({
         "cutover": cutover.to_string(), "kind": req.kind,
         "new": p.invoices.len() + p.expenses.len(), "customers_new": p.customers.len(), "already": already,
-        "amount": new, "checks": { "account": account, "journal": control, "documents": documents,
+        "matched": matched, "amount": new, "checks": { "account": account, "journal": control, "documents": documents,
                                    "difference": difference, "matches": difference.abs() <= TOLERANCE },
     });
     Ok(p)

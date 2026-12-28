@@ -682,18 +682,57 @@ pub fn eliminated_pl(
         .collect()
 }
 
-/// Intercompany documents of member `i`: sales to a customer, and costs from a supplier, whose TRN
-/// is another member's.
-pub(crate) fn intercompany(books: &Books, i: usize, trns: &[Option<String>]) -> HashMap<Uuid, (usize, bool)> {
-    let member = |trn: Option<&str>| {
-        let trn = trn.map(str::trim).filter(|t| !t.is_empty())?;
-        trns.iter().enumerate().position(|(j, t)| j != i && t.as_deref() == Some(trn))
+/// What the documents of the others know a member by. Members of a VAT group share its TRN, each with its own TIN.
+#[derive(Clone)]
+pub(crate) struct Identity {
+    trn: Option<String>,
+    tin: Option<String>,
+    names: Vec<String>,
+}
+
+impl Identity {
+    pub(crate) fn of(p: &crate::company::CompanyProfile) -> Self {
+        let names = [Some(&p.legal_name), p.trade_name.as_ref()].into_iter().flatten().map(|n| v::fold(n)).collect();
+        Self { trn: p.trn.clone(), tin: p.tin.clone(), names }
+    }
+}
+
+/// The member a document of member `i` names by TRN: of several with it the one of its TIN, else of its name; `Err` with
+/// the first of them when neither tells which.
+fn counterpart(
+    members: &[Identity],
+    i: usize,
+    trn: Option<&str>,
+    tin: Option<&str>,
+    name: &str,
+) -> Result<Option<usize>, usize> {
+    let Some(trn) = trn.map(str::trim).filter(|t| !t.is_empty()) else { return Ok(None) };
+    let same: Vec<usize> = (0..members.len()).filter(|j| *j != i && members[*j].trn.as_deref() == Some(trn)).collect();
+    let [first, _, ..] = same.as_slice() else { return Ok(same.first().copied()) };
+    let only = |fits: &dyn Fn(&Identity) -> bool| {
+        let mut found = same.iter().copied().filter(|j| fits(&members[*j]));
+        found.next().filter(|_| found.next().is_none())
     };
-    let sales = books
-        .invoices()
+    tin.and_then(|t| only(&|m| m.tin.as_deref() == Some(t)))
+        .or_else(|| only(&|m| m.names.contains(&v::fold(name))))
+        .map(Some)
+        .ok_or(*first)
+}
+
+/// Intercompany documents of member `i`: sales to a customer, and costs from a supplier, whose TRN is another member's. A
+/// document that does not say which of a VAT group's members it means is the group's all the same: it is set against
+/// the first of them, and the reconciliation shows the pair that does not agree.
+pub(crate) fn intercompany(books: &Books, i: usize, members: &[Identity]) -> HashMap<Uuid, (usize, bool)> {
+    let member =
+        |trn: Option<&str>, tin: Option<&str>, name: &str| counterpart(members, i, trn, tin, name).unwrap_or_else(Some);
+    let sales = books.invoices().iter().filter_map(|s| {
+        let c = &s.doc.customer.as_ref()?.data;
+        Some((s.id, (member(c.trn.as_deref(), c.tin.as_deref(), c.legal_name())?, true)))
+    });
+    let costs = books
+        .expenses()
         .iter()
-        .filter_map(|s| Some((s.id, (member(s.doc.customer.as_ref()?.data.trn.as_deref())?, true))));
-    let costs = books.expenses().iter().filter_map(|e| Some((e.id, (member(e.data.supplier_trn.as_deref())?, false))));
+        .filter_map(|e| Some((e.id, (member(e.data.supplier_trn.as_deref(), None, &e.data.supplier_name)?, false))));
     sales.chain(costs).collect()
 }
 
@@ -769,6 +808,7 @@ struct Member {
     ctx: CompanyCtx,
     name: String,
     trn: Option<String>,
+    identity: Identity,
     books: Books,
     postings: Vec<Posting>,
 }
@@ -955,7 +995,14 @@ async fn load_members(
         let books = Books::load(st, &ctx).await?;
         let postings = books.group_postings(basis);
         ctx.audit(&st.db, "consolidation.report", json!({ "group_id": gid, "report": kind })).await;
-        out.push(Member { ctx, name: profile.display_name().to_string(), trn: profile.trn.clone(), books, postings });
+        out.push(Member {
+            ctx,
+            name: profile.display_name().to_string(),
+            trn: profile.trn.clone(),
+            identity: Identity::of(&profile),
+            books,
+            postings,
+        });
     }
     Ok(out)
 }
@@ -984,11 +1031,11 @@ async fn reconcile(
         drafts.extend(crate::inbound::mirrored(&st, &ctx).await?);
     }
     let members = load_members(&st, &auth, id, &g, "intercompany", Basis::Accrual).await?;
-    let trns: Vec<_> = members.iter().map(|m| m.trn.clone()).collect();
+    let ids: Vec<_> = members.iter().map(|m| m.identity.clone()).collect();
     let mut pairs = BTreeMap::<(usize, usize), (Decimal, Decimal)>::new();
     let mut docs = BTreeMap::<(usize, usize, String, bool), Value>::new();
     for (i, m) in members.iter().enumerate() {
-        let links = intercompany(&m.books, i, &trns);
+        let links = intercompany(&m.books, i, &ids);
         for p in m.postings.iter().filter(|p| p.date <= on) {
             let Some(&(j, sale)) = p.source_id.and_then(|id| links.get(&id)) else { continue };
             let pair = pairs.entry(if sale { (i, j) } else { (j, i) }).or_default();
@@ -1058,9 +1105,10 @@ async fn mirror(
         let c = CompanyCtx::load(&st, auth.clone(), cid).await.map_err(|_| AppError::forbidden())?;
         c.require(Role::Accountant)?;
         c.need(crate::access::Area::Accounting, false)?;
-        companies.push((c.profile(&st.db).await?.trn, c));
+        companies.push((Identity::of(&c.profile(&st.db).await?), c));
     }
-    for (_, seller) in &companies {
+    let (ids, companies): (Vec<Identity>, Vec<CompanyCtx>) = companies.into_iter().unzip();
+    for (i, seller) in companies.iter().enumerate() {
         let sale = match invoices::load(&st, seller, invoice).await {
             Err(AppError::Api { code: "not_found", .. }) => continue,
             other => other?,
@@ -1069,12 +1117,11 @@ async fn mirror(
         if !sale.issued() || sale.doc.einvoice.sent() || sale.doc.input.agent() {
             return Err(AppError::field("invoice", "invalid"));
         }
-        let trn = sale.doc.customer.as_ref().and_then(|b| b.data.trn.as_ref()).ok_or_else(AppError::not_found)?;
-        let mut buyers = companies.iter().filter(|(t, c)| c.id != seller.id && t.as_ref() == Some(trn));
-        let (_, buyer) = buyers.next().ok_or_else(AppError::not_found)?;
-        if buyers.next().is_some() {
-            return Err(AppError::field("buyer", "ambiguous"));
-        }
+        let c = &sale.doc.customer.as_ref().ok_or_else(AppError::not_found)?.data;
+        let buyer = counterpart(&ids, i, c.trn.as_deref(), c.tin.as_deref(), c.legal_name())
+            .map_err(|_| AppError::field("buyer", "ambiguous"))?
+            .map(|j| &companies[j])
+            .ok_or_else(AppError::not_found)?;
         buyer.need(crate::access::Area::Purchases, true)?;
         let Some(lease) = crate::try_lock(&st.db, &format!("einvoices-in:{}", buyer.id)).await? else {
             return Err(AppError::conflict("inbox_busy", "The buyer's inbox is busy: try again in a moment"));
@@ -1532,14 +1579,14 @@ impl Stock {
 pub(crate) async fn eliminations(
     st: &AppState,
     members: &[(&CompanyCtx, &Books)],
-    trns: &[Option<String>],
+    ids: &[Identity],
     basis: Basis,
     since: &[Option<Date>],
     to: Date,
 ) -> AppResult<Eliminations> {
     use crate::items::EventKind;
     let mut out = Eliminations {
-        links: members.iter().enumerate().map(|(i, (_, b))| intercompany(b, i, trns)).collect(),
+        links: members.iter().enumerate().map(|(i, (_, b))| intercompany(b, i, ids)).collect(),
         adjustments: vec![vec![]; members.len()],
         capital: vec![HashMap::new(); members.len()],
         held: Vec::new(),
@@ -1669,9 +1716,9 @@ async fn report(
     }
     let basis = q.basis.unwrap_or_default();
     let members = load_members(&st, &auth, gid, &g, &kind, basis).await?;
-    let trns: Vec<Option<String>> = members.iter().map(|m| m.trn.clone()).collect();
+    let ids: Vec<_> = members.iter().map(|m| m.identity.clone()).collect();
     let books: Vec<_> = members.iter().map(|m| (&m.ctx, &m.books)).collect();
-    let mut adjustments = eliminations(&st, &books, &trns, basis, &vec![None; books.len()], to).await?;
+    let mut adjustments = eliminations(&st, &books, &ids, basis, &vec![None; books.len()], to).await?;
     let exchange = exchange(&books.iter().map(|b| b.1).collect::<Vec<_>>(), &adjustments.links, to);
     for x in &exchange {
         adjustments.adjustments[x.buyer].push(Posting {
@@ -1742,6 +1789,30 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two members of one VAT group: a document with the group's TRN is the one's whose TIN or name it has; one that says
+    /// neither names no member for sure.
+    #[test]
+    fn members_with_one_trn_are_told_apart() {
+        let member = |trn: &str, tin: &str, name: &str| Identity {
+            trn: Some(trn.into()),
+            tin: Some(tin.into()),
+            names: vec![v::fold(name)],
+        };
+        let group = "100123456700003";
+        let all = [
+            member("100999999900003", "1009999999", "Falcon"),
+            member(group, "1111111111", "Oasis"),
+            member(group, "1222222222", "Palm"),
+        ];
+        let of = |i, tin, name| counterpart(&all, i, Some(group), tin, name);
+        assert_eq!(of(0, Some("1222222222"), "Palm Trading"), Ok(Some(2)));
+        assert_eq!(of(0, Some("1001234567"), "PALM"), Ok(Some(2)), "the TRN's own digits name nobody");
+        assert_eq!(of(0, None, "Dana"), Err(1));
+        assert_eq!(of(1, None, "Dana"), Ok(Some(2)), "only one other");
+        assert_eq!(counterpart(&all, 1, Some("100999999900003"), None, "x"), Ok(Some(0)));
+        assert_eq!(counterpart(&all, 1, None, None, "Palm"), Ok(None));
+    }
 
     /// Two receipts with margins of 40 and 30 from one seller, half of the goods sold on: 20 and 15 are left, to the
     /// fils of the seller's total; a write-down given back once nothing is left is the latest one's.

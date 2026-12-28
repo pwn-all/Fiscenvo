@@ -328,6 +328,12 @@ fn merge(
         a.exchange = Some(Track { status: "not_required".into(), ..Default::default() });
     }
     let (old_exchange, old_reporting) = if same { (&before.exchange, &before.reporting) } else { (&None, &None) };
+    // The FTA took the tax data once: a later answer never takes that back, only its contradiction is noted.
+    if let Some(old) = old_reporting.as_ref().filter(|_| before.reported())
+        && let Some(new) = a.reporting.as_mut().filter(|t| t.status != "reported")
+    {
+        *new = Track { contradicted: Some(new.status.clone()), ..old.clone() };
+    }
     for (new, old) in [(&mut a.exchange, old_exchange), (&mut a.reporting, old_reporting)] {
         if let Some(t) = new.as_mut() {
             let kept = old.as_ref().filter(|o| o.status == t.status);
@@ -390,7 +396,8 @@ async fn record(
     let state = merge(&before, answer, settings, submitted, reporting_only(s));
     // What the provider says about the document, without the times.
     let said = |e: &EInvoiceState| {
-        let track = |t: &Option<Track>| t.as_ref().map(|t| (t.status.clone(), t.reference.clone()));
+        let track =
+            |t: &Option<Track>| t.as_ref().map(|t| (t.status.clone(), t.reference.clone(), t.contradicted.clone()));
         let at = (e.provider.clone(), e.environment.clone());
         (e.status.clone(), e.asp_ref.clone(), e.message.clone(), track(&e.exchange), track(&e.reporting), at)
     };
@@ -468,7 +475,10 @@ async fn send_held(
         return Err(AppError::conflict("conflict", "Already submitted"));
     }
     // A live refusal goes again only once nobody has the document and the provider is done with it (`correctable`).
-    if e.env() == "live" && ["rejected", "failed"].contains(&e.status.as_str()) && !correctable(e) {
+    if e.env() == "live"
+        && ["rejected", "failed"].contains(&e.status.as_str())
+        && (!correctable(e) || fta_has(st, ctx, &s).await?)
+    {
         return Err(AppError::conflict(
             "conflict",
             "The buyer or the FTA has this document, or the provider is still working on it: it is not sent again",
@@ -573,7 +583,7 @@ async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspS
             "This document went through another provider or environment than the one set up now",
         ));
     }
-    let reported = e.reporting.as_ref().is_some_and(|r| r.status == "reported");
+    let reported = e.reported();
     let (answer, tdd) = asp::status(st, settings, &asp_ref, s.doc.uuid, !reported, moved).await?;
     record(st, ctx, &mut s, answer, settings, false, tdd).await?;
     Ok(s)
@@ -754,11 +764,16 @@ fn correctable(e: &EInvoiceState) -> bool {
     let has = |t: &Option<Track>, states: &[&str]| t.as_ref().is_some_and(|t| states.contains(&t.status.as_str()));
     let refused = e.status == "rejected" || e.status == "failed";
     let running = e.status == "failed" && (has(&e.exchange, &["pending"]) || has(&e.reporting, &["pending"]));
-    refused
-        && !running
-        && e.accepted_at.is_none()
-        && !has(&e.exchange, &["delivered", "accepted"])
-        && !has(&e.reporting, &["reported"])
+    refused && !running && e.accepted_at.is_none() && !has(&e.exchange, &["delivered", "accepted"]) && !e.reported()
+}
+
+/// Whether any answer in the archive says that the FTA took this version of the document: also where a later answer
+/// was recorded over it.
+async fn fta_has(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<bool> {
+    let answers = entries(st, ctx, s.id, &["status"], None).await?;
+    Ok(answers
+        .iter()
+        .any(|(.., e)| e.uuid == s.doc.uuid && e.state.as_ref().is_some_and(|x| x.env() == "live" && x.reported())))
 }
 
 /// What a correction may change: the e-invoice data that is not an amount, a rate or a date (docs/E-INVOICING.md
@@ -826,7 +841,7 @@ async fn correct_held(
     {
         s = send_held(st, ctx, id, &settings, None).await?;
     }
-    if !correctable(&s.doc.einvoice) {
+    if !correctable(&s.doc.einvoice) || fta_has(st, ctx, &s).await? {
         return Err(AppError::conflict(
             "not_correctable",
             "Only an e-invoice the provider refused before the buyer had it, and is done with, is corrected; otherwise \
@@ -1443,7 +1458,7 @@ mod tests {
         assert!(first.sent_at.is_some() && first.accepted_at.is_none());
         let mut b = answer("accepted", Some("ac-1"));
         b.exchange = Some(Track { status: "accepted".into(), ..Default::default() });
-        b.reporting = Some(Track { status: "reported".into(), reference: Some("R1".into()), at: None });
+        b.reporting = Some(Track { status: "reported".into(), reference: Some("R1".into()), ..Default::default() });
         let second = merge(&first, b, &live, false, false);
         assert_eq!(second.sent_at, first.sent_at, "taken once");
         assert!(second.accepted_at.is_some() && second.reporting.as_ref().unwrap().at.is_some());
@@ -1452,6 +1467,24 @@ mod tests {
         let third = merge(&second, answer("accepted", Some("ac-1")), &live, false, false);
         assert_eq!(third.reporting.as_ref().map(|r| r.reference.as_deref()), Some(Some("R1")));
         assert!(!correctable(&EInvoiceState { status: "failed".into(), ..third }), "the buyer had it");
+        // The FTA took it: a later failure changes neither that nor its reference, and is told as a contradiction.
+        let mut c = answer("failed", Some("ac-1"));
+        c.exchange = Some(Track { status: "rejected".into(), ..Default::default() });
+        c.reporting = Some(Track { status: "failed".into(), ..Default::default() });
+        let mut reported = second.clone();
+        reported.accepted_at = None;
+        let refused = merge(&reported, c, &live, false, false);
+        let r = refused.reporting.clone().unwrap();
+        assert_eq!(
+            (r.status.as_str(), r.reference.as_deref(), r.at),
+            ("reported", Some("R1"), reported.reporting.unwrap().at)
+        );
+        assert_eq!(r.contradicted.as_deref(), Some("failed"));
+        assert!(refused.accepted_at.is_none() && !correctable(&refused) && refused.sent());
+        let mut again = answer("accepted", Some("ac-1"));
+        again.reporting = Some(Track { status: "reported".into(), ..Default::default() });
+        let again = merge(&refused, again, &live, false, false).reporting.unwrap();
+        assert_eq!((again.reference.as_deref(), again.contradicted), (Some("R1"), None));
         // A predefined endpoint has no buyer to deliver to.
         let reported_only = merge(&EInvoiceState::default(), answer("submitted", Some("ac-2")), &live, true, true);
         assert_eq!(reported_only.exchange.unwrap().status, "not_required");

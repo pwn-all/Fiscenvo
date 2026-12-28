@@ -87,7 +87,7 @@ export type RecurringSummary = {
 /** A subscription's plan and the log of its monthly recurring revenue (AED excl. VAT; docs/SALES.md "Subscriptions"). */
 export type Subscription = {
 	plan: string;
-	changes?: { date: string; mrr: string; reason?: string; document_id?: string; credit_id?: string }[];
+	changes?: { date: string; mrr: string; reason?: string; document_id?: string; credit_id?: string; more_credits?: string[] }[];
 	cancelled_on?: string | null;
 	cancel_reason?: string | null;
 };

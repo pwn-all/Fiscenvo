@@ -6,13 +6,13 @@
 	import { canWrite, errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
-	import { decimalInput } from '#lib/calc.ts';
 	import { readText } from '#lib/importers.ts';
-	import { EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
-	import type { InboundDetail, InboundParsed, InboundSummary } from '#lib/inbound.ts';
+	import { CURRENCIES, EXPENSE_CATEGORIES, EXPENSE_TREATMENTS } from '#lib/types.ts';
+	import { convertChoices, keptForm, keptInput, needsReason, unreadable, type InboundDetail, type InboundParsed, type InboundSummary, type Kept } from '#lib/inbound.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import Icon from '#lib/components/Icon.svelte';
+	import KeptFields from '#lib/components/KeptFields.svelte';
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}`);
@@ -65,34 +65,41 @@
 	let detail = $state<InboundDetail | null>(null);
 	let open = $state(false);
 	// `treatment` empty: line by line, as the document's VAT categories say.
-	let conv = $state({ order: '', advance_id: '', category: '', treatment: '', exchange_rate: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true });
+	const blank = { order: '', advance_id: '', category: '', treatment: '', exchange_rate: '', customs: 'reverse_charge', import_value: '', currency: '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
+	let conv = $state({ ...blank });
+	let kept = $state<Kept | null>(null);
 
-	// Only the latest response can enable conversion. Amounts are shown in
-	// document currency, so changing the AED rate does not change this table.
+	// Only the latest response can enable conversion: it is worked out from all that the form says.
 	const previewUrl = $derived.by(() => {
-		if (!open || !detail || detail.status !== 'ready' || detail.raised_by_buyer || (!conv.category && !conv.treatment)) return '';
-		const params = new URLSearchParams();
-		if (conv.category) params.set('category', conv.category);
-		if (conv.treatment) params.set('treatment', conv.treatment);
-		return `${base}/inbound/${detail.id}?${params}`;
+		if (!open || !detail || detail.status !== 'ready') return '';
+		const params = new URLSearchParams(convertChoices(conv, detail)).toString();
+		return params && `${base}/inbound/${detail.id}?${params}`;
 	});
 	let refreshed = $state<{ url: string; data?: InboundDetail; error?: string }>();
 	const preview = $derived(!previewUrl ? detail : refreshed?.url === previewUrl ? refreshed.data : undefined);
+	/** What is shown until the preview is there: its checks count for a conversion only once they are known. */
+	const shown = $derived(preview ?? detail);
 	$effect(() => {
 		const url = previewUrl;
 		if (!url) return;
 		let current = true;
-		get<InboundDetail>(url).then(
-			(data) => { if (current) refreshed = { url, data }; },
-			(e) => { if (current) refreshed = { url, error: errorText(e) }; }
+		// Not at every key while a rate or a value is typed.
+		const timer = setTimeout(
+			() =>
+				get<InboundDetail>(url).then(
+					(data) => { if (current) refreshed = { url, data }; },
+					(e) => { if (current) refreshed = { url, error: errorText(e) }; }
+				),
+			250
 		);
-		return () => { current = false; };
+		return () => { current = false; clearTimeout(timer); };
 	});
 
 	function show(d: InboundDetail) {
 		refreshed = undefined;
 		detail = d;
-		conv = { order: '', advance_id: '', category: '', treatment: '', exchange_rate: d.parsed?.exchange_rate ?? '', allow_duplicate: false, bill_po: true, confirm: '', replace: true };
+		conv = { ...blank, exchange_rate: d.parsed?.exchange_rate ?? '' };
+		kept = d.expected_bill ? keptForm(d.expected_bill.kept) : null;
 		open = true;
 	}
 
@@ -115,19 +122,19 @@
 		if (!detail || !preview) return;
 		busy = 'convert';
 		try {
-			const body: Record<string, unknown> = { allow_duplicate: conv.allow_duplicate };
+			const body: Record<string, unknown> = { ...convertChoices(conv, detail), allow_duplicate: conv.allow_duplicate };
 			if (conv.advance_id) body.advance_id = conv.advance_id;
-			if (conv.category) body.category = conv.category;
-			if (conv.treatment) body.treatment = conv.treatment;
-			if (detail.blocking?.length || preview.totals_match === false) body.confirm = conv.confirm.trim();
-			if (detail.parsed && detail.parsed.currency !== 'AED' && conv.exchange_rate.trim()) body.exchange_rate = decimalInput(conv.exchange_rate).trim();
+			if (needsReason(preview)) body.confirm = conv.confirm.trim();
 			if (detail.purchase_order && conv.bill_po) body.purchase_order_id = detail.purchase_order.id;
 			else if (conv.order) body.purchase_order_id = conv.order;
-			// A document our customer raised for us is booked as our sale: no purchase options apply (a rate only where it states none).
-			if (detail.raised_by_buyer) for (const k of ['category', 'treatment', 'purchase_order_id']) delete body[k];
-			else if (detail.expected_bill && conv.replace) body.replaces = detail.expected_bill.id;
+			// A document our customer raised for us is booked as our sale: no purchase options apply.
+			if (detail.raised_by_buyer) delete body.purchase_order_id;
+			else if (detail.expected_bill && conv.replace) {
+				body.replaces = detail.expected_bill.id;
+				if (kept) body.kept = keptInput($state.snapshot(kept) as Kept);
+			}
 			const r = await post<{ inbound: InboundDetail; expense?: { id: string }; invoice?: { id: string } }>(`${base}/inbound/${detail.id}/convert`, body);
-			detail = { ...detail, ...r.inbound, parsed: detail.parsed, suggestion: detail.suggestion };
+			detail = { ...detail, ...r.inbound, suggestion: detail.suggestion };
 			toast(detail.raised_by_buyer ? t('ei.booked_sale') : t('inb.converted_toast'));
 			await load();
 		} catch (e) {
@@ -301,14 +308,14 @@
 </div>
 
 <Modal bind:open title={detail?.number ? `${detail.supplier_name} · ${detail.number}` : t('inb.title')} wide>
-	{#if detail}
-		{@const p = detail.parsed}
+	{#if detail && shown}
+		{@const p = shown.parsed}
 		<div class="stack">
 			<div class="row">
 				<span class="badge {tone[detail.status]}">{tc('inbst', detail.status)}</span>
 				{#if p}
-					{#if detail.blocking?.length}<span class="badge danger">{t('mnd.needs_review')}</span>
-					{:else if detail.checks?.length}<span class="badge warn">{t('inb.checks_issues', { n: detail.checks.length })}</span>
+					{#if shown.blocking?.length}<span class="badge danger">{t('mnd.needs_review')}</span>
+					{:else if shown.checks?.length}<span class="badge warn">{t('inb.checks_issues', { n: shown.checks.length })}</span>
 					{:else}<span class="badge ok">{t('inb.checks_ok')}</span>{/if}
 				{/if}
 			</div>
@@ -316,10 +323,10 @@
 			{#if detail.error}<div class="alert danger" role="alert">{(i18n.locale !== 'en' && tc('inberr', detail.error_code)) || detail.error}</div>{/if}
 			{#if detail.duplicate_of && detail.status === 'ready'}<div class="alert warn" role="status">{dupText(detail)}</div>{/if}
 			{#if p}
-				{#if detail.checks?.length}
-					<ul class="alert {detail.blocking?.length ? 'danger' : 'warn'} checks">
-						{#each detail.checks as c (c)}<li>{tc('inbchk', c)}{#if detail.blocking?.includes(c)}<span class="badge danger tag">{t('mnd.blocking')}</span>{/if}</li>{/each}
-						{#each detail.tax_base_gaps ?? [] as g (g.category + g.percent)}<li>{t('inb.tax_base_gap', { category: g.percent ? `${g.category} ${Number(g.percent)}%` : g.category, stated: money(g.stated, p.currency), lines: money(g.lines, p.currency) })}</li>{/each}
+				{#if shown.checks?.length}
+					<ul class="alert {shown.blocking?.length ? 'danger' : 'warn'} checks">
+						{#each shown.checks as c (c)}<li>{tc('inbchk', c)}{#if shown.blocking?.includes(c)}<span class="badge danger tag">{t('mnd.blocking')}</span>{/if}</li>{/each}
+						{#each shown.tax_base_gaps ?? [] as g (g.category + g.percent)}<li>{t('inb.tax_base_gap', { category: g.percent ? `${g.category} ${Number(g.percent)}%` : g.category, stated: money(g.stated, p.currency), lines: money(g.lines, p.currency) })}</li>{/each}
 					</ul>
 				{/if}
 				<div class="grid c2 facts">
@@ -353,6 +360,9 @@
 					<dt class="strong">{t('inb.payable')}</dt><dd class="num strong">{money(p.payable, p.currency)}</dd>
 				</dl>
 
+				{#if detail.currency_unsure && detail.status === 'ready' && canWrite()}
+					<Field id="inb-currency" label={t('inb.currency_ask')} hint={t('inb.currency_hint')} bind:value={conv.currency} options={[{ value: '', label: '—' }, ...[...new Set([detail.parsed?.currency ?? 'AED', ...CURRENCIES])].map((c) => ({ value: c, label: c }))]} />
+				{/if}
 				{#if detail.raised_by_buyer && detail.status === 'ready' && canWrite()}
 					<!-- Our customer raised it under self-billing (Executive Regulation Art. 59(9), 60(4)): our sale. -->
 					<section class="stack convert">
@@ -364,7 +374,7 @@
 						{#if detail.duplicate_of}
 							<label class="check"><input type="checkbox" bind:checked={conv.allow_duplicate} /><span>{t('inb.allow_duplicate')}</span></label>
 						{/if}
-						{#if detail.blocking?.length}
+						{#if shown.blocking?.length}
 							<Field id="inb-confirm" label={t('mnd.confirm')} bind:value={conv.confirm} hint={t('mnd.confirm_hint')} />
 						{/if}
 					</section>
@@ -396,12 +406,16 @@
 							<div class="grid c2">
 								<Field id="inb-cat" label={t('exp.category')} bind:value={conv.category} options={[{ value: '', label: t('mnd.per_line') }, ...EXPENSE_CATEGORIES.map((c) => ({ value: c, label: tc('cat', c) }))]} />
 								<Field id="inb-treat" label={t('exp.treatment')} bind:value={conv.treatment} options={[{ value: '', label: t('mnd.as_document') }, ...EXPENSE_TREATMENTS.map((c) => ({ value: c, label: tc('treat', c) }))]} />
+								{#if conv.treatment === 'import_goods'}
+									<Field id="inb-customs" label={t('vr.customs')} bind:value={conv.customs} options={(['reverse_charge', 'suspended'] as const).map((c) => ({ value: c, label: t(`vr.customs.${c}`) }))} />
+									{#if conv.customs !== 'suspended'}<Field id="inb-import" label={t('vr.import_value')} hint={t('vr.import_value_hint')} bind:value={conv.import_value} optional inputmode="decimal" dir="ltr" />{/if}
+								{/if}
 								{#if p.currency !== 'AED'}<Field id="inb-fx" label={t('inb.exchange_rate')} bind:value={conv.exchange_rate} inputmode="decimal" dir="ltr" />{/if}
 							</div>
 							{#if detail.duplicate_of}
 								<label class="check"><input type="checkbox" bind:checked={conv.allow_duplicate} /><span>{t('inb.allow_duplicate')}</span></label>
 							{/if}
-							{#if detail.blocking?.length || preview?.totals_match === false}
+							{#if needsReason(shown)}
 								<Field id="inb-confirm" label={t('mnd.confirm')} bind:value={conv.confirm} hint={t('mnd.confirm_hint')} />
 							{/if}
 							{#if detail.advances?.length}
@@ -418,8 +432,9 @@
 							{#if detail.expected_bill}
 								<label class="check">
 									<input type="checkbox" bind:checked={conv.replace} />
-									<span>{t('wf.in.replaces', { date: date(detail.expected_bill.date), amount: money(detail.expected_bill.net_amount, detail.expected_bill.currency) })}</span>
+									<span>{t('wf.in.replaces', { date: date(detail.expected_bill.date), amount: money(detail.expected_bill.net_amount, detail.expected_bill.currency) })} · {detail.expected_bill.supplier_name}</span>
 								</label>
+								{#if conv.replace && kept}<KeptFields {cid} bind:kept category={conv.category} />{/if}
 							{/if}
 							{#if p.kind === 'invoice' && p.order_reference && !detail.purchase_order}
 								<p class="small">{t('po.unmatched', { number: p.order_reference })}</p>
@@ -450,7 +465,7 @@
 					<button
 						class="btn primary"
 						onclick={convert}
-						disabled={!!busy || (!!detail.advances && !conv.advance_id) || !preview || (!!detail.duplicate_of && !conv.allow_duplicate) || ((!!detail.blocking?.length || preview.totals_match === false) && !conv.confirm.trim())}
+						disabled={!!busy || unreadable(conv) || (!!detail.advances && !conv.advance_id) || !preview || (!!detail.currency_unsure && !conv.currency) || (!!detail.duplicate_of && !conv.allow_duplicate) || (needsReason(preview) && !conv.confirm.trim())}
 					>
 						<Icon name="receipt" size={18} />{detail.raised_by_buyer ? t('ei.book_sale') : t('inb.convert')}
 					</button>

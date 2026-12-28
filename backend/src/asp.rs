@@ -45,7 +45,7 @@ pub fn environment(s: &AspSettings) -> &'static str {
 /// A track's state when the provider names it: `status` one of `allowed`, anything else unknown (`None`).
 fn track(status: Option<&str>, allowed: &[&str], reference: Option<&str>) -> Option<Track> {
     let status = status.map(str::trim).filter(|s| allowed.contains(s))?;
-    Some(Track { status: status.into(), reference: reference.map(str::to_string), at: None })
+    Some(Track { status: status.into(), reference: reference.map(str::to_string), ..Default::default() })
 }
 
 /// Our words for the two tracks (docs/E-INVOICING.md "Delivery and reporting").
@@ -260,6 +260,11 @@ pub async fn submit(st: &AppState, s: &AspSettings, xml: &str, uuid: Uuid, retry
 pub const EARLIER: &str = "The provider still holds this number with the version sent before and did not take the \
                            corrected one: credit and re-issue the invoice";
 
+/// An answer about a document other than the one asked about says nothing about it: the stored state stays.
+fn another() -> AppError {
+    asp_error("The provider returned a different document or version")
+}
+
 /// The provider's news about a document it took, and (`tdd`: asked for) the Tax Data Document it reported to
 /// the FTA, where the provider serves one (A-Cube). `moved`: a bridge at another address than the one that took it: only
 /// an answer naming the document's own UUID is about it, as another service may use the same reference.
@@ -293,7 +298,7 @@ pub async fn status(
                     || nonblank(&body["id"]).is_some_and(|id| id != asp_ref)
                     || nonblank(&body["uuid"]).is_some_and(|u| uuid.is_none() || u.parse().ok() != uuid))
             {
-                return Err(asp_error("The provider returned a different document or version"));
+                return Err(another());
             }
             if moved && code.is_success() && nonblank(&body["uuid"]).is_none() {
                 return Err(asp_error(
@@ -762,7 +767,7 @@ mod acube {
             // A document the buyer's ASP rejected is final: the number goes again with the corrected document.
             if let Some(d) = docs.iter().find(|d| d[number_field].as_str() == Some(number) && d["status"] != "rejected")
             {
-                return parse(d);
+                return taken(d);
             }
             // Only on a page sorted newest first does a page of older documents mean ours is not further down.
             let older = |d: &Value| !day(d).is_empty() && day(d) < issued;
@@ -797,7 +802,17 @@ mod acube {
         if !code.is_success() {
             return Err(asp_error(format!("A-Cube: {} (HTTP {code})", problem(&body))));
         }
-        parse(&body)
+        taken(&body)
+    }
+
+    /// A document A-Cube took: its report to the FTA runs apart from its status, so it is under way until its Tax Data
+    /// Document is there (`status`), also when the buyer's side has accepted it already.
+    pub(super) fn taken(d: &Value) -> AppResult<EInvoiceState> {
+        let mut out = parse(d)?;
+        if out.status != "rejected" {
+            out.reporting = track(Some("pending"), &REPORTING, None);
+        }
+        Ok(out)
     }
 
     /// The document, and its Tax Data Document once A-Cube has reported it (`tdd`), which also marks it
@@ -824,6 +839,9 @@ mod acube {
         for path in ["/invoices", "/credit-notes"] {
             let Some(d) = read(st, s, &token, &format!("{path}/{id}")).await? else { continue };
             let mut out = parse(&d)?;
+            if !out.asp_ref.as_deref().is_some_and(|r| r.eq_ignore_ascii_case(asp_ref.trim())) {
+                return Err(another());
+            }
             if !tdd || out.status == "rejected" {
                 return Ok((out, None));
             }
@@ -1065,6 +1083,10 @@ mod flick {
         // Flick answers anything but its own UUIDs with a 500 HTML page.
         let id = Uuid::parse_str(asp_ref.trim()).map_err(|_| asp_error("Not a Flick document id"))?;
         let (code, b) = call(st.asp_http.get(url(st, s, &format!("/documents/{id}"))?), s).await?;
+        let named = nonblank(&b["data"]["document_id"]).or(nonblank(&b["data"]["id"]));
+        if named.is_some_and(|d| Uuid::parse_str(d).ok() != Some(id)) {
+            return Err(another());
+        }
         // A 2xx without a status (a proxy's HTML page, a cut-off body) says nothing: the stored state stays.
         match nonblank(&b["data"]["status"]) {
             Some(_) if code.is_success() => Ok(parse(&b["data"], &id.to_string())),
@@ -1286,6 +1308,13 @@ mod tests {
         let got = ["accepted", "rejected", "processed", "delivered", "sending_failed", "delivery_failed"].map(ours);
         assert_eq!(got, ["accepted", "rejected", "submitted", "submitted", "submitted", "submitted"]);
         assert!(acube::parse(&json!({ "status": "processed" })).is_err(), "no id: nothing is recorded");
+        // Accepted by the buyer's side is not yet reported to the FTA: it is asked again until it is.
+        let mut found = acube::taken(&json!({ "uuid": "a-1", "status": "accepted" })).unwrap();
+        assert_eq!((found.status.as_str(), found.reporting.as_ref().unwrap().status.as_str()), ("accepted", "pending"));
+        assert!(found.next_at().is_some());
+        found.reporting = None;
+        assert!(found.next_at().is_none());
+        assert!(acube::taken(&json!({ "uuid": "a-1", "status": "rejected" })).unwrap().reporting.is_none());
         let violations = json!({ "status": 422, "detail": "invalid", "violations": [
             { "propertyPath": "", "message": "[ibr-159-ae] exchange rate missing" },
             { "propertyPath": "", "message": "[ibr-128-ae] emirate" }

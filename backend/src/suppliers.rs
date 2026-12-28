@@ -1,6 +1,7 @@
 //! Supplier profiles (docs/SUPPLIERS.md): the payee details supplier payments need (IBAN, BIC) and the anchor
 //! of a supplier portal link. Orders and purchases keep their own copy of the supplier, as before; a profile is
-//! found for an order by TRN, else by name (`same`). A bill is linked to its profile once (`ExpenseData::
+//! found for an order by TRN, else by name (`same`); members of a VAT group share a TRN, so of several profiles with it
+//! the one of the document's name is meant. A bill is linked to its profile once (`ExpenseData::
 //! supplier_id`, `link_to`): payments, remittance advice and the portal follow that link only, so no profile edit
 //! moves a bill to other bank details. A profile also holds what the FTA expects of the supplier file and of the checks
 //! before input tax is deducted (address and offices, licence, representative; `verification.rs`), and every change of
@@ -91,6 +92,9 @@ struct SupplierIn {
     data: SupplierData,
     #[serde(default)]
     updated_at: Option<String>,
+    /// The user confirmed that another profile with this TRN is another company: members of a VAT group share one.
+    #[serde(default)]
+    allow_duplicate: bool,
 }
 
 /// An outsourcing provider's details the Free Zone schedule asks for; its spend comes from the period's purchases.
@@ -298,27 +302,49 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Profil
     decode(ctx, &r)
 }
 
-/// The profile of the supplier on a document (TRN, else name).
+/// The profile of the supplier on a document (TRN, else name); of several members of a VAT group, the one of that name
+/// or none.
 pub fn find<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a Profile> {
-    all.iter().find(|p| p.data.is(trn, name))
+    let fit: Vec<&Profile> = all.iter().filter(|p| p.data.is(trn, name)).collect();
+    match members(&fit, trn) {
+        true => named(&fit, name),
+        false => fit.first().copied(),
+    }
 }
 
-/// The profiles an order's supplier can be: the one with its TRN, else those of its name (`is`).
-pub fn order_profiles<'a>(all: &'a [Profile], s: &purchasing::Supplier) -> Vec<&'a Profile> {
-    let by_trn = s.trn.as_ref().and_then(|t| all.iter().find(|p| p.data.trn.as_ref() == Some(t)));
-    match by_trn {
-        Some(p) => vec![p],
-        None => all.iter().filter(|p| p.data.is(s.trn.as_deref(), &s.name)).collect(),
+/// Several profiles, all of the document's registration: members of one VAT group.
+fn members(fit: &[&Profile], trn: Option<&str>) -> bool {
+    fit.len() > 1 && trn.is_some() && fit.iter().all(|p| p.data.trn.as_deref() == trn)
+}
+
+fn named<'a>(fit: &[&'a Profile], name: &str) -> Option<&'a Profile> {
+    let mut named = fit.iter().copied().filter(|p| v::fold(&p.data.name) == v::fold(name));
+    named.next().filter(|_| named.next().is_none())
+}
+
+impl SupplierData {
+    /// Another company of the same VAT group: its TRN, under another name.
+    fn sister(&self, other: &Self) -> bool {
+        self.trn.is_some() && self.trn == other.trn && v::fold(&self.name) != v::fold(&other.name)
     }
+}
+
+/// The profiles an order's supplier can be (`is`); just the one with its TRN and name where there is one: members of a
+/// VAT group share a TRN, other companies a name.
+pub fn order_profiles<'a>(all: &'a [Profile], s: &purchasing::Supplier) -> Vec<&'a Profile> {
+    let fit: Vec<&Profile> = all.iter().filter(|p| p.data.is(s.trn.as_deref(), &s.name)).collect();
+    let own: Vec<&Profile> = fit.iter().copied().filter(|p| s.trn.is_some() && p.data.trn == s.trn).collect();
+    named(&own, &s.name).map_or(fit, |p| vec![p])
 }
 
 /// The one profile an order belongs to: the one it is linked to, else its only possible one. `None` when several fit
 /// (somebody chooses: `purchasing::pick_supplier`): an order shows its prices to one supplier. One whose profile was
-/// deleted goes to a profile with its TRN only, never to a namesake.
+/// deleted goes to a profile with its TRN and name only, never to a namesake or another member of its VAT group.
 pub fn of_order<'a>(all: &'a [Profile], o: &purchasing::PoInput) -> Option<&'a Profile> {
     let linked = o.supplier_id.and_then(|id| all.iter().find(|p| p.id == id));
     linked.or_else(|| match order_profiles(all, &o.supplier)[..] {
-        [one] if o.supplier_id.is_none() || (one.data.trn.is_some() && one.data.trn == o.supplier.trn) => Some(one),
+        [one] if o.supplier_id.is_none() => Some(one),
+        [one] if one.data.trn.is_some() && one.data.trn == o.supplier.trn => named(&[one], &o.supplier.name),
         _ => None,
     })
 }
@@ -338,11 +364,16 @@ pub async fn due_date(st: &AppState, ctx: &CompanyCtx, d: &crate::expenses::Expe
     })
 }
 
-/// The profile a bill is linked to when nobody chose one: the one that fits it (`is`), none when several do (one
-/// by TRN and another by name, or several of its name and a bill without a TRN): an admin chooses then.
+/// The profile a bill is linked to when nobody chose one: the one that fits it (`is`), of members of a VAT group the one
+/// of its name, none when several do (one by TRN and another by name, or several of its name and a bill without a TRN):
+/// an admin chooses then.
 pub fn payee<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a Profile> {
-    let mut fit = all.iter().filter(|p| p.data.is(trn, name));
-    fit.next().filter(|_| fit.next().is_none())
+    let fit: Vec<&Profile> = all.iter().filter(|p| p.data.is(trn, name)).collect();
+    match fit.as_slice() {
+        [one] => Some(*one),
+        several if members(several, trn) => named(several, name),
+        _ => None,
+    }
 }
 
 /// Links a bill saved with a new supplier to its profile: the one chosen (`supplier_id`, which must be that
@@ -539,11 +570,12 @@ async fn read(
     Ok(Json(json!({ "supplier": p.to_json(), "orders": orders, "bills": bills })))
 }
 
-/// Creates the profile, or returns the one this supplier already has (same TRN, else name) unchanged.
+/// Creates the profile, or returns the one this supplier already has (same TRN, else name) unchanged; `allow_duplicate`:
+/// also beside another company with its TRN.
 async fn create(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(mut data): Input<SupplierData>,
+    Input(SupplierIn { mut data, allow_duplicate, .. }): Input<SupplierIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     data.normalize();
@@ -553,8 +585,14 @@ async fn create(
     // One profile per supplier: two creations at once would both pass the lookup below.
     let lease = locked(&st, &ctx).await?;
     let done = async {
-        if let Some(p) = find(&load_all(&st, &ctx).await?, data.trn.as_deref(), &data.name) {
+        let all = load_all(&st, &ctx).await?;
+        let mut fit = all.iter().filter(|p| p.data.is(data.trn.as_deref(), &data.name));
+        if let Some(p) = fit.find(|p| !(allow_duplicate && data.sister(&p.data))) {
             return Ok((StatusCode::OK, Json(p.to_json())).into_response());
+        }
+        // Bills under its name would be paid to it instead: like other bank details on the profile there is.
+        if all.iter().any(|p| data.sister(&p.data) && p.data.has_bank()) {
+            ctx.require(Role::Admin)?;
         }
         // Bills from before links keep the profile they have now (the new one could make theirs ambiguous).
         link_bills(&st, &ctx, &crate::supplier_payments::bills(&st, &ctx).await?, true).await?;
@@ -587,7 +625,7 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(SupplierIn { mut data, updated_at }): Input<SupplierIn>,
+    Input(SupplierIn { mut data, updated_at, allow_duplicate }): Input<SupplierIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let version = v::version(&updated_at)?;
@@ -610,7 +648,15 @@ async fn update(
         {
             ctx.require(Role::Admin)?;
         }
-        if load_all(&st, &ctx).await?.iter().any(|p| p.id != id && p.data.is(data.trn.as_deref(), &data.name)) {
+        let sisters = allow_duplicate || data.trn == old.data.trn;
+        let taken = |p: &Profile| {
+            p.id != id && p.data.is(data.trn.as_deref(), &data.name) && !(sisters && data.sister(&p.data))
+        };
+        let all = load_all(&st, &ctx).await?;
+        if renamed && all.iter().any(|p| p.id != id && data.sister(&p.data) && p.data.has_bank()) {
+            ctx.require(Role::Admin)?;
+        }
+        if all.iter().any(taken) {
             return Err(AppError::field("name", "taken"));
         }
         link_bills(&st, &ctx, &crate::supplier_payments::bills(&st, &ctx).await?, true).await?;
@@ -749,6 +795,33 @@ mod tests {
         for name in ["CAFE\u{301} SUPPLIES", "Caf\u{e9}\u{a0}Supplies\u{200b}", "\u{feff}Caf\u{e9}\u{2003}Supplies "] {
             assert!(same(None, "caf\u{e9} supplies", None, name), "{name}");
         }
+        // Members of a VAT group share a TRN: of two profiles with it, the one of the document's name; one alone fits it
+        // however the name is spelled.
+        let profile = |id: u128, name: &str| Profile {
+            id: Uuid::from_u128(id),
+            data: SupplierData { name: name.into(), trn: Some("100123456700003".into()), ..Default::default() },
+            created_at: OffsetDateTime::now_utc(),
+            updated_at: OffsetDateTime::now_utc(),
+        };
+        let trn = Some("100123456700003");
+        let all = [profile(1, "Oasis"), profile(2, "Palm")];
+        for (name, id) in [("oasis", Some(1)), ("Palm", Some(2)), ("Dana", None)] {
+            let id = id.map(Uuid::from_u128);
+            assert_eq!(payee(&all, trn, name).map(|p| p.id), id, "{name}");
+            assert_eq!(find(&all, trn, name).map(|p| p.id), id, "{name}");
+        }
+        assert_eq!(payee(&all[..1], trn, "Oasis Trading").map(|p| p.id), Some(Uuid::from_u128(1)));
+        let order = |name: &str, linked: Option<u128>| purchasing::PoInput {
+            supplier: purchasing::Supplier { name: name.into(), trn: trn.map(String::from), ..Default::default() },
+            supplier_id: linked.map(Uuid::from_u128),
+            ..Default::default()
+        };
+        let shown = |all: &[Profile], o: &purchasing::PoInput| of_order(all, o).map(|p| p.id.as_u128());
+        assert_eq!(shown(&all, &order("PALM", None)), Some(2));
+        assert_eq!(shown(&all, &order("Dana", None)), None, "either of them");
+        assert_eq!(shown(&all, &order("Dana", Some(1))), Some(1), "somebody chose");
+        assert_eq!(shown(&all[..1], &order("Oasis LLC", None)), Some(1), "one alone fits it however it is spelled");
+        assert_eq!(shown(&all[..1], &order("Palm", Some(2))), None, "its profile is gone: not another member's");
         assert_eq!(v::fold("\u{ff21}\u{ff23}\u{ff2d}\u{ad}  Ltd"), "acm ltd");
     }
 }

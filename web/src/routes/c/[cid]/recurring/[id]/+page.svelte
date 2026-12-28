@@ -185,7 +185,7 @@
 							<span class="row tight wrap">
 								<span class="num small">{money(c.mrr)}</span>
 								{#if c.document_id}<a class="small" href="/c/{cid}/invoices/{c.document_id}">{c.credit_id ? t('cr.invoice') : t('sub.prorated')}</a>{/if}
-								{#if c.credit_id}<a class="small" href="/c/{cid}/invoices/{c.credit_id}">{t('p.credit_note')}</a>{/if}
+								{#each [c.credit_id, ...(c.more_credits ?? [])].filter(Boolean) as credit (credit)}<a class="small" href="/c/{cid}/invoices/{credit}">{t('p.credit_note')}</a>{/each}
 							</span>
 						</li>
 					{/each}

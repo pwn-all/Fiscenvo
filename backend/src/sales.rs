@@ -2667,6 +2667,19 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
         }
     }
     let mut data = checked_recurring(st, ctx, data, kind).await?;
+    // The difference a plan change left for the next invoice is an amount of that invoice's currency.
+    if let Some(sub) = &before.data.subscription
+        && sub.waits(before.next_run)
+        && data.template.currency != before.data.template.currency
+    {
+        return Err(AppError::conflict(
+            "pending_currency",
+            format!(
+                "A plan change waits in {} for the next invoice: change the currency once that invoice is made",
+                before.data.template.currency
+            ),
+        ));
+    }
     // A subscription's log is the app's: kept, and a new price recorded from today (`/change` prorates).
     if let Some(sub) = data.subscription.as_mut() {
         let mrr =

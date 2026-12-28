@@ -488,7 +488,11 @@
 	const checkable = $derived(
 		!!inv?.einvoice.asp_ref?.trim() &&
 			inv.einvoice.env !== 'sandbox' &&
-			(inv.einvoice.status === 'submitted' || inv.einvoice.exchange?.status === 'pending' || inv.einvoice.reporting?.status === 'pending')
+			(inv.einvoice.status === 'submitted' ||
+				inv.einvoice.exchange?.status === 'pending' ||
+				inv.einvoice.reporting?.status === 'pending' ||
+				// A-Cube reports to the FTA apart from the buyer's acceptance.
+				(inv.einvoice.provider === 'acube' && inv.einvoice.status === 'accepted' && !inv.einvoice.reporting))
 	);
 	const has = (tr: EinvoiceTrack | undefined, states: string[]) => !!tr && states.includes(tr.status);
 	/** Refused before the buyer or the FTA had it, and the provider done with it (a failed transmission whose other
@@ -514,6 +518,7 @@
 			(inv.einvoice.env ?? 'live') === 'live' &&
 			(inv.einvoice.status === 'accepted' ||
 				!!inv.einvoice.accepted_at ||
+				has(inv.einvoice.reporting, ['reported']) ||
 				(!inv.einvoice_voluntary && ['non_taxable_individual', 'board_duties'].includes(inv.einvoice_excluded ?? '')))
 	);
 	/** Sent 48 hours ago or more, and the FTA's receipt of its tax data still not confirmed. */
@@ -792,6 +797,7 @@
 									</dd>
 								</dl>
 							{/if}
+							{#if e.reporting?.contradicted}<p class="alert danger small" role="alert">{t('einv.contradicted', { status: tc('einv.track', e.reporting.contradicted) })}</p>{/if}
 							{#if unconfirmed}<p class="alert warn small" role="status">{t('einv.unconfirmed')}</p>{/if}
 							{#if excluded}
 								<div class="alert info stack tight small" role="status">
@@ -804,7 +810,7 @@
 										</div>
 									{/if}
 								</div>
-							{:else if inv.einvoice_due && !['accepted', 'submitted'].includes(e.status)}
+							{:else if inv.einvoice_due && !['accepted', 'submitted'].includes(e.status) && !has(e.reporting, ['reported'])}
 								<p class="small" class:late={inv.einvoice_due < today()}>{t(inv.einvoice_due < today() ? 'mnd.due_passed' : 'mnd.due', { date: date(inv.einvoice_due) })}</p>
 							{/if}
 							{#if inv.issued_late_days}<p class="small muted">{t('mnd.issued_late', { n: inv.issued_late_days })}</p>{/if}

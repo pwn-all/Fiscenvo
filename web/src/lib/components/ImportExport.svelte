@@ -327,7 +327,7 @@
 											onchange={(e) => (allowed = e.currentTarget.checked ? [...allowed, d.row] : allowed.filter((r) => r !== d.row))}
 										/>
 										<span class="strong">{t('io.line', { n: lineOf(d.row) })}</span>
-										<span dir="auto">{rowAt(d.row).supplier_name} · {rowAt(d.row).document_number}</span>
+										<span dir="auto">{rowAt(d.row).supplier_name} · {rowAt(d.row).document_number || `${rowAt(d.row).net_amount ?? ''} ${rowAt(d.row).currency ?? 'AED'}`}</span>
 										<span class="muted">· {d.date ? t('io.dup_existing', { date: date(d.date) }) : t('io.dup_row', { n: lineOf(d.of_row ?? 0) })}</span>
 									</label>
 								</li>

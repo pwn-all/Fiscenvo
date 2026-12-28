@@ -68,7 +68,9 @@
 		if (!facts) return;
 		try {
 			const c = await get<Contract>(`/api/companies/${cid}/contracts/${contractId}`);
-			const ids = [...new Set([...c.invoice_ids, ...facts.invoices.map((i) => i.id)])];
+			// One payer can settle invoices of several customers: the contract takes its own customer's only.
+			const own = facts.invoices.filter((i) => i.customer_id === c.customer_id).map((i) => i.id);
+			const ids = [...new Set([...c.invoice_ids, ...own])];
 			await put(`/api/companies/${cid}/contracts/${contractId}`, { invoice_ids: ids });
 			toast(t('jf.contract_linked'));
 			// The template letter changes with the contract; keep it only if the user edited it.

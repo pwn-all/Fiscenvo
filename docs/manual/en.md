@@ -1834,7 +1834,11 @@ supplier's date and the day you received it, which decides the VAT period. An e-
 or that names another buyer, is marked **Needs review**: convert it only with a reason, which is kept with the
 expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. A line whose GTIN
 is one of your items' barcodes, or whose supplier item code is one of your SKUs, shows that item and bills the order
-line of that item. When it is the expected bill of a recurring bill, Fiscenvo offers to book it in its place. A received e-invoice larger than 2 MB (a
+line of that item. When it is the expected bill of a recurring bill, Fiscenvo offers to book it in its place and shows
+what it takes over from it: the period the cost covers, account, project, tags. Change what does not fit. For goods you
+imported choose **Imported goods** and enter their value for customs when it is not the invoice's amount: the app adds the
+VAT you account for, and the supplier is still owed what it invoiced. If the invoice does not say its currency, or its
+amounts are in another one, you choose it first. A received e-invoice larger than 2 MB (a
 supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
 provider's portal; the e-invoices after it still arrive. So is one your provider lists without its content: Fiscenvo asks
 for it again at every check and shows it once it comes. When a check fails or something did not come in, this page and the

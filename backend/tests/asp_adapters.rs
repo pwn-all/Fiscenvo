@@ -25,7 +25,7 @@ const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
 /// answers the next Flick status with a proxy's HTML page (200). `acube_logins` counts A-Cube sign-ins,
 /// `acube_pages` the pages of its outgoing list read, `acube_body` keeps the last XML A-Cube received, `tdd`
 /// makes A-Cube serve Tax Data Documents (`tdd_html`: a firewall's page in their place, 200), `deny` refuses every
-/// A-Cube session (401), `detail` is what Flick says about its documents from then on.
+/// A-Cube session (401), `stranger` answers a status check with another document, `detail` is what Flick says about its documents from then on.
 #[derive(Default)]
 struct Fake {
     acube: Vec<Value>,
@@ -35,6 +35,7 @@ struct Fake {
     acube_body: String,
     tdd: bool,
     tdd_html: bool,
+    stranger: bool,
     deny: bool,
     flick: Vec<Value>,
     flick_posts: usize,
@@ -139,7 +140,9 @@ fn acube(fake: Shared) -> axum::Router {
                 async move {
                     assert!(authed(&h));
                     // The buyer's ASP has answered with an MLS acceptance since.
-                    match fake.lock().unwrap().acube.iter().find(|d| d["uuid"] == id.as_str()) {
+                    let f = fake.lock().unwrap();
+                    match f.acube.iter().find(|d| d["uuid"] == id.as_str()) {
+                        Some(_) if f.stranger => Json(json!({ "uuid": "other-1", "status": "accepted" })).into_response(),
                         Some(d) => Json(json!({ "uuid": d["uuid"], "status": "accepted" })).into_response(),
                         None => StatusCode::NOT_FOUND.into_response(),
                     }
@@ -404,13 +407,24 @@ async fn acube_and_flick_adapters() {
                                 "direction": "outgoing", "invoiceDate": "2027-01-06T00:00:00+00:00" });
             f.acube.insert(0, other);
         }
+        // The buyer's side has accepted it by now: the FTA's side is still to come.
+        f.acube.iter_mut().find(|d| d["uuid"] == "ac-1").unwrap()["status"] = json!("accepted");
     }
     let sent = ceo.ok("POST", &format!("{base}/invoices/{inv}/submit"), None).await;
     assert_eq!(
         (sent["einvoice"]["status"].as_str(), sent["einvoice"]["asp_ref"].as_str()),
-        (Some("submitted"), Some("ac-1")),
+        (Some("accepted"), Some("ac-1")),
         "{sent}"
     );
+    assert_eq!(sent["einvoice"]["reporting"]["status"], "pending", "accepted is not yet reported: {sent}");
+    assert!(sent["einvoice"]["next_at"].is_string(), "asked again until it is: {sent}");
+    // An answer about another document says nothing about this one.
+    fake.lock().unwrap().stranger = true;
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{inv}/refresh"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    fake.lock().unwrap().stranger = false;
+    let kept = ceo.ok("GET", &format!("{base}/invoices/{inv}"), None).await;
+    assert_eq!(kept["einvoice"], sent["einvoice"]);
     assert_eq!(fake.lock().unwrap().acube_posts, 1, "filed once");
     assert_eq!(fake.lock().unwrap().acube_logins, 1, "one sign-in serves every call");
     assert_eq!(fake.lock().unwrap().acube_pages, 3, "the first hand-over reads the latest page, the retry pages on");
@@ -480,7 +494,7 @@ async fn acube_and_flick_adapters() {
     assert_eq!(now["einvoice"]["reporting"]["status"], "reported", "{now}");
     let record = ceo.ok("GET", &format!("{base}/invoices/{inv}/einvoice"), None).await;
     let kinds: Vec<&str> = record.as_array().unwrap().iter().map(|r| r["kind"].as_str().unwrap()).collect();
-    assert_eq!(kinds, ["sent", "status", "status", "status", "tdd"], "{record}");
+    assert_eq!(kinds, ["sent", "status", "status", "tdd"], "{record}");
     // Asked again, the provider says nothing new: no new version, no amendment, no archive row.
     let history = format!("{base}/history/invoices/{inv}");
     let versions = ceo.ok("GET", &history, None).await.as_array().unwrap().len();
@@ -601,9 +615,17 @@ async fn acube_and_flick_adapters() {
         "reporting": { "status": "processing", "settled": false, "ok": null }, "references": { "reporting_reference": null } }));
     let now = ceo.ok("POST", &format!("{base}/invoices/{delivered}/refresh"), None).await;
     assert_eq!(tracks(&now), (some("submitted"), some("accepted"), some("pending"), None), "{now}");
-    fake.lock().unwrap().detail = Some(json!({ "status": "completed",
+    let reported = json!({ "status": "completed",
         "exchange": { "status": "delivered", "settled": true, "ok": true },
-        "reporting": { "status": "reported", "settled": true, "ok": true }, "references": { "reporting_reference": "R1" } }));
+        "reporting": { "status": "reported", "settled": true, "ok": true }, "references": { "reporting_reference": "R1" } });
+    // The same answer about another document changes nothing.
+    let mut stranger = reported.clone();
+    stranger["id"] = json!(uuid::Uuid::new_v4());
+    fake.lock().unwrap().detail = Some(stranger);
+    let (status, err) = ceo.call("POST", &format!("{base}/invoices/{delivered}/refresh"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    assert_eq!(tracks(&ceo.ok("GET", &format!("{base}/invoices/{delivered}"), None).await), tracks(&now));
+    fake.lock().unwrap().detail = Some(reported);
     let now = ceo.ok("POST", &format!("{base}/invoices/{delivered}/refresh"), None).await;
     assert_eq!(tracks(&now), (some("accepted"), some("accepted"), some("reported"), some("R1")), "{now}");
 
@@ -795,9 +817,10 @@ struct Bridge {
     by_number: bool,
     holds: Option<String>,
     /// A gateway answers in the bridge's place: 404 with its own page. `lose`: the next filing is taken and its answer
-    /// lost on the way.
+    /// lost on the way. `says`: fields laid over the status answers.
     gateway: bool,
     lose: bool,
+    says: Option<Value>,
 }
 
 fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
@@ -859,6 +882,9 @@ fn bridge(b: Arc<Mutex<Bridge>>) -> axum::Router {
                         v["exchange_status"] = json!("accepted");
                         v["reporting_status"] = json!("reported");
                         v["reporting_reference"] = json!("FTA-9");
+                    }
+                    if let Some(says) = b.lock().unwrap().says.clone() {
+                        v.as_object_mut().unwrap().extend(says.as_object().unwrap().clone());
                     }
                     Json(v)
                 }
@@ -1114,6 +1140,37 @@ async fn sandbox_queue_and_bulk() {
         "{now}"
     );
     assert_eq!(now["einvoice"]["next_at"], Value::Null, "nothing left to check");
+
+    // --- What the FTA has taken stays known, whatever the provider says later: neither corrected nor sent again --------
+    let doc = issue(&mut ceo, &business).await["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/invoices/{doc}");
+    ceo.ok("POST", &format!("{path}/submit"), None).await;
+    fake.lock().unwrap().says = Some(json!({ "status": "submitted", "exchange_status": "pending",
+        "reporting_status": "reported", "reporting_reference": "R" }));
+    let now = ceo.ok("POST", &format!("{path}/refresh"), None).await;
+    assert_eq!(
+        (now["einvoice"]["reporting"]["reference"].as_str(), &now["einvoice"]["accepted_at"]),
+        (Some("R"), &Value::Null)
+    );
+    fake.lock().unwrap().says = Some(json!({ "status": "failed", "exchange_status": "rejected",
+        "reporting_status": "failed", "reporting_reference": null }));
+    let now = ceo.ok("POST", &format!("{path}/refresh"), None).await;
+    let reporting = &now["einvoice"]["reporting"];
+    assert_eq!(
+        (now["einvoice"]["status"].as_str(), reporting["status"].as_str(), reporting["reference"].as_str()),
+        (Some("failed"), Some("reported"), Some("R")),
+        "{now}"
+    );
+    assert_eq!(reporting["contradicted"], "failed", "shown to the user: {now}");
+    let sent = filed(&fake).len();
+    for (method, body) in [("submit", None), ("einvoice/correct", Some(json!({})))] {
+        let (status, err) = ceo.call("POST", &format!("{path}/{method}"), body).await;
+        assert_eq!(status, StatusCode::CONFLICT, "{method}: {err}");
+    }
+    assert_eq!(filed(&fake).len(), sent);
+    let after = ceo.ok("GET", &path, None).await;
+    assert_eq!((&after["uuid"], &after["einvoice"]["reporting"]["reference"]), (&now["uuid"], &json!("R")));
+    fake.lock().unwrap().says = None;
     assert!(!checks(&mut ceo, "einvoice_not_reported").await.as_array().unwrap().contains(&json!(only)));
 }
 

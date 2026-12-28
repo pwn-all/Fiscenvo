@@ -462,6 +462,44 @@ pub(crate) fn left(docs: &[Stored], customer: Uuid, category: &str) -> HashMap<U
         .collect()
 }
 
+/// Shares a credit of `asked` (the net of each VAT category) over issued invoices of `customer`, in the order of `ids`:
+/// how much of each comes off which, as far as earlier credit notes left it. `None` when they do not hold it all.
+pub(crate) fn spread(
+    docs: &[Stored],
+    customer: Option<Uuid>,
+    ids: &[Uuid],
+    asked: &[(&str, Decimal)],
+) -> Option<Vec<(Uuid, Vec<Decimal>)>> {
+    let debits = debit_notes(docs);
+    let mut balances = history(docs, customer, &debits);
+    let mut left: Vec<Decimal> = asked.iter().map(|a| a.1).collect();
+    let mut out = Vec::new();
+    for id in ids {
+        // Between members of a VAT group every category was invoiced out of scope (`allocate`).
+        let internal = docs.iter().any(|d| d.id == *id && d.doc.intra_group);
+        let mut taken = vec![Decimal::ZERO; asked.len()];
+        for i in 0..asked.len() {
+            for sale in with_debits(id, &debits) {
+                let Some(b) = balances.get_mut(&sale) else { continue };
+                for (limit, room) in &mut b.available {
+                    if !matches!(limit, Limit::Net(c) if internal || c.as_str() == asked[i].0) || *room <= Decimal::ZERO
+                    {
+                        continue;
+                    }
+                    let part = left[i].min(*room);
+                    *room -= part;
+                    left[i] -= part;
+                    taken[i] += part;
+                }
+            }
+        }
+        if taken.iter().any(|t| !t.is_zero()) {
+            out.push((*id, taken));
+        }
+    }
+    left.iter().all(Decimal::is_zero).then_some(out)
+}
+
 /// Whether credit notes took back the whole consideration of invoice `id`, its debit notes aside.
 pub(crate) fn in_full(docs: &[Stored], id: Uuid) -> bool {
     let Some(sale) = docs.iter().find(|s| s.id == id) else { return false };

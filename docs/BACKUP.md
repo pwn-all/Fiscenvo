@@ -225,7 +225,7 @@ The JSON backup of earlier versions (`format: "fiscenvo/backup"`, `version: 1`) 
 expenses, merged with duplicates skipped. There "duplicate" means a record the company already has: an invoice
 with the same number, a draft with the same source UUID, a customer with the same TRN or name,
 an expense with the same supplier, kind, document number
-and date (without a number, the same amounts and description), each matched once. Every expense of the file
+and date (without a number, the same amounts, currency and description), each matched once. Every expense of the file
 that passes validation comes back, the same supplier document on two dates included. Purchase matching
 and insertion take the same lock as manual entry and CSV import, so even simultaneous merges of the
 same purchase record it only once.

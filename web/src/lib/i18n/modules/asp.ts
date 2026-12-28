@@ -113,6 +113,7 @@ export const en = {
 	'asp.reg.differs': 'A-Cube\'s details differ from your company profile ({fields}). Once the FTA has confirmed a change of registered data, it must reach A-Cube within 5 business days.',
 	'asp.reg.field.legal_name': 'legal name',
 	'asp.reg.field.trn': 'TRN',
+	'einv.contradicted': 'The FTA has this e-invoice: the provider reported it earlier. The provider now says: {status}. It cannot be corrected or sent again. Ask the provider, and correct an error with a credit note.',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -227,4 +228,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'asp.reg.differs': 'تختلف تفاصيل A-Cube عن ملف تعريف شركتك ({fields}). بمجرد أن تؤكد الهيئة الاتحادية للضرائب تغيير البيانات المسجلة، يجب أن تصل هذه المعلومات إلى A-Cube في غضون 5 أيام عمل.',
 	'asp.reg.field.legal_name': 'الاسم القانوني',
 	'asp.reg.field.trn': 'TRN',
+	'einv.contradicted': 'لدى الهيئة الاتحادية للضرائب هذه الفاتورة الإلكترونية: أبلغ عنها المزود سابقًا. يقول المزود الآن: {status}. لا يمكن تصحيحها أو إرسالها مرة أخرى. اسأل المزود، وصحح أي خطأ بإشعار دائن.',
 };

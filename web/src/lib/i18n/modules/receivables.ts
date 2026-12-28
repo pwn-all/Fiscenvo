@@ -215,6 +215,9 @@ export const en = {
 	'cust.duplicate': 'Another customer already has this TRN. Two customers for one registration split its invoices, balance and credit limit. Save it only for a branch that shares the TRN.',
 	'cust.delete_open': 'Documents that use this customer (drafts, open quotes and orders, recurring invoices): {n}. They cannot go on until you restore it or choose another.',
 	'v.in_trash': 'In the trash: restore it or choose another',
+	'ob.matched': 'Found by TRN under another name: {contact} is brought in for {customer}. If it is another member of the same VAT group, add it as a customer with its own TIN first.',
+	'v.several_customers': 'Several customers have this TRN or name: use the exact name of the right one',
+	'v.other_customer': 'An invoice of another customer',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -432,4 +435,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'cust.duplicate': 'يوجد عميل آخر برقم التسجيل الضريبي هذا. تسجيل عميلين لرقم واحد يقسّم فواتيره ورصيده وحدّ ائتمانه. احفظه فقط إذا كان فرعًا يشترك في الرقم نفسه.',
 	'cust.delete_open': 'المستندات التي تستخدم هذا العميل (مسودات وعروض أسعار وطلبات مفتوحة وفواتير متكررة): {n}. لا يمكن إكمالها حتى تستعيده أو تختار عميلًا آخر.',
 	'v.in_trash': 'في سلة المحذوفات: استعده أو اختر غيره',
+	'ob.matched': 'عُثر عليه برقم التسجيل الضريبي باسم آخر: يُستورد {contact} لحساب {customer}. إذا كان عضوًا آخر في المجموعة الضريبية نفسها، فأضفه أولًا كعميل برقم التعريف الضريبي (TIN) الخاص به.',
+	'v.several_customers': 'لدى عدة عملاء رقم التسجيل الضريبي أو الاسم هذا: استخدم الاسم الدقيق للعميل الصحيح',
+	'v.other_customer': 'فاتورة لعميل آخر',
 };

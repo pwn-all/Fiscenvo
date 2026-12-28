@@ -2418,6 +2418,105 @@ async fn a_downgrade_credits_the_invoice_of_its_period() {
     );
 }
 
+/// A plan at 100 goes up by 10 for each of the period's N days on the 2nd (billed: 10 × (N − 1)) and back on the 3rd
+/// (credited: 10 × (N − 2)): the credit comes off the invoice of the increase, and 100 + 10 = 110 of net stay. A further
+/// cut by N on the 4th takes N − 3 back: the 10 left of the increase, the rest off the period's own invoice, on one note.
+#[tokio::test]
+async fn a_credit_comes_off_all_invoices_of_its_period() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subspread").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let start = month_start(1);
+    let n = i64::from(time::util::days_in_month(start.month(), start.year()));
+    let id = subscription(&mut ceo, &base, json!([plan_line("100", "S")]), start, Some(1)).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let own = run_invoice(&mut ceo, &base, &id, start).await;
+    let issue = async |ceo: &mut Browser, doc: &Value| {
+        ceo.ok("POST", &format!("{base}/invoices/{}/issue", doc.as_str().unwrap()), None).await
+    };
+    issue(&mut ceo, &own["id"]).await;
+    let path = format!("{base}/recurring/{id}/change");
+    let to = |price: i64, day: i64| {
+        json!({ "lines": [plan_line(&price.to_string(), "S")], "date": (start + Duration::days(day - 1)).to_string(),
+                "prorate": true })
+    };
+    let up = ceo.ok("POST", &path, Some(to(100 + 10 * n, 2))).await["prorated_document_id"].clone();
+    // The increase is a draft: the period's own 100 does not hold the credit, which could never be issued.
+    let (status, err) = ceo.call("POST", &path, Some(to(100, 3))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("credit_exceeds_period")), "{err}");
+    let up = issue(&mut ceo, &up).await;
+    let net = |doc: &Value| dec(&doc["totals"]["tax_exclusive"]);
+    assert_eq!(net(&up), (10 * (n - 1)).into());
+    let back = ceo.ok("POST", &path, Some(to(100, 3))).await["prorated_document_id"].clone();
+    let back = issue(&mut ceo, &back).await;
+    assert_eq!((back["kind"].as_str(), &back["credit_note"]["original_invoice_id"]), (Some("credit_note"), &up["id"]));
+    assert_eq!(net(&own) + net(&up) - net(&back), 110.into());
+    let cut = ceo.ok("POST", &path, Some(to(100 - n, 4))).await["prorated_document_id"].clone();
+    let cut = issue(&mut ceo, &cut).await;
+    assert_eq!(net(&cut), (n - 3).into(), "{cut}");
+    let note = &cut["credit_note"];
+    assert_eq!((&note["original_invoice_id"], &note["references"][0]["invoice_id"]), (&up["id"], &own["id"]), "{cut}");
+}
+
+/// Members of a VAT group share its TRN: opening invoices come to the one of their name, and a name that fits neither is
+/// asked about, so that 100 stays Oasis's and 200 Palm's.
+#[tokio::test]
+async fn opening_invoices_find_the_member_of_a_vat_group() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("group").await else { return };
+    let mut ids = Vec::new();
+    for (name, tin) in [("Oasis", "1111111111"), ("Palm", "1222222222")] {
+        let member = json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"),
+            "trn": "100765432100003", "tin": tin,
+            "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+        ids.push(ceo.ok("POST", &format!("{base}/customers"), Some(member)).await["id"].clone());
+    }
+    let cut = day(-40);
+    let lines = json!([{ "account": "1100", "debit": "300", "credit": "0" }, { "account": "3000", "debit": "0", "credit": "300" }]);
+    let opening = json!({ "date": cut, "memo": "Opening balances", "lines": lines });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(opening)).await;
+    let body = |second: &str| {
+        json!({ "cutover": cut, "kind": "invoices", "vat": "none", "rows": [
+            { "number": "OLD-1", "date": day(-60), "contact": "Oasis", "trn": "100765432100003", "open": "100" },
+            { "number": "OLD-2", "date": day(-60), "contact": second, "trn": "100765432100003", "open": "200" }] })
+    };
+    let path = format!("{base}/opening-items");
+    let (status, err) = ceo.call("POST", &format!("{path}/preview"), Some(body("Dana"))).await;
+    assert_eq!(
+        (status, err["fields"]["rows.1.contact"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("several_customers")),
+        "{err}"
+    );
+    let done = ceo.ok("POST", &format!("{path}/import"), Some(body("Palm"))).await;
+    assert_eq!((done["new"].as_i64(), done["customers_new"].as_i64()), (Some(2), Some(0)), "{done}");
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    for (number, customer) in [("OLD-1", &ids[0]), ("OLD-2", &ids[1])] {
+        let inv = list.as_array().unwrap().iter().find(|i| i["number"] == number).unwrap();
+        assert_eq!(&inv["customer_id"], customer, "{number}");
+    }
+}
+
+/// What a plan change left for the next invoice is an amount in that currency: the schedule keeps it until then.
+#[tokio::test]
+async fn a_waiting_difference_keeps_the_schedules_currency() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subfx").await else { return };
+    let start = month_start(-1);
+    let id = subscription(&mut ceo, &base, json!([plan_line("3672.50", "S")]), start, None).await;
+    let path = format!("{base}/recurring/{id}");
+    let change =
+        json!({ "lines": [plan_line("7345", "S")], "date": (start + Duration::days(15)).to_string(), "prorate": true });
+    let changed = ceo.ok("POST", &format!("{path}/change"), Some(change)).await;
+    let pending = changed["subscription"]["pending"].clone();
+    assert_eq!(pending.as_array().map(Vec::len), Some(1), "{changed}");
+    let mut usd = changed.clone();
+    (usd["template"]["currency"], usd["template"]["exchange_rate"]) = (json!("USD"), json!("3.6725"));
+    usd["template"]["lines"] = json!([plan_line("2000", "S")]);
+    let (status, err) = ceo.call("PUT", &path, Some(usd)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_currency")), "{err}");
+    let mut named = changed;
+    named["name"] = json!("Analytics for Oasis");
+    let saved = ceo.ok("PUT", &path, Some(named)).await;
+    assert_eq!((saved["template"]["currency"].as_str(), &saved["subscription"]["pending"]), (Some("AED"), &pending));
+}
+
 /// A run made by an accountant follows the company's approval rules as the accountant would: the recurring invoice
 /// waits as an unnumbered draft, the booked recurring bill and the journal wait unposted (nothing reaches the books)
 /// until approved; a journal without a reversal posts once. A recurring bill is never a supplier advance or a credit.

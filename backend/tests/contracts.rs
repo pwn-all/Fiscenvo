@@ -206,6 +206,53 @@ async fn contracts_files_terms_and_reminders() {
     let linked = ceo.ok("GET", &format!("{base}/contracts?invoice_id={invoice_id}"), None).await;
     assert_eq!(linked.as_array().unwrap().len(), 1);
 
+    // --- One customer's contract never reaches another's e-invoice -------------------------------------
+    let palm = ceo
+        .ok(
+            "POST",
+            &format!("{base}/customers"),
+            Some(json!({ "kind": "business", "name": "Palm", "legal_name": "Palm LLC", "trn": "100999888700003",
+                         "address": { "street": "Corniche", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } })),
+        )
+        .await["id"]
+        .clone();
+    let path = format!("{base}/contracts/{contract}");
+    let bill = |to: &Value| {
+        json!({ "kind": "invoice", "customer_id": to, "issue_date": "2026-12-01", "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000",
+                "lines": [{ "description": "Support", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                            "unit_price": "1000", "tax_category": "S" }] })
+    };
+    let mut drafts = Vec::new();
+    for _ in 0..2 {
+        let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(bill(&json!(customer)))).await;
+        drafts.push(draft["id"].as_str().unwrap().to_string());
+    }
+    let ids = json!([invoice_id, drafts[0], drafts[1]]);
+    ceo.ok("PUT", &path, Some(json!({ "invoice_ids": ids }))).await;
+    // The second draft becomes Palm's: its link goes, and its e-invoice names no contract.
+    ceo.ok("PUT", &format!("{base}/invoices/{}", drafts[1]), Some(bill(&palm))).await;
+    assert_eq!(ceo.ok("GET", &path, None).await["invoice_ids"], json!([invoice_id, drafts[0]]));
+    for (draft, named) in drafts.iter().zip([true, false]) {
+        ceo.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+        let xml = ceo.ok("GET", &format!("{base}/invoices/{draft}/xml"), None).await;
+        let xml = xml.as_str().unwrap();
+        assert_eq!(xml.contains("ContractDocumentReference"), named, "{xml}");
+        assert_eq!(xml.contains("Supply agreement"), named);
+    }
+    // Nor is it linked again, by hand either.
+    let (status, err) = ceo.call("PUT", &path, Some(json!({ "invoice_ids": [drafts[1]] }))).await;
+    assert_eq!(
+        (status, err["fields"]["invoice_ids"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("other_customer"))
+    );
+    let f = ceo.ok("POST", &format!("{base}/justification"), Some(json!({ "invoice_id": drafts[1] }))).await;
+    assert_eq!(f["contracts"], json!([]), "a bank asking about Palm's payment sees no contract of another");
+    // The contract becomes Palm's: the invoices of its former customer are not.
+    let moved = ceo.ok("PUT", &path, Some(json!({ "customer_id": palm }))).await;
+    assert_eq!(moved["invoice_ids"], json!([]));
+    ceo.ok("PUT", &path, Some(json!({ "customer_id": customer, "invoice_ids": [invoice_id] }))).await;
+
     // --- Suppliers, expiry state ----------------------------------------------------------------------
     let supplier = ceo
         .ok(

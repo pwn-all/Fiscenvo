@@ -120,7 +120,7 @@ export type Facts = {
 		licence_authority: string | null;
 		address: string;
 	} | null;
-	invoices: { id: string; number: string | null; kind: string; issue_date: string; total: string; due: string; currency: string; status: string }[];
+	invoices: { id: string; customer_id: string | null; number: string | null; kind: string; issue_date: string; total: string; due: string; currency: string; status: string }[];
 	contracts: { id: string; title: string; subject: string | null; start_date: string | null; end_date: string | null; filename: string }[];
 	candidates: { id: string; title: string; start_date: string | null; end_date: string | null }[];
 	missing: ('invoice' | 'contract')[];

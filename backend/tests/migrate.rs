@@ -785,6 +785,58 @@ async fn moving_from_other_apps() {
     assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
 }
 
+/// Two members of a VAT group with one TRN, here with a TIN each: 100 of Oasis's and 200 of Palm's stay apart in a move. A
+/// party that is neither stops it until a person says which it is.
+#[tokio::test]
+async fn a_move_keeps_the_members_of_a_vat_group_apart() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("members-{run}@migrate.ae"), PW).await;
+    let base = format!("/api/companies/{}", company(&mut ceo, "Falcon Members LLC").await);
+    let mut ids = Vec::new();
+    for (name, tin) in [("Oasis", "1111111111"), ("Palm", "1222222222")] {
+        let member = json!({ "kind": "business", "name": name, "legal_name": format!("{name} LLC"),
+            "trn": "100765432100003", "tin": tin,
+            "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+        ids.push(ceo.ok("POST", &format!("{base}/customers"), Some(member)).await["id"].clone());
+    }
+    let party = |name: &str, number: &str, amount: &str| {
+        format!(
+            r#"<TALLYMESSAGE><LEDGER NAME="{name}"><PARENT>Sundry Debtors</PARENT><VATTINNUMBER>100765432100003</VATTINNUMBER></LEDGER></TALLYMESSAGE>
+<TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260310</DATE><VOUCHERNUMBER>{number}</VOUCHERNUMBER><PARTYLEDGERNAME>{name}</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>{name}</LEDGERNAME><AMOUNT>-{amount}</AMOUNT><BILLALLOCATIONS.LIST><NAME>{number}</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-{amount}</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>{amount}</AMOUNT></ALLLEDGERENTRIES.LIST></VOUCHER></TALLYMESSAGE>"#
+        )
+    };
+    let export = |second: &str| {
+        format!(
+            r#"<ENVELOPE><BODY><IMPORTDATA><REQUESTDATA><TALLYMESSAGE><LEDGER NAME="Sales"><PARENT>Sales Accounts</PARENT></LEDGER></TALLYMESSAGE>{}{}</REQUESTDATA></IMPORTDATA></BODY></ENVELOPE>"#,
+            party("Oasis", "T-1", "100.00"),
+            party(second, "T-2", "200.00")
+        )
+    };
+    let body = json!({ "source": "tally", "cutover": "2026-06-30" });
+    let id = ceo.ok("POST", &format!("{base}/migrate"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let read = format!("{base}/migrate/{id}/tally");
+    let unknown = ceo.ok("POST", &read, Some(json!({ "xml": export("Dana") }))).await;
+    let blocking = unknown["report"]["blocking"].to_string();
+    assert!(blocking.contains("Several customers here fit Dana"), "{unknown}");
+    ceo.ok("POST", &read, Some(json!({ "xml": export("Palm") }))).await;
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let list = ceo.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    for (number, customer, due) in [("T-1", &ids[0], "100.00"), ("T-2", &ids[1], "200.00")] {
+        let inv = list.as_array().unwrap().iter().find(|i| i["number"] == number).unwrap();
+        assert_eq!((&inv["customer_id"], inv["due"].as_str()), (customer, Some(due)), "{number}");
+    }
+}
+
 /// Moves from Tally on 31 August 2026 with quarters from January: in July the old app sold 100,000 + 5,000 VAT, paid,
 /// and bought 4,000 + 200; here 2,000 + 100 follow in September. The one return of July to September asks for the old
 /// app's figures, and declares 5,100 of output VAT less 200.

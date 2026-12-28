@@ -1669,7 +1669,8 @@ pub mod tally {
                 service: false,
             });
         }
-        // Vouchers: balances to the cut-over, documents, and settlements against bill references.
+        // Vouchers: balances to the cut-over, documents, and settlements against bill references as Tally signs them
+        // (debits negative): a bounced receipt's entry takes back what the receipt settled.
         let mut settled: HashMap<(String, String), Decimal> = HashMap::new();
         let mut docs = Vec::new();
         for vch in all.iter().filter(|n| n.has_tag_name("VOUCHER")) {
@@ -1699,7 +1700,7 @@ pub mod tally {
                 for a in entries(*e, &["BILLALLOCATIONS.LIST"]) {
                     if child(a, "BILLTYPE").eq_ignore_ascii_case("agst ref") && day <= cutover {
                         *settled.entry((child(*e, "LEDGERNAME"), child(a, "NAME"))).or_default() +=
-                            num(&child(a, "AMOUNT")).abs();
+                            num(&child(a, "AMOUNT"));
                     }
                 }
             }
@@ -1717,7 +1718,8 @@ pub mod tally {
             let is_tax =
                 |e: &roxmltree::Node| ledger_kind.get(&child(*e, "LEDGERNAME")).is_some_and(|k| k.1 == "vat tax");
             let party_entries = lines.iter().filter(|e| child(**e, "LEDGERNAME") == party);
-            let total = party_entries.clone().map(|e| num(&child(*e, "AMOUNT"))).sum::<Decimal>().abs();
+            let signed: Decimal = party_entries.clone().map(|e| num(&child(*e, "AMOUNT"))).sum();
+            let total = signed.abs();
             let tax: Decimal = lines.iter().filter(|e| is_tax(e)).map(|e| num(&child(*e, "AMOUNT")).abs()).sum();
             let rate = if total > tax && !tax.is_zero() {
                 (tax * Decimal::from(100)).checked_div(total - tax).unwrap_or_default().round_dp(0)
@@ -1767,13 +1769,13 @@ pub mod tally {
                     });
                 }
             }
-            docs.push((doc, references));
+            docs.push((doc, references, signed));
         }
-        let billwise = docs.iter().any(|(_, r)| !r.is_empty());
+        let billwise = docs.iter().any(|(_, r, _)| !r.is_empty());
         if !billwise && !docs.is_empty() {
             b.problems.push("tally_no_billwise".into());
         }
-        for (mut doc, references) in docs {
+        for (mut doc, references, signed) in docs {
             // A voucher can split its amount across several payment commitments. An
             // excess on one reference cannot settle a different one. Consume each
             // settlement only once, even when a reference occurs on several lines.
@@ -1781,10 +1783,13 @@ pub mod tally {
                 let single = references.len() == 1;
                 for (reference, raw) in references {
                     // Older exports can omit the amount for a single reference.
-                    let amount = if single && raw.is_empty() { doc.total } else { num(&raw).abs() };
+                    let own = if single && raw.is_empty() { signed } else { num(&raw) };
+                    let amount = own.abs();
+                    // A debit is settled by what was credited against it, net of what was debited again.
+                    let sign = if own.is_sign_negative() { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
                     let paid = settled.entry((doc.contact.clone(), reference)).or_default();
-                    let used = amount.min(*paid);
-                    *paid -= used;
+                    let used = amount.min((*paid * sign).max(Decimal::ZERO));
+                    *paid -= used * sign;
                     doc.balance += amount - used;
                 }
                 doc.balance = doc.balance.min(doc.total);
@@ -2185,8 +2190,22 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             continue;
         }
         let id = match index.find(&d) {
-            Some(existing) => existing,
-            None => {
+            Err(_) => {
+                blocking.push(format!(
+                    "Several customers here fit {} by TRN or name: give the right one that name, then check the move again",
+                    d.name
+                ));
+                continue;
+            }
+            Ok(Some(existing)) => {
+                // Found by its TRN under another name: shown, so a person sees whose the documents become.
+                if index.renamed(existing, &d.name) {
+                    let customer = snapshots.get(&existing).map(|c| &c.name);
+                    problems.push(json!({ "code": "customer_by_trn", "name": d.name, "customer": customer }));
+                }
+                existing
+            }
+            Ok(None) => {
                 let id = Uuid::now_v7();
                 index.add(&d, id);
                 snapshots.insert(id, d.clone());
@@ -2856,6 +2875,38 @@ mod tests {
         );
         let b = tally::parse(&split, cut).unwrap();
         assert_eq!((b.documents[0].total, b.documents[0].balance), (1000.into(), 400.into()));
+    }
+
+    /// A sale of 1,000 whose receipt of 400 bounced is open for 1,000; received again in part (250), for 750. What a
+    /// supplier gave back of a payment is owed to it again in the same way.
+    #[test]
+    fn tally_reversals_take_back_what_they_settled() {
+        let voucher = |kind: &str, party: &str, bill: &str, amount: &str| {
+            format!(
+                "<VOUCHER VCHTYPE=\"{kind}\"><DATE>20260501</DATE><VOUCHERNUMBER>{kind}</VOUCHERNUMBER>\
+                 <PARTYLEDGERNAME>{party}</PARTYLEDGERNAME><LEDGERENTRIES.LIST><LEDGERNAME>{party}</LEDGERNAME>\
+                 <AMOUNT>{amount}</AMOUNT><BILLALLOCATIONS.LIST><BILLTYPE>{bill}</BILLTYPE><NAME>47</NAME>\
+                 <AMOUNT>{amount}</AMOUNT></BILLALLOCATIONS.LIST></LEDGERENTRIES.LIST></VOUCHER>"
+            )
+        };
+        let open = |vouchers: &[String]| {
+            let xml = format!("<ENVELOPE>{}</ENVELOPE>", vouchers.concat());
+            let b = tally::parse(&xml, v::parse_date("2026-06-30").unwrap()).unwrap();
+            b.documents.iter().map(|d| (d.total, d.balance)).collect::<Vec<_>>()
+        };
+        let sale = voucher("Sales", "Oasis", "New Ref", "-1000");
+        let receipt = voucher("Receipt", "Oasis", "Agst Ref", "400");
+        let bounced = voucher("Journal", "Oasis", "Agst Ref", "-400");
+        let again = voucher("Receipt", "Oasis", "Agst Ref", "250");
+        let d = |x: i64| Decimal::from(x);
+        assert_eq!(open(&[sale.clone(), receipt.clone()]), [(d(1000), d(600))]);
+        assert_eq!(open(&[sale.clone(), receipt.clone(), bounced.clone()]), [(d(1000), d(1000))]);
+        assert_eq!(open(&[sale, receipt, bounced, again]), [(d(1000), d(750))]);
+        let bill = voucher("Purchase", "Atlas", "New Ref", "500");
+        let paid = voucher("Payment", "Atlas", "Agst Ref", "-500");
+        let returned = voucher("Receipt", "Atlas", "Agst Ref", "500");
+        assert_eq!(open(&[bill.clone(), paid.clone()]), [(d(500), d(0))]);
+        assert_eq!(open(&[bill, paid, returned]), [(d(500), d(500))]);
     }
 
     #[test]

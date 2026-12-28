@@ -896,6 +896,9 @@ pub struct Track {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reference: Option<String>,
     pub at: Option<String>,
+    /// What the provider says now against a report the FTA has taken (`status` stays `reported`): shown to the user.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub contradicted: Option<String>,
 }
 
 /// A hand-over: when, what came of it (the status it got, or `error` when the provider did not answer) and why.
@@ -927,9 +930,15 @@ impl EInvoiceState {
     }
 
     /// Transmitted as the mandate counts it: through an accredited provider's live service (MD 243/2025 Art. 6(5),
-    /// (7)); a sandbox or test transmission reaches neither the buyer nor the FTA.
+    /// (7)); a sandbox or test transmission reaches neither the buyer nor the FTA. What the FTA has was transmitted,
+    /// whatever became of it since.
     pub fn sent(&self) -> bool {
-        self.env() == "live" && self.handed_over()
+        self.env() == "live" && (self.handed_over() || self.reported())
+    }
+
+    /// The FTA has its tax data (`einvoices::merge` keeps it for the document).
+    pub fn reported(&self) -> bool {
+        self.reporting.as_ref().is_some_and(|t| t.status == "reported")
     }
 
     /// `invoices.einvoice_ref_hash`: how a provider's webhook finds the document (`einvoices::hook_ref`).
@@ -1725,7 +1734,7 @@ impl Stored {
     }
 
     /// On a customer-issued sale the legal number excludes our internal TRN prefix.
-    fn original_number(&self) -> Option<String> {
+    pub(crate) fn original_number(&self) -> Option<String> {
         self.doc.raised_by_buyer.as_ref().map(|r| r.number.clone()).or_else(|| self.number.clone())
     }
 
@@ -3113,12 +3122,19 @@ pub async fn update(
     }
     let customer = customers::of_document(&st.db, &ctx, input.customer_id.unwrap()).await?;
     line_accounts(&st, &ctx, &mut input, &customer, true).await?;
+    let moved = s.doc.input.customer_id != input.customer_id;
     s.doc.input = input;
     s.doc.fx_source = fx_source;
     s.doc.rate_unchecked = false;
     // Saved against the version the editor read: another member's save since is not overwritten (409).
     s.updated_at = version.unwrap_or(s.updated_at);
-    save(&st, &ctx, &mut s).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    save_in(&mut tx, &ctx, &mut [&mut s]).await?;
+    if moved {
+        crate::contracts::unlink_others(&mut tx, &ctx, id, s.doc.input.customer_id).await?;
+    }
+    tx.commit().await?;
+    touch_portals(&st, &ctx, &[&mut s]).await;
     ctx.audit(&st.db, "invoice.draft_updated", json!({ "invoice_id": id })).await;
     if s.kind != "self_billed" {
         crate::rules::emit(&st, ctx.id, "invoice", id, "updated", &changed, &[]).await;
@@ -3526,7 +3542,8 @@ pub(crate) async fn issue_loaded(
     }
     // The contract it bills under, typed on it or linked to it in the CRM (B106: IBT-012, BTAE-05).
     if s.kind == "invoice" && s.doc.input.contract.is_none() {
-        s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, &s.doc.input.currency).await?;
+        let (customer, currency) = (s.doc.input.customer_id, &s.doc.input.currency);
+        s.doc.input.contract = crate::contracts::for_invoice(st, ctx, s.id, customer, currency).await?;
     }
     s.doc.supplier_bank = supplier_bank(st, ctx, &s).await?;
     crate::vat_records::tax_free_check(st, ctx, &s).await?;
@@ -4284,6 +4301,11 @@ pub async fn received_sale(
         })
     };
     let original = if credit { p.preceding.as_deref().and_then(find_sale) } else { None };
+    // Every invoice it names is the one with that number and that date, the first like the others.
+    let dated = |sale: &Stored, day: &str| day.trim().is_empty() || day.trim() == sale.doc.input.issue_date;
+    if original.is_some_and(|o| !dated(o, p.preceding_date.as_deref().unwrap_or_default())) {
+        return Err(AppError::field("credit_note.original_issue_date", "invalid"));
+    }
     let mut input = received_input(p, customer.id, original, exchange_rate)?;
     // A VAT group member's sale carries the group's TRN on its date of supply, as issuing sets it (`seller`).
     let on = v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date))
@@ -4310,7 +4332,7 @@ pub async fn received_sale(
             let sale = find_sale(&r.number).ok_or_else(invalid)?;
             if sale.id == first.id
                 || sale.doc.input.currency != input.currency
-                || (!r.issue_date.is_empty() && r.issue_date != sale.doc.input.issue_date)
+                || !dated(sale, &r.issue_date)
                 || crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, Some(sale), trn) != intra_group
             {
                 return Err(invalid());
