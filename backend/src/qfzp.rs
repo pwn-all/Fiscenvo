@@ -620,6 +620,7 @@ mod tests {
             income: true,
             amount: d("50000"),
             capital: false,
+            billed: Vec::new(),
             by: "default",
         }];
         let values = BTreeMap::from([(
