@@ -271,11 +271,27 @@ pub async fn require_session(State(st): State<AppState>, req: Request, next: Nex
     let (state, limit) = (st.clone(), (st.time_limit)(req.uri().path()));
     let read = matches!(*req.method(), axum::http::Method::GET | axum::http::Method::HEAD);
     let run = async move {
-        match authenticate(&st, req).await {
-            Ok(req) if read => next.run(req).await,
-            Ok(req) => write_once(&st, req, next).await.unwrap_or_else(IntoResponse::into_response),
-            Err(e) => e.into_response(),
+        let mut req = match authenticate(&st, req).await {
+            Ok(req) => req,
+            Err(e) => return e.into_response(),
+        };
+        let key = crate::company::KeyInUse::default();
+        req.extensions_mut().insert(key.clone());
+        let work = async {
+            match read {
+                true => next.run(req).await,
+                false => write_once(&st, req, next).await.unwrap_or_else(IntoResponse::into_response),
+            }
+        };
+        let (res, wrote) = idempotency::watch(work).await;
+        // The records were sealed anew after this request read the key: nothing is wrong with them. A write that saved
+        // something is not to be sent again.
+        let failed = res.status() == StatusCode::INTERNAL_SERVER_ERROR;
+        if failed && (read || !wrote) && key.replaced(&st.db).await {
+            tracing::info!("the company key was rotated during this request");
+            return AppError::conflict("key_rotated", "The company key was rotated, please retry").into_response();
         }
+        res
     };
     if read { run.await } else { to_its_end(&state, limit, run).await }
 }

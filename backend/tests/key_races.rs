@@ -134,6 +134,84 @@ async fn key_changes_that_race() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("account_changed")), "{err}");
 }
 
+/// Requests that read the company key before a rotation and the records after it are asked to try again: no answer of a
+/// broken server, for reads (here an auditor's, held where each is logged) and for writes (their body comes late).
+#[tokio::test]
+async fn work_under_way_during_a_rotation_is_asked_to_try_again() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("race-open-{}@falcon.ae", Uuid::new_v4()), PW).await;
+    let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let profile = json!({ "legal_name": "Race Reading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+                          "legal_id_authority": "DET", "vat_registered": false, "address": address });
+    let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let cid: Uuid = made["company"]["id"].as_str().unwrap().parse().unwrap();
+    let base = format!("/api/companies/{cid}");
+    let customer = json!({ "kind": "business", "name": "Palm Stores LLC", "address": address });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
+    let line = json!({ "name": "Work", "quantity": "1", "unit": "C62", "unit_price": "100.00", "vat_category": "O" });
+    let invoice = json!({ "customer_id": customer["id"], "lines": [line] });
+    let invoice = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice)).await;
+    let invoice = format!("{base}/invoices/{}", invoice["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{invoice}/issue"), Some(json!({}))).await;
+    ceo.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = json!({ "name": "Race", "scope": "write", "expires_days": 30 });
+    let token = ceo.ok("POST", &format!("{base}/tokens"), Some(token)).await["token"].as_str().unwrap().to_string();
+
+    let version = async || -> i32 {
+        sqlx::query_scalar("SELECT key_version FROM companies WHERE id = $1").bind(cid).fetch_one(&db).await.unwrap()
+    };
+    let auditor = async |on: bool| {
+        let set = "UPDATE memberships SET auditor = $2 WHERE company_id = $1";
+        sqlx::query(set).bind(cid).bind(on).execute(&db).await.unwrap();
+    };
+    let before = version().await;
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    common::lock_table(&mut hold, "LOCK TABLE audit_log IN SHARE MODE").await;
+    auditor(true).await;
+    let reads = ["/invoices", "/dashboard"].map(|path| {
+        let (mut tab, path) = (ceo.clone(), format!("{base}{path}"));
+        tokio::spawn(async move { tab.call("GET", &path, None).await })
+    });
+    common::wait_behind(&db, holder, 2).await;
+    auditor(false).await;
+    let (late, body) = tokio::sync::oneshot::channel::<String>();
+    let paid = axum::http::Request::builder()
+        .method("POST")
+        .uri(format!("{invoice}/payments"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(axum::body::Body::from_stream(futures_util::stream::once(body)))
+        .unwrap();
+    let mut tab = ceo.clone();
+    let write = tokio::spawn(async move { tab.send(paid).await });
+    tokio::time::sleep(HOLD).await;
+    let (mut owner, path) = (ceo.clone(), format!("{base}/rotate-key"));
+    let rotation = tokio::spawn(async move { owner.call("POST", &path, None).await.0 });
+    while version().await == before {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    hold.commit().await.unwrap();
+    let today = (time::OffsetDateTime::now_utc() + time::Duration::hours(4)).date().to_string();
+    late.send(json!({ "date": today, "amount": "40.00", "method": "30" }).to_string()).unwrap();
+    assert_eq!(rotation.await.unwrap(), StatusCode::OK);
+    for answer in reads.into_iter().chain([write]) {
+        let (status, answer) = answer.await.unwrap();
+        assert_eq!((status, answer["error"].as_str()), (StatusCode::CONFLICT, Some("key_rotated")), "{answer}");
+    }
+    ceo.ok("GET", &format!("{base}/dashboard"), None).await;
+    let seen = ceo.ok("GET", &invoice, None).await;
+    assert_eq!(seen["payments"].as_array().map(Vec::len), Some(0), "nothing was saved: {seen}");
+}
+
 /// A company and the list upload of `label` naming only `<first> Petrov`.
 async fn screening_company() -> Option<(sqlx::PgPool, Browser, String, impl Fn(&str, &str) -> Value)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

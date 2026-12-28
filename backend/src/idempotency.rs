@@ -45,6 +45,13 @@ pub(crate) fn wrote() {
     let _ = WROTE.try_with(|w| w.store(true, Ordering::Relaxed));
 }
 
+/// Runs `work` and says whether it committed anything.
+pub(crate) async fn watch<F: Future>(work: F) -> (F::Output, bool) {
+    let wrote = Arc::<AtomicBool>::default();
+    let out = WROTE.scope(wrote.clone(), work).await;
+    (out, wrote.load(Ordering::Relaxed))
+}
+
 /// `work` that the request waits for in another task: what it commits is the request's.
 pub(crate) fn within<F: Future>(work: F) -> impl Future<Output = F::Output> {
     WROTE.scope(WROTE.try_with(Arc::clone).unwrap_or_default(), work)
@@ -179,13 +186,15 @@ pub async fn once(
         sleep(Duration::from_millis(300)).await;
     }
 
-    let wrote = Arc::<AtomicBool>::default();
-    let res = tokio::select! {
-        res = WROTE.scope(wrote.clone(), work) => res,
+    let (res, saved) = tokio::select! {
+        done = watch(work) => done,
         never = beat(db, id.as_slice()) => match never {},
     };
+    if saved {
+        wrote(); // for `watch` around this one
+    }
     let refused = !res.status().is_success() || res.extensions().get::<Refused>().is_some();
-    if refused && !wrote.load(Ordering::Relaxed) {
+    if refused && !saved {
         let freed = sqlx::query("DELETE FROM idempotency_keys WHERE id = $1").bind(id.as_slice()).execute(db).await;
         if let Err(e) = freed {
             tracing::warn!("key of a refused write not freed: {e}");
