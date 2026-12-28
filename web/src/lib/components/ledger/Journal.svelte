@@ -20,14 +20,14 @@
 	import DimsPicker from '#lib/components/DimsPicker.svelte';
 	import { dimensionsOf } from '#lib/dimensions.ts';
 
-	let { cid, accounts }: { cid: string; accounts: Account[] } = $props();
+	let { cid, accounts, yearStart }: { cid: string; accounts: Account[]; yearStart: string } = $props();
 	const base = $derived(`/api/companies/${cid}/ledger`);
 
 	let view = $state<'manual' | 'all'>('manual');
 	let journals = $state<Journal[] | null>(null);
 	let postings = $state<Posting[] | null>(null);
 	let error = $state({ manual: '', all: '' }); // each view shows its own
-	let from = $state(`${today().slice(0, 4)}-01-01`);
+	let from = $state(untrack(() => yearStart));
 	let to = $state(today());
 	let page = $state(1);
 	let size = $state(25);

@@ -138,8 +138,8 @@ formats. Owners and admins manage packs under **Settings → Management packs**.
 quarter before *D*; `year_to_date` runs from the start of the financial year to the day before *D*;
 `last_year` is the last full financial year before the one *D* is in. Saved reports in a pack use this
 period instead of their own (except sources without dates). The three statements show the period **beside the one
-before** (IAS 1.38), with the change and its percentage: the month, quarter or year before, and for the year to date
-the same days a year earlier.
+before** (IAS 1.38), with the change and its percentage: the month, quarter or whole financial year before, and for the year
+to date the same days a year earlier.
 
 **Schedule** (the FTA Requirements Document asks for reports configured "weekly, monthly, quarterly,
 annually", RD 3.2.4 item 12): weekly on a weekday (1 Monday … 7 Sunday), monthly on day 1–28, quarterly on

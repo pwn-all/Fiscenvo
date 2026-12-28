@@ -1091,6 +1091,27 @@ async fn a_new_year_end_leaves_the_closed_years_alone() {
     assert_eq!(sheet(&mut b, "2025-12-31").await, [dec("130000"), dec("70000")]);
 }
 
+/// The same closed year when the year end of June comes with an earlier version's backup, into a company without tax
+/// settings: 30,000 of February and 70,000 of August 2025 stay one year; the open days take the new one.
+#[tokio::test]
+async fn an_imported_year_end_leaves_the_closed_years_alone() {
+    let Some((_, mut b, base)) = falcon("year-end-import").await else { return };
+    for (date, amount) in [("2025-02-10", "30000"), ("2025-08-10", "70000")] {
+        journal(&mut b, &base, date, "1010", "7900", amount).await;
+    }
+    let closed = json!({ "books_closed_until": "2025-12-31" });
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(closed)).await;
+    let tax = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 6 });
+    let backup = json!({ "format": "fiscenvo/backup", "version": 1, "company": { "tax_settings": tax } });
+    b.ok("POST", &format!("{base}/import/backup"), Some(json!({ "backup": backup }))).await;
+    assert_eq!(b.ok("GET", &format!("{base}/tax-settings"), None).await["ct_year_end_month"], 6);
+    for (on, prior, current) in [("2025-12-31", "0", "100000"), ("2026-03-31", "30000", "70000")] {
+        let s = b.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={on}"), None).await;
+        let got = [&s["prior_years_earnings"], &s["current_year_earnings"]].map(num);
+        assert_eq!(got, [dec(prior), dec(current)], "{on}");
+    }
+}
+
 /// A journal of `amount` dated `date`: `debit` against `credit`.
 async fn journal(b: &mut Browser, base: &str, date: &str, debit: &str, credit: &str, amount: &str) {
     let lines = json!([{ "account": debit, "debit": amount }, { "account": credit, "credit": amount }]);

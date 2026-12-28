@@ -39,6 +39,9 @@ export type LedgerSettings = {
 	cash_basis_limit: number;
 	books_closed_until: string | null;
 	adjusting_entries_only: boolean;
+	/** The company's financial year today is in, and the days a budget may start on around it (docs/LEDGER.md). */
+	financial_year: { start: string; end: string };
+	budget_starts: string[];
 };
 
 /** A posted record reversed by an adjusting entry (docs/LEDGER.md "Corrections by adjusting entries"). */

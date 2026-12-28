@@ -190,7 +190,9 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
   principal and interest separately. Fixed interest is applied by amount, earliest first. For variable rates each
   payment carrying interest covers one estimated interest row, so an interest-only row stays due until it is paid and its repayment repays no
   principal. On the **cash basis** nothing accrues: interest is a cost when paid (the 2620 debit becomes
-  7150, as gratuity and pensions are booked when paid, `ledger::derive`).
+  7150, as gratuity and pensions are booked when paid, `ledger::derive`). A repayment that settles more than the bank
+  charged costs what the bank charged, and leaves nothing on 2620 (test
+  `an_interest_only_instalment_costs_what_the_bank_charged_on_both_bases`; from `ledger_rules2_from` on).
 - Undo loan repayments in reverse order, including those matched on the same day. Undo them all before removing
   a bank drawdown or a bill payment financed by the loan (`409 facility_used`). Reset a facility line before
   categorising it by hand. Undoing a trust receipt removes the bill payment and loan in the same transaction,

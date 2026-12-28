@@ -154,8 +154,13 @@ pub fn split(from: Date, to: Date, by: &str, years: &Years) -> Vec<(Date, Date)>
 }
 
 /// `[from, to]` and the `count` periods before it, newest first (B113): a year earlier each (`previous_year`), or as
-/// long as it (`previous_period`: in months when it is whole months, else in days).
-pub fn earlier(from: Date, to: Date, by: &str, count: u8) -> Vec<(Date, Date)> {
+/// long as it (`previous_period`: in months when it is whole months, else in days). A whole financial year stands beside
+/// the financial years before it, however long each is (IAS 1.36, 38).
+pub fn earlier(from: Date, to: Date, by: &str, count: u8, years: &Years) -> Vec<(Date, Date)> {
+    if years.of(from) == (from, to) {
+        let before = |year: &(Date, Date)| Some(years.before(year.0));
+        return std::iter::successors(Some((from, to)), before).take(usize::from(count) + 1).collect();
+    }
     let whole = from.day() == 1 && to == month_end(to);
     let months = match by {
         "previous_year" => 12,
@@ -1530,7 +1535,7 @@ pub(crate) fn periods(
                     .filter(|n| (1..=12).contains(n))
                     .ok_or_else(|| AppError::field("count", "out_of_range"))?,
             };
-            Ok((earlier(from, to, by, n), Extra::Change))
+            Ok((earlier(from, to, by, n, years), Extra::Change))
         }
         (None, Some(_)) => Err(AppError::field("compare", "invalid")),
         (None, None) => Ok((vec![(from, to)], Extra::None)),
@@ -1677,6 +1682,11 @@ mod tests {
             split(day("2026-09-01"), day("2028-12-31"), "year", &first),
             [(day("2026-09-01"), day("2027-12-31")), (day("2028-01-01"), day("2028-12-31"))]
         );
+        // From before the company was formed: that year ends where its first one begins, which stays whole.
+        assert_eq!(
+            split(day("2026-01-01"), day("2027-12-31"), "year", &first),
+            [(day("2026-01-01"), day("2026-08-31")), (day("2026-09-01"), day("2027-12-31"))]
+        );
         assert_eq!(
             split(day("2027-09-01"), day("2028-03-31"), "quarter", &first),
             [("2027-09-01", "2027-11-30"), ("2027-12-01", "2027-12-31"), ("2028-01-01", "2028-03-31")]
@@ -1689,27 +1699,36 @@ mod tests {
         );
         let q1 = (day("2026-01-01"), day("2026-03-31"));
         assert_eq!(
-            earlier(q1.0, q1.1, "previous_period", 2),
+            earlier(q1.0, q1.1, "previous_period", 2, &Years::ending(12)),
             [q1, (day("2025-10-01"), day("2025-12-31")), (day("2025-07-01"), day("2025-09-30"))]
         );
         assert_eq!(
-            earlier(day("2024-02-01"), day("2024-02-29"), "previous_year", 1)[1],
+            earlier(day("2024-02-01"), day("2024-02-29"), "previous_year", 1, &Years::ending(12))[1],
             (day("2023-02-01"), day("2023-02-28"))
         );
         assert_eq!(
-            earlier(day("2025-02-01"), day("2025-02-28"), "previous_year", 1)[1],
+            earlier(day("2025-02-01"), day("2025-02-28"), "previous_year", 1, &Years::ending(12))[1],
             (day("2024-02-01"), day("2024-02-29")),
             "a month's last day stays its last"
         );
         assert_eq!(
-            earlier(day("2026-03-10"), day("2026-03-19"), "previous_period", 1)[1],
+            earlier(day("2026-03-10"), day("2026-03-19"), "previous_period", 1, &Years::ending(12))[1],
             (day("2026-02-28"), day("2026-03-09")),
             "ten days before"
         );
         assert_eq!(
-            earlier(day("2026-01-01"), day("2026-12-14"), "previous_year", 1)[1],
+            earlier(day("2026-01-01"), day("2026-12-14"), "previous_year", 1, &Years::ending(12))[1],
             (day("2025-01-01"), day("2025-12-14"))
         );
+        // A financial year stands beside the whole years before it, however long.
+        let moved = Years::with(6, None, &[(day("2026-01-01"), day("2026-06-30"))]);
+        for by in ["previous_period", "previous_year"] {
+            assert_eq!(
+                earlier(day("2026-01-01"), day("2026-06-30"), by, 2, &moved),
+                [("2026-01-01", "2026-06-30"), ("2025-01-01", "2025-12-31"), ("2024-01-01", "2024-12-31")]
+                    .map(|(a, b)| (day(a), day(b)))
+            );
+        }
         assert!(!ifrs18_applies(day("2026-12-31"), &Years::ending(12)));
         assert!(ifrs18_applies(day("2027-01-01"), &Years::ending(12)));
         assert!(

@@ -2050,7 +2050,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   one of those lines at that moment, the sign-off asks you to try again.
 - **Connecting a bank again** (Bank → Bank feeds → **Reconnect**, when the consent has run out): map the same account.
   The feed looks back five days before the last line it brought, so what the bank booked late arrives and nothing comes
-  twice. Entries you typed by hand do not stop the feed: remove those it brings again.
+  twice. It never goes back into the days of a statement file you imported. Entries you typed by hand do not stop the feed: remove those it brings again.
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
   as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
   wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
@@ -3086,7 +3086,7 @@ spreadsheet for the full text and retain the evidence required by Cabinet Decisi
 114/2023): **Profit and loss**, the **Balance sheet** classified current and non-current, **Cash flows** (indirect
 method) and **Changes in equity**, with the trial balance and the general ledger. Under **Columns** choose one period,
 by month, by quarter or by financial year, or the period beside the previous period or the previous year (up to twelve
-of them) with the change and its percentage. Click an account's amount to open its general ledger for those dates.
+of them) with the change and its percentage. The reports open with your current financial year. Click an account's amount to open its general ledger for those dates.
 **PDF**, **XLSX** and **CSV** download what you see.
 
 The profit and loss follows IFRS for SMEs, with finance costs on their own line. If you tick **Full IFRS** under
@@ -3384,7 +3384,8 @@ A period is closed in either of two ways:
   date cannot be in the future. Closing further (a later date) needs an owner or admin, who confirms the date first.
 
 Reports, budgets and the close follow your financial year: a first Tax Period of up to 18 months entered in the tax
-settings is one year, and a change of the year end leaves the years you have closed as they were.
+settings is one year, and a change of the year end leaves the years you have closed as they were. A whole financial year is
+compared with the whole year before it.
 
 **Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),

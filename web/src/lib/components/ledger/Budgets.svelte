@@ -6,19 +6,18 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { budgetStarts, financialYear } from '#lib/dates.ts';
-	import { date, money, monthLabel, today } from '#lib/format.ts';
+	import { date, money, monthLabel } from '#lib/format.ts';
 	import { decimalInput, spreadAnnual, sumAmounts } from '#lib/calc.ts';
 	import { accountName, toCsv, type Account, type Basis, type PlGroup } from '#lib/ledger.ts';
 	import type { Budget, BudgetReport, BudgetTotalKey, BudgetView, Variance } from '#lib/reporting.ts';
-	import type { TaxSettings } from '#lib/types.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Amount from '#lib/components/Amount.svelte';
 	import Modal from '#lib/components/Modal.svelte';
 	import { dimensionsOf, type Dimension } from '#lib/dimensions.ts';
 
-	let { cid, accounts, basis: defaultBasis }: { cid: string; accounts: Account[]; basis: Basis } = $props();
+	// `yearStart`: of the financial year today is in; `starts`: the days a budget may start on around it.
+	let { cid, accounts, basis: defaultBasis, yearStart, starts }: { cid: string; accounts: Account[]; basis: Basis; yearStart: string; starts: string[] } = $props();
 
 	let budgets = $state<Budget[] | null>(null);
 	let selected = $state(page.url.searchParams.get('budget') ?? '');
@@ -27,7 +26,6 @@
 	let basis = $state<Basis>(untrack(() => defaultBasis));
 	let report = $state<BudgetReport | null>(null);
 	let error = $state('');
-	let tax = $state<Pick<TaxSettings, 'ct_year_end_month' | 'ct_first_period_start' | 'ct_first_period_end' | 'ct_transitions'>>({ ct_year_end_month: 12 });
 
 	const budget = $derived(budgets?.find((b) => b.id === selected) ?? null);
 	const plAccounts = $derived(accounts.filter((a) => a.type === 'income' || a.type === 'expense'));
@@ -41,13 +39,9 @@
 
 	async function loadList() {
 		try {
-			const [list, settings] = await Promise.all([get<Budget[]>(`/api/companies/${cid}/budgets`), get<TaxSettings>(`/api/companies/${cid}/tax-settings`).catch(() => null)]);
-			if (settings) tax = settings;
+			const list = await get<Budget[]>(`/api/companies/${cid}/budgets`);
 			budgets = list;
-			if (!list.some((b) => b.id === selected)) {
-				const current = financialYear(today(), tax)[0];
-				selected = (list.find((b) => b.is_default && b.start === current) ?? list.find((b) => b.is_default) ?? list[0])?.id ?? '';
-			}
+			if (!list.some((b) => b.id === selected)) selected = list.find((b) => b.current)?.id ?? '';
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -85,12 +79,11 @@
 	const valueName = (id: string | null | undefined) => dims.flatMap((d) => d.values.map((v) => ({ id: v.id, label: `${d.name} · ${v.name}` }))).find((v) => v.id === id)?.label;
 	let createErrs = $state<Record<string, string>>({});
 	function openCreate() {
-		const start = financialYear(today(), tax)[0];
-		draft = { name: `${t('lg.tab.budgets')} ${start.slice(0, 4)}`, start, mode: 'actuals', percent: '0', is_default: true, value_id: '' };
+		draft = { name: `${t('lg.tab.budgets')} ${yearStart.slice(0, 4)}`, start: yearStart, mode: 'actuals', percent: '0', is_default: true, value_id: '' };
 		createErrs = {};
 		creating = true;
 	}
-	const yearChoices = $derived(budgetStarts(today(), tax).map((start) => ({ value: start, label: date(start) })));
+	const yearChoices = $derived(starts.map((start) => ({ value: start, label: date(start) })));
 	let busy = $state(false);
 	async function create(e: SubmitEvent) {
 		e.preventDefault();

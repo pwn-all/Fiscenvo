@@ -73,15 +73,15 @@
 	{:else if !settings}
 		<div class="skeleton" style="height: 320px"></div>
 	{:else if tab === 'reports'}
-		<Reports {cid} {accounts} basis={settings.basis} />
+		<Reports {cid} {accounts} basis={settings.basis} yearStart={settings.financial_year.start} />
 	{:else if tab === 'custom'}
 		<CustomReports {cid} />
 	{:else if tab === 'budgets'}
-		<Budgets {cid} {accounts} basis={settings.basis} />
+		<Budgets {cid} {accounts} basis={settings.basis} yearStart={settings.financial_year.start} starts={settings.budget_starts} />
 	{:else if tab === 'close'}
 		<CloseChecklist {cid} onchange={() => load(cid)} />
 	{:else if tab === 'journal'}
-		<Journal {cid} {accounts} />
+		<Journal {cid} {accounts} yearStart={settings.financial_year.start} />
 	{:else if tab === 'accounts' || tab === 'settings'}
 		<Accounts {cid} {accounts} basis={settings.basis} limit={settings.cash_basis_limit} mode={tab === 'accounts' ? 'chart' : 'settings'} onchange={() => load(cid)} />
 		{#if tab === 'settings'}
@@ -98,6 +98,6 @@
 	{:else if tab==='leases' && settings.framework==='ifrs'}
 		<Leases {cid}/>
 	{:else}
-		<FixedAssets {cid} {accounts} adjusting={settings.adjusting_entries_only} />
+		<FixedAssets {cid} {accounts} adjusting={settings.adjusting_entries_only} yearStart={settings.financial_year.start} />
 	{/if}
 </div>

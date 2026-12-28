@@ -201,13 +201,14 @@ async fn compute(
         id: p.source_id,
     };
     let openers = openers(&a, &entries, start);
-    // What the books began with, and the last journal that brought it in on the opening day or after.
+    // What the books began with, and the last journal that brought it in: the opening day's, one of the days after, or of
+    // the day before (books closed on 31 December, a bank account from 1 January).
     let (mut outstanding, mut began, mut opener) = (Vec::new(), Decimal::ZERO, None);
     for (((p, amount), linked), opens) in entries.into_iter().zip(linked).zip(openers) {
         let before = start.is_some_and(|s| p.date < s);
         if before || opens {
             began += amount;
-            opener = if before { opener } else { Some(p) };
+            opener = if opens { Some(p) } else { opener };
         } else if !linked {
             outstanding.push(item(p, amount));
         }

@@ -186,10 +186,10 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
     let (basis, years) = (settings.basis, ledger::years(st, ctx).await?);
     let postings = books.postings(basis);
     let basis_name = if basis == ledger::Basis::Cash { "cash" } else { "accrual" };
-    // Each statement beside the period before it (B113; IAS 1.38): the month, quarter or year before, the same days a
-    // year earlier for the year to date.
+    // Each statement beside the period before it (B113; IAS 1.38): the month, quarter or financial year before, the same
+    // days a year earlier for the year to date.
     let compare = if p.period == "year_to_date" { "previous_year" } else { "previous_period" };
-    let periods = statements::earlier(from, to, compare, 1);
+    let periods = statements::earlier(from, to, compare, 1, &years);
     let (was_from, was_to) = periods[1];
     let payroll = crate::payroll::left_out(st, ctx).await?;
     let beside = format!(" · beside {was_from} – {was_to}");
@@ -766,5 +766,18 @@ mod tests {
             period("last_month", date!(2026 - 03 - 15), &ledger::Years::ending(12)),
             (date!(2026 - 02 - 01), date!(2026 - 02 - 28))
         );
+    }
+
+    /// January to June 2026 was a year of its own: the pack of July shows it beside the whole of 2025, 100,000 of profit
+    /// and not the 60,000 of its second half.
+    #[test]
+    fn a_last_year_pack_stands_beside_the_year_before() {
+        let moved = ledger::Years::with(6, None, &[(date!(2026 - 01 - 01), date!(2026 - 06 - 30))]);
+        let (from, to) = period("last_year", date!(2026 - 07 - 15), &moved);
+        assert_eq!((from, to), (date!(2026 - 01 - 01), date!(2026 - 06 - 30)));
+        let beside = statements::earlier(from, to, "previous_period", 1, &moved)[1];
+        let earned = [(date!(2025 - 03 - 31), 40_000), (date!(2025 - 09 - 30), 60_000), (date!(2024 - 12 - 31), 9)];
+        let profit: i32 = earned.iter().filter(|(d, _)| beside.0 <= *d && *d <= beside.1).map(|x| x.1).sum();
+        assert_eq!(profit, 100_000);
     }
 }

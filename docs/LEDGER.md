@@ -269,7 +269,8 @@ in `receipts` that it includes them, saved runs without it stay as they are). Ex
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation and, in runs that
 keep `cheques`, cheques marked cleared by hand from that day until a bank line takes the marking over; in runs that keep
-`moved`, money the line of another own account moved there before its own line is entered, purchases paid at once and
+`moved`, money the line of another own account moved there until the day of its own line, purchases paid at once, from their
+own day until that of the bank line matched to them, and
 payments of documents in another currency or without an account: [BANK.md](BANK.md#balances-and-totals)) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
 rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
@@ -762,10 +763,13 @@ years, the default range of the reports, the close checklist, the dashboard, bud
 - else the twelve months to the year-end month (December without tax settings).
 
 Days of closed books keep the financial years they were closed with when the tax settings change them later; opened again,
-they take the new ones. Days before `ledger_rules2_from` are read without the first Tax Period. A budget has twelve
-months: in a longer year it starts with the year or with the twelve months to the year-end month. A consolidation uses
-its group's own year end. Tests: `financial_years_follow_the_tax_settings`, `a_first_year_of_sixteen_months_is_one_year`,
-`a_new_year_end_leaves_the_closed_years_alone`.
+they take the new ones; a year end that comes with an imported backup of an earlier version keeps them too. The year before
+the first Tax Period ends the day before it, so reports from before the company was formed show that period whole. Days before `ledger_rules2_from` are read without the first Tax Period. A budget has twelve
+months: in a longer year it starts with the year or with its last twelve months. A consolidation uses
+its group's own year end. The web app takes the year of today and the days a budget may start on from `GET /settings`.
+Tests: `financial_years_follow_the_tax_settings`, `a_first_year_of_sixteen_months_is_one_year`,
+`a_new_year_end_leaves_the_closed_years_alone`, `an_imported_year_end_leaves_the_closed_years_alone`,
+`budgets_follow_a_long_first_year_and_a_new_year_end`.
 
 ## Closing a period
 
@@ -869,7 +873,8 @@ first month of the [financial year](#financial-years)) or by financial year insi
 balance at each period's end, without a total; the cash flows' total starts from the first period's opening cash and
 ends at the last one's closing cash); or beside 1 to 12 earlier periods (IAS 1.38): the previous period, as
 long as the range (in months when it runs from a month's first to a month's last day, else in days), or the same
-dates a year earlier (a month's last day stays the last: February 2025 beside 1-29 February 2024). Beside earlier
+dates a year earlier (a month's last day stays the last: February 2025 beside 1-29 February 2024). A whole financial year
+stands beside the financial years before it, however long each is. Beside earlier
 periods, the change of the first column against the second and its percentage of the second (none of nothing). At
 most 24 columns.
 
@@ -979,7 +984,7 @@ of the financial year of `to`/`as_of` (which default to today).
 
 | Method | Path | Role | Body / query → result |
 |---|---|---|---|
-| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until, adjusting_entries_only }` |
+| GET | `/settings` | viewer | `{ basis, accounts: Account[], cash_basis_limit, books_closed_until, adjusting_entries_only, financial_year: { start, end }, budget_starts: string[] }` (the financial year today is in; the days a budget may start on around it) |
 | PUT | `/settings` | admin | `{ basis?, books_closed_until?, reason?, adjusting_entries_only? }`; `adjusting_entries_only`: [corrections by adjusting entries only](#corrections-by-adjusting-entries), audited; cash refused (`cash_basis_over_limit`) when the last 12 months' cash-basis income exceeds AED 3m. `books_closed_until`: close the books up to a date (not in the future); an earlier date or `null` reopens, owner only, with `reason` ([Closing the books](#closing-the-books)) |
 | GET | `/accounts?as_of` | viewer | `Account[]` (`code`, `name`, `type`, `custom`, `role`: the reserved code of an [account reserved for a role](#accounts-reserved-for-a-role), else null; `subtype`, [Account sub-types](#account-sub-types)) with `balance` in the account's natural direction |
 | POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |

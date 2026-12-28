@@ -763,21 +763,43 @@ impl Years {
         Self { calendar: (month, first, changes), closed: Vec::new(), first_from: None }
     }
 
-    /// First and last day of the financial year containing `d`.
+    /// First and last day of the financial year containing `d`. The year before the first Tax Period ends the day before it.
     pub fn of(&self, d: Date) -> (Date, Date) {
         let (month, first, changes) =
             self.closed.iter().find(|(until, _)| d <= *until).map_or(&self.calendar, |(_, kept)| kept);
         let first = first.filter(|_| self.first_from.is_none_or(|from| d >= from));
-        crate::filings::ct_bounds(*month, first, changes, d)
+        let (start, end) = crate::filings::ct_bounds(*month, first, changes, d);
+        match first.and_then(|(begins, _)| begins.previous_day()).filter(|before| d <= *before) {
+            Some(before) => (start, end.min(before)),
+            None => (start, end),
+        }
+    }
+
+    /// The financial year before the one containing `d`.
+    pub fn before(&self, d: Date) -> (Date, Date) {
+        self.of(self.start(d) - Duration::days(1))
     }
 
     pub fn start(&self, d: Date) -> Date {
         self.of(d).0
     }
 
-    /// Whether `d` starts a financial year, or in one longer than twelve months a year to the year-end month.
+    /// Whether `d` starts a financial year, or in one longer than twelve months its last twelve.
     pub fn starts_on(&self, d: Date) -> bool {
-        self.start(d) == d || u8::try_from(self.calendar.0).is_ok_and(|month| year_start(d, month) == d)
+        let (start, end) = self.of(d);
+        d == start || d == Self::last_twelve(end)
+    }
+
+    fn last_twelve(end: Date) -> Date {
+        crate::budgets::add_months(end + Duration::days(1), -12)
+    }
+
+    /// The days a budget of twelve months may start on around `d`: the financial year before, this one, its last twelve
+    /// months when it is longer, and the next one.
+    pub fn budget_starts(&self, d: Date) -> Vec<Date> {
+        let (start, end) = self.of(d);
+        let within = Some(Self::last_twelve(end)).filter(|x| *x > start);
+        [Some(self.before(d).0), Some(start), within, Some(end + Duration::days(1))].into_iter().flatten().collect()
     }
 }
 
@@ -3599,7 +3621,8 @@ pub(crate) struct Rules {
     /// Migration 0540: settlements, chargebacks, provisions paid and leases.
     pub settled: Option<Date>,
     /// Migration 0990: credit notes and advances on the cash basis, credit applied to or from a document brought over and
-    /// asset sales in the cash flows with it, the currency of documents brought over, purchases paid on a later day, input
+    /// asset sales in the cash flows with it, the currency of documents brought over, purchases paid on a later day, loan
+    /// interest accrued beyond what the bank charged (cash basis), input
     /// VAT deferred by a VAT group's periods, and what stock is worth (`items::Links`).
     pub credited: Option<Date>,
 }
@@ -3897,7 +3920,7 @@ fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
             (role(acct::SCHEME_PAYABLE), acct::GRATUITY.into()),
             (role(acct::ACCRUED_INTEREST), role(acct::INTEREST_EXPENSE)),
         ];
-        cash_provisions(&mut out, accounts, src.rules.settled);
+        cash_provisions(&mut out, accounts, src.rules);
         let roles = [acct::PENSION_PAYABLE, acct::PENSION_EMPLOYER, acct::EMPLOYEE_ADVANCES].map(role);
         pension_claims(&mut out, &src.module, &roles, src.rules.credited);
     }
@@ -3925,8 +3948,10 @@ fn bank_advances(out: &mut [Posting], advances: &str, rules_from: Option<Date>) 
 }
 
 /// Cash books expense a provision when paid, directly or via another liability. Each cash, debit
-/// and transfer leg can be allocated only once. A reversed payment restores the amount owed.
-fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules_from: Option<Date>) {
+/// and transfer leg can be allocated only once. A reversed payment restores the amount owed. What a loan's repayment settles
+/// of the interest accrued beyond the interest the bank charged is credited to the cost in the same entry, and expensed
+/// with it: the cost is what the bank charged, and nothing stays accrued.
+fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules: Rules) {
     let money_out = |p: &Posting| -> Decimal {
         p.lines.iter().filter(|l| l.account.starts_with("10")).map(|l| l.credit - l.debit).sum()
     };
@@ -3944,10 +3969,14 @@ fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules_f
                 let mut cash = net;
                 left.clear();
                 for (provision, cost_account, owed, paid) in &mut provisions {
-                    if left.is_empty() || rules_from.is_some_and(|from| p.date < from) {
+                    if left.is_empty() || rules.settled.is_some_and(|from| p.date < from) {
                         cash = net;
                         left.clear();
                         left.extend(p.lines.iter().map(|l| (l.debit, l.credit)));
+                    }
+                    let mut uncharged = Decimal::ZERO;
+                    if p.source == "bank" && rules.credited.is_none_or(|from| p.date >= from) {
+                        uncharged = p.lines.iter().filter(|l| l.account == *cost_account).map(|l| l.credit).sum();
                     }
                     let (mut cost, mut free) = (Decimal::ZERO, Decimal::ZERO);
                     for (l, (debit, _)) in p.lines.iter().zip(&mut left) {
@@ -3961,11 +3990,13 @@ fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules_f
                             continue;
                         };
                         *debit -= held;
-                        let x = held.min(cash.max(Decimal::ZERO));
-                        cash -= x;
+                        let x = held.min(cash.max(Decimal::ZERO) + uncharged);
+                        let credited = x.min(uncharged);
+                        uncharged -= credited;
+                        cash -= x - credited;
                         cost += x;
                         free += held - x;
-                        *paid.entry(l.account.clone()).or_default() += x;
+                        *paid.entry(l.account.clone()).or_default() += x - credited;
                     }
                     for (l, (_, credit)) in p.lines.iter().zip(&mut left).filter(|(l, _)| l.account.starts_with('2')) {
                         let back = paid.get_mut(&l.account).map_or(Decimal::ZERO, |b| {
@@ -5441,9 +5472,13 @@ async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<
     let s = settings(&st, &ctx).await?;
     let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
     let adjusting = crate::filings::adjusting_only(&st.db, ctx.id).await?;
+    let (years, today) = (years(&st, &ctx).await?, invoices::today());
+    let (start, end) = years.of(today);
+    let starts: Vec<String> = years.budget_starts(today).iter().map(Date::to_string).collect();
     Ok(Json(
         json!({ "basis": s.basis,"framework":s.framework, "accounts": full_chart(&st, &ctx, &s).await?, "cash_basis_limit": CASH_BASIS_REVENUE_LIMIT,
-                    "books_closed_until": closed.map(|d| d.to_string()), "adjusting_entries_only": adjusting }),
+                    "books_closed_until": closed.map(|d| d.to_string()), "adjusting_entries_only": adjusting,
+                    "financial_year": { "start": start.to_string(), "end": end.to_string() }, "budget_starts": starts }),
     ))
 }
 
@@ -6900,7 +6935,7 @@ mod tests {
         };
         let books = |mut out: Vec<Posting>, rules_from: Option<&str>| {
             let pairs = [("2300", "6310"), ("2310", "6305"), ("2320", "6310"), ("2150", "7150")];
-            cash_provisions(&mut out, pairs.map(|(a, b)| (a.into(), b.into())), None);
+            cash_provisions(&mut out, pairs.map(|(a, b)| (a.into(), b.into())), Rules::default());
             pension_claims(&mut out, &module, &["2310", "6305", "1460"].map(String::from), rules_from.map(day));
             let of = |code: &str| -> Decimal {
                 out.iter().flat_map(|p| &p.lines).filter(|l| l.account == code).map(|l| l.debit - l.credit).sum()
@@ -6916,6 +6951,33 @@ mod tests {
         assert_eq!(books(vec![paid(), undone(), again()], None), (d("1250"), zero, d("1100"), zero));
         assert_eq!(books(vec![paid(), given_back(), undone()], None), (d("-1100"), d("1100"), zero, zero));
         assert_eq!(books(vec![paid(), given_back(), undone(), again()], None), (d("1250"), d("1100"), zero, zero));
+    }
+
+    /// 100 of interest debited where the schedule accrued 150: the cost on the cash basis is 100 and nothing is left on
+    /// 2620, also with 40 of principal in the entry. Entries before the rule keep 50 on both.
+    #[test]
+    fn interest_accrued_beyond_what_the_bank_charged_is_no_cost() {
+        let books = |principal: &str, credited: Option<&str>| {
+            let mut lines = vec![PostLine::debit("2620", d("150")), PostLine::credit("7150", d("50"))];
+            lines.extend([PostLine::debit("2610", d(principal)), PostLine::credit("1010", d("100") + d(principal))]);
+            let mut out = [Posting {
+                date: day("2026-02-01"),
+                source: "bank",
+                source_id: None,
+                reference: String::new(),
+                memo: String::new(),
+                lines,
+            }];
+            let pairs = [("2300", "6310"), ("2310", "6305"), ("2320", "6310"), ("2620", "7150")];
+            let rules = Rules { settled: None, credited: credited.map(day) };
+            cash_provisions(&mut out, pairs.map(|(a, b)| (a.into(), b.into())), rules);
+            ["7150", "2620", "2610"].map(|code| -> Decimal {
+                out[0].lines.iter().filter(|l| l.account == code).map(|l| l.debit - l.credit).sum()
+            })
+        };
+        assert_eq!(books("0", None), [d("100"), d("0"), d("0")]);
+        assert_eq!(books("40", None), [d("100"), d("0"), d("40")]);
+        assert_eq!(books("0", Some("2026-02-02")), [d("50"), d("50"), d("0")]);
     }
 
     #[test]
@@ -9692,6 +9754,18 @@ mod tests {
         assert_eq!(first.of(day("2027-03-31")).1, day("2027-12-31"));
         assert!(first.starts_on(day("2026-09-01")) && first.starts_on(day("2027-01-01")));
         assert!(!first.starts_on(day("2027-09-01")));
+        // The year before it ends the day before it.
+        assert_eq!(first.of(day("2026-08-15")), (day("2026-01-01"), day("2026-08-31")));
+        assert_eq!(first.before(day("2027-12-31")), (day("2026-01-01"), day("2026-08-31")));
+        let starts = |y: &Years, d: &str| y.budget_starts(day(d)).iter().map(Date::to_string).collect::<Vec<_>>();
+        assert_eq!(starts(&first, "2027-12-28"), ["2026-01-01", "2026-09-01", "2027-01-01", "2028-01-01"]);
+        assert_eq!(starts(&Years::ending(12), "2026-12-28"), ["2025-01-01", "2026-01-01", "2027-01-01"]);
+        assert_eq!(starts(&Years::ending(2), "2026-02-28"), ["2024-03-01", "2025-03-01", "2026-03-01"]);
+        // The year end moves to June after it: its last twelve months still begin on 1 January 2027.
+        let long = Some((day("2026-09-01"), day("2027-12-31")));
+        let moved = Years::with(6, long, &[(day("2028-01-01"), day("2028-06-30"))]);
+        assert!(moved.starts_on(day("2027-01-01")) && !moved.starts_on(day("2027-07-01")));
+        assert_eq!(moved.before(day("2028-06-30")), (day("2026-09-01"), day("2027-12-31")));
         // Closed or filed to January 2027 before the books read the first Tax Period: those days stay as they were.
         first.first_from = Some(day("2027-02-01"));
         assert_eq!(

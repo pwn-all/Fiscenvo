@@ -284,8 +284,9 @@ pub struct BudgetIn {
     pub value_id: Option<Uuid>,
 }
 
-/// Checks the input and returns the year start and the lines to store (all-zero lines dropped).
-async fn validate(st: &AppState, ctx: &CompanyCtx, req: &mut BudgetIn) -> AppResult<Date> {
+/// Checks the input and returns the year start and the lines to store (all-zero lines dropped). `kept`: the start the
+/// budget has, which stays valid when the financial years change after it.
+async fn validate(st: &AppState, ctx: &CompanyCtx, req: &mut BudgetIn, kept: Option<Date>) -> AppResult<Date> {
     let chart = chart(st, ctx).await?;
     let years = ledger::years(st, ctx).await?;
     let mut e = Errors::default();
@@ -294,7 +295,7 @@ async fn validate(st: &AppState, ctx: &CompanyCtx, req: &mut BudgetIn) -> AppRes
     let start = match req.start.as_deref() {
         None => years.start(invoices::today()),
         Some(s) => match v::parse_date(s) {
-            Some(d) if years.starts_on(d) => d,
+            Some(d) if kept == Some(d) || years.starts_on(d) => d,
             Some(_) => {
                 e.add("start", "not_year_start");
                 invoices::today()
@@ -377,7 +378,7 @@ async fn save(
 /// Creates a budget, optionally drafted from last year's actuals.
 pub async fn create_budget(st: &AppState, ctx: &CompanyCtx, mut req: BudgetIn) -> AppResult<Uuid> {
     ctx.require(Role::Accountant)?;
-    let start = validate(st, ctx, &mut req).await?;
+    let start = validate(st, ctx, &mut req, None).await?;
     if let Some(percent) = req.from_actuals_percent {
         let books = Books::load(st, ctx).await?;
         let s = ledger::settings(st, ctx).await?;
@@ -391,9 +392,28 @@ pub async fn create_budget(st: &AppState, ctx: &CompanyCtx, mut req: BudgetIn) -
     Ok(id)
 }
 
+/// The budget to show when none is chosen: of the defaults, the one of the financial year of `today` while its twelve
+/// months last, else the latest that covers `today`; without one, another default, else any.
+fn current<'a>(all: &'a [Stored], years: &ledger::Years, today: Date) -> Option<&'a Stored> {
+    let covers = |b: &&Stored| b.is_default && b.start <= today && today < add_months(b.start, 12);
+    let year = years.start(today);
+    all.iter()
+        .filter(covers)
+        .max_by_key(|b| (b.start == year, b.start))
+        .or_else(|| all.iter().find(|b| b.is_default))
+        .or(all.first())
+}
+
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let chart = chart(&st, &ctx).await?;
-    Ok(Json(load_all(&st, &ctx).await?.iter().map(|b| b.to_json(&chart)).collect()))
+    let all = load_all(&st, &ctx).await?;
+    let shown = current(&all, &ledger::years(&st, &ctx).await?, invoices::today()).map(|b| b.id);
+    let json = |b: &Stored| {
+        let mut out = b.to_json(&chart);
+        out["current"] = json!(shown == Some(b.id));
+        out
+    };
+    Ok(Json(all.iter().map(json).collect()))
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<BudgetIn>) -> AppResult<Response> {
@@ -418,9 +438,9 @@ async fn update(
     Input(mut req): Input<BudgetIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
-    load(&st, &ctx, id).await?;
+    let kept = load(&st, &ctx, id).await?.start;
     req.from_actuals_percent = None;
-    let start = validate(&st, &ctx, &mut req).await?;
+    let start = validate(&st, &ctx, &mut req, Some(kept)).await?;
     let data = BudgetData { name: req.name, lines: req.lines, value_id: req.value_id };
     save(&st, &ctx, id, start, req.is_default, &data).await?;
     ctx.audit(&st.db, "budget.updated", json!({ "budget_id": id })).await;
@@ -566,10 +586,9 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "get_budget_vs_actual" => {
                 let all = load_all(st, ctx).await?;
                 let id = input["budget_id"].as_str().and_then(|s| s.parse::<Uuid>().ok());
-                let start = ledger::years(st, ctx).await?.start(invoices::today());
                 let b = match id {
                     Some(id) => all.iter().find(|b| b.id == id),
-                    None => all.iter().find(|b| b.is_default && b.start == start).or(all.first()),
+                    None => current(&all, &ledger::years(st, ctx).await?, invoices::today()),
                 };
                 let Some(b) = b else { return Ok((json!({ "error": "no budget yet" }), None)) };
                 let q = ReportQuery {
@@ -623,6 +642,34 @@ mod tests {
         assert_eq!(current_month(date!(2027 - 04 - 01), date!(2026 - 12 - 10)), 0);
         assert_eq!(view_range("quarter", 4), 3..6);
         assert_eq!(view_range("ytd", 4), 0..5);
+    }
+
+    /// A first year from September 2025 to December 2026 with a default budget from its start and one for 2026: the
+    /// first is shown while its twelve months last, then the second. A new year end shows the new year's budget at once.
+    #[test]
+    fn the_budget_shown_covers_today() {
+        let budget = |id: u128, start: Date| Stored {
+            id: Uuid::from_u128(id),
+            start,
+            is_default: true,
+            data: BudgetData::default(),
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        let shown = |all: &[Stored], years: &ledger::Years, today: Date| {
+            current(all, years, today).map(|b| b.id.as_u128()).unwrap_or_default()
+        };
+        let long = ledger::Years::with(12, Some((date!(2025 - 09 - 01), date!(2026 - 12 - 31))), &[]);
+        let two = [budget(2, date!(2026 - 01 - 01)), budget(1, date!(2025 - 09 - 01))];
+        assert_eq!(shown(&two, &long, date!(2026 - 08 - 31)), 1);
+        assert_eq!(shown(&two, &long, date!(2026 - 09 - 01)), 2);
+        assert_eq!(shown(&two, &long, date!(2026 - 12 - 15)), 2);
+        assert_eq!(shown(&two, &long, date!(2027 - 02 - 01)), 2, "none covers it: the latest default");
+        let june = ledger::Years::with(6, None, &[(date!(2026 - 01 - 01), date!(2026 - 06 - 30))]);
+        let moved = [budget(2, date!(2026 - 07 - 01)), budget(1, date!(2026 - 01 - 01))];
+        assert_eq!(shown(&moved, &june, date!(2026 - 12 - 15)), 2);
+        let mut other = [budget(1, date!(2026 - 01 - 01))];
+        other[0].is_default = false;
+        assert_eq!((shown(&other, &june, date!(2026 - 12 - 15)), shown(&[], &june, date!(2026 - 12 - 15))), (1, 0));
     }
 
     #[test]

@@ -66,11 +66,15 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   hand are none) shows its opening balance plus what the books moved on it since: in another currency the receipts, bill
   payments, purchases, cheques marked cleared by hand and entries in it, as a [revaluation](LEDGER.md) counts them.
   Money the line of another own account moved to it counts from that line on, at the rate the account had then, until its
-  own line is entered; a payment of a document in another currency counts at the rate the account was opened with, and
-  what else the books have on it in dirhams (a journal, salaries) at today's rate. A journal called *Opening balances*
+  own line; a payment of a document in another currency counts at the rate the account was opened with, and
+  what else the books have on it in dirhams (a journal, salaries) at today's rate. A journal with an exchange difference
+  counts when it moves money from or to another cash, bank or card account; one that only restates the account does not.
+  A journal called *Opening balances*
   (or *Opening balance*), and its reversal, brings the opening balance whatever its amount; another journal of the opening
   day does when the amount is the same. A member who does not see payroll totals gets
-  their own books' figure, salaries left out, as the notice above the figures says.
+  their own books' figure, salaries left out, as the notice above the figures says. The list of accounts
+  (`GET /bank/accounts`) and the assistant's `list_bank_accounts` give the same balances, with the latest statement
+  balance beside them (`statement_balance`).
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
@@ -301,7 +305,7 @@ against the **ledger balance** of the account's code, with what lies between:
   recorded by hand (a line stands for one payment of a document: of two transfers on one invoice on the same day, the
   one no line reconciled stays outstanding); entries before the statement's start (the account's opening date, else its first line) are in the
   balance it starts from. What the opening journal has more or less than the account's opening balance (a cheque not
-  presented when the books began) is one of them;
+  presented when the books began) is one of them, also when that journal is dated before the opening day;
 - **statement lines not in the books**: lines up to the date still to reconcile, or ignored.
 
 The statement lists ledger entries of any document, so it needs the accounting area (view) besides the bank's. It
