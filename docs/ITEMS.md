@@ -199,12 +199,26 @@ formula; the Inventory account always equals the valuation):
   the share of those already sold before they arrived stays an expense (IAS 2.34).
 - Same-day order: opening, receipts, transfers, bin moves, assemblies, value-only costs (excise, stamps,
   landed costs, the supplier's price), adjustments, returns, sales; events of one kind in the order they were recorded.
+  Goods returned on the day they were sold come back after the sale.
+- A cancelled sale or returned goods come back **at the cost they left at**, with what corrected it since (the
+  supplier's price, freight, the receipt that covered units sold short): a sale credited in full leaves no cost of sales, a
+  part its proportion. One bought at 100 and sold, another bought at 300: the first comes back at 100, not at 300. Goods an
+  order delivered come back at the cost of the delivery notes the credited invoice billed; a credit note for several
+  invoices takes from them in proportion to the units on each. Units without their sale (an invoice from another app, more
+  units than it sold) come back at the average.
+- What stays in stock is worth its units at the average, rounded once, and what leaves is the difference. Of 100 units at
+  0.015, each sold on its own, 90 cost 1.35, the 10 left are worth 0.15 and the last leaves nothing.
+- The rules for returns and rounding, and finished goods that carry their components' later cost
+  ([Kits and assembly](#kits-and-assembly)), hold for what is dated after the days a company had closed or filed when it was
+  upgraded to them (`companies.ledger_rules2_from`); those days keep the figures they had.
 - Kits issue their components and assembly orders consume and produce units ([Kits and assembly](#kits-and-assembly));
   a landed cost adds value once, on its date, to the units of its receipt still held ([Landed costs](#landed-costs)).
-- Selling or writing off the last units clears the value exactly, so no cents linger.
 - The supplier's price reaches the average its receipt went into: a bill 200 dearer for 100 of 200 like units, 100 of
   them sold since, adds 100 to the stock and 100 to cost of sales, as if the goods had come in at the bill's price. A
-  transfer takes its share along, and later returns come back at the corrected average.
+  transfer takes its share along, and so do the finished goods of an assembly order. Units sold short after a write-down
+  stay owed at the value written down to: the difference is cost of sales, the loss in 5100 stays as it was.
+- A receipt of an order in another currency is worth the line's amount in that currency at the rate of its day, rounded
+  once: a million units at USD 0.01 and 3.6725 are AED 36,725.00, and USD 10,000 are owed and revalued until billed.
 - Before the first receipt, sales are valued at the catalogue `cost` (zero when absent).
 - Negative stock is allowed (invoices can precede receipts). Units sold before they arrived were
   costed at the average of the day; the receipt that covers them settles them at its own cost and
@@ -226,13 +240,14 @@ formula; the Inventory account always equals the valuation):
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
-| Credit note return (reasons A, D) | 1200 Inventory | 5000 Cost of sales |
+| Credit note return (reasons A, D), at the cost of its sale | 1200 Inventory | 5000 Cost of sales |
 | Adjustment up / down (also stock count differences) | 1200 / 5100 Stock adjustments | 5100 / 1200 |
 | Landed cost (freight, duty, insurance, clearing): the share of its receipt's units still held | 1200 Inventory | 2000 Payables |
 | Landed cost: the share of its receipt's units already sold or used | 5000 Cost of sales | 2000 Payables |
 | The purchase that charged it posts (its posting date, never before the landed cost's date) | 2000 Payables | the purchase's account |
 | Assembly order (one posting): finished units in, components out at their average | 1200 Inventory (net) | 5180 Production costs absorbed (labour and overhead) |
-| Assembly order: what back-dated movements later changed in the components' cost | 1200 / 5000 | 5000 / 1200 |
+| A component's later price or landed cost: the share its finished units still in stock carry (the component's own entry books it as sold) | 1200 Inventory | 5000 Cost of sales |
+| Disassembly: what back-dated movements later changed in the finished units' cost | 1200 / 5000 | 5000 / 1200 |
 | Transfer with per-location costing reaching a location that sold units short (difference to their cost) | 1200 / 5000 | 5000 / 1200 |
 | Excise capitalised (import, production, release from a designated zone to an own location) | 1200 Inventory | 5150 Excise tax |
 | Excise deducted on duty-paid goods brought into a designated zone | 5150 Excise tax | 1200 Inventory |
@@ -330,8 +345,9 @@ Lines may name batches, serials and source bins (`lots`) and a destination bin (
 and freezes them (named ones must be at the source, `422 lines.<i>.lots.<j>.lot: short | not_in_stock`) and
 the same units arrive. For movements on one date, each send and receipt is valued in the order it was recorded,
 independently of when the draft was made. Existing legs retain their previous order. With per-location costing
-they carry the cost they left with (IAS 2.25, 2.27), and a transfer dated in
-a closed period is refused (`409 period_locked`).
+they carry the cost they left with (IAS 2.25, 2.27). Sending or receiving on a day in or before a closed period, and
+cancelling a transfer sent on one, is refused (`409 period_locked`) whatever the costing: a transfer also decides which
+units a landed cost finds in stock.
 
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
@@ -399,7 +415,8 @@ usual ([PURCHASING.md](PURCHASING.md)).
 ## Valuation report
 
 `GET /stock/valuation?date=&location=&format=` (viewer): every stock item's quantity, average cost and
-value per location **as at the end of a date** (default today), units in transit as their own rows,
+value per location **as at the end of a date** (default today), units in transit as their own rows (with costs per
+location, at the average they left with),
 totals per location and overall. With `format=csv|xlsx|pdf` it downloads the same table (with a total
 row) through the shared report export. The movement history of one item downloads the same way from
 `/items/:id/movements`.
@@ -505,24 +522,23 @@ rounding when stock history is replayed.
   **once, on its date**, the way mainstream systems value it (Odoo applies a landed cost to the receipt's remaining
   valuation layers): the share of the receipt's units still in stock is capitalised into the stock value where they
   are (IAS 2.10–11) and from then on moves with the average cost like any other part of it; the share of units
-  already gone (sold, delivered, written off, used in an assembly) is cost of sales (IAS 2.34). Later sales,
-  returns, transfers and counts never split it again: goods returned later come back at the average, freight
-  included; goods sold when it was dated and returned later come back at the cost they left with, and the freight
-  stays in cost of sales.
+  already gone (sold, delivered, written off) is cost of sales (IAS 2.34); units an assembly order used are in what it
+  made, and count there. Later sales, returns, transfers and counts never split it again: goods sold when it was dated and
+  returned later bring their share of it back into stock with their cost.
 - Which units are still in stock: first in, first out per location. A location gives out (sells, writes off,
   sends) its oldest units; a transfer carries the units it takes; units given out before any were there (a
   backorder) are the units of the receipt that later covers them, wherever they went. A customer return brings
-  back the units sold last, oldest of them first (returns dated the same day as sales count after them);
+  back the units of its own sale (without one, those sold last), oldest of them first, after the day's sales;
   write-offs, assemblies and transfers never come back. So freight on 10 units of which 9 were sold, with 100
   received since, adds 10% to stock and 90% to cost of sales; on 10 units oversold by 5 and 10 returned, 50%
   each; on 10 units sold before they were received and all returned before the freight's date, all of it is
-  stock (returned after that date, it stays in cost of sales).
+  stock.
 - The split is not stored: it is worked out again from the stock history whenever the stock is valued, and so
   stays the same only while the rule above does. A later change of the rule must keep the split of landed costs
   dated in closed periods (store it, or apply the new rule from a date on), or filed figures would move.
 - A purchase with posted landed costs keeps at least the cost they and the receipts it bills took: an edit that
-  lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`); cancel the
-  landed costs first.
+  lowers it, or makes it a capital purchase or a supplier credit note, is refused (`409 landed_cost`), and so is
+  deleting or reversing it, also by undoing the bank line that created it; cancel the landed costs first.
 - Ledger: Dr 1200 Inventory / Cr 2000 Payables on its date, cleared Dr 2000 / Cr the purchase's account when the
   purchase posts (its date, or its payment date on the cash basis, never before the landed cost), like receipts a
   purchase bills; so no period shows the purchase's cost twice or negative. It may not be dated, nor its
@@ -549,14 +565,18 @@ their production and use are excise events, `422 components.<i>.item_id: invalid
   Kit components carry no batch or serial tracking (their sale names none).
 - **Bill of materials** (`track_stock` on): what an **assembly order** consumes per unit. The order (`AS-00001`)
   takes the components (with their batches or serials) and produces the finished item at the components'
-  average cost at the location on its date plus optional labour and overhead (IAS 2.10, 2.12: conversion costs),
-  frozen when it is recorded. A **disassembly** takes finished units at their average and shares that value over
-  the components by what they are worth (else their catalogue cost, else quantity). No scheduling or work
-  centres (no MRP).
+  average cost at the location on its date plus optional labour and overhead (IAS 2.10, 2.12: conversion costs). The
+  finished goods carry what their components cost: the price on a bill or a landed cost that comes after the order reaches
+  the units still in stock and those sold, through any number of orders. 100 boards at 10 made into 100 desks, 50 of them
+  sold, then billed at 12 with 150 of freight: 675 in stock and 675 in cost of sales. `total_cost` on the order is what it
+  was when recorded. Three cases stay in cost of sales: components used before they were received, a later cost of
+  components written down before they were used, and an order that makes an item out of something that item is in.
+  A **disassembly** takes finished units at their average and shares that value over
+  the components by what they are worth (else their catalogue cost, else quantity); what the finished units cost more or
+  less later is cost of sales. No scheduling or work centres (no MRP).
 - Ledger: one entry per order: the net change of 1200 Inventory, Cr **5180 Production costs absorbed** for the
   labour and overhead (the costs stay where they were booked, e.g. salaries; 5180 takes them out of the period's
-  costs while the goods are in stock), and to 5000 Cost of sales whatever back-dated movements later changed in
-  the components' cost.
+  costs while the goods are in stock), and to 5000 Cost of sales what the units made do not carry.
 - An order dated in a closed period is refused, and so is cancelling one (`409 period_locked`); cancelling needs
   the batches and serials it made to still be there and those it used not to be back in stock (`422 lots…`).
 
@@ -606,7 +626,12 @@ batches or serials (unchanged by this module).
 
 ## Limits
 
-- Stock is valued in AED only; receipts in foreign currency must be converted by the user.
+- Stock is valued in AED only; a receipt recorded by hand is entered in AED (one of an order in another currency is
+  converted).
+- What a cheaper bill takes off units sold at a written-down value stays in cost of sales when that sale is credited, and
+  excise added to units already sold stays in 5150: neither is part of the cost they left at.
+- When an order line was delivered in parts and invoiced on several invoices, a credit note takes the cost of the
+  deliveries its invoice billed: earliest delivered, first invoiced. A note cancelled or added later can change which they are.
 - Weighted average only (per company or per location); no FIFO or standard cost, and batches and serials share
   their item's average.
 - Kit components have no batch or serial tracking; assemble the kit as a stock item to trace them. Excise goods are

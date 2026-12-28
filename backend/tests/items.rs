@@ -345,6 +345,12 @@ async fn stock_history_stays_and_filed_periods_hold() {
             .await;
         ceo.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
     }
+    // Desks made of boards that were never received: two boards at their catalogue cost.
+    let board =
+        ceo.ok("POST", &format!("{base}/items"), Some(item("Board", true))).await["id"].as_str().unwrap().to_string();
+    let desk = ceo.ok("POST", &format!("{base}/items"), Some(item("Desk", true))).await["id"].clone();
+    let made = json!({ "item_id": desk, "quantity": "1", "date": "2026-03-05", "components": [{ "item_id": board, "quantity": "2" }] });
+    ceo.ok("POST", &format!("{base}/stock/assemblies"), Some(made)).await;
     let march = format!("{base}/filings/vat/2026-03-01");
     for check in fiscenvo::filings::VAT_CHECKLIST {
         ceo.ok("POST", &format!("{march}/confirm"), Some(json!({ "item": check }))).await;
@@ -366,6 +372,19 @@ async fn stock_history_stays_and_filed_periods_hold() {
     w["track_stock"] = json!(true);
     w["cost"] = json!("18");
     ceo.ok("PUT", &format!("{base}/items/{widget}"), Some(w)).await;
+    // Another cost of a board would change what March's desk took out of stock.
+    let mut b = ceo.ok("GET", &format!("{base}/items/{board}"), None).await;
+    b["cost"] = json!("18");
+    let (status, err) = ceo.call("PUT", &format!("{base}/items/{board}"), Some(b)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
+    // Stamps are part of the stock's cost: dated in February they would reach March's cost of sales.
+    let packs = json!({ "name": "Packs", "item_type": "G", "unit_code": "H87", "price": "30", "hs_code": "240220", "track_stock": true,
+                        "excise": { "category": "cigarettes", "retail_price": "24", "content": "20", "stamps": true } });
+    let packs = ceo.ok("POST", &format!("{base}/items"), Some(packs)).await;
+    let stamps =
+        json!({ "item_id": packs["id"], "date": "2026-02-20", "first": "AE001", "last": "AE100", "cost": "84" });
+    let (status, err) = ceo.call("POST", &format!("{base}/excise/stamps"), Some(stamps)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")));
     // Turning tracking on for an item sold in March would post cost of sales into it.
     let mut g = ceo.ok("GET", &format!("{base}/items/{gadget}"), None).await;
     g["track_stock"] = json!(true);

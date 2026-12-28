@@ -2239,6 +2239,38 @@ async fn goods_received_keep_the_rate_of_their_day() {
     assert!(aged["reconciliation"]["unbilled"].as_array().unwrap().is_empty(), "{aged}");
 }
 
+/// A million units at USD 0.01 are worth USD 10,000 at the rate of their day, however small a unit's price is in dirhams:
+/// 36,725.00 in stock and owed, also received in two parts (4,000.01 and 5,999.99), and USD 10,000 are revalued.
+#[tokio::test]
+async fn goods_in_another_currency_are_worth_the_amount_of_their_line() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "receiptround").await;
+    let item = json!({ "name": "Washer", "item_type": "G", "unit_code": "H87", "price": "1", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let order = json!({ "supplier": { "name": "Ohio Fasteners Inc", "country": "US" }, "issue_date": "2026-10-20",
+        "currency": "USD", "exchange_rate": "3.6725", "lines": [{ "item_id": item["id"], "description": "Washer",
+        "quantity": "1000000", "unit_code": "H87", "unit_price": "0.01", "tax_category": "S" }] });
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
+    let books = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-10-31"), None).await;
+        ["1200", "2000", "7310"].map(|code| tb_amount(&tb, code))
+    };
+    // 4,000.01 x 3.6725 = 14,690.04 and 5,999.99 x 3.6725 = 22,034.96.
+    for (quantity, stock) in [("400001", "14690.04"), ("599999", "36725")] {
+        let body = json!({ "date": "2026-10-20", "lines": [{ "line": 0, "quantity": quantity }] });
+        ceo.ok("POST", &format!("{url}/receive"), Some(body)).await;
+        let stock: Decimal = stock.parse().unwrap();
+        assert_eq!(books(&mut ceo).await, [stock, -stock, Decimal::ZERO], "{quantity}");
+    }
+    // At 3.70 the USD 10,000 are 37,000.00.
+    let run = json!({ "date": "2026-10-31", "rates": { "USD": "3.70" } });
+    let run = ceo.ok("POST", &format!("{base}/ledger/fx-revaluations"), Some(run)).await;
+    assert_eq!(run["effect"]["USD"], "-275.00", "{run}");
+    assert_eq!(books(&mut ceo).await, [36_725, -37_000, 275].map(Decimal::from));
+}
+
 /// What arrived without its bill is listed receipt by receipt beside the payables, with its order and supplier, and leaves
 /// the list as it is billed.
 #[tokio::test]

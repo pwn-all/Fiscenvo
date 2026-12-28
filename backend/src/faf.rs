@@ -1333,7 +1333,7 @@ async fn build_excise(st: &AppState, ctx: &CompanyCtx, q: &RangeIn) -> AppResult
     out += "PurcDataStart\r\n";
     for (d, m, (item, _)) in &receipts {
         let e = event(m.id, m.item_id);
-        let value = round2(m.data.quantity * m.data.unit_cost.unwrap_or_default());
+        let value = m.data.worth();
         let tax = e.map_or(Decimal::ZERO, |e| e.tax);
         p_tax += tax;
         imports_tax += tax;
