@@ -263,8 +263,14 @@ impl Asset {
         let mut term = [remaining; 2];
         for (d, [monthly, used, loss, part, added]) in dates {
             if !added.is_zero() {
-                // The rest of its life carries it, as it does an impairment (IAS 16.51).
-                (nbv, ceiling, gross) = (nbv + added, ceiling + added, gross + added);
+                // The rest of its life carries it, as it does an impairment (IAS 16.51). What it cannot carry, its life over or
+                // less left than comes off, is depreciation of the day.
+                let depreciated = self.useful_life_months > 0 && remaining == 0;
+                let now = if depreciated { added } else { (nbv + added).min(Decimal::ZERO) };
+                if !now.is_zero() {
+                    s.monthly.push((d, now));
+                }
+                (nbv, ceiling, gross) = (nbv + added - now, ceiling + added - now, gross + added);
                 (base, term, elapsed) = ([nbv, ceiling], [remaining; 2], [0; 2]);
             }
             if !monthly.is_zero() && remaining > 0 {

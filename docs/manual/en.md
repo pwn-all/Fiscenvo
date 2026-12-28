@@ -2247,7 +2247,7 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   linked receipts, expected goods and landed costs. To delete the bill, cancel its landed cost first.
 - **A price the supplier credits.** A volume rebate or a corrected price comes as a credit note: record it with the number of
   the bill it corrects, then choose it under **Inventory → Landed costs** like a freight bill. The receipts of that bill are ticked
-  for you. What is still in stock gets cheaper; what you have sold lowers the cost of sales.
+  for you; if the supplier used that number for several bills, tick the right ones yourself. What is still in stock gets cheaper; what you have sold lowers the cost of sales.
 - **Returns.** Goods that come back on a credit note or a refund return to stock at the cost they left at, not at
   today's average: a sale credited in full leaves no cost of sales. Goods written down before the sale come back at the
   value written down to, and you can reverse the loss as before. Name the batch or serial that came back: freight entered

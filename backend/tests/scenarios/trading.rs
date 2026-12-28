@@ -1083,6 +1083,72 @@ async fn intercompany_goods_that_come_back_leave_no_profit() {
     assert_eq!(g.profit("2026-03-01", "2026-04-30").await, Decimal::ZERO);
 }
 
+/// One credit note for a service of 50 and for the scanner of another invoice, both sold inside the group: whichever invoice
+/// it names first, the scanner is back at the seller's 80 and the group lost nothing.
+#[tokio::test]
+async fn intercompany_goods_come_back_on_a_note_of_two_invoices() {
+    for service_first in [true, false] {
+        let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+        let (seller, buyer) = (g.co.base.clone(), g.buyer.clone());
+        let u = &mut g.co.owner;
+        let scanner = u.get(&format!("{seller}/invoices")).await[0].clone();
+        let service = json!({"description":"Setup","item_type":"S","unit_code":"C62","quantity":"1","unit_price":"50","tax_category":"S"});
+        let sale = json!({"customer_id":g.inside,"issue_date":"2026-03-02","kind":"invoice","currency":"AED","payment_means":"30",
+            "lines":[service]});
+        let sale = id(&u.post(&format!("{seller}/invoices"), sale).await);
+        let setup = u.post(&format!("{seller}/invoices/{sale}/issue"), json!({})).await;
+        let bought = |number: &Value, day: &str, net: &str, vat: &str| {
+            json!({"date":day,"supplier_trn":"100123456700003","supplier_country":"AE","supplier_name":"Seller LLC","document_number":number,
+                "description":"Scanner and setup","category":"cost_of_sales","currency":"AED","net_amount":net,"vat_amount":vat,
+                "treatment":"standard","recoverable_percent":"100","due_date":"2026-04-30"})
+        };
+        u.post(&format!("{buyer}/expenses"), bought(&setup["number"], "2026-03-02", "50", "2.5")).await;
+        let (first, second) = if service_first { (&setup, &scanner) } else { (&scanner, &setup) };
+        let mut note = u.post(&format!("{seller}/invoices/{}/credit-note", id(first)), json!({})).await;
+        let path = format!("{seller}/invoices/{}", id(&note));
+        (note["issue_date"], note["credit_note"]["reason_code"]) = (json!("2026-04-10"), json!("DL8.61.1.D"));
+        note["credit_note"]["references"] = json!([{"invoice_id":id(second)}]);
+        note["lines"] = json!([service, InternalSale::line(&g.sources[0])]);
+        u.put(&path, note).await;
+        let note = u.post(&format!("{path}/issue"), json!({})).await["number"].clone();
+        let mut credit = bought(&note, "2026-04-10", "150", "7.5");
+        (credit["credit_note"], credit["original_document"]) = (json!(true), first["number"].clone());
+        u.post(&format!("{buyer}/expenses"), credit).await;
+        let gone = json!({"date":"2026-04-12","kind":"adjustment","quantity":"-1","reason":"Sent back"});
+        u.post(&format!("{buyer}/items/{}/movements", g.items[0]), gone).await;
+        assert_eq!(g.account("2026-04-30", "1200").await, dec("80"), "service first: {service_first}");
+        assert_eq!(g.account("2026-04-30", "5100").await, Decimal::ZERO, "service first: {service_first}");
+        assert_eq!(g.profit("2026-03-01", "2026-04-30").await, Decimal::ZERO, "service first: {service_first}");
+    }
+}
+
+/// The buyer writes the scanner off on 31 March, the seller's credit note follows on 2 April: March lost the 80 it cost the
+/// group, April has them back, and the two months together show nothing.
+#[tokio::test]
+async fn intercompany_goods_sent_back_over_a_quarter_end_add_up() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let (seller, buyer) = (g.co.base.clone(), g.buyer.clone());
+    let u = &mut g.co.owner;
+    let gone = json!({"date":"2026-03-31","kind":"adjustment","quantity":"-1","reason":"Sent back"});
+    u.post(&format!("{buyer}/items/{}/movements", g.items[0]), gone).await;
+    let sale = u.get(&format!("{seller}/invoices")).await[0].clone();
+    let mut note = u.post(&format!("{seller}/invoices/{}/credit-note", id(&sale)), json!({})).await;
+    let path = format!("{seller}/invoices/{}", id(&note));
+    (note["issue_date"], note["credit_note"]["reason_code"]) = (json!("2026-04-02"), json!("DL8.61.1.D"));
+    u.put(&path, note).await;
+    let note = u.post(&format!("{path}/issue"), json!({})).await["number"].clone();
+    let credit = json!({"date":"2026-04-02","supplier_trn":"100123456700003","supplier_country":"AE","supplier_name":"Seller LLC",
+        "document_number":note,"original_document":sale["number"],"credit_note":true,"description":"Scanner returned","category":"cost_of_sales",
+        "currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard","recoverable_percent":"100","due_date":"2026-04-30"});
+    u.post(&format!("{buyer}/expenses"), credit).await;
+    for (from, to, profit) in
+        [("2026-03-01", "2026-03-31", "-80"), ("2026-04-01", "2026-04-30", "80"), ("2026-03-01", "2026-04-30", "0")]
+    {
+        assert_eq!(g.profit(from, to).await, dec(profit), "{from} to {to}");
+    }
+    assert_eq!(g.account("2026-04-30", "1200").await, dec("80"));
+}
+
 /// A second scanner, sold inside the group for 100 (cost 80), comes in at the order's 90; both are written down from 190 to
 /// 160, and the bill then charges 100: 10 more, a loss of the buyer. The group's two scanners cost it 160 all along.
 #[tokio::test]

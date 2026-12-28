@@ -2442,18 +2442,7 @@ async fn goods_paid_ahead_cost_what_was_paid() {
     assert_eq!(num(&bill["exchange_rate"]), Decimal::new(4104286, 6), "{bill}");
     let bill = format!("{expenses}/{}", bill["id"].as_str().unwrap());
     let today = fiscenvo::invoices::today().to_string();
-    // 1200, 5000, 1450, 2000 and 7300.
-    let books = async |b: &mut Browser| {
-        let mut out = Vec::new();
-        for basis in ["accrual", "cash"] {
-            let tb = format!("{base}/ledger/reports/trial-balance?as_of={today}&basis={basis}");
-            let tb = b.ok("GET", &tb, None).await;
-            assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
-            out.push(["1200", "5000", "1450", "2000", "7300"].map(|code| tb_amount(&tb, code)));
-        }
-        out
-    };
-    let five = |a: [&str; 5]| a.map(|x| x.parse::<Decimal>().unwrap());
+    let books = async |b: &mut Browser| goods_books(b, &base).await;
     assert_eq!(books(&mut ceo).await[0], five(["41042.86", "0", "15600", "-41042.86", "0"]));
     let apply = json!({ "credit_note_id": advance["id"] });
     let applied = ceo.ok("POST", &format!("{bill}/apply-credit"), Some(apply)).await;
@@ -2474,6 +2463,121 @@ async fn goods_paid_ahead_cost_what_was_paid() {
     let out = json!({ "date": today, "kind": "adjustment", "quantity": "-50", "reason": "Scrapped" });
     ceo.ok("POST", &format!("{base}/items/{}/movements", item["id"].as_str().unwrap()), Some(out)).await;
     assert_eq!(books(&mut ceo).await[0][0], "20112.86".parse::<Decimal>().unwrap(), "half of 40,225.72");
+}
+
+/// EUR 10,000 of valves received at 4.00 on 18 August, billed at 4.10 on 15 September, 4,000 of it paid ahead at 3.90: the
+/// goods cost 15,600 + 24,000 = 39,600 and only the EUR 6,000 owed lost by the rate, 600. Half sold: 19,800 each. Once a
+/// VAT return is filed the advance cannot be taken off the bill any more: the cost of what was sold in it would change.
+#[tokio::test]
+async fn goods_received_before_their_bill_cost_what_was_paid_ahead() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "aheadfirst").await;
+    for (day, rate) in [("2026-08-18", "4.00"), ("2026-09-15", "4.10")] {
+        sqlx::query(
+            "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1::text::date, 'EUR', 'AED', $2::text::numeric) \
+             ON CONFLICT (provider, date, base, currency) DO UPDATE SET rate = excluded.rate",
+        )
+        .bind(day)
+        .bind(rate)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let item = json!({ "name": "Valve", "item_type": "G", "unit_code": "H87", "price": "900", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let order = json!({ "supplier": { "name": "Berlin Ventile GmbH", "country": "DE" }, "issue_date": "2026-08-01",
+        "currency": "EUR", "exchange_rate": "4", "lines": [{ "item_id": item["id"], "description": "Valve", "quantity": "100",
+        "unit_code": "H87", "unit_price": "100", "tax_category": "S" }] });
+    let advance = ceo.ok("POST", &format!("{base}/expenses"), Some(deposit("4000"))).await;
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
+    ceo.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-08-18", "receive_all": true }))).await;
+    let bill = json!({ "date": "2026-09-15", "document_number": "DE-2" });
+    let bill = ceo.ok("POST", &format!("{url}/bill"), Some(bill)).await["expense"].clone();
+    let bill = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+    assert_eq!(goods_books(&mut ceo, &base).await[0], five(["40000", "0", "15600", "-41000", "1000"]));
+    let apply = json!({ "credit_note_id": advance["id"] });
+    let applied = ceo.ok("POST", &format!("{bill}/apply-credit"), Some(apply)).await;
+    assert_eq!(goods_books(&mut ceo, &base).await, vec![five(["39600", "0", "0", "-24600", "600"]); 2]);
+    let today = fiscenvo::invoices::today();
+    let aged = ceo.ok("GET", &format!("{base}/ledger/reports/aged-payables?as_of={today}"), None).await;
+    assert_eq!(num(&aged["reconciliation"]["difference"]), Decimal::ZERO, "{aged}");
+
+    let buyer = json!({ "kind": "individual", "name": "Maryam",
+        "address": { "street": "Al Wasl", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    let sale = json!({ "kind": "invoice", "customer_id": buyer["id"], "issue_date": "2026-11-06", "currency": "AED",
+        "payment_means": "10", "transaction_flags": "00000000", "lines": [{ "description": "Valve", "item_type": "G",
+        "quantity": "50", "unit_code": "H87", "unit_price": "900", "tax_category": "S", "item_id": item["id"] }] });
+    let sale = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", sale["id"].as_str().unwrap()), None).await;
+    let sold = five(["19800", "19800", "0", "-24600", "600"]);
+    assert_eq!(goods_books(&mut ceo, &base).await[0], sold);
+
+    // The first VAT period begins after the advance was applied: only its cost of sales is in a filed return.
+    let company: &str = base.rsplit('/').next().unwrap();
+    sqlx::query(
+        "INSERT INTO filings (company_id, kind, period_start, period_end, due_date, status, data) \
+         VALUES ($1::uuid, 'vat', $2, $3, $3, 'filed', '\\x00')",
+    )
+    .bind(company)
+    .bind(today + time::Duration::days(1))
+    .bind(today + time::Duration::days(30))
+    .execute(&db)
+    .await
+    .unwrap();
+    let payment = format!("{bill}/payments/{}", applied["payments"][0]["id"].as_str().unwrap());
+    let (status, err) = ceo.call("DELETE", &payment, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+    sqlx::query("DELETE FROM filings WHERE company_id = $1::uuid").bind(company).execute(&db).await.unwrap();
+    assert_eq!(goods_books(&mut ceo, &base).await[0], sold);
+}
+
+/// A receipt entered on the item itself and linked to its bill, EUR 1,000 at 4.10, takes the EUR 400 paid ahead at 3.90 as one
+/// of an order does: 1,560 + 2,460 = 4,020 in stock, nothing on the cost of sales while nothing is sold.
+#[tokio::test]
+async fn a_receipt_linked_by_hand_costs_what_was_paid_ahead() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "aheadhand").await;
+    let item = json!({ "name": "Valve", "item_type": "G", "unit_code": "H87", "price": "90", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let expenses = format!("{base}/expenses");
+    let advance = ceo.ok("POST", &expenses, Some(deposit("400"))).await;
+    let bill = json!({ "date": "2026-09-15", "due_date": "2026-10-15", "supplier_name": "Berlin Ventile GmbH", "supplier_country": "DE",
+        "document_number": "DE-3", "description": "Valves", "category": "cost_of_sales", "treatment": "out_of_scope", "currency": "EUR",
+        "exchange_rate": "4.1", "net_amount": "1000", "vat_amount": "0" });
+    let bill = ceo.ok("POST", &expenses, Some(bill)).await["id"].clone();
+    let receipt =
+        json!({ "kind": "receipt", "date": "2026-09-16", "quantity": "100", "unit_cost": "41", "expense_id": bill });
+    ceo.ok("POST", &format!("{base}/items/{}/movements", item["id"].as_str().unwrap()), Some(receipt)).await;
+    let apply = json!({ "credit_note_id": advance["id"] });
+    ceo.ok("POST", &format!("{expenses}/{}/apply-credit", bill.as_str().unwrap()), Some(apply)).await;
+    assert_eq!(goods_books(&mut ceo, &base).await, vec![five(["4020", "0", "0", "-2460", "0"]); 2]);
+}
+
+/// A deposit of `eur` euros paid on 1 August 2026 at 3.90.
+fn deposit(eur: &str) -> Value {
+    json!({ "date": "2026-08-01", "supplier_name": "Berlin Ventile GmbH", "supplier_country": "DE", "description": "Deposit",
+        "category": "supplier_advance", "treatment": "out_of_scope", "currency": "EUR", "exchange_rate": "3.9",
+        "net_amount": eur, "vat_amount": "0", "payment_method": "bank_transfer" })
+}
+
+fn five(amounts: [&str; 5]) -> [Decimal; 5] {
+    amounts.map(|x| x.parse().unwrap())
+}
+
+/// 1200, 5000, 1450, 2000 and 7300 today, on the accrual and on the cash basis.
+async fn goods_books(b: &mut Browser, base: &str) -> Vec<[Decimal; 5]> {
+    let today = fiscenvo::invoices::today();
+    let mut out = Vec::new();
+    for basis in ["accrual", "cash"] {
+        let tb = format!("{base}/ledger/reports/trial-balance?as_of={today}&basis={basis}");
+        let tb = b.ok("GET", &tb, None).await;
+        assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+        out.push(["1200", "5000", "1450", "2000", "7300"].map(|code| tb_amount(&tb, code)));
+    }
+    out
 }
 
 /// A bill reversed is out of the books: nothing is due on it in the list, though its due date is past.

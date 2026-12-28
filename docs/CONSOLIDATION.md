@@ -146,11 +146,17 @@ profit includes the AED 20 in that period.
 **Goods made into others, and goods that come back.** An assembly order takes the margin of its components into what it makes
 (taken apart, shared by value), and it is released as those goods are sold: a scanner that cost the group 80, bought inside it
 for 100 and sold in a desk at 150, earns it 70 (scenario `intercompany_goods_made_into_others_release_their_margin`). Goods a
-customer returns bring back the part of the margin their sale released. Goods sent back to the member that sold them are no loss
+customer returns bring back the part of the margin their sale released, also when they were sold before their receipt was recorded.
+Goods sent back to the member that sold them are no loss
 of the group: when its credit note takes units back, the buyer's stock adjustment of as many units of that item, the nearest within
-31 days, is taken out with the credit notes (scenario `intercompany_goods_that_come_back_leave_no_profit`). An adjustment of
+31 days, is taken out with the credit notes (scenario `intercompany_goods_that_come_back_leave_no_profit`), whichever of the invoices on
+the note sold them. Written off before the seller's credit note, they are a loss until its day and come back on it, so the periods
+add up (scenario `intercompany_goods_sent_back_over_a_quarter_end_add_up`). Goods averaged with others leave with the margin of their
+own: the others stay at what they cost the group (test `goods_sent_back_from_mixed_stock_leave_the_others_at_their_cost`). An adjustment of
 another quantity or later stays a loss, with the difference among the intercompany differences to reconcile. A seller's credit note
-for a price that the buyer takes off its receipts ([ITEMS.md](ITEMS.md#landed-costs)) lowers the margin held, not the group's cost.
+for a price that the buyer takes off its receipts ([ITEMS.md](ITEMS.md#landed-costs)) lowers the margin held, not the group's cost. Duty
+or freight given back on goods written down reverses the write-down first, in the group only as far as its own loss (test
+`duty_taken_back_brings_back_the_margin_a_write_down_absorbed`).
 
 Not traced: receipts beyond the purchase's net amount, goods sold on to a third member (their margin stays deferred), returns
 that name no sale, returns on days before a member's `ledger_rules2_from`, and what a bill that came between a sale and its

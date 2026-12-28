@@ -1699,7 +1699,7 @@ an expense from a bank line or with a manual bank entry, restoring an expense fr
 receipt IDs with `allow_duplicates`). Expenses without a document number are checked in imports only: one with the same supplier, date, amounts, currency and description as another is listed too.
 
 **A supplier abroad.** A purchase (or a line) of a supplier outside the UAE without a TRN that names neither `treatment` nor
-`vat_amount` is refused, `422 treatment: required` (`lines.<i>.treatment`), in the import too: such a supplier charges no UAE VAT,
+`vat_amount` is refused, `422 treatment: required` (`lines.<i>.treatment`), in the import and for a line the assistant adds too: such a supplier charges no UAE VAT,
 and only you know whether it is the reverse charge, imported goods or out of scope.
 
 **VAT and recovery left out.** A request for a new purchase that names no `vat_amount` or `recoverable_percent` (per line
