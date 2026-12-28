@@ -399,7 +399,14 @@ pub(crate) type Trail<'a> = Option<(Vec<&'a CompanyCtx>, &'a str, Value)>;
 
 async fn list(State(st): State<AppState>, auth: Auth) -> AppResult<Json<Vec<Value>>> {
     session_only(&auth)?;
-    Ok(Json(load_groups(&st, &auth).await?.iter().map(|(id, g)| group_json(*id, g)).collect()))
+    let mut out = Vec::new();
+    for (id, g) in &load_groups(&st, &auth).await? {
+        let mut v = group_json(*id, g);
+        // The day proposed for a company taken out of the Tax Group; dates that give no Tax Period propose none.
+        v["left_on"] = json!(tax_group::days_proposed(&st, g).await.unwrap_or_default());
+        out.push(v);
+    }
+    Ok(Json(out))
 }
 
 async fn create(State(st): State<AppState>, auth: Auth, Input(req): Input<GroupIn>) -> AppResult<Response> {

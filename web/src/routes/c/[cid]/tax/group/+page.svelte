@@ -371,17 +371,17 @@
 	}
 
 	// --- A voluntary disclosure of a filed group return: worked out, then recorded as submitted (TPL Art. 10) ------
-	type VdRow = { company: string; amount: string; note: string };
+	type VdRow = { company: string; amount: string; revenue: string; note: string };
 	let assessment = $state<ReturnType<typeof DisclosureAssessment>>();
-	let vd = $state<{ rows: VdRow[]; reason: string; aware_on: string; audit_notified: boolean; submitted_on: string; reference: string; view: GroupDisclosureView | null } | null>(null);
+	let vd = $state<{ rows: VdRow[]; transfers: boolean; reason: string; aware_on: string; audit_notified: boolean; submitted_on: string; reference: string; view: GroupDisclosureView | null } | null>(null);
 	let vdErrs = $state<Record<string, string>>({});
 	let vdBusy = $state(false);
 	// The request the shown figures were worked out for (all but the reference): only that one is recorded, any other is
 	// worked out again first.
 	let vdChecked = $state('');
 	const vdKey = $derived(vd ? JSON.stringify({ ...vd, view: undefined, reference: undefined }) : '');
-	function openDisclosure(rows: { company: string; amount: string }[] = [{ company: group?.tax_group?.parent ?? '', amount: '' }]) {
-		vd = { rows: rows.map((x) => ({ ...x, note: '' })), reason: '', aware_on: uaeToday(), audit_notified: false, submitted_on: uaeToday(), reference: '', view: null };
+	function openDisclosure(rows: { company: string; amount: string; revenue?: string }[] = [{ company: group?.tax_group?.parent ?? '', amount: '' }]) {
+		vd = { rows: rows.map((x) => ({ ...x, revenue: x.revenue ?? '', note: '' })), transfers: false, reason: '', aware_on: uaeToday(), audit_notified: false, submitted_on: uaeToday(), reference: '', view: null };
 		vdErrs = {};
 	}
 	async function disclose(e: SubmitEvent, record: boolean) {
@@ -393,7 +393,7 @@
 		const key = vdKey;
 		// Recorded only as previewed: the preview's revision goes back (`409 changed` once the figures differ).
 		const revision = record ? vd.view?.revision : undefined;
-		const body = { ...vd, tax_assessment: record ? assessment?.answer() : undefined, start: r.period.start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', note: r.note.trim() })) };
+		const body = { ...vd, tax_assessment: record ? assessment?.answer() : undefined, start: r.period.start, view: undefined, revision, rows: vd.rows.map((r) => ({ ...r, amount: decimalInput(r.amount).trim() || '0', revenue: decimalInput(r.revenue).trim() || '0', note: r.note.trim() })) };
 		try {
 			const view = await post<GroupDisclosureView>(`/api/groups/${r.group.id}/corporate-tax/disclosures${record ? '' : '?preview=true'}`, body);
 			if (r !== report) return;
@@ -429,6 +429,7 @@
 	}
 	const vdLines = (x: GroupDisclosureView) =>
 		[
+			['ct.pnl_revenue', x.before.revenue, x.after.revenue],
 			['ct.income_before_losses', x.before.income_before_losses, x.after.income_before_losses],
 			['ct.loss.used', x.before.losses.used, x.after.losses.used],
 			['tg.of_which_pre', x.before.ct_result.pre_grouping_used, x.after.ct_result.pre_grouping_used],
@@ -441,7 +442,8 @@
 
 	// --- Tax Losses moved between two companies of the group (CT Law Art. 38) ------------------------------------
 	type Transfer = { from: string; to: string; amount: string; ownership: string; owner?: string; held_since?: string };
-	let ltStart = $state(`${uaeToday().slice(0, 4)}-01-01`);
+	// Empty: the current Tax Period, which the server names.
+	let ltStart = $state('');
 	let transfers = $state<Transfer[]>([]);
 	let lt = $state({ from: '', to: '', amount: '', ownership: '100', owner: '', held_since: '', confirmed: false });
 	let ltErrs = $state<Record<string, string>>({});
@@ -452,8 +454,12 @@
 	$effect(() => {
 		const id = !group?.tax_group && group?.id;
 		const s = ltStart;
-		void readTransfers(id && /^\d{4}-\d{2}-\d{2}$/.test(s)
-			? async () => (await get<{ transfers: Transfer[] }>(`/api/groups/${id}/loss-transfers?start=${s}`)).transfers
+		void readTransfers(id && /^(\d{4}-\d{2}-\d{2})?$/.test(s)
+			? async () => {
+				const r = await get<{ period_start: string; transfers: Transfer[] }>(`/api/groups/${id}/loss-transfers${s ? `?start=${s}` : ''}`);
+				if (!s && !ltStart && id === selected) ltStart = r.period_start;
+				return r.transfers;
+			}
 			: null);
 	});
 	async function transfer(e?: SubmitEvent, body?: Record<string, unknown>) {
@@ -632,12 +638,15 @@
 						<div class="alert warn" role="status">{t('tg.pre_grouping_filed', { name: companyName(x.company), from: date(x.period_start), filed: money(x.filed), declared: money(x.declared) })}</div>
 					{/each}
 					{#if report.members.some((m) => m.transfers_unknown)}<div class="alert warn" role="status">{t(report.filed && group.tax_group.effective_to === report.period.end ? 'tg.transfers_unknown_filed' : 'tg.transfers_unknown')}</div>{/if}
-					{#if dueNow.length}<div class="alert warn" role="status">{t('tg.transfers_due', { amount: money(sumAmounts(dueNow.map((x) => x.amount))) })}{#if report.disclosures?.length}{' '}{t('tg.transfers_due_disclosed')}{/if}</div>{/if}
-					{#if report.books_changed?.length}
+					{#if dueNow.length}<div class="alert warn" role="status">{t('tg.transfers_due', { amount: money(sumAmounts(dueNow.map((x) => x.amount))) })}{#if report.disclosures?.some((x) => x.transfers == null)}{' '}{t('tg.transfers_due_disclosed')}{/if}</div>{/if}
+					{#if report.transfers_disclosed}<div class="alert warn" role="status">{t('tg.transfers_disclosed')}</div>{/if}
+					{#if report.books_changed?.length || report.books_anew}
+						{@const anew = report.books_anew}
 						<div class="alert warn stack tight" role="status">
-							<span>{t('tg.books_changed')}</span>
-							{#each report.books_changed as x (x.company)}<span>{companyName(x.company)}: {money(x.amount)}</span>{/each}
-							{#if !vd}<span><button class="btn sm" onclick={() => openDisclosure(report.books_changed)}><Icon name="edit" size={16} />{t('vd.prepare')}</button></span>{/if}
+							{#if report.books_changed?.length}<span>{t('tg.books_changed')}</span>{/if}
+							{#each report.books_changed ?? [] as x (x.company)}<span>{companyName(x.company)}: {money(x.amount)}{#if x.revenue}{' · '}{t('ct.pnl_revenue')}: {money(x.revenue)}{/if}</span>{/each}
+							{#if anew}<span>{t('tg.books_anew', { income: money(anew.taxable_income), tax: money(anew.payable), losses: money(anew.losses), interest: money(anew.interest) })}</span>
+							{:else if !vd}<span><button class="btn sm" onclick={() => openDisclosure(report.books_changed)}><Icon name="edit" size={16} />{t('vd.prepare')}</button></span>{/if}
 						</div>
 					{/if}
 					{#each report.participation_clawbacks ?? [] as x (x.company + x.holding)}
@@ -842,12 +851,17 @@
 						<Field id="tgvd-co-{i}" label={t('tg.member')} bind:value={r.company} options={(report?.members ?? []).map((m) => ({ value: m.company, label: memberName(m) }))} error={vdErrs[`rows.${i}.company`]} />
 						<Field id="tgvd-amount-{i}" label={t('tg.vd_amount')} bind:value={r.amount} inputmode="decimal" dir="ltr" error={vdErrs[`rows.${i}.amount`]} />
 					</div>
+					<Field id="tgvd-revenue-{i}" label={t('cte.revenue')} bind:value={r.revenue} inputmode="decimal" dir="ltr" optional hint={t('cte.revenue_hint')} error={vdErrs[`rows.${i}.revenue`]} />
 					<Field id="tgvd-note-{i}" label={t('vd.note')} bind:value={r.note} optional maxlength={300} error={vdErrs[`rows.${i}.note`]} />
 					{#if vd.rows.length > 1}<div><button type="button" class="btn sm ghost" onclick={() => vd!.rows.splice(i, 1)}>{t('common.delete')}</button></div>{/if}
 				</div>
 			{/each}
 			{#if vdErrs.rows}<span class="err" role="alert">{tc('v', vdErrs.rows)}</span>{/if}
-			<div><button type="button" class="btn sm" onclick={() => vd!.rows.push({ company: group?.tax_group?.parent ?? '', amount: '', note: '' })}>{t('tg.vd_add')}</button></div>
+			<div><button type="button" class="btn sm" onclick={() => vd!.rows.push({ company: group?.tax_group?.parent ?? '', amount: '', revenue: '', note: '' })}>{t('tg.vd_add')}</button></div>
+			{#if dueNow.length}
+				<label class="check"><input type="checkbox" bind:checked={vd.transfers} /><span>{t('tg.vd_transfers', { amount: money(sumAmounts(dueNow.map((x) => x.amount))) })}</span></label>
+				{#if vdErrs.transfers}<span class="err" role="alert">{tc('v', vdErrs.transfers)}</span>{/if}
+			{/if}
 			<Field id="tgvd-reason" label={t('vd.reason')} type="textarea" rows={3} bind:value={vd.reason} maxlength={2000} error={vdErrs.reason} />
 			<Field id="tgvd-aware" label={t('vd.aware_on')} type="date" bind:value={vd.aware_on} error={vdErrs.aware_on} />
 			<label class="check"><input type="checkbox" bind:checked={vd.audit_notified} /><span>{t('vd.audit')}</span></label>

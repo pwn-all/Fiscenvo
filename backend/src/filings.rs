@@ -3518,9 +3518,13 @@ pub(crate) fn ct_result(figures: &Value) -> Option<corporate_tax::Result> {
     if figures["ct_result"].get("continuity_failed").is_none() {
         r.continuity_failed = r.taxable_person && figures["inputs"]["loss_continuity"] == json!(false);
     }
-    // One kept before results had the turnover takes it from the return's answer.
+    // One kept before results had the turnover takes it from the return's answer, and a disclosure's moves it by what it
+    // changed the revenue: the revenue of each basis stays the return's (`disclosures::ct_corrected`).
     if r.turnover.is_none() && figures["entity"] == "natural_person" {
-        r.turnover = figures["inputs"]["turnover"].as_str().and_then(|x| x.parse().ok());
+        let amount = |v: &Value| v.as_str().and_then(|x| x.parse::<Decimal>().ok());
+        let own = if r.basis == corporate_tax::Basis::Cash { "revenue_cash" } else { "revenue_accrual" };
+        let change = amount(&figures[own]).map_or(Decimal::ZERO, |filed| r.revenue - filed);
+        r.turnover = amount(&figures["inputs"]["turnover"]).map(|declared| declared + change);
     }
     Some(r)
 }
@@ -4159,6 +4163,7 @@ async fn ct_replay(
             // shortcut: gains the group's realisation basis left out are read as taxed there; take them from the group's
             // return once a member under that election moves to the cash basis.
             basis.bring_forward(&corporate_tax::Result::default(), books, profile, q.start, q.end);
+            basis.grouped = true;
             continue;
         }
         invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, q.start));
@@ -4191,7 +4196,7 @@ async fn ct_replay(
                     q.start,
                     q.end,
                     first,
-                    &past.data.ct,
+                    &basis.choices(&past.data.ct),
                     &adj,
                     own.clone(),
                     &deducted,
@@ -4384,6 +4389,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         transfer_pricing_of(&profile, &documents, &f.data, &carried, &mut adjustments);
     let (untagged, unflagged) = transfer_pricing::flag_mismatches(&profile.related_parties, &documents.expenses);
 
+    // One approved on the cash basis stays on it.
+    let approved = f.data.approved.as_ref().and_then(|a| ct_result(&a.figures));
+    let from_group = basis.grouped && approved.is_none_or(|r| r.basis != corporate_tax::Basis::Cash);
+    let choices = if from_group { basis.choices(&f.data.ct) } else { std::borrow::Cow::Borrowed(&f.data.ct) };
     let (mut input, pl) = corporate_tax::period_input(
         &books,
         &profile,
@@ -4391,7 +4400,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         f.period.start,
         f.period.end,
         first,
-        &f.data.ct,
+        &choices,
         &adjustments,
         gaps.clone(),
         &deducted,
@@ -4517,6 +4526,10 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_tax_group_not_filed", "warning", unfiled);
     let ceased = groups.iter().filter_map(|g| g.ceased_pre_grouping(f.period.start)).collect();
     check(&mut checks, "ct_tax_group_ceased_pre_grouping", "warning", ceased);
+    let wanted_cash = f.data.ct.basis.unwrap_or(profile.basis) == corporate_tax::Basis::Cash;
+    if from_group && wanted_cash {
+        check(&mut checks, "ct_cash_basis_after_group", "warning", vec!["basis".into()]);
+    }
     if r.basis_change.is_some_and(|c| c.approval_required) && !f.data.ct.basis_change_approved {
         check(&mut checks, "ct_basis_approval_required", "error", vec!["basis_change_approved".into()]);
     }
@@ -4682,6 +4695,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         "first_period": s.ct_first.is_some_and(|(start, _)| start == f.period.start),
         "basis": r.basis,
         "basis_requested": input.basis,
+        "basis_from_group": from_group,
         "revenue": r.revenue,
         "revenue_accrual": round2(input.accrual.revenue),
         "revenue_cash": round2(input.cash.as_ref().map(|c| c.revenue).unwrap_or_default()),

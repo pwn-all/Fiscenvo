@@ -207,7 +207,9 @@ A company taken out of a Tax Group has its first day outside it in `left_on`: th
 its last group return marked filed (its first day in the group without one) to the end of the current period; else `422` on
 `left_on.<id>` (`invalid_date`, `not_period_start`, `out_of_range`). It is `required` while a period with the company has
 ended and its group return is not marked filed: that return keeps the company up to the day before. Otherwise it may be
-left out, and the company's years in the group end with the last return marked filed.
+left out, and the company's years in the group end with the last return marked filed. `GET /api/groups` proposes a day for each
+Subsidiary (`left_on`): the day after the last of the group's own Tax Periods that has ended, short first periods included (test
+`the_day_proposed_for_leaving_is_a_start_of_the_groups_periods`).
 Add a later subsidiary through the Tax Group update. Include the company ID in both `joined_on`
 and `ownership`. The date governs Corporate Tax membership. Consolidation reports continue to use
 the current list of companies.
@@ -215,7 +217,7 @@ the current list of companies.
 ```ts
 type GroupIn = {
   name: string; companies: string[]; year_end_month?: number; revision?: string; // 2–20 companies
-  left_on?: Record<string, string>; // PUT: company taken out of a Tax Group -> its first day outside it
+  left_on?: Record<string, string>; // PUT: company taken out of a Tax Group -> its first day outside it; GET list: the day proposed
 };
 type Group = GroupIn & { id: string; year_end_month: number; year_start: string; // of the group's financial year today is in
   tax_group: TaxGroup | null; revision: string };

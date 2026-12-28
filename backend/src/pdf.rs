@@ -2037,15 +2037,23 @@ fn table_layout(title: &str, notes: &[String], header: &[String], rows: &[Vec<St
     };
     let top = M + 14.0;
     let mut y = top;
-    for text in l.sh.wrap(title, 14.0, true, content) {
-        l.text(M, y, 14.0, true, INK, &text);
-        y += 22.0;
+    let titles = l.sh.wrap(title, 14.0, true, content).into_iter().map(|t| (t, 14.0, true, INK, 22.0));
+    let noted = notes.iter().flat_map(|n| l.sh.wrap(n, 8.5, false, content)).map(|t| (t, 8.5, false, MUTED, 11.9));
+    for (text, size, bold, color, step) in titles.chain(noted).collect::<Vec<_>>() {
+        if y + step > bottom {
+            l.pages.push(Vec::new());
+            y = top;
+        }
+        l.text(M, y, size, bold, color, &text);
+        y += step;
     }
-    for note in notes {
-        y = l.para(y, content, 8.5, false, MUTED, note);
+    let page = bottom - head(&mut Layout { sh: Shaper::new(), pages: vec![Vec::new()] }, top);
+    // The header goes with its first line.
+    if y + 6.0 + (bottom - top - page) + leading > bottom {
+        l.pages.push(Vec::new());
+        y = top - 6.0;
     }
     y = head(&mut l, y + 6.0);
-    let page = bottom - head(&mut Layout { sh: Shaper::new(), pages: vec![Vec::new()] }, top);
     for row in rows {
         let heading = is_heading(row);
         let cells = if heading {
@@ -3325,6 +3333,24 @@ mod tests {
         let (l, size) = table_layout("Notes", &[], &owned(&["Item", "Note"]), &[owned(&["A", &"word ".repeat(3000)])]);
         assert!(l.pages.len() > 1);
         assert_no_overlap_on(&l, size);
+        // Notes and titles longer than a page go on to the next one, and none runs into the footer.
+        let invoices: Vec<String> = (1..=70).map(|n| format!("INV-{n:03}")).collect();
+        let notes = [invoices.join("\n"), "Prepared for review".into()];
+        let title = "Voluntary disclosure of the return ".repeat(80);
+        for title in ["Disclosure", title.trim()] {
+            let (l, size) = table_layout(title, &notes, &owned(&["Item", "Note"]), &[owned(&["A", "B"])]);
+            assert!(l.pages.len() > 1);
+            assert_no_overlap_on(&l, size);
+            let texts = layout_texts(&l);
+            for text in invoices.iter().map(String::as_str).chain(["Prepared for review", "Item", "B"]) {
+                assert!(texts.contains(&text), "{text}");
+            }
+            for op in l.pages.iter().flatten() {
+                if let Op::Text { y, size: 8.5 | 14.0, .. } = op {
+                    assert!(*y <= size.1 - 60.0, "{y}");
+                }
+            }
+        }
     }
 
     fn layout_texts(l: &Layout) -> Vec<&str> {

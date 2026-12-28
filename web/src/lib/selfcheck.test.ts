@@ -3230,17 +3230,6 @@ test('direct debits: monthly instalments in equal parts, the cents left over on 
 	assert.equal(dueTotal(c), '700.50');
 });
 
-import { firstDayOutside } from './ct.ts';
-
-test('Tax Group: the first day outside proposed for a company taken out keeps the years that ended', () => {
-	const filed = (year: number, ...ids: string[]) => ({ start: `${year}-01-01`, end: `${year}-12-31`, lines: ids.map((company) => ({ company })) });
-	const tg = { parent: 'p', effective_from: '2024-01-01', ownership: {}, pre_grouping_losses: {}, joined_on: { x: '2026-01-01' }, filed: [filed(2024, 'p', 's'), filed(2025, 'p', 's')] };
-	assert.equal(firstDayOutside(tg, 's', '2026-12-28'), '2026-01-01', 'nothing open: the day after the last year filed');
-	assert.equal(firstDayOutside(tg, 's', '2027-01-01'), '2027-01-01', '2026 has ended and is not filed: it stays the group\'s');
-	assert.equal(firstDayOutside(tg, 'x', '2026-12-28'), '2026-01-01', 'never in an ended year: its first day');
-	assert.equal(firstDayOutside({ ...tg, effective_to: '2026-12-31' }, 's', '2028-03-01'), '2027-01-01', 'the group had ended');
-});
-
 test('Tax Group: a member row adds up to its contribution, participations and downward transfer pricing included', () => {
 	const row = (accounting_income: string, eliminated_income: string, eliminated_costs: string, contribution: string) =>
 		memberRow({ accounting_income, eliminated_income, eliminated_costs, contribution });

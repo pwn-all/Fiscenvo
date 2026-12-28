@@ -1,7 +1,6 @@
 // Transfer pricing disclosure, Qualifying Free Zone Person revenue and Tax Groups
 // (docs/CORPORATE-TAX.md; backend transfer_pricing.rs, qfzp.rs, tax_group.rs).
 import { sumAmounts } from './calc.ts';
-import { addDays } from './dates.ts';
 
 /** Hide the old period before starting a read. Only the last request may
  * display data or an error, even if the user switches back to the same year. */
@@ -251,17 +250,6 @@ export type TaxGroupDef = {
 	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
 	filed?: { start: string; end: string; lines?: { company?: string }[] }[];
 };
-/** The first day outside the Tax Group proposed for a `company` taken out of it: the day after the last year that ended,
- * filed or not, else after its last group return filed (its first day in the group without one). The server checks it. */
-export function firstDayOutside(tg: TaxGroupDef, company: string, today: string): string {
-	const last = (tg.filed ?? []).filter((f) => f.lines?.some((l) => l.company === company)).map((f) => f.end).sort().at(-1);
-	const after = (end: string) => addDays(end, 1);
-	let day = last ? after(last) : (tg.joined_on?.[company] ?? tg.effective_from);
-	for (let next = nextYear(day); next <= today; next = nextYear(day)) day = next;
-	const end = tg.effective_to ? after(tg.effective_to) : day;
-	return day > end ? end : day;
-}
-const nextYear = (ymd: string) => `${Number(ymd.slice(0, 4)) + 1}${ymd.slice(4)}`;
 /** What to declare as a joining company's pre-grouping losses (`GET /api/groups/:id/tax-group/pre-grouping`). */
 export type PreGroupingHint = {
 	/** It was in the group before: a figure is required, 0 too. */
@@ -386,7 +374,11 @@ export type TaxGroupReport = {
 	/** Transfers due in this filed return since the group ended with it. */
 	transfers_due?: GroupTransfer[];
 	/** Members whose books no longer give their contribution to this filed return, with the difference. */
-	books_changed?: { company: string; amount: string }[];
+	books_changed?: { company: string; amount: string; revenue?: string }[];
+	/** What the books give now, where a disclosure of those amounts would give something else. */
+	books_anew?: { taxable_income: string; payable: string; losses: string; interest: string } | null;
+	/** Margins come back in this period while a disclosure of the return before may hold them already. */
+	transfers_disclosed?: boolean;
 	/** Members' holdings that fell below the minimum interest within a year (Art. 23(10)). */
 	participation_clawbacks?: { company: string; holding: string }[];
 	/** Members' holdings with an impairment or exchange difference the realisation basis may leave out too (Art. 20(3)). */
@@ -395,6 +387,7 @@ export type TaxGroupReport = {
 
 /** A group return's figures before or after a voluntary disclosure (backend `disclosures::shown`). */
 export type DisclosedCt = {
+	revenue: string;
 	taxable_income: string;
 	income_before_losses: string;
 	losses: { available: string; used: string; created: string; forfeited: string; carried_forward: string };
@@ -406,7 +399,9 @@ export type DisclosedCt = {
 /** A voluntary disclosure of a filed group return, worked out or as submitted (backend tax_group.rs `disclosure_json`). */
 export type GroupDisclosureView = {
 	assessment_required: boolean;
-	rows: { company: string; amount: string; note: string }[];
+	rows: { company: string; amount: string; revenue?: string; note: string }[];
+	/** Its amounts hold the transfers due; null on one recorded before it was asked. */
+	transfers?: boolean | null;
 	reason: string;
 	aware_on: string;
 	submitted_on?: string | null;

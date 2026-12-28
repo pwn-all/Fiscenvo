@@ -82,7 +82,7 @@
 			<span class="label">{t('ct.basis')}</span>
 			<div class="tabs seg" role="tablist" aria-label={t('ct.basis')}>
 				{#each ['accrual', 'cash'] as const as b (b)}
-					<button role="tab" aria-selected={(inputs.basis ?? 'accrual') === b} disabled={!editable} onclick={() => setBasis(b)}>{tc('ct.basis', b)}</button>
+					<button role="tab" aria-selected={(inputs.basis ?? 'accrual') === b} disabled={!editable || (b === 'cash' && ct.basis_from_group)} onclick={() => setBasis(b)}>{tc('ct.basis', b)}</button>
 				{/each}
 			</div>
 			<p class="small muted">{(inputs.basis ?? 'accrual') === 'cash' ? t('ct.basis_cash_hint') : t('ct.basis_accrual_hint')}</p>
@@ -99,7 +99,8 @@
 					<label class="check"><input type="checkbox" bind:checked={inputs.basis_change_approved} disabled={!editable} onchange={onchange} /><span>{t('ct.basis_change_approved')}</span></label>
 				{/if}
 			{/if}
-			{#if ct.basis !== (inputs.basis ?? 'accrual')}<div class="alert warn">{t('ct.basis_forced')}</div>{/if}
+			{#if ct.basis_from_group}<p class="small">{t('chk.ct_cash_basis_after_group')}</p>
+			{:else if ct.basis !== (inputs.basis ?? 'accrual')}<div class="alert warn">{t('ct.basis_forced')}</div>{/if}
 		</div>
 
 		<dl class="ct">

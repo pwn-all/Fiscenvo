@@ -3063,16 +3063,19 @@ What the computation includes:
 
   Untick the company under **Group reports → Edit group**: the app asks for its first day outside the Tax Group, the
   first day of a tax year. Years that ended before that day stay the group's, filed or not. If the group ends with a year
-  already filed, the page says what is due in that return; if you have disclosed something since, check whether it holds
-  the amount.
+  already filed, the page says what is due in that return: when your disclosure holds that amount, tick it in the form. If a
+  margin comes back in a year after one you corrected by a disclosure, the page may ask you to check that it is not
+  taxed twice.
 
   **When the books change after filing.** A filed year keeps its figures. If a member's books no longer give them (an invoice
   entered late, a corrected cost), the page names the member and the difference: check it, then **Prepare a voluntary
-  disclosure** starts with those amounts.
+  disclosure** starts with those amounts. Enter a change of revenue too: it decides about Small Business Relief later. Where
+  the change also moves interest above its limit, losses or credits, amounts alone cannot correct the return: the page
+  shows what the books give now, and you work the return out anew with your adviser.
 
   **A member on the cash basis.** The group counts income when earned. What such a member had invoiced or owed but not been
-  paid or paid itself before it joined counts in its first year in the group; if it goes back to the cash basis after leaving, what the
-  group already counted is taken out of its return.
+  paid or paid itself before it joined counts in its first year in the group; its first return after leaving stays on that
+  basis, as the law asks. If it goes back to the cash basis in a later year, what was already counted is taken out.
 
   **Kept by the companies.** The parent company keeps the Tax Group and its filed years, in its backups; every other
   member keeps only its own part of them (its dates and its own lines), so its admins never see the other companies'

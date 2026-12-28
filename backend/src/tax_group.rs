@@ -301,13 +301,7 @@ pub(crate) async fn first_days_outside(
     let last = all.last().and_then(|p| p.end.next_day());
     let mut e = Errors::default();
     for &c in g.companies.iter().filter(|c| !after.contains(c)) {
-        let Some(since) = tg.since(c) else { continue };
-        let with_it = |f: &&GroupFiling| {
-            named(f.latest().2, g.companies.iter().copied()).iter().any(|l| l.company == c)
-                && v::parse_date(&f.start) >= Some(since)
-        };
-        let filed_to = tg.filed.iter().filter(with_it).filter_map(|f| v::parse_date(&f.end)).max();
-        let from = filed_to.and_then(Date::next_day).unwrap_or(since);
+        let Some(from) = tg.free_from(c, &g.companies) else { continue };
         let field = format!("left_on.{c}");
         match asked.get(&c).map(|d| v::parse_date(d)) {
             None if all.iter().any(|p| p.start >= from && p.end < filings::today()) => e.add(field, "required"),
@@ -322,6 +316,17 @@ pub(crate) async fn first_days_outside(
     }
     e.finish()?;
     Ok(out)
+}
+
+/// The first day outside proposed for each Subsidiary of `g`, one [`first_days_outside`] takes: the day after the last
+/// Tax Period that has ended, filed or not, or the earliest day it could be.
+pub(crate) async fn days_proposed(st: &AppState, g: &consolidation::GroupData) -> AppResult<BTreeMap<Uuid, String>> {
+    let Some(tg) = &g.tax_group else { return Ok(BTreeMap::new()) };
+    let Some(settings) = filings::settings(&st.db, tg.parent).await? else { return Ok(BTreeMap::new()) };
+    let all = periods(&settings, tg)?;
+    let ended = all.iter().rfind(|p| p.end < filings::today()).and_then(|p| p.end.next_day());
+    let day = |c: &Uuid| Some((*c, ended.max(tg.free_from(*c, &g.companies))?.to_string()));
+    Ok(g.companies.iter().filter(|c| **c != tg.parent).filter_map(day).collect())
 }
 
 /// The companies the group returns marked filed name among their members, as filed or in a disclosure.
@@ -382,7 +387,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
         for l in &mut f.lines {
             l.pre_grouping_continuity.get_or_insert(!lost);
         }
-        (f.result, f.schedule, f.held_back, f.election_accounts) = Default::default();
+        (f.result, f.schedule, f.held_back, f.election_accounts, f.stated) = Default::default();
         f.prior_disclosures.clear();
         f.prior_filings = None;
         f.balances.retain(|c, _| *c == company);
@@ -393,7 +398,7 @@ pub(crate) fn kept_by(g: &consolidation::GroupData, company: Uuid) -> consolidat
                 l.pre_grouping_continuity.get_or_insert(!dlost);
             }
             d.result = Default::default();
-            d.tax_assessment = None;
+            (d.tax_assessment, d.held_back) = Default::default();
             d.prior_disclosures.clear();
             d.prior_filings = None;
             d.balances.retain(|c, _| *c == company);
@@ -851,6 +856,18 @@ impl TaxGroup {
     /// The member's first day in the group: its start, or a later subsidiary's joining day.
     fn since(&self, id: Uuid) -> Option<Date> {
         v::parse_date(&self.effective_from).max(self.joined(id))
+    }
+
+    /// The earliest first day outside the group `id`, one of `companies`, can have: the day after its last return marked
+    /// filed with it, else its first day in it.
+    fn free_from(&self, id: Uuid, companies: &[Uuid]) -> Option<Date> {
+        let since = self.since(id)?;
+        let with_it = |f: &&GroupFiling| {
+            named(f.latest().2, companies.iter().copied()).iter().any(|l| l.company == id)
+                && v::parse_date(&f.start) >= Some(since)
+        };
+        let filed_to = self.filed.iter().filter(with_it).filter_map(|f| v::parse_date(&f.end)).max();
+        filed_to.and_then(Date::next_day).or(Some(since))
     }
 
     /// The group's `effective_from` and optional `effective_to` dates.
@@ -2217,12 +2234,30 @@ pub struct GroupFiling {
     /// read what it left out (`filings::impairments_into`). None on returns filed before they were kept.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub election_accounts: Option<Vec<String>>,
+    /// What its file shows besides its figures. None on returns filed before it was kept: the file shows them as they are.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stated: Option<Stated>,
     /// Its voluntary disclosures as submitted, oldest first; later periods replay from the last one (`latest`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub disclosures: Vec<GroupDisclosure>,
 }
 
+/// What a group return's file shows besides its figures: the audit answers of the Parent's own return of the period
+/// (`ct_schedule::table`), and the members' names and ownership.
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Default)]
+#[serde(default)]
+pub struct Stated {
+    pub audit: Value,
+    pub names: BTreeMap<Uuid, String>,
+    pub ownership: BTreeMap<Uuid, Decimal>,
+}
+
 impl GroupFiling {
+    /// What transfers between its members still leave out (`held_back`), as the last disclosure that said it left them.
+    fn left_held(&self) -> Option<&Vec<Transfer>> {
+        self.disclosures.iter().rev().find_map(|d| d.held_back.as_ref()).or(self.held_back.as_ref())
+    }
+
     /// Where the return stands now: its last disclosure's result, pre-grouping balances and lines, else as filed.
     fn latest(&self) -> (&corporate_tax::Result, &BTreeMap<Uuid, Decimal>, &[MemberOut]) {
         match self.disclosures.last() {
@@ -2304,6 +2339,9 @@ impl Transfer {
 pub struct GroupRow {
     pub company: Uuid,
     pub amount: Decimal,
+    /// What it changes the member's revenue by, which Small Business Relief is tested on.
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub revenue: Decimal,
     pub note: String,
 }
 
@@ -2331,6 +2369,14 @@ pub struct GroupDisclosure {
     /// Earlier filed periods' fingerprints already incorporated when this disclosure was calculated.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub prior_filings: Option<BTreeMap<String, String>>,
+    /// Its rows hold the transfers due since the group ended (`Transfer`): they are on its lines. None on disclosures
+    /// recorded before it was asked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transfers: Option<bool>,
+    /// `GroupFiling::held_back` from the books, where the return as disclosed is what they give. None otherwise: the user
+    /// checks whether the disclosure already holds a margin that comes back later.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub held_back: Option<Vec<Transfer>>,
 }
 
 /// What the app knows of a member for the Art. 40(1) conditions.
@@ -3540,7 +3586,7 @@ fn transfers(ms: &[&Member], held: Vec<consolidation::Held>) -> Vec<Transfer> {
 /// The filed periods right before those of `open` whose returns do not say what their members' transfers left out
 /// (`GroupFiling::held_back`): the books of a member that left with one say it.
 fn before_open(all: &[Period], tg: &TaxGroup, open: &[Period]) -> Vec<Period> {
-    let unsaid = |p: &Period| filed_at(tg, p).is_some_and(|f| f.held_back.is_none());
+    let unsaid = |p: &Period| filed_at(tg, p).is_some_and(|f| f.left_held().is_none());
     all.windows(2).filter(|w| open.contains(&w[1]) && unsaid(&w[0])).map(|w| w[0]).collect()
 }
 
@@ -3627,9 +3673,14 @@ impl<'a> OpenEnv<'a> {
     /// What the transfers between the members of `p` still leave out of the group's income on its last day: as its filed
     /// return kept it, else from the books. None when one of those members is out of reach.
     async fn held_back(&self, st: &AppState, p: &Period) -> AppResult<Option<Vec<Transfer>>> {
-        if let Some(kept) = filed_at(self.tg, p).and_then(|f| f.held_back.clone()) {
-            return Ok(Some(kept));
+        match filed_at(self.tg, p).and_then(GroupFiling::left_held) {
+            Some(kept) => Ok(Some(kept.clone())),
+            None => self.held_by_books(st, p).await,
         }
+    }
+
+    /// `held_back` from the members' books.
+    async fn held_by_books(&self, st: &AppState, p: &Period) -> AppResult<Option<Vec<Transfer>>> {
         let ids = self.members_of(p);
         let at: Vec<usize> = ids.iter().filter_map(|id| self.all_ms.iter().position(|m| m.id == *id)).collect();
         if at.len() < ids.len() {
@@ -4645,17 +4696,10 @@ async fn report(
     let (ms, tg, g) = (&l.ms, &l.tg, &l.g);
     let p = l.all[idx];
     let c = compute_period(&st, &auth, &l, idx).await?;
-    let hist_ids = tg.historical_members(&g.companies, &[p]);
     let extra = if c.filed.is_none() {
-        load_historical(&st, &auth, &hist_ids).await?
+        load_historical(&st, &auth, &tg.historical_members(&g.companies, &[p])).await?
     } else {
-        let mut out = Vec::new();
-        for id in hist_ids {
-            if let Ok(m) = member(&st, &auth, id).await {
-                out.push(m);
-            }
-        }
-        with_leavers(&st, &auth, &l, tg, &l.all, &[p], out).await
+        within_reach(&st, &auth, &l, &p).await
     };
     let all_ms: Vec<&Member> = ms.iter().chain(&extra).collect();
     let period_ms: Vec<&Member> =
@@ -4680,8 +4724,10 @@ async fn report(
             .audit(&st.db, "tax_group.computed", json!({ "group_id": gid, "period_start": p.start.to_string() }))
             .await;
     }
-    let names: Vec<(Uuid, String)> = all_ms.iter().map(|m| (m.id, m.name.clone())).collect();
-    let answers = filings::ct_choices(&st, &ms[l.parent].ctx, p.start).await?.1;
+    let stated = match c.filed.as_ref().and_then(|f| f.stated.clone()) {
+        Some(s) => s,
+        None => stated(&st, &l, &all_ms, &p).await?,
+    };
     // A filed return shows its schedule as filed.
     let schedule = match c.filed.as_ref().and_then(|f| f.schedule.clone()) {
         Some(s) => s,
@@ -4689,8 +4735,8 @@ async fn report(
     };
     let summary = crate::ct_schedule::summary(&c.result, &AddBacks::default());
     if let Some(format) = q.format.as_deref() {
-        let lines = json!({ "accounting_schedule": schedule, "tax_summary": summary, "inputs": answers });
-        let (header, rows) = table(&names, &g.companies, tg, &p, &c, &lines);
+        let lines = json!({ "accounting_schedule": schedule, "tax_summary": summary, "inputs": stated.audit });
+        let (header, rows) = table(&stated, tg.parent, &c, &lines);
         let notes = vec![
             format!("Tax Period {} to {}", p.start, p.end),
             "A member's contribution is the sum of the columns from Accounting income to Transfers taken in.".into(),
@@ -4710,7 +4756,7 @@ async fn report(
     // before that above AED 50m of revenue (MD 82/2023); the answer is the Parent's return's.
     let audit_required = crate::ct_schedule::group_audit_required(p.start, c.result.revenue);
     // The version shown with the figures marking it filed keeps (`file_period`).
-    let revision = consolidation::revision(&auth, &consolidation::version(g), &kept(&c, &schedule));
+    let revision = consolidation::revision(&auth, &consolidation::version(g), &kept(&c, &schedule, &stated));
     let h = filings::holidays(&st.db, ms[l.parent].id).await?;
     // A member's loan settled here that trued up interest of earlier Tax Periods: those returns deducted it (Art. 30).
     let mut trued_up = Vec::new();
@@ -4726,25 +4772,32 @@ async fn report(
     }
     // A filed return against its members' books as they are now.
     let (mut transfers_due, mut books_changed, mut due_unknown) = (Vec::new(), Vec::new(), false);
+    let mut books_anew = None;
     if let Some(f) = &c.filed {
         // Books that cannot be worked out leave the return shown as filed, as those of a member out of reach do.
-        let (now, held) = from_books(&st, &l, &all_ms, &p).await.unwrap_or_else(|e| {
+        let (now, held) = from_books(&st, &l, &all_ms, &p, f).await.unwrap_or_else(|e| {
             tracing::warn!("tax group {gid} period {} not worked out again: {e:?}", p.start);
-            (None, f.held_back.clone())
+            (None, f.left_held().cloned())
         });
-        // The group ended with a period already filed: what its transfers left out is due in that return (CTGTGR1 §8.3).
-        if tg.effective_to.as_deref().and_then(v::parse_date) == Some(p.end)
-            && c.lines.iter().all(|l| l.transfers.is_empty())
-        {
-            let gone: Vec<Uuid> = c.lines.iter().map(|l| l.company).filter(|c| *c != tg.parent).collect();
-            let (day, relieved) = (p.end.next_day().unwrap_or(p.end), tg.relief_kept.clone().unwrap_or_default());
-            due_unknown = held.is_none();
-            let held = held.unwrap_or_default();
-            transfers_due.extend(held.into_iter().filter_map(|t| t.left(&gone, day, &relieved)));
-            transfers_due.retain(|t| t.kept_out.as_deref() != Some("two_years"));
+        due_unknown = held.is_none() && takes_transfers(tg, &p, f);
+        transfers_due = due_now(tg, &g.companies, &p, f, held.unwrap_or_default());
+        if let Some((r, lines)) = now {
+            let (rows, unclear) = changed_since(f, &g.companies, &lines, !transfers_due.is_empty());
+            books_changed = rows;
+            books_anew = (unclear || !disclosable(ms, f, (&r, &lines), p)).then(|| {
+                json!({ "taxable_income": r.taxable_income, "payable": r.payable,
+                        "losses": round2(r.losses_after.iter().map(|b| b.amount).sum()),
+                        "interest": round2(r.interest_after.iter().map(|b| b.amount).sum()) })
+            });
         }
-        books_changed = changed_since(f, &g.companies, now.as_deref().unwrap_or_default(), !transfers_due.is_empty());
     }
+    // Margins that come back here while a disclosure of the return before may hold them already (`left_held`).
+    let transfers_disclosed = taken_in(&c.lines.iter().flat_map(|l| l.transfers.clone()).collect::<Vec<_>>())
+        > Decimal::ZERO
+        && tg.filed.iter().any(|f| {
+            v::parse_date(&f.end).and_then(Date::next_day) == Some(p.start)
+                && f.disclosures.last().is_some_and(|d| d.held_back.is_none())
+        });
     // Members' holdings whose interest, together, fell below the minimum within a year (Art. 23(10)).
     let mut clawbacks = Vec::new();
     for m in &period_ms {
@@ -4785,10 +4838,7 @@ async fn report(
             if due_unknown && l.company == tg.parent {
                 v["transfers_unknown"] = json!(true);
             }
-            v["ownership"] = json!(
-                tg.stay_of(l.company, &g.companies, p.start, p.end)
-                    .and_then(|s| tg.stay_ownership(l.company, &g.companies, s))
-            );
+            v["ownership"] = json!(stated.ownership.get(&l.company));
             v
         }).collect::<Vec<_>>(),
         "result": c.result,
@@ -4798,7 +4848,7 @@ async fn report(
         "no_trn": no_trn,
         "schedule": schedule,
         "tax_summary": summary,
-        "audit": { "required": audit_required, "audited": answers.audited },
+        "audit": { "required": audit_required, "audited": stated.audit["audited"] },
         "disclosures": disclosures,
         "losses_changed": c.changed,
         "pre_grouping_changed": pre_grouping_changed(&st, &l, &all_ms, &p).await?,
@@ -4806,6 +4856,8 @@ async fn report(
         "interest_trued_up": trued_up,
         "transfers_due": transfers_due,
         "books_changed": books_changed,
+        "books_anew": books_anew,
+        "transfers_disclosed": transfers_disclosed,
         "participation_clawbacks": clawbacks,
         "participation_unrealised": unclear,
         "revision": revision,
@@ -4813,14 +4865,38 @@ async fn report(
     .into_response())
 }
 
-/// The filed period `p` worked out from the members' books again: their lines, and what their transfers still left out on
-/// its last day (`OpenEnv::held_back`). None each when a member of the period is out of the user's reach.
+/// The members of `p` besides the group's companies whose books the user can open, with those `with_leavers` adds.
+async fn within_reach(st: &AppState, auth: &Auth, l: &Loaded, p: &Period) -> Vec<Member> {
+    let (loaded, _) = load_historical_split(st, auth, &l.tg.historical_members(&l.g.companies, &[*p])).await;
+    with_leavers(st, auth, l, &l.tg, &l.all, &[*p], loaded).await
+}
+
+/// What the file of the return of `p` states now, from the members `all_ms` within the user's reach ([`Stated`]).
+async fn stated(st: &AppState, l: &Loaded, all_ms: &[&Member], p: &Period) -> AppResult<Stated> {
+    let answers = filings::ct_choices(st, &l.ms[l.parent].ctx, p.start).await?.1;
+    let ids = l.tg.historical_members(&l.g.companies, &[*p]);
+    let owned = |id: Uuid| {
+        let since = l.tg.stay_of(id, &l.g.companies, p.start, p.end)?;
+        Some((id, l.tg.stay_ownership(id, &l.g.companies, since)?))
+    };
+    Ok(Stated {
+        audit: json!({ "audited": answers.audited, "audit_opinion": answers.audit_opinion, "auditor": answers.auditor }),
+        names: all_ms.iter().map(|m| (m.id, m.name.clone())).collect(),
+        ownership: l.g.companies.iter().copied().chain(ids).filter_map(owned).collect(),
+    })
+}
+
+/// The filed period `p` (`f`) worked out from the members' books again, with the losses, interest and credits the return
+/// brought in: the result and the lines, and what their transfers still left out on its last day
+/// (`OpenEnv::held_back`). None each when a member of the period is out of the user's reach.
+#[allow(clippy::type_complexity)]
 async fn from_books(
     st: &AppState,
     l: &Loaded,
     all_ms: &[&Member],
     p: &Period,
-) -> AppResult<(Option<Vec<MemberOut>>, Option<Vec<Transfer>>)> {
+    f: &GroupFiling,
+) -> AppResult<(Option<(corporate_tax::Result, Vec<MemberOut>)>, Option<Vec<Transfer>>)> {
     let ms = all_ms.to_vec();
     let mut env = OpenEnv::load(st, ms, l.parent, &l.g.companies, &l.settings, &l.tg, p.end).await?;
     let held = env.held_back(st, p).await?;
@@ -4828,35 +4904,95 @@ async fn from_books(
     if !here.iter().all(|c| all_ms.iter().any(|m| m.id == *c)) {
         return Ok((None, held));
     }
-    // A member's contribution is before losses, interest and credits: what the periods before carry in is not needed.
-    let (interest, rd) = (Vec::new(), corporate_tax::RdCarry::default());
-    let none = here.into_iter().map(|c| (c, Decimal::ZERO)).collect();
-    let (_, lines, _) = env.compute_open(st, *p, false, false, &[], &[], false, &interest, &rd, &none).await?;
-    Ok((Some(lines), held))
+    let (r, _, lines) = f.latest();
+    let lines = named(lines, l.g.companies.iter().copied());
+    let brought = |c: &Uuid| lines.iter().find(|x| x.company == *c).map_or(Decimal::ZERO, |x| x.pre_grouping_available);
+    let balances = here.iter().map(|c| (*c, brought(c))).collect();
+    let (pool, interest) = (corporate_tax::brought_in(r, p.end), corporate_tax::interest_brought_in(r, p.end));
+    let (now, lines, _) =
+        env.compute_open(st, *p, false, false, &pool, &[], false, &interest, &r.rd_brought_in, &balances).await?;
+    Ok((Some((now, lines)), held))
+}
+
+/// The group ended with the filed period `p` (`f`), and neither the return nor a disclosure took in what its transfers
+/// left out: it is due in that return, the last (CTGTGR1 §8.3).
+fn takes_transfers(tg: &TaxGroup, p: &Period, f: &GroupFiling) -> bool {
+    tg.effective_to.as_deref().and_then(v::parse_date) == Some(p.end)
+        && f.latest().2.iter().all(|l| l.transfers.is_empty())
+}
+
+/// The transfers of `held` due in the filed return `f` of `p` ([`takes_transfers`]), those kept out by the relief marked.
+fn due_now(tg: &TaxGroup, companies: &[Uuid], p: &Period, f: &GroupFiling, held: Vec<Transfer>) -> Vec<Transfer> {
+    if !takes_transfers(tg, p, f) {
+        return Vec::new();
+    }
+    let lines = named(&f.lines, companies.iter().copied());
+    let gone: Vec<Uuid> = lines.iter().map(|l| l.company).filter(|c| *c != tg.parent).collect();
+    let (day, relieved) = (p.end.next_day().unwrap_or(p.end), tg.relief_kept.clone().unwrap_or_default());
+    let left = held.into_iter().filter_map(|t| t.left(&gone, day, &relieved));
+    left.filter(|t| t.kept_out.as_deref() != Some("two_years")).collect()
 }
 
 /// Members whose contribution from the books now (`now`) is not the one in the filed return `f` as it stands, with the
-/// difference: `{ company, amount }`, the rows of a disclosure. `due`: what their transfers bring in is listed on its own.
-/// Less than a dirham is nothing: the return is in whole dirhams.
-fn changed_since(f: &GroupFiling, companies: &[Uuid], now: &[MemberOut], due: bool) -> Vec<Value> {
+/// difference and the revenue's: `{ company, amount, revenue? }`, the rows of a disclosure; the revenue alone where it
+/// passes the limit of Small Business Relief, the member's or the group's. `due`: what their transfers bring in is listed
+/// on its own. Less than a dirham is nothing: the return is in whole dirhams. Whether a member's difference cannot be
+/// told, as a disclosure recorded before it said so may hold the transfers.
+fn changed_since(f: &GroupFiling, companies: &[Uuid], now: &[MemberOut], due: bool) -> (Vec<Value>, bool) {
     let latest = named(f.latest().2, companies.iter().copied());
-    let mut out = Vec::new();
+    let unsaid = due && f.disclosures.iter().any(|d| d.transfers.is_none());
+    let above = |revenue: Decimal| revenue > Decimal::from(corporate_tax::SMALL_BUSINESS_LIMIT);
+    let total = |lines: &[MemberOut]| above(lines.iter().map(|l| l.revenue).sum());
+    let passes = total(now) != total(&latest);
+    let (mut out, mut unclear) = (Vec::new(), false);
     for line in now {
-        let filed = latest.iter().filter(|x| x.company == line.company).map(|x| x.contribution).sum::<Decimal>();
-        let whole = line.contribution - filed;
-        let rest = whole - if due { taken_in(&line.transfers) } else { Decimal::ZERO };
-        // A disclosure may hold the transfers already.
-        let amount = if f.disclosures.is_empty() || rest.abs() < whole.abs() { rest } else { whole };
-        if amount.abs() >= Decimal::ONE {
-            out.push(json!({ "company": line.company, "amount": amount }));
+        let filed = latest.iter().find(|x| x.company == line.company).cloned().unwrap_or_default();
+        let whole = line.contribution - filed.contribution;
+        let transfers = if due { taken_in(&line.transfers) } else { Decimal::ZERO };
+        let mut amount = whole - transfers;
+        if unsaid && !transfers.is_zero() {
+            // The disclosures hold them to the dirham, or not at all; anything else has two readings.
+            unclear |= whole.abs() >= Decimal::ONE && amount.abs() >= Decimal::ONE;
+            amount = Decimal::ZERO;
         }
+        let revenue = line.revenue - filed.revenue;
+        let limit = !revenue.is_zero() && (passes || above(line.revenue) != above(filed.revenue));
+        if amount.abs() < Decimal::ONE && !limit {
+            continue;
+        }
+        let mut row = json!({ "company": line.company, "amount": amount });
+        if !revenue.is_zero() {
+            row["revenue"] = json!(revenue);
+        }
+        out.push(row);
     }
-    out
+    (out, unclear)
 }
 
-/// What marking a period filed keeps of its computation `c` and aggregated `schedule`: the figures its `revision` names.
-fn kept(c: &Computed, schedule: &Value) -> Value {
-    json!([c.result, c.lines, c.balances, schedule])
+/// Whether a disclosure of the members' differences gives what the books give now (`now`) for the filed return `f` of
+/// `p`. It does not where more than their income changed: interest the limitation applies to, losses, credits.
+fn disclosable(ms: &[Member], f: &GroupFiling, now: (&corporate_tax::Result, &[MemberOut]), p: Period) -> bool {
+    let filed = named(f.latest().2, ms.iter().map(|m| m.id));
+    let was = |c: Uuid| filed.iter().find(|x| x.company == c).map_or(Decimal::ZERO, |x| x.contribution);
+    let change =
+        |l: &MemberOut| GroupRow { company: l.company, amount: l.contribution - was(l.company), ..Default::default() };
+    let rows: Vec<GroupRow> = now.1.iter().map(change).collect();
+    let (r, ..) = group_corrected(ms, f.latest(), &rows, p, None, &BTreeMap::new());
+    let near = |a: Decimal, b: Decimal| (a - b).abs() < Decimal::ONE;
+    let interest = |r: &corporate_tax::Result| r.interest_after.iter().map(|b| b.amount).sum::<Decimal>();
+    let losses = |r: &corporate_tax::Result| r.losses_after.iter().map(|b| b.amount).sum::<Decimal>();
+    let rd = |r: &corporate_tax::Result| r.rd_after.credits.iter().map(|b| b.amount).sum::<Decimal>();
+    let moved = rows.iter().any(|x| x.amount.abs() >= Decimal::ONE);
+    near(r.income_before_losses, now.0.income_before_losses)
+        && near(interest(&r), interest(now.0))
+        // Losses and credits that alone changed are not what the members' books changed.
+        && (!moved || (near(r.payable, now.0.payable) && near(losses(&r), losses(now.0)) && near(rd(&r), rd(now.0))))
+}
+
+/// What marking a period filed keeps of its computation `c`, aggregated `schedule` and file (`stated`): what its
+/// `revision` names.
+fn kept(c: &Computed, schedule: &Value, stated: &Stated) -> Value {
+    json!([c.result, c.lines, c.balances, schedule, stated])
 }
 
 /// The group's aggregated accounting schedule (B117; FTA Decision 7/2025 Art. 3): the members' statements line by line,
@@ -4976,7 +5112,9 @@ async fn file_period(
     }
     let (schedule, held_back) = group_schedule(&st, &auth, &l, &p).await?;
     let read = consolidation::version(&l.g);
-    consolidation::unchanged(&auth, &req.revision, &read, Some(&kept(&c, &schedule)))?;
+    let all_ms: Vec<&Member> = l.ms.iter().chain(&extra).collect();
+    let stated = stated(&st, &l, &all_ms, &p).await?;
+    consolidation::unchanged(&auth, &req.revision, &read, Some(&kept(&c, &schedule, &stated)))?;
     let schedule = Some(schedule);
     let filing = GroupFiling {
         start: p.start.to_string(),
@@ -4996,6 +5134,7 @@ async fn file_period(
         tp_by_document: true,
         held_back: Some(held_back),
         election_accounts: Some(l.tg.election_in(&p).map(|r| r.accounts).unwrap_or_default()),
+        stated: Some(stated),
         disclosures: Vec::new(),
     };
     let mut tg_after = l.tg.clone();
@@ -5085,11 +5224,11 @@ fn figures_of(r: &corporate_tax::Result) -> Value {
 }
 
 /// The group return ending `end`, standing at `base` (its last disclosure's, or as filed), corrected by `rows`: each
-/// member's taxable income before losses changes by its rows, its pre-grouping losses reach at most that income (MD
-/// 301/2024 Art. 7(1)), and the group's loss relief is worked out again (`disclosures::ct_corrected`) from what an
-/// earlier disclosure left it (`carry`, when one reaches it), the members' pre-grouping losses first (Art. 7(2)): those
-/// `declared` now for a member whose stay began with the period (`declared_now`). Returns the result, the members' lines
-/// and their pre-grouping balances after it.
+/// member's taxable income before losses and revenue change by its rows, its pre-grouping losses reach at most that
+/// income (MD 301/2024 Art. 7(1)), and the group's loss relief is worked out again (`disclosures::ct_corrected`) from
+/// what an earlier disclosure left it (`carry`, when one reaches it), the members' pre-grouping losses first (Art.
+/// 7(2)): those `declared` now for a member whose stay began with the period (`declared_now`). Returns the result, the
+/// members' lines and their pre-grouping balances after it.
 fn group_corrected(
     ms: &[Member],
     base: (&corporate_tax::Result, &BTreeMap<Uuid, Decimal>, &[MemberOut]),
@@ -5102,9 +5241,11 @@ fn group_corrected(
     let mut lines = named(lines, ms.iter().map(|m| m.id));
     for line in &mut lines {
         line.pre_grouping_continuity.get_or_insert(!filed.lost_all());
-        let change: Decimal = rows.iter().filter(|r| r.company == line.company).map(|r| r.amount).sum();
-        line.standalone_income += change;
-        line.contribution += change;
+        for r in rows.iter().filter(|r| r.company == line.company) {
+            line.standalone_income += r.amount;
+            line.contribution += r.amount;
+            line.revenue += r.revenue;
+        }
         if let Some(b) = declared.get(&line.company).or(carry.and_then(|c| c.balances.get(&line.company))) {
             line.pre_grouping_available = round2(*b);
         }
@@ -5118,7 +5259,7 @@ fn group_corrected(
     });
     let after = crate::disclosures::ct_corrected(
         &figures_of(filed),
-        (delta, &[], Decimal::ZERO),
+        (delta, &[], rows.iter().map(|r| r.revenue).sum()),
         p.end,
         carried,
         Some(&mut lines),
@@ -5196,7 +5337,8 @@ fn disclosure_json(
         if deadline.is_some() { crate::disclosures::route("ct", difference, &[], return_left) } else { "time_barred" };
     json!({
         "period_start": p.start.to_string(), "period_end": p.end.to_string(), "return_due": p.due.to_string(),
-        "rows": d.rows, "reason": d.reason, "aware_on": d.aware_on, "audit_notified": d.audit_notified,
+        "rows": d.rows, "transfers": d.transfers, "reason": d.reason, "aware_on": d.aware_on,
+        "audit_notified": d.audit_notified,
         "submitted_on": submitted.map(|x| x.to_string()), "reference": (!d.reference.is_empty()).then_some(&d.reference),
         "deadline": deadline,
         "payment_due": submitted.map(|x| filings::business_days_after(h, x, 20).to_string()),
@@ -5220,6 +5362,8 @@ struct DisclosureIn {
     audit_notified: bool,
     submitted_on: String,
     reference: String,
+    /// The rows hold the transfers due in this return (the report's `transfers_due`).
+    transfers: bool,
     /// The preview's: recorded only while the disclosure works out as it was previewed.
     revision: Option<String>,
 }
@@ -5273,6 +5417,12 @@ async fn disclose(
             e.add(format!("rows.{i}.company"), "invalid");
         }
         e.decimal(&format!("rows.{i}.amount"), r.amount, -max, max, 2);
+        e.decimal(&format!("rows.{i}.revenue"), r.revenue, -max, max, 2);
+        let line = filed_with.iter().find(|x| x.company == r.company);
+        let change: Decimal = req.rows.iter().filter(|x| x.company == r.company).map(|x| x.revenue).sum();
+        if r.revenue < Decimal::ZERO && line.is_some_and(|x| x.revenue + change < Decimal::ZERO) {
+            e.add(format!("rows.{i}.revenue"), "out_of_range");
+        }
         e.text(&format!("rows.{i}.note"), r.note.trim(), 0, 300);
     }
     e.text("reason", req.reason.trim(), 1, 2000);
@@ -5313,11 +5463,41 @@ async fn disclose(
         None
     };
     let previewed = req.revision.clone();
-    let rows: Vec<GroupRow> =
-        req.rows.into_iter().map(|r| GroupRow { amount: round2(r.amount), note: r.note.trim().into(), ..r }).collect();
+    let rows: Vec<GroupRow> = req
+        .rows
+        .into_iter()
+        .map(|r| GroupRow { amount: round2(r.amount), revenue: round2(r.revenue), note: r.note.trim().into(), ..r })
+        .collect();
     let before = f.latest();
-    let (result, lines, balances) =
+    let (result, mut lines, balances) =
         group_corrected(&l.ms, before, &rows, p, carry.as_ref(), &declared_now(&l, f, &filed_with));
+    // The return as disclosed beside the books.
+    let extra = within_reach(&st, &auth, &l, &p).await;
+    let all_ms: Vec<&Member> = l.ms.iter().chain(&extra).collect();
+    let (now, held) = from_books(&st, &l, &all_ms, &p, f).await.unwrap_or_else(|e| {
+        tracing::warn!("tax group {gid} period {} not worked out again: {e:?}", p.start);
+        (None, None)
+    });
+    let mut held_back = None;
+    if req.transfers {
+        // On the line of the one that transferred, as a return worked out with them has them.
+        let due = due_now(&l.tg, &l.g.companies, &p, f, held.unwrap_or_default());
+        if due.is_empty() {
+            return Err(AppError::field("transfers", "invalid"));
+        }
+        held_back = Some(due.iter().filter(|t| t.kept_out.is_some()).cloned().collect());
+        for t in due {
+            let of = |c: Uuid| lines.iter().position(|x| x.company == c);
+            if let Some(i) = of(t.seller).or_else(|| of(l.tg.parent)) {
+                lines[i].transfers.push(t);
+            }
+        }
+    }
+    let sum = |lines: &[MemberOut]| lines.iter().map(|x| x.contribution).sum::<Decimal>();
+    if held_back.is_none() && now.is_some_and(|(_, now)| (sum(&now) - sum(&lines)).abs() < Decimal::ONE) {
+        let env = OpenEnv::load(&st, all_ms, l.parent, &l.g.companies, &l.settings, &l.tg, p.end).await?;
+        held_back = env.held_by_books(&st, &p).await?;
+    }
     let mut d = GroupDisclosure {
         tax_assessment: None,
         rows,
@@ -5335,6 +5515,8 @@ async fn disclose(
         lines,
         prior_disclosures: prior_disclosure_counts(&l.tg, p.start),
         prior_filings: Some(prior_filing_fingerprints(&l.tg, p.start)),
+        transfers: Some(req.transfers),
+        held_back,
     };
     let h = filings::holidays(&st.db, l.ms[l.parent].id).await?;
     let mut view = disclosure_json(&p, before.0, &d, &h, return_left(&l, &d.aware_on));
@@ -5366,6 +5548,7 @@ async fn disclose(
         || d.result.rd_after != before.0.rd_after
         || d.result.sbr_eligible != before.0.sbr_eligible
         || d.result.sbr_blockers != before.0.sbr_blockers
+        || d.rows.iter().any(|r| !r.revenue.is_zero())
         || d.balances != *before.1;
     if d.result.payable == before.0.payable && !changed {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
@@ -5574,6 +5757,7 @@ async fn put_loss_transfer(
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct TransfersQuery {
+    /// Left out: the current Tax Period, which the answer names.
     start: String,
 }
 
@@ -5585,7 +5769,17 @@ async fn list_loss_transfers(
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let g = load_group(&st, &auth, gid).await?;
-    transfers_json(&st, &auth, &g.companies, &q.start).await
+    let mut start = q.start;
+    if start.is_empty() {
+        // The Tax Period that holds today, of the first company with a calendar.
+        for id in &g.companies {
+            if let Some(s) = filings::settings(&st.db, *id).await? {
+                start = ct_period(&s, filings::today()).start.to_string();
+                break;
+            }
+        }
+    }
+    transfers_json(&st, &auth, &g.companies, &start).await
 }
 
 /// The transfers out of the returns of the members this user owns for the Tax Period holding `start`, each once. A
@@ -5608,14 +5802,7 @@ async fn transfers_json(st: &AppState, auth: &Auth, companies: &[Uuid], start: &
 /// The computation as table rows: one line per member, whose signed amounts add up to its contribution, their total, then
 /// the group's result, and the return's accounting schedule and lines 1-26 (`figures`, as `ct_schedule::table` reads
 /// them).
-fn table(
-    names: &[(Uuid, String)],
-    companies: &[Uuid],
-    tg: &TaxGroup,
-    p: &Period,
-    c: &Computed,
-    figures: &Value,
-) -> (Vec<String>, Vec<Vec<String>>) {
+fn table(stated: &Stated, parent: Uuid, c: &Computed, figures: &Value) -> (Vec<String>, Vec<Vec<String>>) {
     let header = [
         "Member",
         "Ownership %",
@@ -5658,10 +5845,9 @@ fn table(
     let mut total = vec![Decimal::ZERO; 10];
     let mut rows = Vec::new();
     for l in &c.lines {
-        let name = names.iter().find(|(id, _)| *id == l.company).map_or_else(|| l.company.to_string(), |n| n.1.clone());
-        let name = if l.company == tg.parent { format!("{name} (Parent)") } else { name };
-        let own =
-            tg.stay_of(l.company, companies, p.start, p.end).and_then(|s| tg.stay_ownership(l.company, companies, s));
+        let name = stated.names.get(&l.company).cloned().unwrap_or_else(|| l.company.to_string());
+        let name = if l.company == parent { format!("{name} (Parent)") } else { name };
+        let own = stated.ownership.get(&l.company);
         let amounts = amounts(l);
         total.iter_mut().zip(&amounts).for_each(|(t, a)| *t += a);
         rows.push(row(name, own.map(|o| o.to_string()).unwrap_or_default(), &amounts));
@@ -5746,6 +5932,33 @@ mod tests {
             transfers: vec![],
             transfers_unknown: false,
         }
+    }
+
+    /// 1,000,000 filed, 400,000 of transfers due and disclosed, then 300,000 of other income: what the disclosure says it
+    /// holds decides, not the smaller figure. One recorded before it said so leaves the difference unclear, unless it is the
+    /// transfers to the dirham.
+    #[test]
+    fn a_disclosure_that_holds_the_transfers_leaves_the_whole_difference() {
+        let company = Uuid::from_u128(1);
+        let line = |contribution: &str, transfers: &[&str]| MemberOut {
+            company,
+            contribution: d(contribution),
+            transfers: transfers.iter().map(|a| Transfer { amount: d(a), ..Default::default() }).collect(),
+            ..Default::default()
+        };
+        let tg = TaxGroup { effective_to: Some("2025-12-31".into()), ..Default::default() };
+        let p = Period { start: date!(2025 - 01 - 01), end: date!(2025 - 12 - 31), due: date!(2026 - 09 - 30) };
+        let changed = |said: Option<bool>, disclosed: MemberOut, now: &str| {
+            let vd = GroupDisclosure { lines: vec![disclosed], transfers: said, ..Default::default() };
+            let f = GroupFiling { lines: vec![line("1000000", &[])], disclosures: vec![vd], ..Default::default() };
+            changed_since(&f, &[company], &[line(now, &["400000"])], takes_transfers(&tg, &p, &f))
+        };
+        let row = |amount: &str| vec![json!({ "company": company, "amount": d(amount) })];
+        assert_eq!(changed(Some(true), line("1400000", &["400000"]), "1700000"), (row("300000"), false));
+        assert_eq!(changed(Some(false), line("1100000", &[]), "1700000"), (row("200000"), false));
+        assert_eq!(changed(None, line("1400000", &[]), "1700000"), (vec![], true));
+        assert_eq!(changed(None, line("1400000", &[]), "1400000"), (vec![], false));
+        assert_eq!(changed(None, line("1100000", &[]), "1500000"), (vec![], false));
     }
 
     /// Two companies leave on 1 January 2027: a transfer between others does not concern them, the gain on an asset stays out

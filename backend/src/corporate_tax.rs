@@ -75,6 +75,8 @@ pub struct BasisChange {
 pub(crate) struct BasisHistory {
     previous: Option<Basis>,
     accrual_less_cash: Decimal,
+    /// The period before was in a Tax Group.
+    pub grouped: bool,
 }
 
 impl BasisHistory {
@@ -98,6 +100,17 @@ impl BasisHistory {
         });
         self.accrual_less_cash += difference - untaxed;
         self.previous = Some(r.basis);
+        self.grouped = false;
+    }
+
+    /// The choices of the period after these. Right after a Tax Group they go on with the group's basis, the accrual one
+    /// (MD 301/2024 Art. 13): a later period may change it as any other (Art. 20(6)).
+    pub fn choices<'a>(&self, period: &'a PeriodInputs) -> std::borrow::Cow<'a, PeriodInputs> {
+        if self.grouped {
+            std::borrow::Cow::Owned(PeriodInputs { basis: Some(Basis::Accrual), ..period.clone() })
+        } else {
+            std::borrow::Cow::Borrowed(period)
+        }
     }
 
     /// What a company on the cash basis so far brings into its first period of a Tax Group, always on the accrual basis.
@@ -1476,6 +1489,13 @@ fn filed_interest(r: &Result, end: Date) -> Option<InterestInputs> {
         brought_in,
         undated_used: c.brought_forward_used,
     })
+}
+
+/// The disallowed interest a filed result ending `end` brought in: what it used of blocks without a date as the oldest.
+pub(crate) fn interest_brought_in(r: &Result, end: Date) -> Vec<InterestBlock> {
+    let Some(f) = r.interest_inputs.clone().or_else(|| filed_interest(r, end)) else { return Vec::new() };
+    let undated = InterestBlock { origin_end: sbr_window().0, amount: f.undated_used, periods_left: 1 };
+    (!undated.amount.is_zero()).then_some(undated).into_iter().chain(f.brought_in).collect()
 }
 
 /// A correction cannot restore consumed blocks of a legacy approval with no record of

@@ -12952,4 +12952,8 @@ export const zh: Record<string, string> = {
   "prl.out_loan_amount": "{name}：到期分期为 {amount}，本批次中的金额不同",
   "stl.without_consent": "{kind}：仍欠 {amount}，因缺少员工签署的同意书而未扣除。",
   "stl.without_consent_hint": "如需扣除，请在“贷款与预付款”中附上同意书，然后删除此草稿并重新创建结算。",
+  "chk.ct_cash_basis_after_group": "该公司来自税务集团：退出集团后的首份申报表沿用集团所用的权责发生制（2024 年第 301 号部长决定第 13 条）。以后年度可按一般规则变更。",
+  "tg.books_anew": "按金额作自愿披露，得不出账簿现在的结果，因为超出限额的利息、亏损或抵免也会变化：应税收入 {income}，应缴税款 {tax}，结转亏损 {losses}，结转利息 {interest}。请先与税务顾问重新计算本申报表，再作披露。",
+  "tg.vd_transfers": "这些金额已包含应计入本申报表的成员间转让所剔除的收入 {amount}",
+  "tg.transfers_disclosed": "成员间转让所剔除的收入在本期重新计入，而上一期申报表已通过自愿披露更正。请核对该披露是否已包含这笔收入：如已包含，请在母公司本期自己的申报表中作为其他扣除减去，否则会重复征税。",
 };

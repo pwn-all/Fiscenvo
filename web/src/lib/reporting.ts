@@ -49,6 +49,8 @@ export type Group = {
 	/** First day of the group's financial year today is in. */
 	year_start: string;
 	tax_group?: TaxGroupDef | null;
+	/** Subsidiary → the first day outside the Tax Group proposed for taking it out, from the group's Tax Periods. */
+	left_on?: Record<string, string>;
 	/** The version stored: sent back with a change (`409 group_changed` once the group changed). */
 	revision: string;
 };

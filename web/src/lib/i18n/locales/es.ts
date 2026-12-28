@@ -13524,4 +13524,8 @@ export const es: Record<string, string> = {
   "prl.out_loan_amount": "{name}: la cuota que vence es de {amount}; esta nómina tiene otro importe",
   "stl.without_consent": "{kind}: {amount} sigue pendiente y no se ha deducido, porque falta el consentimiento firmado del empleado.",
   "stl.without_consent_hint": "Para deducirlo, adjunte el consentimiento en «Préstamos y anticipos», luego elimine este borrador y vuelva a crear la liquidación.",
+  "chk.ct_cash_basis_after_group": "La empresa viene de un grupo fiscal: su primera declaración después del grupo sigue con el criterio de devengo que usaba el grupo (Decisión Ministerial 301/2024, art. 13). Un año posterior puede cambiarlo según las reglas habituales.",
+  "tg.books_anew": "Una divulgación voluntaria de importes no da lo que dan ahora los libros, porque también cambian los intereses por encima de su límite, las pérdidas o los créditos: base imponible {income}, impuesto a pagar {tax}, y a cuenta nueva {losses} de pérdidas y {interest} de intereses. Calcule de nuevo esta declaración con su asesor fiscal antes de presentarla.",
+  "tg.vd_transfers": "Los importes incluyen los {amount} excluidos por transmisiones entre miembros que corresponden a esta declaración",
+  "tg.transfers_disclosed": "En este período vuelven ingresos excluidos por transmisiones, y la declaración anterior se corrigió con una divulgación voluntaria. Compruebe si esta ya incluye esos ingresos: si es así, réstelos como otra deducción en la declaración propia de la matriz de este período; si no, tributan dos veces.",
 };

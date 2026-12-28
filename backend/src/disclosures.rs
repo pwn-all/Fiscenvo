@@ -1008,7 +1008,7 @@ async fn relief_lost(
     except: Uuid,
 ) -> AppResult<Vec<Date>> {
     let limit = Decimal::from(crate::corporate_tax::SMALL_BUSINESS_LIMIT);
-    if !filings::ct_result(after).is_some_and(|r| r.revenue > limit) {
+    if !filings::ct_result(after).is_some_and(|r| r.relief_revenue() > limit) {
         return Ok(Vec::new());
     }
     let corrected = filings::ct_disclosed(st, ctx, Some(except)).await?;
