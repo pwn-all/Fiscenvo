@@ -7,7 +7,8 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { errorText, toastError } from '#lib/state.svelte.ts';
+	import { problemsText } from '#lib/problems.ts';
+	import { errorText, toast } from '#lib/state.svelte.ts';
 	import { EXEMPTION_CODES, type Invoice, type UnregisteredSale } from '#lib/types.ts';
 	import Picker from './Picker.svelte';
 
@@ -56,7 +57,7 @@
 			}
 		} catch (e) {
 			all = false;
-			toastError(e);
+			toast(problemsText(e), 'err');
 		}
 		if (outside.length) await onoutside(outside);
 		if (charged.length) await ondone(all);

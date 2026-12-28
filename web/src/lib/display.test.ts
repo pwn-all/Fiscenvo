@@ -303,7 +303,8 @@ test('A document goes by WhatsApp in the tab opened on the click, else by the sh
 });
 
 test('Every field that keeps an invoice from being issued is named in words', async () => {
-	const { problemLabel } = await import('./problems.ts');
+	const { problemLabel, problemsText } = await import('./problems.ts');
+	const { ApiError } = await import('./api.ts');
 	// The fields the pre-issue check names, and those of the issue itself.
 	const source = readFileSync(new URL('../../../backend/src/pint_ae.rs', import.meta.url), 'utf8').split('#[cfg(test)]')[0];
 	const checked = [...source.matchAll(/e\.add\((?:format!\()?"([^"]+)"/g)].map((m) => m[1].replace('{i}', '0'));
@@ -316,6 +317,8 @@ test('Every field that keeps an invoice from being issued is named in words', as
 	applyLocale('en');
 	assert.equal(problemLabel('customer_id'), 'Customer');
 	assert.equal(problemLabel('customer.trn'), 'Customer · TRN (VAT)');
+	assert.equal(problemsText(new ApiError(422, 'validation_failed', 'Some fields are invalid', { 'customer.trn': 'required' })), 'Customer · TRN (VAT): Required');
+	assert.equal(problemsText(new ApiError(409, 'x', 'Say why')), 'Say why');
 	assert.equal(problemLabel('lines.1.hs_code'), 'Item 2 · HS code');
 });
 

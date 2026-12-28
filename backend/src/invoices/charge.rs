@@ -251,11 +251,14 @@ async fn charge(
     debit.doc.replaces = Some(id);
     // The tax of a supply made since the registration belongs in the return of its own day.
     debit.doc.retaxed_on = supplied.filter(|_| late).map(|d| d.to_string());
+    chargeable(st, ctx, &orig, &debit).await?;
     save_in(&mut tx, ctx, &mut [&mut debit, &mut credit]).await?;
     let replaced = input.lines.iter().all(&taken);
     if replaced {
         crate::projects::copy_links(&mut tx, ctx, id, debit.id).await?;
     }
+    let details = json!({ "invoice_id": id, "credit_note_id": credit.id, "charge_id": debit.id });
+    ctx.audit_tx(&mut tx, "invoice.vat_charged", details).await?;
     tx.commit().await?;
     let undo = async || {
         for draft in [debit.id, credit.id] {
@@ -276,8 +279,6 @@ async fn charge(
             return Err(e);
         }
     };
-    let details = json!({ "invoice_id": id, "credit_note_id": credit.id, "charge_id": debit.id });
-    ctx.audit(&st.db, "invoice.vat_charged", details).await;
     // Refused now (the customer is on credit hold), the charge stays a draft: its page says why.
     let debit = match Box::pin(issue_or_submit(st, ctx, debit.id, Default::default())).await {
         Ok(d) => d,
@@ -294,6 +295,19 @@ async fn charge(
         }
     }
     Ok((load(st, ctx, credit.id).await?, load(st, ctx, debit.id).await?, None))
+}
+
+/// What the charge of `orig` needs as a taxed document of the present seller and buyer, asked for before anything is
+/// issued: an export names its buyer by less than a supply in the State does (ibr-135-ae).
+async fn chargeable(st: &AppState, ctx: &CompanyCtx, orig: &Stored, charge: &Stored) -> AppResult<()> {
+    let customer = orig.doc.input.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    let mut doc = charge.doc.clone();
+    doc.seller = Some(ctx.profile(&st.db).await?);
+    doc.customer = Some(customers::of_document(&st.db, ctx, customer).await?);
+    (doc.b2c, doc.type_code) = (orig.doc.b2c, Some("380".into()));
+    let on = today();
+    let live = !pint_ae::buyer_unnamed(&doc) || on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?;
+    pint_ae::check_issue(&doc, live)
 }
 
 /// `lines` and `adjustments` billed at `treatment`; `included`: their amounts hold the 5%, so the net and its VAT come to

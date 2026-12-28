@@ -1,5 +1,6 @@
 // The names of the fields a refused issue lists ("Fix these before issuing"), as the forms label them.
 import { t, tc, type Key } from './i18n/index.svelte.ts';
+import { errorText, fieldErrors } from './state.svelte.ts';
 
 const FIELDS: Record<string, Key> = {
 	customer_id: 'ed.customer',
@@ -62,4 +63,10 @@ export function problemLabel(path: string): string {
 	const party = PARTY[rest.join('.')];
 	if (party && (head === 'customer' || head === 'company')) return `${t(head === 'customer' ? 'ed.customer' : 'set.tab_company')} · ${t(party)}`;
 	return FIELDS[path] ? t(FIELDS[path]) : path;
+}
+
+/** What a refusal asks for, field by field, where the page has no form with those fields; else its text. */
+export function problemsText(e: unknown): string {
+	const fields = Object.entries(fieldErrors(e));
+	return fields.length ? fields.map(([path, code]) => `${problemLabel(path)}: ${tc('v', code)}`).join(' · ') : errorText(e);
 }

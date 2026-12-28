@@ -8,6 +8,7 @@
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
+	import { problemsText } from '#lib/problems.ts';
 	import type { ExportEvidence, Invoice } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -80,7 +81,7 @@
 			if (refused) toastError(new ApiError(409, refused.error, refused.message));
 			await goto(`/c/${cid}/invoices/${invoice.id}`);
 		} catch (err) {
-			toastError(err);
+			toast(problemsText(err), 'err');
 		} finally {
 			busy = false;
 		}

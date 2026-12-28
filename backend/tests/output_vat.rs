@@ -2230,8 +2230,10 @@ async fn a_bank_line_never_takes_a_recovery_before_its_write_off() {
 #[tokio::test]
 async fn charging_an_overdue_export_adds_the_vat_only() {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };
-    let abroad = json!({ "trn": null, "legal_id": "1010123456",
+    let mut abroad = json!({ "trn": null, "legal_id": "1010123456",
         "address": { "street": "King Fahd Road", "city": "Riyadh", "region": "Riyadh", "country": "SA" } });
+    let nameless = customer(&mut b, &base, abroad.clone()).await;
+    abroad["foreign_tax_id"] = json!("300123456700003");
     let buyer = customer(&mut b, &base, abroad).await;
     let export = |date: &str| {
         let mut body = invoice(&buyer, date, json!([line("Cars", "G", "10000", "Z")]));
@@ -2281,4 +2283,14 @@ async fn charging_an_overdue_export_adds_the_vat_only() {
         (n("debit") - n("credit")).normalize().to_string()
     };
     assert_eq!((row("1100"), row("4000"), row("2100")), ("32550".into(), "-41000".into(), "-1550".into()));
+
+    // An export names its buyer without a tax number; the taxed supply cannot: asked for before anything is issued.
+    let mut unnamed = invoice(&nameless, "2026-06-03", json!([line("Cars", "G", "10000", "Z")]));
+    unnamed["transaction_flags"] = json!("00000001");
+    let unnamed = id(&issued(&mut b, &base, unnamed).await);
+    let count = async |b: &mut Browser| b.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len();
+    let before = count(&mut b).await;
+    let res = b.call("POST", &format!("{base}/invoices/{unnamed}/charge-vat"), None).await;
+    assert_eq!(field(&res, "customer.foreign_tax_id").as_deref(), Some("required"), "{}", res.1);
+    assert_eq!(count(&mut b).await, before, "no draft and no credit note is left");
 }
