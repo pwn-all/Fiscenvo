@@ -2252,6 +2252,18 @@ async fn load(
     Ok(decoded.into_iter().filter(|e| all || e.data.reversal.is_none()).collect())
 }
 
+/// Which of these purchases pay for the receipts linked to them, or will once approved: a deleted, reversed or rejected
+/// one leaves them owed.
+pub(crate) async fn standing(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<std::collections::HashSet<Uuid>> {
+    let list = load(db, ctx, None, None, true, Some(ids)).await?;
+    let stands = |e: &StoredExpense| e.data.reversal.is_none() && e.approval.as_deref() != Some("rejected");
+    Ok(list.iter().filter(|e| stands(e)).map(|e| e.id).collect())
+}
+
 /// Expenses waiting for approval or rejected, newest first (the approval queue; not expected bills).
 pub async fn awaiting(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredExpense>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(

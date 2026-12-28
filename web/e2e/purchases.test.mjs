@@ -81,6 +81,16 @@ test('an order is written, emailed, received in two parts and billed, and the di
 	await qty.first().fill('12');
 	await submit(p);
 	assert.equal((await co('GET', `purchase-orders/${id}`)).status, 'partially_received');
+	// They went to another customer: taken back, then the right delivery.
+	await press(p, /^Take back$/, 'main');
+	await fill(p, { '#po-back-reason': 'Not our delivery' });
+	await submit(p);
+	assert.equal((await co('GET', `purchase-orders/${id}`)).status, 'sent');
+	await sees(p, 'Not our delivery', 'main');
+	await press(p, 'Receive goods', 'main');
+	await fill(p, { '#po-rcv-date': day(-5) });
+	await qty.first().fill('12');
+	await submit(p);
 	await press(p, 'Receive goods', 'main');
 	await submit(p);
 	await press(p, 'Create purchase', 'main');

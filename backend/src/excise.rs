@@ -421,7 +421,7 @@ pub(crate) async fn index_declarations(db: &mut sqlx::PgConnection, ctx: &Compan
             .fetch_one(&mut *db)
             .await?;
     if pending {
-        let ids: Vec<_> = items::movements_on(db, ctx)
+        let ids: Vec<_> = items::every_movement(db, ctx)
             .await?
             .iter()
             .filter_map(|m| m.data.supplier_excise_declaration.as_ref().map(|d| d.file))

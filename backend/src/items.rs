@@ -10,7 +10,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
-use axum::{Json, Router, routing::get, routing::post};
+use axum::{Json, Router, routing::delete, routing::get, routing::post};
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -675,9 +675,39 @@ pub struct MovementData {
     /// What the receipt costs in its order's currency; kept by the server. `unit_cost` is rounded, this is not (`worth`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub foreign: Option<Decimal>,
+    /// Taken back (`take_back`), set by the server: it moves no stock and only the item's history shows it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub taken_back: Option<TakenBack>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct TakenBack {
+    pub at: String,
+    pub by: String,
+    pub reason: String,
+    /// AED its own entry changed the stock by.
+    pub value: Decimal,
+    /// "Corrections by adjusting entries only" was on: the books keep that entry with its reversal.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reversed: bool,
 }
 
 impl MovementData {
+    fn event_kind(&self) -> EventKind {
+        match self.kind.as_str() {
+            "opening" => EventKind::Opening,
+            "receipt" => EventKind::Receipt,
+            "move" => EventKind::Move,
+            "value" => EventKind::Value,
+            _ => EventKind::Adjustment,
+        }
+    }
+
+    /// Made here (`excise_by_units`), not bought.
+    fn produced(&self) -> bool {
+        self.excise_by_units && self.excise.as_deref() == Some("production")
+    }
+
     /// AED the units came in at. In another currency: the line's amount at its rate, rounded once (IAS 21.21).
     pub(crate) fn worth(&self) -> Decimal {
         match (self.foreign, self.exchange_rate) {
@@ -1986,10 +2016,45 @@ fn split_pool(
     out
 }
 
+#[derive(Clone)]
 pub struct StoredMovement {
     pub id: Uuid,
     pub item_id: Uuid,
     pub data: MovementData,
+}
+
+impl StoredMovement {
+    fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Self> {
+        let id: Uuid = r.get("id");
+        let data = open_doc(&ctx.dek, "stock_movements", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        Ok(Self { id, item_id: r.get("item_id"), data })
+    }
+
+    /// One taken back as the item's history and the reversal of its entry show it.
+    fn gone(&self, main: Uuid) -> Option<Applied> {
+        let (m, back) = (&self.data, self.data.taken_back.as_ref()?);
+        Some(Applied {
+            date: v::parse_date(&m.date)?,
+            kind: m.event_kind(),
+            quantity: m.quantity,
+            unit_cost: m.unit_worth().unwrap_or_default().round_dp(4),
+            value: back.value,
+            on_hand: Decimal::ZERO,
+            average: Decimal::ZERO,
+            location_id: m.location_id.unwrap_or(main),
+            location_on_hand: Decimal::ZERO,
+            source_id: self.id,
+            reference: m.reason.clone().unwrap_or_default(),
+            lots: m.lots.clone(),
+            expense_linked: false,
+            produced: m.produced(),
+            variance: Decimal::ZERO,
+            written_down: Decimal::ZERO,
+            pool: Uuid::nil(),
+            priced: Vec::new(),
+            dims: m.dims.clone(),
+        })
+    }
 }
 
 pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
@@ -1997,20 +2062,18 @@ pub(crate) async fn load_movements(st: &AppState, ctx: &CompanyCtx) -> AppResult
 }
 
 pub(crate) async fn movements_on(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
+    let mut list = every_movement(db, ctx).await?;
+    list.retain(|m| m.data.taken_back.is_none());
+    Ok(list)
+}
+
+/// With those taken back, which nothing but the item's history, their reversal and kept evidence may count.
+pub(crate) async fn every_movement(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResult<Vec<StoredMovement>> {
     let rows = sqlx::query("SELECT id, item_id, data FROM stock_movements WHERE company_id = $1 ORDER BY id")
         .bind(ctx.id)
         .fetch_all(db)
         .await?;
-    rows.iter()
-        .map(|r| {
-            let id: Uuid = r.get("id");
-            Ok(StoredMovement {
-                id,
-                item_id: r.get("item_id"),
-                data: open_doc(&ctx.dek, "stock_movements", id, r.get::<Vec<u8>, _>("data").as_slice())?,
-            })
-        })
-        .collect()
+    rows.iter().map(|r| StoredMovement::decode(ctx, r)).collect()
 }
 
 /// Valuation of every stock-tracked item, from stored movements, issued documents and transfers.
@@ -2027,15 +2090,16 @@ pub async fn valuations_at(
     items: &[Item],
     until: Option<Date>,
 ) -> AppResult<HashMap<Uuid, Valuation>> {
-    valuations_with(st, ctx, items, until, None).await
+    valuations_with(st, ctx, items, until, &[]).await
 }
 
-async fn valuations_with(
+/// `valuations_at` as it will be once `edits` are stored: each takes the place of the movement with its id, or is new.
+pub(crate) async fn valuations_with(
     st: &AppState,
     ctx: &CompanyCtx,
     items: &[Item],
     until: Option<Date>,
-    pending: Option<StoredMovement>,
+    edits: &[StoredMovement],
 ) -> AppResult<HashMap<Uuid, Valuation>> {
     // Per stock item, its catalogue cost: the average before its first receipt.
     let stock = |i: &Item| i.data.track_stock.then(|| (i.id, i.data.cost.unwrap_or_default()));
@@ -2074,15 +2138,12 @@ async fn valuations_with(
         }
     };
     let mut priced = Vec::new();
-    for m in load_movements(st, ctx).await?.into_iter().chain(pending) {
+    let mut stored = load_movements(st, ctx).await?;
+    stored.retain(|m| edits.iter().all(|e| e.id != m.id));
+    stored.extend(edits.iter().filter(|e| e.data.taken_back.is_none()).cloned());
+    for m in stored {
         let Some(date) = v::parse_date(&m.data.date) else { continue };
-        let kind = match m.data.kind.as_str() {
-            "opening" => EventKind::Opening,
-            "receipt" => EventKind::Receipt,
-            "move" => EventKind::Move,
-            "value" => EventKind::Value,
-            _ => EventKind::Adjustment,
-        };
+        let kind = m.data.event_kind();
         let location = m.data.location_id.unwrap_or(main);
         let event = |quantity: Decimal, lots: Vec<LotLine>| Event {
             date,
@@ -2094,7 +2155,7 @@ async fn valuations_with(
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
             expense_linked: m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty(),
-            produced: m.data.excise_by_units && m.data.excise.as_deref() == Some("production"),
+            produced: m.data.produced(),
             transfer_order: None,
             receipt: None,
             lots,
@@ -2548,6 +2609,16 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
         .flatten()
         .map(|p| (None, p))
         .collect();
+    let mut back = every_movement(&mut *st.db.acquire().await?, ctx).await?;
+    back.retain(|m| m.data.taken_back.as_ref().is_some_and(|b| b.reversed));
+    if !back.is_empty() {
+        let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
+        for m in &back {
+            let (Some(item), Some(entry)) = (items.iter().find(|i| i.id == m.item_id), m.gone(main)) else { continue };
+            let posted = item_postings(item, &Valuation { history: vec![entry], ..Default::default() });
+            out.extend(ledger::with_reversal(posted).into_iter().map(|p| (None, p)));
+        }
+    }
     in_their_currency(st, ctx, &vals, &mut out).await?;
     let mut costs = Vec::new();
     out.extend(crate::assembly::postings(st, ctx, &vals, &mut costs).await?);
@@ -2656,19 +2727,40 @@ pub fn lot_balances(v: &Valuation) -> Vec<Value> {
 }
 
 pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: MovementData) -> AppResult<Uuid> {
-    let mut m = checked_movement(st, ctx, item, m).await?;
+    let m = checked_movement(st, ctx, item, m).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    let id = record_in(st, ctx, &mut tx, item, m, None).await?.id;
+    tx.commit().await?;
+    Ok(id)
+}
+
+/// Write-downs of one item are worked out one at a time (`record_in`), and not while one of its movements is taken back.
+async fn lock_item(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, item: Uuid) -> AppResult<()> {
+    sqlx::query("SELECT id FROM items WHERE company_id=$1 AND id=$2 FOR UPDATE")
+        .bind(ctx.id)
+        .bind(item)
+        .execute(tx)
+        .await?;
+    Ok(())
+}
+
+/// Stores a checked movement in the caller's transaction, `instead` of one that transaction takes back.
+async fn record_in(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    item: &Item,
+    mut m: MovementData,
+    instead: Option<&StoredMovement>,
+) -> AppResult<StoredMovement> {
     if m.kind == "value" {
-        sqlx::query("SELECT id FROM items WHERE company_id=$1 AND id=$2 FOR UPDATE")
-            .bind(ctx.id)
-            .bind(item.id)
-            .execute(&mut *tx)
-            .await?;
+        lock_item(&mut *tx, ctx, item.id).await?;
         let id = Uuid::now_v7();
-        let pending = StoredMovement { id, item_id: item.id, data: m.clone() };
+        let mut edits = Vec::from_iter(instead.cloned());
+        edits.push(StoredMovement { id, item_id: item.id, data: m.clone() });
         // Up to its day, whose last movement it is: the pool then holds what it reached.
         let day = v::parse_date(&m.date);
-        let vals = valuations_with(st, ctx, std::slice::from_ref(item), day, Some(pending)).await?;
+        let vals = valuations_with(st, ctx, std::slice::from_ref(item), day, &edits).await?;
         let val = &vals[&item.id];
         // This entry only: a sale dated back since can have cut what an earlier one restores.
         for a in val.history.iter().filter(|a| a.source_id == id) {
@@ -2682,20 +2774,283 @@ pub async fn record_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, m: Mo
             m.written_to = val.pools.get(&pool).filter(|_| a.value < Decimal::ZERO).map(|p| p.avg);
         }
     } else {
-        resolve_lots(st, ctx, &mut tx, item, &mut m, "lots").await?;
+        resolve_lots(st, ctx, &mut *tx, item, &mut m, "lots", instead).await?;
     }
     if let Some(expense) = m.expense_id {
         let amount = round2(m.quantity * m.unit_cost.unwrap_or_default());
-        crate::assembly::reserve_cost(st, ctx, &mut tx, expense, amount, "expense_id").await?;
+        crate::assembly::reserve_cost(st, ctx, &mut *tx, expense, amount, "expense_id").await?;
         // Store new manual links the same way as purchase-order allocations.
         m.receipt_bills = m.shares();
         m.expense_id = None;
     }
-    let id = insert_movement(&mut tx, ctx, item.id, &m).await?;
-    ctx.audit_tx(&mut tx, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
+    let id = insert_movement(&mut *tx, ctx, item.id, &m).await?;
+    ctx.audit_tx(tx, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
         .await?;
+    Ok(StoredMovement { id, item_id: item.id, data: m })
+}
+
+/// The documents stored movements belong to: the order whose goods came in, the count that found the difference.
+#[derive(Serialize)]
+struct Document {
+    kind: &'static str,
+    id: Uuid,
+    number: String,
+}
+
+async fn documents_of(st: &AppState, ctx: &CompanyCtx, ids: &HashSet<Uuid>) -> AppResult<HashMap<Uuid, Document>> {
+    let mut out = HashMap::new();
+    if ids.is_empty() {
+        return Ok(out);
+    }
+    let of = |po: &crate::purchasing::Po| Vec::from_iter(po.doc.receipts.iter().flat_map(|r| r.movements.clone()));
+    for po in crate::purchasing::load_where(st, ctx, |po| of(po).iter().any(|m| ids.contains(m))).await? {
+        for m in of(&po) {
+            out.insert(m, Document { kind: "purchase_order", id: po.id, number: po.number.clone() });
+        }
+    }
+    for c in inventory::load_all::<inventory::CountDoc>(st, ctx, inventory::COUNTS, None).await? {
+        for m in &c.doc.movements {
+            out.insert(*m, Document { kind: "stock_count", id: c.id, number: c.number.clone() });
+        }
+    }
+    Ok(out)
+}
+
+/// The purchase that pays a receipt, of those `standing` (`expenses::standing`).
+fn live_bill(m: &MovementData, standing: &HashSet<Uuid>) -> Option<Uuid> {
+    m.shares().into_iter().map(|b| b.expense_id).find(|id| standing.contains(id))
+}
+
+/// `409` for an entry that belongs to a document: it is taken back there.
+fn on_its_document(number: &str) -> AppError {
+    AppError::conflict("stock_document", format!("This entry is changed on its own document: {number}"))
+}
+
+/// The item's own stored movement `id`, else why it cannot be changed here.
+async fn own_movement(st: &AppState, ctx: &CompanyCtx, item: &Item, id: Uuid) -> AppResult<StoredMovement> {
+    let list = every_movement(&mut *st.db.acquire().await?, ctx).await?;
+    let Some(m) = list.into_iter().find(|m| m.id == id && m.item_id == item.id) else {
+        // A sale, transfer, assembly, delivery, cost or return: worked out from its document.
+        let vals = valuations(st, ctx, std::slice::from_ref(item)).await?;
+        let derived = vals.get(&item.id).and_then(|v| v.history.iter().find(|a| a.source_id == id));
+        return Err(derived.map_or_else(AppError::not_found, |a| on_its_document(&a.reference)));
+    };
+    if m.data.taken_back.is_some() {
+        return Err(already_taken_back());
+    }
+    match documents_of(st, ctx, &HashSet::from([id])).await?.get(&id) {
+        Some(d) => Err(on_its_document(&d.number)),
+        None => Ok(m),
+    }
+}
+
+fn already_taken_back() -> AppError {
+    AppError::conflict("already_taken_back", "This stock entry was taken back meanwhile; reload the item")
+}
+
+/// `ids` as stored now, locked until the transaction ends: of two that take one back at once, the second is refused.
+pub(crate) async fn lock_movements(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<Vec<StoredMovement>> {
+    let rows = sqlx::query(
+        "SELECT id, item_id, data FROM stock_movements WHERE company_id = $1 AND id = ANY($2) ORDER BY id FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(ids)
+    .fetch_all(tx)
+    .await?;
+    let list = rows.iter().map(|r| StoredMovement::decode(ctx, r)).collect::<AppResult<Vec<_>>>()?;
+    if list.len() < ids.len() || list.iter().any(|m| m.data.taken_back.is_some()) {
+        return Err(already_taken_back());
+    }
+    Ok(list)
+}
+
+/// Takes movement `id` of the item back, as if it had never been entered, and records `replacement` in the same step. The
+/// valuation follows by itself, as it does for one entered late; the item's history keeps who took back what and why.
+pub async fn take_back(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    item: &Item,
+    id: Uuid,
+    reason: &str,
+    replacement: Option<MovementData>,
+) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    let reason = taken_back_reason(reason)?;
+    let old = own_movement(st, ctx, item, id).await?;
+    ensure_takeable(st, ctx, std::slice::from_ref(&old)).await?;
+    let replacement = match replacement {
+        Some(m) => Some(checked_movement(st, ctx, item, m).await?),
+        None => None,
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    crate::lots::lock(&mut tx, ctx).await?;
+    // The purchases before the movements, as saving a purchase takes them.
+    let bills = old.data.shares().into_iter().map(|b| b.expense_id);
+    for bill in bills.chain(replacement.as_ref().and_then(|m| m.expense_id)).collect::<BTreeSet<_>>() {
+        crate::assembly::lock_purchase(&mut tx, bill).await?;
+    }
+    let old = lock_movements(&mut tx, ctx, &[id]).await?;
+    let mut gone = old[0].clone();
+    gone.data.taken_back = Some(TakenBack::now(st, ctx, reason).await?);
+    let mut edits = vec![gone];
+    if let Some(m) = replacement {
+        // Its purchase pays the right entry now.
+        save_movement(&mut tx, ctx, id, &edits[0].data).await?;
+        let new = record_in(st, ctx, &mut tx, item, m, Some(&edits[0])).await?;
+        edits.push(new);
+    }
+    store_taken_back(st, ctx, &mut tx, &old, &mut edits).await?;
     tx.commit().await?;
-    Ok(id)
+    Ok(())
+}
+
+pub(crate) fn taken_back_reason(reason: &str) -> AppResult<String> {
+    let mut e = Errors::default();
+    e.text("reason", reason.trim(), 1, 500);
+    e.finish()?;
+    Ok(reason.trim().to_string())
+}
+
+impl TakenBack {
+    /// By this member, now. Its value is set when it is stored (`store_taken_back`).
+    pub(crate) async fn now(st: &AppState, ctx: &CompanyCtx, reason: String) -> AppResult<Self> {
+        let reversed = crate::filings::adjusting_only(&st.db, ctx.id).await?;
+        let at = rfc3339(OffsetDateTime::now_utc());
+        Ok(Self { at, by: ctx.auth.name.clone(), reason, value: Decimal::ZERO, reversed })
+    }
+}
+
+/// The periods `list` is dated in are open: it changes the average cost of every later sale.
+pub(crate) async fn ensure_takeable(st: &AppState, ctx: &CompanyCtx, list: &[StoredMovement]) -> AppResult<()> {
+    for m in list {
+        let Some(day) = v::parse_date(&m.data.date) else { continue };
+        ensure_after_locked(st, ctx, day).await.map_err(|e| match e {
+            AppError::Api { code: "period_locked", .. } => AppError::conflict(
+                "period_locked",
+                "This stock entry is dated in or before a closed period: correct the stock with an adjustment today",
+            ),
+            e => e,
+        })?;
+        crate::excise::ensure_open(st, ctx, day, &[m.item_id]).await?;
+        crate::filings::ensure_ct_open(st, ctx, day).await?;
+    }
+    Ok(())
+}
+
+/// Stores movements taken back in the caller's transaction, which holds the lot lock (`lots::lock`) and `old`, the
+/// movements as they were. `edits`: what is stored from now on, by id, or new; those with `taken_back` get their value
+/// here. `409` when a landed cost, a write-down, tax stamps or a batch or serial number used since hangs on one.
+pub(crate) async fn store_taken_back(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    old: &[StoredMovement],
+    edits: &mut [StoredMovement],
+) -> AppResult<()> {
+    let of: BTreeSet<Uuid> = old.iter().map(|m| m.item_id).collect();
+    for item in &of {
+        lock_item(&mut *tx, ctx, *item).await?;
+    }
+    let ids: Vec<Uuid> = old.iter().map(|m| m.id).collect();
+    if let Some(number) = crate::assembly::landed_on(st, ctx, &ids).await? {
+        let message = format!("Cancel the landed cost on this receipt first: {number}");
+        return Err(AppError::conflict("stock_landed", message));
+    }
+    if crate::excise::load_ranges(st, ctx).await?.iter().any(|(_, r)| r.movement_id.is_some_and(|m| ids.contains(&m))) {
+        return Err(AppError::conflict("stock_stamps", "Digital tax stamps are recorded for this batch"));
+    }
+    let stored = load_movements(st, ctx).await?;
+    for m in old {
+        // A write-down is the last of its day and was worked out on the units it found.
+        let order = |x: &StoredMovement| (x.data.date.clone(), x.data.kind == "value", x.id);
+        let later = |v: &&StoredMovement| v.item_id == m.item_id && v.data.kind == "value" && order(v) > order(m);
+        if let Some(v) = stored.iter().filter(later).max_by_key(|v| order(v)) {
+            let message = format!("Take the later write-down or its reversal back first: {}", v.data.date);
+            return Err(AppError::conflict("stock_written_down", message));
+        }
+    }
+    let mut items = load_items(st, ctx).await?;
+    items.retain(|i| of.contains(&i.id));
+    let was = valuations_with(st, ctx, &items, None, &[]).await?;
+    for m in edits.iter_mut() {
+        let (kind, worth) = (m.data.event_kind(), m.data.worth());
+        let Some(back) = &mut m.data.taken_back else { continue };
+        let mut history = was.get(&m.item_id).into_iter().flat_map(|v| &v.history);
+        // The part of a receipt that never came is worth its quantity at the receipt's price.
+        back.value = history.find(|a| a.source_id == m.id && a.kind == kind).map_or(worth, |a| a.value - a.variance);
+    }
+    if old.iter().any(|m| m.data.lots.iter().any(|l| l.lot.is_some())) {
+        let will = valuations_with(st, ctx, &items, None, edits).await?;
+        let none = Valuation::default();
+        for m in old {
+            let serial = items.iter().any(|i| i.id == m.item_id && i.data.tracking == "serial");
+            let (was, will) = (was.get(&m.item_id).unwrap_or(&none), will.get(&m.item_id).unwrap_or(&none));
+            let day = v::parse_date(&m.data.date).unwrap_or(Date::MIN);
+            if let Some(lot) = crate::lots::missing(was, will, &m.data.lots, serial, day) {
+                let message = format!("Units of this batch or serial number were sold or moved since: {lot}");
+                return Err(AppError::conflict("stock_lot_used", message));
+            }
+        }
+    }
+    for m in edits.iter() {
+        let mut id = m.id;
+        if ids.contains(&id) {
+            save_movement(&mut *tx, ctx, id, &m.data).await?;
+        } else if m.data.taken_back.is_some() {
+            id = insert_movement(&mut *tx, ctx, m.item_id, &m.data).await?;
+        }
+        if m.data.taken_back.is_some() {
+            let details = json!({ "item_id": m.item_id, "movement_id": id, "kind": m.data.kind });
+            ctx.audit_tx(&mut *tx, "stock.movement_taken_back", details).await?;
+        }
+    }
+    Ok(())
+}
+
+/// Links purchase `expense` to receipt `id`, which no purchase pays (the one that did was deleted or reversed, or none came
+/// yet). It takes the receipt's cost of it; a purchase of one line for less than that says what the goods cost.
+pub async fn link_bill(st: &AppState, ctx: &CompanyCtx, item: &Item, id: Uuid, expense: Uuid) -> AppResult<()> {
+    ctx.require(Role::Accountant)?;
+    let m = own_movement(st, ctx, item, id).await?;
+    if m.data.kind != "receipt" || m.data.excise.as_deref() == Some("production") {
+        return Err(AppError::field("expense_id", "invalid"));
+    }
+    expenses::load_one(st, ctx, expense).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let left = crate::assembly::cost_left(st, ctx, &mut tx, expense).await?.unwrap_or_default();
+    let bill = expenses::load_locked(&mut tx, ctx, expense, false).await?;
+    let mut m = lock_movements(&mut tx, ctx, &[id]).await?.remove(0).data;
+    let linked: Vec<Uuid> = m.shares().iter().map(|b| b.expense_id).collect();
+    if live_bill(&m, &expenses::standing(&mut *tx, ctx, &linked).await?).is_some() {
+        return Err(AppError::conflict("receipt_billed", "A purchase pays for this receipt already"));
+    }
+    let worth = m.worth();
+    let whole = bill.data.parts().len() == 1 && left > Decimal::ZERO && left == ledger::part_cost(&bill.data, 0);
+    if left < worth && !whole {
+        return Err(AppError::field("expense_id", "out_of_range"));
+    }
+    let before = bill_effects(&mut tx, ctx, &bill).await?;
+    m.expense_id = None;
+    m.receipt_bills = vec![ReceiptBill {
+        expense_id: expense,
+        quantity: m.quantity,
+        amount: worth,
+        part: 0,
+        billed: (left < worth).then_some((m.quantity, m.quantity)),
+        rate: None,
+        legacy_cash: false,
+    }];
+    save_movement(&mut tx, ctx, id, &m).await?;
+    let after = bill_effects(&mut tx, ctx, &bill).await?;
+    ensure_effects_open(st, ctx, &before, &after).await?;
+    let details = json!({ "item_id": item.id, "movement_id": id, "expense_id": expense });
+    ctx.audit_tx(&mut tx, "stock.movement_billed", details).await?;
+    tx.commit().await?;
+    Ok(())
 }
 
 /// A movement changes the average cost of every later sale of the item, so it may not be dated in or
@@ -2720,7 +3075,7 @@ pub async fn checked_movement(
     ctx.require(Role::Accountant)?;
     m.receipt_bills.clear();
     m.written_to = None;
-    (m.exchange_rate, m.foreign) = (None, None);
+    (m.exchange_rate, m.foreign, m.taken_back) = (None, None, None);
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
@@ -2771,6 +3126,7 @@ pub async fn resolve_lots(
     item: &Item,
     m: &mut MovementData,
     field: &str,
+    instead: Option<&StoredMovement>,
 ) -> AppResult<()> {
     let (Some(location), Some(date)) = (m.location_id, v::parse_date(&m.date)) else { return Ok(()) };
     if let Some(bin) = &m.to_bin {
@@ -2782,7 +3138,7 @@ pub async fn resolve_lots(
     }
     let quantity = if m.kind == "move" { -m.quantity } else { m.quantity };
     let want = crate::lots::Want { item_id: item.id, quantity, lots: &mut m.lots, field: field.into() };
-    crate::lots::resolve(st, ctx, conn, location, date, vec![want], false).await
+    crate::lots::resolve_with(st, ctx, conn, location, date, vec![want], false, instead).await
 }
 
 /// Moves the receipts bill `old` covers to `new`, its corrected copy (or the same bill), each to where `lines` says its
@@ -2802,14 +3158,99 @@ pub(crate) async fn relink_bill(
         for b in m.receipt_bills.iter_mut().filter(|b| b.expense_id == old) {
             *b = ReceiptBill { expense_id: new, ..b.clone().moved(lines) };
         }
-        sqlx::query("UPDATE stock_movements SET data = $3 WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .bind(seal_doc(&ctx.dek, "stock_movements", id, &m))
-            .execute(&mut *db)
-            .await?;
+        save_movement(&mut *db, ctx, id, &m).await?;
     }
     Ok(())
+}
+
+pub(crate) async fn save_movement(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    m: &MovementData,
+) -> AppResult<()> {
+    sqlx::query("UPDATE stock_movements SET data = $3 WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "stock_movements", id, m))
+        .execute(db)
+        .await?;
+    Ok(())
+}
+
+/// A receipt typed on the item keeps its own price, whatever the purchase linked to it says. Once that purchase is
+/// corrected (`now` to `next`), one that took a line of it whole costs what the line says, as an order's receipt does
+/// (`ReceiptBill::billed`). Where the purchase's lines leave open which one is the receipt's, it keeps its price.
+pub(crate) async fn follow_bill(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    now: &StoredExpense,
+    next: &StoredExpense,
+) -> AppResult<()> {
+    let (parts, after) = (now.data.parts(), next.data.parts());
+    let kept = crate::purchasing::kept_lines(&parts, &after);
+    let costs: Vec<Decimal> = (0..parts.len()).map(|i| ledger::part_cost(&now.data, i)).collect();
+    let changed = |i: usize| kept[i].is_some_and(|to| ledger::part_cost(&next.data, to) != costs[i]);
+    if !(0..parts.len()).any(changed) {
+        return Ok(());
+    }
+    let mut links = movements_on(&mut *db, ctx).await?;
+    links.retain(|m| m.data.receipt_bills.iter().any(|b| b.expense_id == now.id));
+    // An order's bill says itself what each receipt costs, or no longer does.
+    if links.is_empty() || crate::purchasing::order_for_bill(&mut *db, ctx, now.id, None).await?.is_some() {
+        return Ok(());
+    }
+    for (receipts, part) in whole_lines(&links, now.id, &costs) {
+        if !changed(part) {
+            continue;
+        }
+        let of: Decimal = receipts.iter().map(|i| links[*i].data.quantity).sum();
+        let mut through = Decimal::ZERO;
+        for i in receipts {
+            let m = &mut links[i];
+            through += m.data.quantity;
+            for b in m.data.receipt_bills.iter_mut().filter(|b| b.expense_id == now.id) {
+                (b.billed, b.part) = (Some((through, of)), part);
+            }
+            save_movement(&mut *db, ctx, m.id, &m.data).await?;
+        }
+    }
+    Ok(())
+}
+
+/// The receipts (their places in `links`) of one item at one price that together cost what exactly one line of `bill`
+/// does (`costs`), with that line. A price typed to four decimals can miss it by its rounding.
+fn whole_lines(links: &[StoredMovement], bill: Uuid, costs: &[Decimal]) -> Vec<(Vec<usize>, usize)> {
+    let mut taken = BTreeSet::new();
+    let mut groups: BTreeMap<(Uuid, Option<Decimal>), (Vec<usize>, Decimal, Decimal)> = BTreeMap::new();
+    for (i, m) in links.iter().enumerate() {
+        let share = m.data.receipt_bills.iter().find(|b| b.expense_id == bill);
+        match share {
+            Some(b) if b.billed.is_some() => _ = taken.insert(b.part),
+            Some(b) => {
+                let g = groups.entry((m.item_id, m.data.unit_cost)).or_default();
+                g.0.push(i);
+                (g.1, g.2) = (g.1 + b.amount, g.2 + m.data.quantity);
+            }
+            None => {}
+        }
+    }
+    let fits = |(_, amount, units): &(Vec<usize>, Decimal, Decimal), cost: Decimal| {
+        cost > Decimal::ZERO && (*amount - cost).abs() <= *units * Decimal::new(5, 5)
+    };
+    let lines = |g: &(Vec<usize>, Decimal, Decimal)| -> Vec<usize> {
+        (0..costs.len()).filter(|i| fits(g, costs[*i])).collect()
+    };
+    let mut out = Vec::new();
+    for (k, g) in &groups {
+        if let [line] = lines(g)[..]
+            && !taken.contains(&line)
+            && !groups.iter().any(|(other, x)| other != k && fits(x, costs[line]))
+        {
+            out.push((g.0.clone(), line));
+        }
+    }
+    out
 }
 
 /// Stores a checked movement on the caller's transaction (stock counts record theirs with the approval).
@@ -3002,6 +3443,8 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/items/suggest", post(suggest_route))
         .route("/api/companies/{cid}/items/{id}", get(read).put(update))
         .route("/api/companies/{cid}/items/{id}/movements", get(history).post(add_movement))
+        .route("/api/companies/{cid}/items/{id}/movements/{mid}", delete(remove_movement))
+        .route("/api/companies/{cid}/items/{id}/movements/{mid}/bill", post(bill_movement))
         .route("/api/companies/{cid}/stock", get(stock))
 }
 
@@ -3073,7 +3516,36 @@ async fn detail(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
     let mut out = item_json(&item, vals.get(&id).map(|v| (v, &reserved)));
     let history: Vec<&Applied> = vals.get(&id).map(|v| v.history.iter().rev().collect()).unwrap_or_default();
     out["movements"] = json!(history);
+    entries(st, ctx, id, &mut out).await?;
     Ok(out)
+}
+
+/// Beside the movements: `entries`, the stored ones by id with the document each belongs to, else the purchase that
+/// pays it and what its correction starts from; and `taken_back`, newest first, with who, when and why.
+async fn entries(st: &AppState, ctx: &CompanyCtx, item: Uuid, out: &mut Value) -> AppResult<()> {
+    let mut list = every_movement(&mut *st.db.acquire().await?, ctx).await?;
+    list.retain(|m| m.item_id == item);
+    let (gone, live): (Vec<_>, Vec<_>) = list.into_iter().partition(|m| m.data.taken_back.is_some());
+    let documents = documents_of(st, ctx, &live.iter().map(|m| m.id).collect()).await?;
+    let ids = Vec::from_iter(live.iter().flat_map(|m| m.data.shares()).map(|b| b.expense_id));
+    let bills = expenses::standing(&st.db, ctx, &ids).await?;
+    let entry = |m: &StoredMovement| {
+        let d = &m.data;
+        json!({ "document": documents.get(&m.id), "bill": live_bill(d, &bills), "excise": d.excise,
+                "permit_no": d.permit_no, "supplier_excise_declaration": d.supplier_excise_declaration, "dims": d.dims })
+    };
+    out["entries"] = live.iter().map(|m| (m.id.to_string(), entry(m))).collect::<serde_json::Map<_, _>>().into();
+    let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
+    let mut rows: Vec<(Date, Value)> = Vec::new();
+    for m in gone.iter().rev() {
+        let (Some(a), Some(b)) = (m.gone(main), &m.data.taken_back) else { continue };
+        let mut row = json!(a);
+        row["taken_back"] = json!({ "at": b.at, "by": b.by, "reason": b.reason });
+        rows.push((a.date, row));
+    }
+    rows.sort_by_key(|r| std::cmp::Reverse(r.0));
+    out["taken_back"] = rows.into_iter().map(|r| r.1).collect();
+    Ok(())
 }
 
 async fn read(
@@ -3188,6 +3660,42 @@ async fn add_movement(
     let item = load_item(&st, &ctx, id).await?;
     record_movement(&st, &ctx, &item, m).await?;
     Ok((StatusCode::CREATED, Json(detail(&st, &ctx, id).await?)))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct TakeBackIn {
+    reason: String,
+    /// The right entry, recorded in the same step.
+    replacement: Option<MovementData>,
+}
+
+async fn remove_movement(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, movement)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<TakeBackIn>,
+) -> AppResult<Json<Value>> {
+    let item = load_item(&st, &ctx, id).await?;
+    take_back(&st, &ctx, &item, movement, &req.reason, req.replacement).await?;
+    Ok(Json(detail(&st, &ctx, id).await?))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct BillMovementIn {
+    expense_id: Uuid,
+}
+
+async fn bill_movement(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id, movement)): Path<(Uuid, Uuid, Uuid)>,
+    Input(req): Input<BillMovementIn>,
+) -> AppResult<Json<Value>> {
+    let item = load_item(&st, &ctx, id).await?;
+    link_bill(&st, &ctx, &item, movement, req.expense_id).await?;
+    Ok(Json(detail(&st, &ctx, id).await?))
 }
 
 #[derive(Deserialize, Default)]
@@ -3540,6 +4048,44 @@ mod tests {
         assert_eq!(values, vec![d("1000.00"), d("-400.00"), d("720.00"), d("-1320.00")]);
         assert_eq!(v.history[2].average, d("110"));
         assert_eq!((v.on_hand, v.value), (Decimal::ZERO, d("0.00")));
+    }
+
+    #[test]
+    fn a_receipt_follows_a_line_only_when_no_other_can_be_meant() {
+        let (bill, lamp, chair) = (Uuid::now_v7(), Uuid::now_v7(), Uuid::now_v7());
+        let receipt = |item_id: Uuid, quantity: &str, cost: &str| {
+            let mut data = MovementData {
+                quantity: d(quantity),
+                unit_cost: Some(d(cost)),
+                expense_id: Some(bill),
+                ..Default::default()
+            };
+            data.receipt_bills = data.shares();
+            StoredMovement { id: Uuid::now_v7(), item_id, data }
+        };
+        let lines = |links: &[StoredMovement], costs: &[&str]| {
+            let mut found = whole_lines(links, bill, &costs.iter().map(|c| d(c)).collect::<Vec<_>>());
+            found.sort();
+            found
+        };
+        let both = [receipt(lamp, "10", "60"), receipt(chair, "4", "100")];
+        assert_eq!(lines(&both, &["400", "600"]), [(vec![0], 1), (vec![1], 0)]);
+        assert_eq!(lines(&both, &["1000"]), [], "one line for both");
+        assert_eq!(lines(&both, &["600", "600", "400"]), [(vec![1], 2)], "two lines of 600");
+        assert_eq!(
+            lines(&[receipt(lamp, "10", "60"), receipt(chair, "6", "100")], &["600"]),
+            [],
+            "two receipts of 600"
+        );
+        // Delivered twice at one price; and 1,000 screws for 33.33, typed at 0.0333 each.
+        assert_eq!(lines(&[receipt(lamp, "4", "60"), receipt(lamp, "6", "60")], &["600"]), [(vec![0, 1], 0)]);
+        assert_eq!(lines(&[receipt(lamp, "1000", "0.0333")], &["33.33"]), [(vec![0], 0)]);
+        assert_eq!(lines(&[receipt(lamp, "10", "60")], &["650"]), [], "50 of it is something else");
+        // One that follows its line already keeps it to itself.
+        let mut tied = both.clone();
+        tied[0].data.receipt_bills[0].billed = Some((d("10"), d("10")));
+        tied[0].data.receipt_bills[0].part = 1;
+        assert_eq!(lines(&tied, &["600", "400"]), [], "line 1 is the lamps'");
     }
 
     #[test]

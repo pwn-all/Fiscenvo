@@ -323,14 +323,25 @@ async fn a_purchase_cost_is_available_for_stock_only_once() {
     let mut codes = [a.0.as_u16(), b.0.as_u16()];
     codes.sort();
     assert_eq!(codes, [201, 422], "only one receipt can consume this cost");
+    // The receipt took the whole bill: corrected, it is what the goods cost.
     let edit = format!("{base}/expenses/{}", id(&bill));
-    for amount in ["500", "999.99"] {
-        let err = u.fails(axum::http::StatusCode::CONFLICT, "PUT", &edit, Some(body(amount))).await;
-        assert_eq!(err["error"], "landed_cost");
+    for amount in ["500", "999.99", "1000"] {
+        u.put(&edit, body(amount)).await;
+        let t = check_books(u, &base, "2026-03-31", "one receipt", Expect::default()).await;
+        assert_eq!((t.get("5000"), t.get("1200"), t.get("2000")), (dec("0"), dec(amount), dec("0")));
     }
-    u.put(&edit, body("1000")).await;
-    let t = check_books(u, &base, "2026-03-31", "one receipt", Expect::default()).await;
-    assert_eq!((t.get("5000"), t.get("1200")), (dec("0"), dec("1000")));
+    // One line paid for two receipts at 10 and 20: which of them a lower bill is for, nobody but the user can say.
+    let bill = u.post(&format!("{base}/expenses"), body("1100")).await;
+    for (quantity, cost) in [("50", "10"), ("30", "20")] {
+        let receipt =
+            json!({"kind":"receipt","date":"2026-03-04","quantity":quantity,"unit_cost":cost,"expense_id":bill["id"]});
+        u.post(&path, receipt).await;
+    }
+    let edit = format!("{base}/expenses/{}", id(&bill));
+    let err = u.fails(axum::http::StatusCode::CONFLICT, "PUT", &edit, Some(body("900"))).await;
+    assert_eq!(err["error"], "landed_cost");
+    let t = check_books(u, &base, "2026-03-31", "two receipts", Expect::default()).await;
+    assert_eq!((t.get("5000"), t.get("1200")), (dec("0"), dec("2100")));
 }
 
 #[tokio::test]

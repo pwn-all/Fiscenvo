@@ -6,7 +6,7 @@ import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecima
 import { autoMap, columnCells, dateOrder, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
 import { addMonths, expiringNotice, fetchNotice, licenceNotice, lowStockNotice, type Notice } from './notices.ts';
-import { editPurchaseLine, namedSupplier, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory } from './purchasing.ts';
+import { editPurchaseLine, namedSupplier, purchaseLineInput, registeredForPurchase, receiptQuantities, supplierCategory, unbilledUnits } from './purchasing.ts';
 
 test('Foreign tax IDs can identify private buyers and sole traders', () => {
 	const c = { kind: 'individual', foreign_tax_id: 'TIN12345' };
@@ -83,7 +83,7 @@ test('Receipt quantities leave cleared goods out of a delivery', () => {
 	assert.deepEqual(receiptQuantities(['bad']), [{ line: 0, quantity: 'bad' }]);
 });
 
-import { expiryState, itemLine, lotsLeft, priceRequests, trimLots, type ItemData } from './items.ts';
+import { expiryState, itemLine, leavesShort, lotsLeft, priceRequests, trimLots, type ItemData } from './items.ts';
 import { becameDue, bellItems, bellMark, dueFields, quickDue, taskSeverity } from './notify.ts';
 import { bySupplier, changedCounts, countKey, locName, type Suggestion } from './inventory.ts';
 import { checkLevel, fold, orderProfiles, payeeOf, type SupplierCheck } from './suppliers.ts';
@@ -404,6 +404,13 @@ test('purchase order remainders keep four decimal places without float errors', 
 	assert.equal(calculate.quantityLeft('1000000000', '999999999.9999'), '0.0001');
 	assert.equal(calculate.quantityLeft('0.3', '0.4'), '0');
 	assert.equal(calculate.quantityLeft('3.0000'), '3');
+	// 60 and 40 received, 70 billed: the bill took the first 60 and 10 of the next.
+	const receipt = (quantity: string) => ({ date: '', lines: [{ line: 0, quantity }], movements: [], by: '', at: '' });
+	const order = { receipts: [receipt('60'), receipt('40')], lines: [{ description: '', quantity: '100', unit_code: 'H87', unit_price: '1', tax_category: 'S' as const, billed: '70' }] };
+	assert.deepEqual([unbilledUnits(order, 0), unbilledUnits(order, 1)], [['0'], ['30']]);
+	// Newest first: 10 in, 4 out, 5 in. Without the first 10 the 4 were short; without the 5 nothing was.
+	const moves = [{ quantity: '5', on_hand: '11' }, { quantity: '-4', on_hand: '6' }, { quantity: '10', on_hand: '10' }];
+	assert.deepEqual([0, 1, 2].map((i) => leavesShort(moves, i)), [false, false, true]);
 });
 
 test('a split purchase previews the input tax available now on each project', () => {

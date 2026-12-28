@@ -137,7 +137,22 @@ export type Movement = {
 	reference: string;
 	lots?: LotLine[];
 };
-export type ItemDetail = Item & { movements: Movement[] };
+/** A stored movement: the document it belongs to, else the purchase that pays it and what its correction starts from. */
+export type StockEntry = {
+	document: { kind: 'purchase_order' | 'stock_count'; id: string; number: string } | null;
+	bill: string | null;
+	excise: string | null;
+	permit_no: string | null;
+	supplier_excise_declaration: { per_unit: string; file: string; version_id?: string | null } | null;
+	dims: Record<string, string>;
+};
+/** Entered by mistake and taken back: it counts nowhere, the history keeps it. */
+export type TakenBack = Movement & { taken_back: { at: string; by: string; reason: string } };
+export type ItemDetail = Item & { movements: Movement[]; entries: Record<string, StockEntry>; taken_back: TakenBack[] };
+
+/** Whether stock then stands below nothing on a day since movement `at` of `movements` (newest first), once it is taken back. */
+export const leavesShort = (movements: Pick<Movement, 'on_hand' | 'quantity'>[], at: number): boolean =>
+	Number(movements[at]!.quantity) > 0 && movements.slice(0, at + 1).some((m) => Number(m.on_hand) - Number(movements[at]!.quantity) < 0);
 export type Suggestion = { item: ItemData; confidence: 'high' | 'medium' | 'low'; errors: Record<string, string> };
 export type SuggestResult = { suggestions: Suggestion[]; notes?: string | null };
 export type StockSummary = {

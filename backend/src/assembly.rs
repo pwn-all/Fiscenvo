@@ -451,10 +451,13 @@ impl StockCost {
     }
 }
 
-/// Read order commitments and actual allocations once for the whole purchase list.
-async fn stock_links(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<items::ReceiptBill>>> {
+/// Read order commitments and actual allocations (`movements`) once for the whole purchase list.
+async fn stock_links(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    movements: Vec<items::StoredMovement>,
+) -> AppResult<HashMap<Uuid, Vec<items::ReceiptBill>>> {
     let expected = crate::purchasing::expected_stock(st, ctx).await?;
-    let movements = items::load_movements(st, ctx).await?;
     let mut links = HashMap::<_, Vec<_>>::new();
     for link in expected.into_iter().chain(movements.into_iter().flat_map(|m| m.data.shares())) {
         links.entry(link.expense_id).or_default().push(link);
@@ -495,9 +498,14 @@ fn covered(cost: Option<(StockCost, Decimal)>) -> Option<StockCost> {
     cost.filter(|(_, over)| over.is_zero()).map(|(first, _)| first)
 }
 
-async fn available(st: &AppState, ctx: &CompanyCtx, e: &StoredExpense) -> AppResult<Option<StockCost>> {
+async fn available(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    movements: Vec<items::StoredMovement>,
+) -> AppResult<Option<StockCost>> {
     let landed = inventory::load_all(st, ctx, LANDED, None).await?;
-    let links = stock_links(st, ctx).await?;
+    let links = stock_links(st, ctx, movements).await?;
     Ok(covered(stock_cost(e, &landed, &links)))
 }
 
@@ -514,7 +522,8 @@ pub(crate) async fn lock_purchase(conn: &mut sqlx::PgConnection, expense: Uuid) 
 /// A purchase edit (`next`: as it would be booked) may not leave less cost than its posted landed costs and
 /// the receipts it bills took (`409 landed_cost`): their clearing entries credit its account by those amounts,
 /// which would go negative, or (a capitalised purchase) count the cost twice. Cancel the landed costs first. A
-/// purchase already short (`now`: a bill below the price its receipts keep) may stay as short as it is.
+/// purchase already short (`now`: a bill below the price its receipts keep) may stay as short as it is. Before a
+/// correction the receipts it pays start to follow it (`items::follow_bill`).
 pub async fn ensure_cost_kept(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -522,13 +531,16 @@ pub async fn ensure_cost_kept(
     next: &StoredExpense,
     now: Option<&StoredExpense>,
 ) -> AppResult<()> {
-    lock_purchase(conn, next.id).await?;
+    lock_purchase(&mut *conn, next.id).await?;
+    if let Some(now) = now {
+        items::follow_bill(&mut *conn, ctx, now, next).await?;
+    }
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
     // A reversal with no landed charges leaves its receipts owed again.
     if !next.booked() && !landed.iter().any(|l| l.status == "posted" && l.doc.expense_id == next.id) {
         return Ok(());
     }
-    let mut links = stock_links(st, ctx).await?;
+    let mut links = stock_links(st, ctx, items::movements_on(conn, ctx).await?).await?;
     let short = |e: &StoredExpense, links: &HashMap<Uuid, Vec<items::ReceiptBill>>| {
         stock_cost(e, &landed, links).map(|(_, over)| over)
     };
@@ -541,7 +553,8 @@ pub async fn ensure_cost_kept(
     if short(next, &links).is_none_or(|over| over > allowed) {
         return Err(AppError::conflict(
             "landed_cost",
-            "This purchase must cover the cost already assigned to stock receipts and landed costs",
+            "This purchase must cover the cost already assigned to stock receipts and landed costs: cancel the landed \
+             cost, or take the receipt back on its item and enter it again",
         ));
     }
     Ok(())
@@ -557,10 +570,30 @@ pub(crate) async fn reserve_cost(
     amount: Decimal,
     field: &str,
 ) -> AppResult<Decimal> {
-    lock_purchase(conn, expense).await?;
-    let e = expenses::load_locked(conn, ctx, expense, false).await?;
-    let left = available(st, ctx, &e).await?.filter(|g| g.cost > Decimal::ZERO).map(|g| g.available());
+    let left = cost_left(st, ctx, conn, expense).await?;
     left.filter(|v| *v >= amount).map(|v| v - amount).ok_or_else(|| AppError::field(field, "out_of_range"))
+}
+
+/// The cost of a purchase that no receipt or landed cost took, under its lock (`reserve_cost`); `None` when the books
+/// hold no cost of it.
+pub(crate) async fn cost_left(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    conn: &mut sqlx::PgConnection,
+    expense: Uuid,
+) -> AppResult<Option<Decimal>> {
+    lock_purchase(&mut *conn, expense).await?;
+    let e = expenses::load_locked(&mut *conn, ctx, expense, false).await?;
+    let movements = items::movements_on(conn, ctx).await?;
+    Ok(available(st, ctx, &e, movements).await?.filter(|g| g.cost > Decimal::ZERO).map(|g| g.available()))
+}
+
+/// The number of a landed cost that adds to one of these receipts.
+pub(crate) async fn landed_on(st: &AppState, ctx: &CompanyCtx, movements: &[Uuid]) -> AppResult<Option<String>> {
+    let landed: Vec<Stored<LandedDoc>> = inventory::load_all(st, ctx, LANDED, None).await?;
+    let on =
+        |l: &Stored<LandedDoc>| l.status == "posted" && l.doc.lines.iter().any(|x| movements.contains(&x.movement_id));
+    Ok(landed.into_iter().find(on).map(|l| l.number))
 }
 
 fn landed_json(l: &Stored<LandedDoc>) -> Value {
@@ -585,12 +618,12 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     let mut e = Errors::default();
     let expense =
         expenses::load_one(st, ctx, req.expense_id).await.map_err(|_| AppError::field("expense_id", "invalid"))?;
-    let available = available(st, ctx, &expense)
+    let movements = items::load_movements(st, ctx).await?;
+    let available = available(st, ctx, &expense, movements.clone())
         .await?
         .filter(|g| g.cost > Decimal::ZERO)
         .ok_or_else(|| AppError::field("expense_id", "invalid"))?
         .available();
-    let movements = items::load_movements(st, ctx).await?;
     let catalogue = items::load_items(st, ctx).await?;
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);
     let mut lines = Vec::new();
@@ -666,6 +699,8 @@ pub async fn create_landed(st: &AppState, ctx: &CompanyCtx, req: LandedIn) -> Ap
     // Two landed costs from one purchase at once: the second sees the first; an edit of the purchase saved
     // meanwhile is seen too (`ensure_cost_kept`).
     let left = reserve_cost(st, ctx, &mut tx, expense.id, amount, "amount").await?;
+    // Nor does it land on a receipt taken back meanwhile.
+    items::lock_movements(&mut tx, ctx, &req.movement_ids).await?;
     let l = inventory::insert_in(&mut tx, ctx, LANDED, "stock_landed_seq", "LC-", "posted", doc).await?;
     ctx.audit_tx(
         &mut tx,
@@ -945,7 +980,7 @@ async fn landed_expenses(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     let mut list = expenses::load_range(&st, &ctx, None, None).await?;
     list.sort_by(|a, b| b.data.date.cmp(&a.data.date));
     let landed: Vec<Stored<LandedDoc>> = inventory::load_all(&st, &ctx, LANDED, None).await?;
-    let links = stock_links(&st, &ctx).await?;
+    let links = stock_links(&st, &ctx, items::load_movements(&st, &ctx).await?).await?;
     let mut out = Vec::new();
     for e in &list {
         let Some(StockCost { cost, taken }) =

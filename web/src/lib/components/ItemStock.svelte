@@ -1,14 +1,14 @@
 <script lang="ts">
 	// Stock of one item: figures, batches and bins, movement history, and forms to receive, adjust or put away stock.
 	import { decimalInput } from '#lib/calc.ts';
-	import { onMount } from 'svelte';
-	import { downloadBlob, get, getBlob, post } from '#lib/api.ts';
+	import { onMount, tick } from 'svelte';
+	import { ApiError, del, downloadBlob, get, getBlob, post } from '#lib/api.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
-	import { date, money, num, today } from '#lib/format.ts';
+	import { date, dateTime, money, num, today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length } from '#lib/validators.ts';
-	import { expiryState, type ItemDetail, type LotLine, type Movement } from '#lib/items.ts';
+	import { expiryState, leavesShort, type ItemDetail, type LotLine, type Movement } from '#lib/items.ts';
 	import { locName, type LandedExpense, type Locations, type StockOptions } from '#lib/inventory.ts';
 	import { ADJUSTMENT_EVENTS, RECEIPT_EVENTS } from '#lib/excise.ts';
 	import Field from './Field.svelte';
@@ -37,6 +37,79 @@
 	let days = $state(30);
 	// The batch or serial whose history is open.
 	let trace = $state<string | null>(null);
+	// The entry being taken back, and why; `fixing`: the form holds the right one, which replaces it.
+	let back = $state<Movement | null>(null);
+	let why = $state('');
+	let fixing = $state(false);
+	// The receipt a purchase is being linked to.
+	let linking = $state<Movement | null>(null);
+	let bill = $state('');
+	const kinds = ['opening', 'receipt', 'adjustment', 'value'];
+	const isMove = (m: Movement) => m.kind === 'move' && Number(m.quantity) < 0; // its two rows are one entry
+	const entry = (m: Movement) => (kinds.includes(m.kind) || isMove(m) ? item.entries?.[m.source_id] : undefined);
+	const gone = $derived((item.taken_back ?? []).filter((m) => !at || m.location_id === at));
+	const opened = $derived(item.movements.some((m) => m.kind === 'opening'));
+	const canOpen = $derived(!item.movements.length || (!opened && !!item.taken_back?.some((m) => m.kind === 'opening')));
+	const short = $derived(!!back && !fixing && leavesShort(item.movements, item.movements.findIndex((m) => m.source_id === back!.source_id && m.kind === back!.kind)));
+	const expenseOpts = $derived([{ value: '', label: t('common.none') }, ...expenses.map((x) => ({ value: x.id, label: [x.supplier_name, x.document_number, date(x.date), money(x.available)].filter(Boolean).join(' · ') }))]);
+
+	function closeForms() {
+		mode = back = linking = null;
+		fixing = false;
+		errors = {};
+		error = '';
+	}
+	function startBack(m: Movement) {
+		closeForms();
+		back = m;
+		why = '';
+		show('mv-why');
+	}
+	/** Purchases a receipt can be linked to: those with cost left, and the one that pays it now. */
+	async function loadExpenses(current = '') {
+		const all = (await get<{ expenses: LandedExpense[] }>(`/api/companies/${cid}/stock/landed-costs/expenses`)).expenses;
+		expenses = all.filter((x) => Number(x.available) > 0 || x.id === current);
+	}
+	/** The forms are above the history: a button far down it leads there. */
+	const show = (id: string) => void tick().then(() => document.getElementById(id)?.focus());
+	async function startLink(m: Movement) {
+		closeForms();
+		bill = '';
+		try {
+			await loadExpenses();
+			linking = m;
+			show('mv-link');
+		} catch (e) {
+			toastError(e);
+		}
+	}
+	const path = $derived(`/api/companies/${cid}/items/${item.id}/movements`);
+	/** Sends a change of an entry and shows the item as it is then. */
+	async function change(send: () => Promise<ItemDetail>, done: string) {
+		busy = true;
+		error = '';
+		try {
+			onchange(await send());
+			toast(done);
+			closeForms();
+		} catch (err) {
+			error = err instanceof ApiError && err.error === 'period_locked' && back ? t('items.back_locked') : errorText(err);
+			errors = fieldErrors(err);
+		} finally {
+			busy = false;
+		}
+	}
+	function takeBack(e: SubmitEvent) {
+		e.preventDefault();
+		errors = clean({ reason: length(why, 1, 500) });
+		if (Object.keys(errors).length) return;
+		void change(() => del<ItemDetail>(`${path}/${back!.source_id}`, { reason: why.trim() }), t('items.back_done'));
+	}
+	function link(e: SubmitEvent) {
+		e.preventDefault();
+		errors = clean({ expense_id: bill ? null : 'required' });
+		if (bill) void change(() => post<ItemDetail>(`${path}/${linking!.source_id}/bill`, { expense_id: bill }), t('items.recorded'));
+	}
 
 	onMount(() => {
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => (locs = l), () => {});
@@ -69,30 +142,34 @@
 		}
 	}
 
-	async function open(m: Exclude<Mode, null>) {
+	/** `was`: the form starts with the figures of that entry, and what is saved takes its place in one step. */
+	async function open(m: Exclude<Mode, null>, was: Movement | null = null) {
+		closeForms();
 		mode = m;
-		duty = file = '';
+		[back, fixing] = [was, !!was];
+		const old = was ? entry(was) : undefined;
+		duty = old?.supplier_excise_declaration?.per_unit ?? '';
+		file = old?.supplier_excise_declaration?.file ?? '';
 		if ((m === 'receipt' || m === 'opening') && item.excise) get<{ id: string; name: string; version_id: string }[]>(`/api/companies/${cid}/files?all=true`).then((r) => files = r, () => { });
-		errors = {};
-		error = '';
 		f = {
-			date: today(),
-			quantity: '',
-			unit_cost: item.cost ?? item.stock?.average ?? '',
-			expense_id: '',
-			reason: '',
-			location_id: locs?.default_location_id ?? '',
-			excise: '',
-			permit_no: '',
-			lots: [],
+			date: was?.date ?? today(),
+			quantity: (m === 'value' ? was?.value : was?.quantity) ?? '',
+			unit_cost: was?.unit_cost ?? item.cost ?? item.stock?.average ?? '',
+			expense_id: old?.bill ?? '',
+			reason: was?.reference ?? '',
+			location_id: was?.location_id ?? locs?.default_location_id ?? '',
+			excise: old?.excise ?? '',
+			permit_no: old?.permit_no ?? '',
+			lots: (was?.lots ?? []).map((l) => ({ ...l })),
 			to_bin: ''
 		};
+		if (was) show('mv-why');
 		// Put-away happens inside a location with bins.
 		if (m === 'move' && !locs?.locations.find((l) => l.id === f.location_id)?.bins?.length) f.location_id = locs?.locations.find((l) => l.bins?.length)?.id ?? '';
 		if (m === 'move' && !tracked) f.lots = [{ lot: null, bin: null, quantity: '' }]; // put-away always names the bin it comes from
 		if (m === 'receipt') {
 			try {
-				expenses = (await get<{ expenses: LandedExpense[] }>(`/api/companies/${cid}/stock/landed-costs/expenses`)).expenses.filter((x) => Number(x.available) > 0);
+				await loadExpenses(old?.bill ?? '');
 			} catch {
 				/* linking a bill is optional */
 			}
@@ -103,6 +180,7 @@
 		const signed = mode === 'adjustment' || mode === 'value';
 		const moving = mode === 'move';
 		return clean({
+			why: fixing ? length(why, 1, 500) : null,
 			file: declared && duty && !file ? 'required' : null,
 			duty: declared && (duty || file) && !isDecimal(duty, 4) ? 'invalid_decimal' : null,
 			to_bin: moving && !f.to_bin ? 'required' : null,
@@ -119,33 +197,27 @@
 		errors = validate();
 		if (Object.keys(errors).length) return;
 		if (!(await dateIsRight(f.date))) return;
-		busy = true;
-		error = '';
-		try {
-			const body = {
-				kind: mode,
-				date: f.date,
-				quantity: mode === 'value' ? '0' : f.quantity.trim(),
-				value: mode === 'value' ? decimalInput(f.quantity) : undefined,
-				supplier_excise_declaration: declared && (duty || file) ? { per_unit: decimalInput(duty), file, version_id: files.find((f) => f.id === file)?.version_id } : undefined,
-				unit_cost: mode === 'value' || mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
-				expense_id: mode === 'receipt' && f.excise !== 'production' && f.expense_id ? f.expense_id : undefined,
-				reason: f.reason.trim() || undefined,
-				location_id: f.location_id || undefined,
-				excise: item.excise && mode !== 'opening' && mode !== 'move' ? f.excise || undefined : undefined,
-				permit_no: item.excise && f.excise === 'import' ? f.permit_no.trim() || undefined : undefined,
-				lots: showLots && f.lots.length ? f.lots.map((l) => ({ ...l, lot: l.lot?.trim() || null, quantity: l.quantity.trim() })) : undefined,
-				to_bin: mode === 'move' ? f.to_bin : undefined
-			};
-			onchange(await post<ItemDetail>(`/api/companies/${cid}/items/${item.id}/movements`, body));
-			toast(t('items.recorded'));
-			mode = null;
-		} catch (err) {
-			error = errorText(err);
-			errors = fieldErrors(err);
-		} finally {
-			busy = false;
-		}
+		const body = {
+			kind: mode,
+			date: f.date,
+			quantity: mode === 'value' ? '0' : f.quantity.trim(),
+			value: mode === 'value' ? decimalInput(f.quantity) : undefined,
+			supplier_excise_declaration: declared && (duty || file) ? { per_unit: decimalInput(duty), file, version_id: files.find((f) => f.id === file)?.version_id } : undefined,
+			unit_cost: mode === 'value' || mode === 'adjustment' || mode === 'move' ? undefined : f.unit_cost.trim(),
+			expense_id: mode === 'receipt' && f.excise !== 'production' && f.expense_id ? f.expense_id : undefined,
+			reason: f.reason.trim() || undefined,
+			location_id: f.location_id || undefined,
+			excise: item.excise && mode !== 'opening' && mode !== 'move' ? f.excise || undefined : undefined,
+			permit_no: item.excise && f.excise === 'import' ? f.permit_no.trim() || undefined : undefined,
+			lots: showLots && f.lots.length ? f.lots.map((l) => ({ ...l, lot: l.lot?.trim() || null, quantity: l.quantity.trim() })) : undefined,
+			to_bin: mode === 'move' ? f.to_bin : undefined,
+			dims: fixing ? entry(back!)?.dims : undefined
+		};
+		const old = fixing ? back!.source_id : null;
+		await change(
+			() => (old ? del<ItemDetail>(`${path}/${old}`, { reason: why.trim(), replacement: body }) : post<ItemDetail>(path, body)),
+			t(old ? 'items.back_fixed' : 'items.recorded')
+		);
 	}
 
 	// Excise goods: what the movement is for excise (docs/EXCISE.md "Taxable events").
@@ -155,6 +227,8 @@
 			: [{ value: '', label: t('ex.ev.other'), hint: t('ex.evh.other') }, ...ADJUSTMENT_EVENTS.map((e) => ({ value: e, label: tc('ex.ev', e), hint: tc('ex.evh', e) }))]
 	);
 
+	const entryLink = (d: { kind: string; id: string }) =>
+		d.kind === 'purchase_order' ? `/c/${cid}/purchase-orders/${d.id}` : `/c/${cid}/inventory?tab=counts`;
 	const docLink = (m: Movement) =>
 		m.kind === 'sale' || m.kind === 'return'
 			? `/c/${cid}/invoices/${m.source_id}`
@@ -199,14 +273,54 @@
 			{#if anyBins && Number(item.stock?.on_hand ?? 0) > 0}
 				<button type="button" class="btn sm" class:primary={mode === 'move'} onclick={() => open('move')}>{t('lot.move')}</button>
 			{/if}
-			{#if !item.movements.length}
+			{#if canOpen}
 				<button type="button" class="btn sm ghost" class:primary={mode === 'opening'} onclick={() => open('opening')}>{t('items.opening')}</button>
 			{/if}
 		</div>
 	{/if}
 
+	{#if back && !fixing}
+		<form class="card inset stack" onsubmit={takeBack} novalidate>
+			<div class="stack tiny">
+				<h3 class="h3">{t('items.back_title')}</h3>
+				<span>{date(back.date)} · {t(`items.mv.${back.kind}`)}{#if back.kind !== 'value'}{' · '}<span dir="ltr">{num(back.quantity)}</span>{/if} · {money(back.value)}</span>
+			</div>
+			<p class="small muted">{t('items.back_body')}</p>
+			{#if short}<div class="alert warn" role="status">{t('items.back_short')}</div>{/if}
+			{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+			<Field id="mv-why" field="reason" label={t('items.back_reason')} bind:value={why} maxlength={500} error={errors.reason} />
+			<div class="row end">
+				<button type="button" class="btn ghost" onclick={closeForms}>{t('common.cancel')}</button>
+				{#if kinds.includes(back.kind)}<button type="button" class="btn" onclick={() => open(back!.kind as Exclude<Mode, null>, back)} disabled={busy}>{t('items.back_correct')}</button>{/if}
+				<button type="submit" class="btn danger" disabled={busy}>{busy ? t('common.loading') : t('items.back')}</button>
+			</div>
+		</form>
+	{/if}
+
+	{#if linking}
+		<form class="card inset stack" onsubmit={link} novalidate>
+			<div class="stack tiny">
+				<h3 class="h3">{t('items.link_title')}</h3>
+				<span>{date(linking.date)} · {t('items.mv.receipt')} · <span dir="ltr">{num(linking.quantity)}</span> · {money(linking.value)}</span>
+			</div>
+			{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
+			<Field id="mv-link" field="expense_id" label={t('items.expense')} bind:value={bill} hint={t('items.link_hint')} options={expenseOpts} error={errors.expense_id} />
+			<div class="row end">
+				<button type="button" class="btn ghost" onclick={closeForms}>{t('common.cancel')}</button>
+				<button type="submit" class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('common.save')}</button>
+			</div>
+		</form>
+	{/if}
+
 	{#if mode}
 		<form class="card inset stack" onsubmit={submit} novalidate>
+			{#if fixing && back}
+				<div class="stack tiny">
+					<h3 class="h3">{t('items.back_correct')}</h3>
+					<span class="small muted">{t('items.back_correct_hint', { date: date(back.date) })}</span>
+				</div>
+				<Field id="mv-why" field="why" label={t('items.back_reason')} bind:value={why} maxlength={500} error={errors.why} />
+			{/if}
 			{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 			<div class="grid c3">
 				<Field id="mv-date" label={t('items.date')} type="date" bind:value={f.date} error={errors.date} />
@@ -257,7 +371,7 @@
 					bind:value={f.expense_id}
 					optional
 					hint={t('items.expense_hint')}
-					options={[{ value: '', label: t('common.none') }, ...expenses.map((x) => ({ value: x.id, label: [x.supplier_name, x.document_number, date(x.date), money(x.available)].filter(Boolean).join(' · ') }))]}
+					options={expenseOpts}
 					error={errors.expense_id}
 				/>
 			{/if}
@@ -279,7 +393,7 @@
 				</div>
 			{/if}
 			<div class="row end">
-				<button type="button" class="btn" onclick={() => (mode = null)}>{t('common.cancel')}</button>
+				<button type="button" class="btn" onclick={closeForms}>{t('common.cancel')}</button>
 				<button type="submit" class="btn primary" disabled={busy}>{busy ? t('common.loading') : t('common.save')}</button>
 			</div>
 		</form>
@@ -348,11 +462,13 @@
 						<th class="num">{t('items.col_cost')}</th>
 						<th class="num">{t('items.col_value')}</th>
 						<th class="num">{t('items.col_on_hand')}</th>
+						{#if canWrite()}<th></th>{/if}
 					</tr>
 				</thead>
 				<tbody>
 					{#each shown as m, i (m.source_id + m.location_id + i)}
-						{@const link = docLink(m)}
+						{@const own = entry(m)}
+						{@const link = own?.document ? entryLink(own.document) : docLink(m)}
 						<tr>
 							<td>{date(m.date)}</td>
 							<td>
@@ -367,6 +483,16 @@
 							<td class="num">{money(m.unit_cost)}</td>
 							<td class="num">{money(m.value)}</td>
 							<td class="num">{num(at ? m.location_on_hand : m.on_hand)}</td>
+							{#if canWrite()}
+								<td class="acts">
+									{#if own && !own.document}
+										<button type="button" class="linkish small" onclick={() => startBack(m)}>{t('items.back')}</button>
+										{#if m.kind === 'receipt' && !own.bill && own.excise !== 'production'}
+											<button type="button" class="linkish small" onclick={() => startLink(m)}>{t('items.link')}</button>
+										{/if}
+									{/if}
+								</td>
+							{/if}
 						</tr>
 					{/each}
 				</tbody>
@@ -374,6 +500,20 @@
 		</div>
 	{:else}
 		<p class="muted small">{t('items.no_movements')}</p>
+	{/if}
+
+	{#if gone.length}
+		<section class="stack tight">
+			<h3 class="h3">{t('items.back_list')}</h3>
+			<ul class="stack tight gone">
+				{#each gone as m (m.source_id)}
+					<li class="stack tiny">
+						<span class="struck">{date(m.date)} · {t(`items.mv.${m.kind}`)}{#if m.kind !== 'value'}{' · '}<span dir="ltr">{num(m.quantity)}</span> × {money(m.unit_cost)}{/if} · {money(m.value)}</span>
+						<span class="small muted">{t('items.back_by', { date: dateTime(m.taken_back.at), name: m.taken_back.by, reason: m.taken_back.reason })}</span>
+					</li>
+				{/each}
+			</ul>
+		</section>
 	{/if}
 </div>
 
@@ -432,6 +572,21 @@
 	.h3 {
 		font-size: 1rem;
 		margin: 0;
+	}
+	.acts {
+		text-align: end;
+		white-space: nowrap;
+	}
+	.acts .linkish + .linkish {
+		margin-inline-start: var(--s2);
+	}
+	.gone {
+		list-style: none;
+		margin: 0;
+		padding: 0;
+	}
+	.struck {
+		text-decoration: line-through;
 	}
 	.linkish {
 		border: 0;

@@ -133,7 +133,14 @@ export const en = {
 	'io.rates_title': 'Exchange rates of the Central Bank of the UAE used where the file has none',
 	'io.rate_used': '{currency} 1 = AED {rate}, published on {date}',
 	'io.more_rates': 'and {n} more lines',
-	'io.dup_row': 'same as line {n}'
+	'io.dup_row': 'same as line {n}',
+	'po.back': 'Take back',
+	'po.back_title': 'Take back this receipt',
+	'po.back_hint': 'Enter what did not arrive. It leaves stock and is outstanding on the order again. Units a bill covers stay: reverse or delete that bill first.',
+	'po.back_units': 'Did not arrive',
+	'po.back_none': 'Enter at least one quantity. Units a bill covers stay: reverse or delete that bill first.',
+	'po.back_done': 'Receipt taken back',
+	'po.back_locked': 'This receipt is in a closed period: its return is filed or the books are closed. Correct the stock with an adjustment dated today.'
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -270,5 +277,12 @@ export const ar: Record<keyof typeof en, string> = {
 	'io.rates_title': 'أسعار صرف مصرف الإمارات العربية المتحدة المركزي المستخدمة عند خلو الملف منها',
 	'io.rate_used': '{currency} 1 = AED {rate}، المنشور في {date}',
 	'io.more_rates': 'و{n} أسطر أخرى',
-	'io.dup_row': 'مثل السطر {n}'
+	'io.dup_row': 'مثل السطر {n}',
+	'po.back': 'استرجاع الاستلام',
+	'po.back_title': 'استرجاع هذا الاستلام',
+	'po.back_hint': 'أدخل ما لم يصل. يخرج من المخزون ويعود متبقيًا على الأمر. أما الوحدات التي تغطيها فاتورة فتبقى: اعكس تلك الفاتورة أو احذفها أولًا.',
+	'po.back_units': 'لم يصل',
+	'po.back_none': 'أدخل كمية واحدة على الأقل. الوحدات التي تغطيها فاتورة تبقى: اعكس تلك الفاتورة أو احذفها أولًا.',
+	'po.back_done': 'تم استرجاع الاستلام',
+	'po.back_locked': 'يقع هذا الاستلام في فترة مغلقة: قُدِّم إقرارها أو أُغلقت الدفاتر. صحّح المخزون بتسوية مؤرخة اليوم.'
 };
