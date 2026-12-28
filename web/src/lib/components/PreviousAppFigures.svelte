@@ -48,14 +48,14 @@
 				<label class="check"><input type="checkbox" bind:checked={x.none} /><span>{t('pva.none')}</span></label>
 				{#if !x.none}
 					<div class="table-wrap">
-						<table class="table">
+						<table class="table entry">
 							<thead><tr><th>{t('fw.col_box')}</th><th class="num">{t('fw.col_amount')}</th><th class="num">{t('fw.col_vat')}</th></tr></thead>
 							<tbody>
 								{#each rows as id (id)}
 									<tr>
 										<td><span class="boxno">{boxNo(id)}</span> {label(id)}</td>
-										<td class="num">{@render amount(d.company, id, 'amount', t('fw.col_amount'))}</td>
-										<td class="num">{#if noVat(id)}—{:else}{@render amount(d.company, id, 'vat', t('fw.col_vat'))}{/if}</td>
+										<td class="num"><span class="cap small muted" aria-hidden="true">{t('fw.col_amount')}</span>{@render amount(d.company, id, 'amount', t('fw.col_amount'))}</td>
+										<td class="num"><span class="cap small muted" aria-hidden="true">{t('fw.col_vat')}</span>{#if noVat(id)}—{:else}{@render amount(d.company, id, 'vat', t('fw.col_vat'))}{/if}</td>
 									</tr>
 								{/each}
 							</tbody>
@@ -97,5 +97,41 @@
 	.boxno {
 		font-weight: 600;
 		margin-inline-end: 4px;
+	}
+	.cap {
+		display: none;
+	}
+	/* On a phone the box is named above its two fields. */
+	@media (max-width: 639px) {
+		.entry,
+		.entry tbody {
+			display: block;
+			min-width: 0;
+		}
+		.entry thead {
+			position: absolute;
+			clip-path: inset(50%);
+		}
+		.entry tr {
+			display: grid;
+			grid-template-columns: repeat(2, minmax(0, 1fr));
+			gap: var(--s1) var(--s2);
+			padding-block: var(--s2);
+		}
+		.entry td {
+			min-width: 0;
+			padding: 0;
+			border: 0;
+			text-align: start;
+		}
+		.entry td:first-child {
+			grid-column: 1 / -1;
+		}
+		.entry .cap {
+			display: block;
+		}
+		.entry .figure {
+			inline-size: 100%;
+		}
 	}
 </style>
