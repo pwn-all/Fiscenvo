@@ -606,7 +606,7 @@ Qualifying Group aggregation rules in Art. 3 of MD116 and MD302.
 
 ### Investment property held at fair value
 
-**Not modelled.** [MD 173/2025](https://mof.gov.ae/wp-content/uploads/2025/07/Ministerial-Decision-No.-173-of-2025-on-Depreciation-Adjustments-for-Investment-Properties-held-at-Fair-Value-for-the-Purposes-of-Federal-Decree-Law-No.-47.pdf)
+**Not modelled.** [MD 173/2025](https://web.archive.org/web/20251208100319/https://mof.gov.ae/wp-content/uploads/2025/07/Ministerial-Decision-No.-173-of-2025-on-Depreciation-Adjustments-for-Investment-Properties-held-at-Fair-Value-for-the-Purposes-of-Federal-Decree-Law-No.-47.pdf)
 Arts. 2–4 and 7 apply from periods beginning 1 January 2025. An accrual taxpayer using the realisation
 basis can elect irrevocably for all qualifying fair-value investment buildings, excluding land. Elect in the
 first applicable return holding such property, or the first return without Small Business Relief after using it.

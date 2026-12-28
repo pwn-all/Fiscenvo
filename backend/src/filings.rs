@@ -1227,7 +1227,9 @@ impl Inputs {
     /// effect by their date of supply: it owes the tax on those that were taxable (Executive Regulation Art. 7(4), (7)).
     /// One credited in full, or charged its VAT (`invoices::charge`), is answered.
     fn unregistered_sales(&self) -> Vec<&Stored> {
-        self.invoices.iter().filter(|s| self.unanswered.contains_key(&s.id)).collect()
+        let mut sales: Vec<&Stored> = self.invoices.iter().filter(|s| self.unanswered.contains_key(&s.id)).collect();
+        sales.sort_by_key(|s| tax_date(s));
+        sales
     }
 
     fn empty(period: Period) -> Self {

@@ -608,9 +608,16 @@ async fn cut_off(ceo: &mut Browser, db: &sqlx::PgPool, base: &str, body: Value) 
         assert!(n < 1000, "the draft never came");
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
-    // From here on it reaches no database any more.
+    // From here on it reaches no database any more: it ends there, or at the lock when it was past that.
     let closed = doomed.close();
-    common::kill_blocked(db, &name).await;
+    for n in 0.. {
+        if visit.is_finished() {
+            break;
+        }
+        assert!(n < 1000, "the visit never ended");
+        common::end_blocked(db, &name).await;
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
     closed.await;
     assert!(!visit.await.unwrap().is_success(), "the visit was cut off");
     number.rollback().await.unwrap();

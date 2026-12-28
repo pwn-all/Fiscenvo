@@ -1221,7 +1221,7 @@ async fn companies_of_one_name_and_their_instructions_stay_as_they_were() {
     // One without a TRN is the first of two rows with one; the second is a company of its own, in the check as in the
     // import.
     let pearl = |trn: Option<&str>| {
-        json!({ "kind": "business", "name": "Pearl", "trn": trn,
+        json!({ "kind": "business", "name": "Pearl", "legal_name": "Pearl LLC", "trn": trn,
                 "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
     };
     ceo.ok("POST", &format!("{base}/customers"), Some(pearl(None))).await;

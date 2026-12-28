@@ -886,8 +886,6 @@ SCR,<employer id, 13 digits>,<employer bank routing code>,<creation date YYYY-MM
   (the `EVP` record after an `EDR` with variable pay, "mandatory only if variable amount is provided"; its seven
   allowance columns in that order as [HSBC's WPS notice](http://connect-content.us.hsbc.com/hsbc_pcm/onetime/15_r45_uae_wps.html)
   lists them).
-- [Mashreq WPS file format](https://netbanking.mashreqbank.com/B001/WPS_File_Format_eng.html), via
-  search results; the page could not be fetched directly.
 - [WPS SIF validation guide (dev.to)](https://dev.to/monu180/check-a-uae-wps-salary-file-sif-in-python-before-the-bank-rejects-it-2m3b)
   and [peko.one](https://peko.one/ae/blogs/wps-payroll-and-hr/sif-file-format-uae).
 

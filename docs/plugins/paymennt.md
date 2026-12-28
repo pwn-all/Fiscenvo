@@ -60,12 +60,12 @@ Paymennt refunds that payment ([Refunds to the original payment](../PLUGINS.md#r
 
 - The plugin reads the checkout (`GET /mer/v2.0/checkout/{id}`): it must be `PAID` or `PARTIALLY_REFUNDED`
   and in the credit note's currency, otherwise the refund fails and nothing is sent. Then it asks
-  Paymennt's [refund API](https://github.com/paymennt/docs/blob/main/static/openapi/paymennt.yaml)
+  Paymennt's [refund API](https://github.com/paymennt/docs/blob/master/static/openapi/paymennt.yaml)
   (`POST /mer/v2.0/checkout/{id}/refund`, operation `refund-checkout`) with the amount as a decimal
   (`1500.50`), the currency, the credit note's reason as the required `note` ("Refund" without one) and
   Fiscenvo's refund id as `referenceId`. Full and partial refunds, several per checkout, within 90 days of
   the payment and while your Paymennt balance covers them
-  ([Paymennt: refunds](https://github.com/paymennt/docs/blob/main/guides/10-funds-and-payments/9-refunds.mdx)).
+  ([Paymennt: refunds](https://github.com/paymennt/docs/blob/master/guides/10-funds-and-payments/9-refunds.mdx)).
 - A success is `refunded` at once (Paymennt sends it to the card network immediately; it reaches the card
   in 1–5 working days); Fiscenvo's refund id is the refund's reference, as Paymennt gives a refund no id of
   its own. A refusal (400, 401, 403, 404: insufficient balance, too old, more than is left) fails it with

@@ -574,19 +574,20 @@ pub async fn named_pool(url: &str, name: &str) -> sqlx::PgPool {
     db
 }
 
+/// Ends the sessions of `name` that wait for a lock now; whether there were any.
+pub async fn end_blocked(db: &sqlx::PgPool, name: &str) -> bool {
+    let killed = sqlx::query(
+        "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() \
+         AND application_name = $1 AND wait_event_type = 'Lock'",
+    );
+    !killed.bind(name).fetch_all(db).await.unwrap().is_empty()
+}
+
 /// Waits until a session of `name` waits for a lock, and ends it there: what a request leaves behind when its server
 /// dies in the middle of it.
 pub async fn kill_blocked(db: &sqlx::PgPool, name: &str) {
     for _ in 0..500 {
-        let killed = sqlx::query(
-            "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() \
-             AND application_name = $1 AND wait_event_type = 'Lock'",
-        )
-        .bind(name)
-        .fetch_all(db)
-        .await
-        .unwrap();
-        if !killed.is_empty() {
+        if end_blocked(db, name).await {
             return;
         }
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;

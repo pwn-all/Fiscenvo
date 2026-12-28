@@ -149,15 +149,18 @@ async fn work_under_way_during_a_rotation_is_asked_to_try_again() {
     ceo.register("Aisha", &format!("race-open-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
     let profile = json!({ "legal_name": "Race Reading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
-                          "legal_id_authority": "DET", "vat_registered": false, "address": address });
+                          "legal_id_authority": "DET", "tin": "1001234567", "vat_registered": false, "address": address });
     let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
     let cid: Uuid = made["company"]["id"].as_str().unwrap().parse().unwrap();
     let base = format!("/api/companies/{cid}");
     let customer = json!({ "kind": "business", "name": "Palm Stores", "legal_name": "Palm Stores LLC", "legal_id": "7",
                            "legal_id_type": "TL", "legal_id_authority": "DET", "address": address });
     let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
-    let line = json!({ "name": "Work", "quantity": "1", "unit": "C62", "unit_price": "100.00", "vat_category": "O" });
-    let invoice = json!({ "customer_id": customer["id"], "lines": [line] });
+    let today = (time::OffsetDateTime::now_utc() + time::Duration::hours(4)).date().to_string();
+    let line = json!({ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100",
+                       "tax_category": "O" });
+    let invoice = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": today, "currency": "AED",
+                          "payment_means": "30", "transaction_flags": "00000000", "lines": [line] });
     let invoice = ceo.ok("POST", &format!("{base}/invoices"), Some(invoice)).await;
     let invoice = format!("{base}/invoices/{}", invoice["id"].as_str().unwrap());
     ceo.ok("POST", &format!("{invoice}/issue"), Some(json!({}))).await;
@@ -201,7 +204,6 @@ async fn work_under_way_during_a_rotation_is_asked_to_try_again() {
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
     hold.commit().await.unwrap();
-    let today = (time::OffsetDateTime::now_utc() + time::Duration::hours(4)).date().to_string();
     late.send(json!({ "date": today, "amount": "40.00", "method": "30" }).to_string()).unwrap();
     assert_eq!(rotation.await.unwrap(), StatusCode::OK);
     for answer in reads.into_iter().chain([write]) {

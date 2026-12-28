@@ -351,6 +351,7 @@ areas follow the app's menu:
 | Purchases and expenses | Expenses, the document inbox, received e-invoices, purchase orders, expense approvals, expense claims |
 | Inventory | Stock, locations, counts, transfers, valuation |
 | Point of sale | The till, register sessions and receipts |
+| AML and compliance cases | The money laundering register of dealers and brokers: its settings, cases and data packs |
 | CRM and contracts | Deals, notes, tasks, contracts, calls, AI outreach |
 | Projects and time | Projects, time entries, timesheets |
 | Files | The company's document store: folders, files and their versions, share, signature and document request links (a folder can narrow it further, 12.5) |
@@ -419,8 +420,10 @@ Rules:
 2. Next to the member, choose **Revoke access** and confirm.
 
 The person loses access at once. Fiscenvo then rotates the company key and re-encrypts all data, so an
-old copy of their key no longer works. Pending invitations must be sent again. There is no separate
-role change: to give someone a different role, revoke their access and invite them again.
+old copy of their key no longer works. Pending invitations must be sent again.
+
+To give someone a different role, open **Team**, choose **Role** next to the member, pick the new role and choose
+**Change role**.
 
 To make a member change their password, for example after a suspected compromise:
 
@@ -491,7 +494,7 @@ Rules, legal sources and limits: [ATTENDANCE.md](../ATTENDANCE.md).
 
 **People → Employees** keeps each employee's HR profile: job, department, manager, contract, contacts,
 documents, onboarding and offboarding steps and the assets given to them. Pay stays in **Payroll**. To let
-someone run HR without seeing pay, make them an admin and set their **Payroll** access to **None**.
+someone run HR without seeing pay, make them an admin and set their **Payroll** access to **No access**.
 Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 
 1. Add an employee in **People** (or hire an applicant): first the person and the job, then the **Pay** step,
@@ -669,7 +672,7 @@ Standalone cosmetics and nutritional supplements normally carry 5% (Cabinet Deci
 the catalogue price in percent (-10 is 10% off) and prices of single items from a quantity (for example AED 9.50
 from 10 units, AED 9 from 100), valid between two dates. Choose the list in a customer's form (**Price list**): its
 quotes, orders, invoices and recurring invoices take the list's price when you pick an item or change its quantity,
-and so does the till (also per register, in **POS settings**; without the network too). You can still change a price by
+and so does the till (also per register, in **Point of sale → Sessions and settings**; without the network too). You can still change a price by
 hand. If the customer's price could not be read, the line says so: press **Try again**, or confirm the price shown when
 you save. Issued documents
 keep their prices; a list that has expired or is archived falls back to the catalogue. A list in use cannot be
@@ -687,7 +690,7 @@ A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
 
 **Proforma.** On a quote or a sales order, **Proforma** downloads it as a *Proforma Invoice* (for an advance, a
 letter of credit or customs), and **Send** offers **Send as a proforma invoice**. It states that it is not a tax
-invoice and books nothing. **Copy proforma link** under *Share link* copies a customer link to the proforma (its own
+invoice and books nothing. **Copy proforma link** under **Customer link** copies a customer link to the proforma (its own
 link: the quote's link stays the quote).
 
 ### 4.3 Tax invoices
@@ -790,7 +793,7 @@ legacy version:
 - services, and goods sold with services, need a **Service accounting code**: enter it on the item (lines copy it) or
   on the invoice line. The readiness checklist lists the services without one;
 - a buyer's licence or registration number needs its type even for a buyer abroad: for a company number abroad choose
-  **Commercial/Trade licence** and enter the registry as the authority;
+  **Trade licence** and enter the registry as the authority;
 - an exempt discount or charge on the whole document needs its reason code;
 - metal scrap under the reverse charge and Taiwan Peppol IDs are not accepted, and a rare line whose amount the old
   validators round differently is refused before issue: change its quantity or price, or switch back to the current
@@ -801,7 +804,7 @@ If your provider refuses an e-invoice because it validates the other version, ch
 
 The dashboard and the bell remind you of the day to appoint your provider (for your phase: AED 50 million or more,
 under AED 50 million, or a Government Entity) until you record it, and of your mandatory date. Owners and admins are
-also emailed 90, 30 and 7 days before each date, once each, unless **Settings → Tax → Email reminders** is off.
+also emailed 90, 30 and 7 days before each date, once each, unless **Settings → Tax & filing → Email reminders** is off.
 
 To connect your ASP (owner or admin):
 
@@ -1032,7 +1035,7 @@ The VAT is in box 1 (or 4, or 5) of the return. The register disposes of the ass
 with the price as its proceeds, and books the gain or loss on that date (a van delivered in December and invoiced in
 January is December's); the price is not counted as sales. A credit note for the whole invoice brings the asset back
 on its date, and its depreciation goes on. In the register itself you record only an asset scrapped or written off,
-with no proceeds. Disposals recorded with a price before this change stay as they were.
+with no proceeds. A disposal that has a price keeps it.
 
 Selling or returning an asset changes the asset register, so it needs full access to **Accounting**: a member
 without it cannot save, issue or credit such an invoice, and the line says so.
@@ -1159,7 +1162,7 @@ note's, quote's and order's total in English and Arabic below its totals ("… D
    only when the cheque clears. For rent or instalments, tick **Several cheques**: give the first number, the first date
    and every how many months they fall; each cheque settles its share of the invoice.
    A cheque like one still open (the same number, bank, party and amount) is asked about first.
-3. A **security cheque** (a guarantee) settles and posts nothing; **Return** it at the end.
+3. A **security cheque** (a guarantee) settles and posts nothing; choose **Return the cheque** at the end.
 4. On or after its date, **Deposit** it. When the bank statement shows it, the reconciliation suggests the cheque by
    its number (a deposit with the number and exact amount is matched on import by itself). Without bank statements,
    **Mark as cleared**.
@@ -1488,7 +1491,7 @@ contact never lifts a hold.
 
 ### 4.14 Point of sale: loyalty points and card refunds
 
-- **Loyalty points.** In **POS settings → Loyalty points**, set the points a customer earns per AED, the value of a
+- **Loyalty points.** In **Point of sale → Sessions and settings → Loyalty points**, set the points a customer earns per AED, the value of a
   point and, optionally, how many months points last. A customer chosen at the till earns points and can pay with
   them (**Points**); a refund takes back the points the sale earned, or refunds the money **As points**. The value of
   points earned, as their share of the sale's price, waits as a liability (account 2400) until they are used or expire. Offline sales and the walk-in
@@ -1587,13 +1590,13 @@ A check stays with the supplier it was made of: when you change the TRN on a pro
    to the check. The card shows until when the check is valid and what the supplier's purchases need.
 2. On a purchase that needs it, open **Checks before input tax** and record the supply's checks: why this
    supplier, the price, its licensed activity, the goods' origin, unusual payments or cash with their reason.
-3. In **Settings → Tax → Supplier verification policy**, an owner or admin names who implements, reviews and
+3. In **Settings → Tax & filing → Supplier verification policy**, an owner or admin names who implements, reviews and
    supervises the checks and describes their responsibilities.
 4. When your bank is connected in **Bank → Bank feeds** and it offers IBAN verification, **Verify with your bank**
    on the Supplier checks card asks your bank whether the supplier's UAE IBAN has an account and whose it is. The
    answer is kept as evidence and printed in the register; another holder or no account shows a warning on the
    supplier and its purchases, which still go ahead. It supports the bank confirmation above AED 375,000 but does not
-   tick it for you. Owners and admins can turn these checks off in **Settings** (Supplier verification policy:
+   tick it for you. Owners and admins can turn these checks off in **Settings → Tax & filing** (Supplier verification policy:
    **Verify IBANs with the bank**), since a bank may charge for each.
 
 The VAT return warns about input tax from purchases that are not verified yet (**Input VAT from suppliers or
@@ -2387,8 +2390,8 @@ Fiscenvo checks the period's data and lists what it finds:
 
 Each change names the return as your screen shows it. If another member saved, approved or reopened it meanwhile,
 or the figures changed since your screen showed them (an invoice issued in the period), your change is not made:
-the return is shown as it is now, with a message, so you check it and try again. The same holds for **Submit** and
-**Mark filed**: the approval your screen shows is the one filed.
+the return is shown as it is now, with a message, so you check it and try again. The same holds for **Submit to tax integrator** and
+**Mark as filed**: the approval your screen shows is the one filed.
 
 If data changes after approval, the return shows "Figures changed after approval. Reopen and approve
 again before filing." An owner or admin chooses **Reopen**, and the return goes back to **Open**.
@@ -2618,7 +2621,7 @@ its TRN with the FTA's TRN verification tool. On the customer, under **VAT rules
 verified on** and the **Reverse charge declarations received** (the goods, the date, until when); attach the signed
 copies to the customer in Files. The dates must be earlier than the supply day. When you change a customer’s
 TRN, save it and record fresh verification and declarations for that registration. Metal scrap is declared for each supply: the invoice asks for the date its declarations
-were received. Without them Fiscenvo refuses to issue the line (charge 5% instead), unless **Settings → Tax → Reverse
+were received. Without them Fiscenvo refuses to issue the line (charge 5% instead), unless **Settings → Tax & filing → Reverse
 charge sales without declarations** is set to flag them in the VAT return. Metal scrap supplied before 14 January 2026 and
 electronic devices before 30 October 2023 are always taxed at 5%. Record the declarations you give your own
 suppliers on the supplier.
@@ -2737,7 +2740,7 @@ Supplier checks help show that you could not have known of tax evasion in the su
 For an individual you can record a phone call before supply. A trade licence, online map and bank
 IBAN letter can support the company, premises and account checks respectively (FTA VATP048).
 
-**Settings → Tax → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
+**Settings → Tax & filing → Keep input VAT out of box 9 until the supplier and the supply are verified** (off by default)
 makes the VAT return wait for the supplier and supply checks of FTA Decision 13/2026: the input VAT of a purchase
 that needs them stays out of box 9 until they are complete, and comes back in the first open return due after that.
 A filed return never changes. A bill to be paid in cash above AED 100,000 claims no input VAT until it is paid another
@@ -2760,7 +2763,7 @@ the return in which the purchase is released claims it.
 5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
    period in every member.
 
-When the members have different owners, an owner of each other member can open **Settings → Tax → VAT group return**
+When the members have different owners, an owner of each other member can open **Settings → Tax & filing → VAT group return**
 in that company and tick **Let the representative prepare the group return**: the representative's accountants (and
 its API tokens) can then prepare and file the group return and FAF without that owner signed in. Untick it to end it
 at any time.
@@ -3773,12 +3776,12 @@ company's key.
 
 ### 14.1 Get access
 
-1. Ask an owner or admin to invite you with the **Viewer** role (2.6).
+1. Ask an owner or admin to invite you as **Auditor (read-only)** with the last day of your work (2.6).
 2. Create your account, confirm your email and set up two-step sign-in.
 
-A viewer can read everything except payroll, and cannot change anything. If the audit needs the salary
-totals in the books, ask the owner or an admin for payroll **Totals only** (3, "Access per area"). A
-viewer cannot download the FAF, open the audit log, or make the CSV exports and the full backup. Ask the
+An auditor reads what a viewer reads, everything except payroll, and cannot change anything. If the audit needs the salary
+totals in the books, ask the owner or an admin for payroll **Totals only** (3, "Access per area"). You
+cannot download the FAF, open the audit log, or make the CSV exports and the full backup. Ask the
 company for those.
 
 ### 14.2 What to request
@@ -3789,7 +3792,7 @@ company for those.
 | VAT returns with filing references | Any member | **Tax → Returns**; **Export JSON**, **Export CSV**, **XLSX** or **XML** |
 | VAT summary report | Any member | **Tax → VAT summary report** |
 | Trial balance, general ledger, profit and loss, balance sheet | Any member (payroll for owner, admin and members given payroll totals) | **Accounting → Reports** |
-| Audit log | Owner or admin (latest 100); the operator (full history) | **Team → Audit log** |
+| Audit log | Owner or admin; the operator | **Team → Audit log** (**Load older entries** goes further back) |
 | Invoices, credit notes and expenses | Accountant and above | **Settings → Import / Export** (CSV) |
 
 ### 14.3 Confirm the build

@@ -1161,7 +1161,8 @@ async fn a_received_invoice_matches_what_is_of_its_own_supplier() {
     let buyer = company(&mut ceo, "Falcon Trading LLC", "100765432100003").await;
     let trn = "100123456700003";
     for name in ["Oasis Paper LLC", "Palm Paper LLC"] {
-        ceo.ok("POST", &format!("{buyer}/suppliers"), Some(json!({ "name": name, "trn": trn }))).await;
+        let member = json!({ "name": name, "trn": trn, "allow_duplicate": true });
+        ceo.ok("POST", &format!("{buyer}/suppliers"), Some(member)).await;
     }
     let order = json!({ "supplier": { "name": "Oasis Paper LLC", "trn": trn, "country": "AE" }, "issue_date": "2026-12-01",
         "currency": "AED", "lines": [{ "description": "A4 paper, box", "quantity": "100", "unit_code": "C62",
@@ -1245,7 +1246,8 @@ async fn a_corrected_currency_finds_its_advance() {
     let trn = "100123456700003";
     let mut advances = Vec::new();
     for name in ["Oasis Paper LLC", "Palm Paper LLC"] {
-        ceo.ok("POST", &format!("{buyer}/suppliers"), Some(json!({ "name": name, "trn": trn }))).await;
+        let member = json!({ "name": name, "trn": trn, "allow_duplicate": true });
+        ceo.ok("POST", &format!("{buyer}/suppliers"), Some(member)).await;
         let advance = json!({ "date": "2026-12-02", "supplier_name": name, "supplier_trn": trn, "description": "Advance",
             "category": "supplier_advance", "currency": "USD", "exchange_rate": "3.6725", "net_amount": "100",
             "vat_amount": "0", "treatment": "out_of_scope", "payment_method": "bank_transfer" });

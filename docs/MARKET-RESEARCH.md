@@ -59,7 +59,6 @@ Vendor pricing and feature pages: [Zoho](https://www.zoho.com/ae/books/pricing/)
 [Daftra](https://www.daftra.com/en/plans), [Naqood](https://naqood.ae/compare/).
 Reviews and analysis: [Capterra – Zoho Books](https://www.capterra.com/p/163115/Zoho-Books/reviews/),
 [Software Finder – Wafeq](https://softwarefinder.com/accounting-software/wafeq/reviews),
-[Xero community – Arabic](https://community.xero.com/developer/discussion/4004547),
 [Khaleej Times – Odoo hosting](https://www.khaleejtimes.com/business/odoo-extends-cloud-hosting-from-googles-saudi-arabia-data-centre-in-dammam),
 [Zoho UAE data centres](https://tbreak.com/zoho-uae-data-centres-dubai-abu-dhabi-launch/),
 [ASP pricing guide](https://trustbill.ae/en/blog/uae-e-invoicing-cost-pricing-guide),
@@ -109,7 +108,7 @@ differ, this section is newer.
 | Since | QuickBooks Online began service in 2000 | [Intuit investors](https://investors.intuit.com/news-events/press-releases/) |
 | E-invoicing | "Built into QuickBooks… Subject to launch and plan eligibility". The ASP is Fonoa; "Intuit International LLC is not an Accredited Service Provider". Price and a choice of ASP: **?** | [E-invoicing](https://quickbooks.intuit.com/ae/e-invoicing/) |
 | Arabic | Arabic interface in the international (Global) product. Arabic invoices: **?** The UAE FAQ and a 2024 staff reply disagree | [Language support](https://quickbooks.intuit.com/learn-support/en-global/help-article/account-management/intuit-quickbooks-online-language-support/L98iAidx5_ROW_en) |
-| Hosting | AWS; UAE region: **?** | [Privacy and security](https://quickbooks.intuit.com/learn-support/en-us/help-article/security-privacy/privacy-security-quickbooks/L7q2gUqfM_US_en_US), [UAE privacy](https://quickbooks.intuit.com/ae/privacy/) |
+| Hosting | AWS; UAE region: **?** | [UAE privacy](https://quickbooks.intuit.com/ae/privacy/) |
 | Users and currencies | Simple Start 1, Essentials 3, Plus 5, Advanced 25 users; multi-currency from Essentials. AED prices were not shown on the live page: **?** | [Pricing](https://quickbooks.intuit.com/ae/pricing/) |
 | Bank feeds | Five major UAE banks listed | [Bank feeds](https://quickbooks.intuit.com/ae/bank-feeds/) |
 | Apps | "Supported Apps 750+". UAE gateway apps: **?** (the app store needs JavaScript) | [Accounting software](https://quickbooks.intuit.com/ae/accounting-software/) |

@@ -5955,7 +5955,11 @@ async fn sales_made_before_a_backdated_registration_are_declared() {
 #[tokio::test]
 async fn a_sale_before_the_registration_waits_until_its_charge_is_issued() {
     let Some((_, mut b, base, _)) = setup(false).await else { return };
+    let mut profile = b.ok("GET", &base, None).await["profile"].clone();
+    profile["tin"] = json!("1001234567");
+    b.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
     let buyer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                        "legal_id": "55", "legal_id_type": "TL", "legal_id_authority": "DET",
                         "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
     let buyer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
     let line = |name: &str, price: &str| {
