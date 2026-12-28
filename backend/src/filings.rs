@@ -6145,6 +6145,14 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             }
         }
     }
+    // The tax years of members a VAT group's return takes over were not listed on older approvals; what they come to is in
+    // the boxes.
+    if kind == "vat"
+        && approved.get("member_years").is_none()
+        && let Some(l) = live.as_object_mut()
+    {
+        l.remove("member_years");
+    }
     // A VAT return approved when boxes 9 and 10 held only the recovered share of the net value keeps those amounts: the
     // rule changed, not the books.
     if kind == "vat"
@@ -10432,6 +10440,8 @@ mod tests {
         assert!(changed_since("ct", &then, &taxed), "the computation is compared whole");
         // A VAT return's optional part that appears is a change (`input_vat`, `bad_debt_relief` carry amounts).
         assert!(changed_since("vat", &approved, &json!({ "tax_due": "10.00", "bad_debt_relief": [] })));
+        let listed = |due: &str| json!({ "tax_due": due, "member_years": [{ "adjustment": "0.00" }] });
+        assert!(!changed_since("vat", &approved, &listed("10.00")) && changed_since("vat", &approved, &listed("9.00")));
         // Approved before boxes 9 and 10 held the full net value: only their amounts may differ.
         let boxes = |nine: &str, vat: &str| json!([{ "box": "9", "amount": nine, "vat": vat }, { "box": "10", "amount": nine, "vat": "1", "adjustment": null }]);
         let old = json!({ "boxes": boxes("50.00", "2.50") });
