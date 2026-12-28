@@ -212,6 +212,22 @@ pub struct Check {
 }
 
 impl Check {
+    /// Made of the legal supplier that `trn` and `name` name (Decision 13/2026 Art. 3: the supplier's own identity): the
+    /// same TRN; where one of the two has none, the same name, on the bill or on the `profile` it is linked to (a bill may
+    /// carry a trading name). A profile that names another supplier since does not take its checks along.
+    fn of(&self, trn: Option<&str>, name: &str, profile: Option<&Profile>) -> bool {
+        match (self.data.supplier_trn.as_deref(), trn) {
+            (Some(checked), Some(trn)) => checked == trn,
+            _ => {
+                let checked = v::fold(&self.data.supplier_name);
+                // Kept without a name: made before checks recorded whom they were of.
+                checked.is_empty()
+                    || checked == v::fold(name)
+                    || profile.is_some_and(|p| v::fold(&p.data.name) == checked)
+            }
+        }
+    }
+
     /// Covers a purchase dated `day`: complete to `need` and not expired by then. One made after the purchase, before
     /// its input tax is deducted, covers it too (Art. 2: "before deduction").
     fn covers(&self, day: Date, need: Level) -> bool {
@@ -623,6 +639,13 @@ impl Assessor {
         self.group_days.iter().any(|(a, b)| *a <= day && day <= *b)
     }
 
+    /// The checks on profile `sid` of the supplier purchase `d` names: its TRN and name on the bill.
+    fn checks_of<'a>(&'a self, sid: Uuid, d: &'a ExpenseData) -> impl Iterator<Item = &'a Check> {
+        let theirs = self.checks.iter().filter(move |c| c.supplier_id == sid);
+        let profile = self.profiles.iter().find(|p| p.id == sid);
+        theirs.filter(move |c| c.of(d.supplier_trn.as_deref(), &d.supplier_name, profile))
+    }
+
     pub fn assess(&self, id: Uuid, d: &ExpenseData) -> Assessment {
         let profile = profile_of(&self.profiles, d);
         let key = key(&self.profiles, d);
@@ -648,8 +671,7 @@ impl Assessor {
         };
         let facts = facts(profile, d);
         let sid = d.supplier_id.or_else(|| profile.map(|p| p.id));
-        let covered =
-            |sid: Uuid| self.checks.iter().any(|c| c.supplier_id == sid && day.is_some_and(|x| c.covers(x, need)));
+        let covered = |sid: Uuid| self.checks_of(sid, d).any(|c| day.is_some_and(|x| c.covers(x, need)));
         // A bill the cash limit took claims it once paid another way (`ExpenseData::claimed_parts`).
         let vat = d
             .claimed_parts()
@@ -683,7 +705,7 @@ impl Assessor {
         let day = v::parse_date(&d.date)?;
         let sid = d.supplier_id.or_else(|| profile_of(&self.profiles, d).map(|p| p.id));
         let supplier = sid.and_then(|id| {
-            let covering = self.checks.iter().filter(|c| c.supplier_id == id && c.covers(day, a.need));
+            let covering = self.checks_of(id, d).filter(|c| c.covers(day, a.need));
             covering.filter_map(|c| v::parse_date(&c.data.performed_on)).min()
         });
         let uae = time::macros::offset!(+4);
@@ -712,7 +734,10 @@ impl Assessor {
         } else {
             ("from_10000", Level::Standard)
         };
-        let mine = || self.checks.iter().filter(|c| c.supplier_id == p.id && c.data.level() > Level::None);
+        let mine = || {
+            let ours = self.checks.iter().filter(|c| c.supplier_id == p.id && c.data.level() > Level::None);
+            ours.filter(|c| c.of(p.data.trn.as_deref(), &p.data.name, None))
+        };
         let level = mine().filter(|c| c.covers(today, Level::Standard)).map(|c| c.data.level()).max();
         let sufficient = level.is_some_and(|l| l >= need);
         let last = mine()
@@ -1334,7 +1359,12 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let p = crate::suppliers::load(&st, &ctx, id).await?;
-    let d = prepared(&st, &ctx, &p, d).await?;
+    let mut d = prepared(&st, &ctx, &p, d).await?;
+    // A correction stays a check of the supplier it was made of, whatever the profile says now.
+    let old = load_checks(&st, &ctx, Some(id)).await?.into_iter().find(|c| c.id == check);
+    if let Some(old) = old.filter(|c| !c.data.supplier_name.is_empty()) {
+        (d.supplier_name, d.supplier_trn) = (old.data.supplier_name, old.data.supplier_trn);
+    }
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, &ctx, "supplier_checks", check, &d).await?;
     // A correction may move its date: its expiry is reminded of again (`remind`).
@@ -1741,6 +1771,48 @@ mod tests {
         let x = a.assess(Uuid::now_v7(), &p);
         assert_eq!((x.need, x.supplier_ok, x.at_risk()), (Level::Standard, true, false));
         assert_eq!(a.verified_on(&x, &p), Some(d("2026-10-20")));
+    }
+
+    /// A profile whose name and TRN were replaced by its successor's: the checks stay those of the supplier they were made
+    /// of. Its old bills keep them, a bill of the successor needs one of its own.
+    #[test]
+    fn a_check_belongs_to_the_supplier_it_was_made_of() {
+        let id = Uuid::now_v7();
+        let at = OffsetDateTime::UNIX_EPOCH;
+        let supplier = |name: &str, trn: &str| crate::suppliers::SupplierData {
+            name: name.into(),
+            trn: Some(trn.into()),
+            ..Default::default()
+        };
+        let (old, new) = ("100000000001003", "100000000002003");
+        let of = |name: &str, trn: Option<&str>| {
+            let mut c = check(id, "2026-10-01", false);
+            (c.data.supplier_name, c.data.supplier_trn) = (name.into(), trn.map(Into::into));
+            c
+        };
+        let assessor = |checks: Vec<Check>| Assessor {
+            profiles: vec![Profile { id, data: supplier("Beta LLC", new), created_at: at, updated_at: at }],
+            checks,
+            volumes: HashMap::new(),
+            group_days: vec![],
+        };
+        let bill = |name: &str, trn: Option<&str>| {
+            purchase(|e| {
+                (e.supplier_id, e.supplier_name, e.supplier_trn) = (Some(id), name.into(), trn.map(Into::into));
+            })
+        };
+        let ok = |a: &Assessor, d: &ExpenseData| a.assess(Uuid::now_v7(), d).supplier_ok;
+        let a = assessor(vec![of("Alpha LLC", Some(old))]);
+        assert!(ok(&a, &bill("Alpha LLC", Some(old))), "the old supplier's bill keeps its check");
+        assert!(!ok(&a, &bill("Beta LLC", Some(new))), "the successor was never checked");
+        assert!(!ok(&a, &bill("Alpha LLC", Some(new))), "another TRN is another supplier, whatever its name");
+        let today = d("2026-10-20");
+        assert!(a.cover(&a.profiles[0], today).level.is_none(), "nor does its page show the old check");
+        let a = assessor(vec![of("Alpha LLC", Some(old)), of("Beta LLC", Some(new))]);
+        assert!(ok(&a, &bill("Alpha LLC", Some(old))) && ok(&a, &bill("Beta LLC", Some(new))));
+        // Checked before it had a TRN, and billed under a trading name: the profile still names it.
+        let a = assessor(vec![of("Beta LLC", None)]);
+        assert!(ok(&a, &bill("Beta Trading", Some(new))));
     }
 
     /// Above AED 375,000 the enhanced check is what counts (Art. 3(4)): a newer standard one does not hide that the

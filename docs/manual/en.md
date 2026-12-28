@@ -1569,6 +1569,8 @@ supply under AED 10,000 excluding VAT needs no checks unless the supplier's supp
 months, and above AED 375,000 the supplier check also needs a bank's confirmation and a review of public sources.
 Replacing a supplier profile keeps turnover for the same TRN. Record fresh checks on the new profile.
 
+A check stays with the supplier it was made of: when you change the TRN on a profile, record a new check.
+
 1. On the supplier's page, under **Supplier checks**, choose **Record a check** and answer the five steps
    (identity, place of business, risks, bank and public sources, review). Then attach the documents you checked
    to the check. The card shows until when the check is valid and what the supplier's purchases need.
@@ -2300,13 +2302,18 @@ The amounts go into the box's Amount and VAT columns, as the FTA's returns guide
 - a lower tax of AED 10,000 or less: this return takes it, a voluntary disclosure is optional (information);
 - found while an earlier return was not due yet: it belongs in that return.
 
+Errors that raise the tax of one return add up: what a filed return corrected already counts towards the AED 10,000.
+Another error of the same box can always be corrected or disclosed; the disclosure shows what was corrected before. A VAT
+group's errors are corrected by the group, your company's own by your company.
+
 The return cannot be approved while a correction needs a voluntary disclosure: remove it and disclose it on
 EmaraTax.
 
 **Income outside invoices.** Income you post straight from a bank line to an income account (for example
-deposit interest to 4100 Other income) is in the return too: in box 5 when exempt (the default), box 4 when
-zero-rated, or in no box when out of scope (dividends, insurance payouts). Choose the treatment when you post the
-line. A standard-rated sale needs a tax invoice: issue it and match the line. Journal entries cannot post to the
+interest on a loan you gave to 4100 Other income) has a VAT treatment: out of scope, in no box (the default: interest your
+bank pays you, dividends, insurance payouts), exempt in box 5 (interest on loans you give) or zero-rated in box 4. Choose
+it when you post the line. When the return says bank lines are exempt because no treatment was chosen, open each one, undo
+it and post it again with the right one. A standard-rated sale needs a tax invoice: issue it and match the line. Journal entries cannot post to the
 VAT accounts 1300 and 2100, because the return could not show that VAT.
 
 ### 6.4 Data checks
@@ -2505,7 +2512,8 @@ services), only the VAT on costs for your taxable supplies is recoverable.
 
 1. An owner or admin opens **Settings → Tax & filing → Input VAT recovery** and answers **Yes, exempt supplies
    too**. If the FTA approved another percentage for you, enter its reference, the percentage and the first day
-   it applies.
+   it applies. For a renewed approval enter its own first day: earlier periods keep the one they had, listed under
+   **Earlier approvals**.
 2. On each purchase, choose what it is **used for**: taxable supplies only (VAT recovered), exempt supplies only
    (VAT not recovered, part of the cost), or both (shared costs).
 3. The VAT return recovers the shared costs' VAT at the period's percentage, rounded to a whole number, and shows
@@ -2592,7 +2600,8 @@ verified on** and the **Reverse charge declarations received** (the goods, the d
 copies to the customer in Files. The dates must be earlier than the supply day. When you change a customer’s
 TRN, save it and record fresh verification and declarations for that registration. Metal scrap is declared for each supply: the invoice asks for the date its declarations
 were received. Without them Fiscenvo refuses to issue the line (charge 5% instead), unless **Settings → Tax → Reverse
-charge sales without declarations** is set to flag them in the VAT return. Record the declarations you give your own
+charge sales without declarations** is set to flag them in the VAT return. Metal scrap supplied before 14 January 2026 and
+electronic devices before 30 October 2023 are always taxed at 5%. Record the declarations you give your own
 suppliers on the supplier.
 
 ### 6.11 Exports
@@ -2603,7 +2612,8 @@ declaration of a customs suspension. On the issued export invoice, the **Export 
 **Add evidence** records the date the goods left and the documents (attach the files to the invoice), and an extension
 the FTA allowed; goods that left after the deadline are taxed all the same. The bell reminds you from day 60. Past the
 deadline without evidence, the VAT return flags the export:
-it is taxed at 5% (**Charge 5%** drafts a debit note). For excise goods the same evidence makes the export's excise
+it is taxed at 5%: **Charge 5%** issues a credit note for the zero-rated goods and a debit note for the same price plus
+the VAT, so the customer owes the VAT more and nothing twice. For excise goods the same evidence makes the export's excise
 deductible. In the invoice editor, an export can also carry its customs declaration, its Incoterms rule and each good's
 country of origin for the e-invoice.
 
@@ -2696,7 +2706,13 @@ expenses expected above AED 187,500 in the following 30 days qualify for volunta
 mandatory deregistration on low turnover. The forecast
 counts sales recorded for the next 30 days, including draft invoices. If a commitment such as a signed contract
 established the expectation earlier, record the date in the company's tax details. The registration deadline
-runs from the first trigger, even once the sale date passes.
+runs from the first trigger, even once the sale date passes, and moves to the next business day from a weekend or holiday.
+In a VAT group the representative's card counts all members together.
+
+**Registered with effect from an earlier day?** The first return lists the sales you billed without VAT since that day.
+For each choose what it was: taxable with the VAT inside the price, taxable with the VAT on top, zero-rated, exempt, or
+outside the scope. **Declare them** issues a credit note and a debit note for the first four, dated today; the tax counts in
+this return. You can approve it once every sale has an answer.
 
 Supplier checks help show that you could not have known of tax evasion in the supply chain.
 For an individual you can record a phone call before supply. A trade licence, online map and bank

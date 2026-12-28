@@ -545,7 +545,9 @@ pub(crate) fn charged_exports<'a>(
             for debit in debits {
                 count(debit, "S", -Decimal::ONE);
             }
-            (!remaining.is_empty() && remaining.values().all(|(q, v)| *q <= Decimal::ZERO && *v <= Decimal::ZERO))
+            // A fils or two of a discount shared with a delivery service is rounding.
+            let fils = Decimal::new(2, 2);
+            (!remaining.is_empty() && remaining.values().all(|(q, v)| *q <= Decimal::ZERO && *v <= fils))
                 .then_some(sale.id)
         })
         .collect()
@@ -770,16 +772,17 @@ pub(crate) async fn tax_free_check(st: &AppState, ctx: &CompanyCtx, s: &Stored) 
     Ok(())
 }
 
-/// What a tag covers in AED: the net of standard-rated goods lines but `excluded` items.
+/// What a tag covers in AED: the net of standard-rated goods lines but `excluded` items, with their share of the document's
+/// discounts and charges.
 pub fn tax_free_value(doc: &invoices::InvoiceDoc, excluded: &[Uuid]) -> Decimal {
     let t = doc.totals();
     doc.input
         .lines
         .iter()
-        .zip(&t.lines)
+        .zip(doc.line_values_by_category(&t))
         .filter(|(l, _)| l.tax_category == "S" && l.item_type != "S")
         .filter(|(l, _)| !l.item_id.is_some_and(|i| excluded.contains(&i)))
-        .map(|(_, lt)| lt.net_aed)
+        .map(|(_, value)| value)
         .sum()
 }
 
@@ -881,7 +884,7 @@ async fn register(
                 } else {
                     "open"
                 };
-                let value: Decimal = s.doc.totals().lines.iter().map(|l| l.net_aed).sum();
+                let value: Decimal = s.doc.line_values_by_category(&s.doc.totals()).iter().sum();
                 rows.push(vec![
                     crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
                     opt(&s.number),
@@ -1324,6 +1327,11 @@ mod tests {
     fn a_tax_free_tag_counts_goods_excluding_vat() {
         let mut s = sale("250", "S", "G");
         assert_eq!(super::tax_free_value(&s.doc, &[]), d("250.00"));
+        // 300 less 100 on the document: 200 and its 10 of VAT, below the minimum.
+        let mut less = sale("300", "S", "G");
+        less.doc.input.adjustments =
+            vec![crate::calc::Adjustment { amount: Some(d("100")), tax_category: "S".into(), ..Default::default() }];
+        assert_eq!(super::tax_free_value(&less.doc, &[]), d("200.00"));
         let item = Uuid::new_v4();
         s.doc.input.lines[0].item_id = Some(item);
         assert!(super::tax_free_value(&s.doc, &[item]).is_zero());

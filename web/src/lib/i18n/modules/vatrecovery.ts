@@ -152,7 +152,9 @@ export const en = {
 	'vc.note': 'What was wrong',
 	'vc.add': 'Add a correction',
 	'vc.remove': 'Remove',
-	'v.vat_account': 'VAT accounts are booked by invoices and purchases only (1300, 2100); VAT paid to the FTA is a bank line on 2100. One opening journal, dated before the first document or bank line of your own, may bring over the VAT of earlier periods'
+	'v.vat_account': 'VAT accounts are booked by invoices and purchases only (1300, 2100); VAT paid to the FTA is a bank line on 2100. One opening journal, dated before the first document or bank line of your own, may bring over the VAT of earlier periods',
+	'vr.renew_hint': 'For a renewed approval enter its own first day: the periods before it keep the approval they had.',
+	'vr.earlier': 'Earlier approvals',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -302,5 +304,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'vc.note': 'ما الخطأ',
 	'vc.add': 'إضافة تصحيح',
 	'vc.remove': 'إزالة',
-	'v.vat_account': 'تُقيَّد حسابات ضريبة القيمة المضافة (1300، 2100) من خلال الفواتير والمشتريات فقط؛ وتُسجل الضريبة المدفوعة إلى الهيئة الاتحادية للضرائب كبند مصرفي في الحساب 2100. ويجوز لقيد افتتاحي واحد، بتاريخ يسبق أول مستند أو بند مصرفي لديك، أن يُرحّل ضريبة الفترات السابقة'
+	'v.vat_account': 'تُقيَّد حسابات ضريبة القيمة المضافة (1300، 2100) من خلال الفواتير والمشتريات فقط؛ وتُسجل الضريبة المدفوعة إلى الهيئة الاتحادية للضرائب كبند مصرفي في الحساب 2100. ويجوز لقيد افتتاحي واحد، بتاريخ يسبق أول مستند أو بند مصرفي لديك، أن يُرحّل ضريبة الفترات السابقة',
+	'vr.renew_hint': 'عند تجديد الموافقة أدخل يومها الأول: تحتفظ الفترات السابقة له بالموافقة التي كانت سارية عليها.',
+	'vr.earlier': 'الموافقات السابقة',
 };

@@ -1754,6 +1754,7 @@ async fn api_token_scopes() {
         "override",
         "correct",
         "reissue",
+        "charge-vat",
         "peppol-check",
         "iban-check",
     ];

@@ -81,8 +81,11 @@ pub struct Settings {
     /// (`ledger::Rules::credited`; `over_year_end`).
     #[serde(skip)]
     pub rules_from: Option<Date>,
-    /// An FTA approval to recover residual input tax at another percentage.
+    /// An FTA approval to recover residual input tax at another percentage: the latest.
     pub special: Option<Special>,
+    /// The approvals before it, each with the days it held (`keep_approvals`): the returns of those days keep them.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub earlier_special: Option<Vec<Special>>,
     /// Tax years that end early (Art. 55(4)-(5), 58(13)).
     pub year_ends: Vec<YearEnd>,
     /// The actual use measured for a tax year (Art. 55(11)).
@@ -173,6 +176,7 @@ impl Settings {
         if let Some(s) = &mut self.special {
             s.reference = s.reference.trim().to_string();
             s.until = s.until.take().map(|u| u.trim().to_string()).filter(|u| !u.is_empty());
+            s.from = s.from.trim().to_string();
         }
     }
 
@@ -228,30 +232,63 @@ impl Settings {
                 None => {}
             }
         }
-        if let Some(s) = &self.special {
+        let earlier = self.earlier_special.iter().flatten();
+        if earlier.clone().count() > 50 {
+            e.add("earlier_special", "too_many");
+        }
+        // Each with the day it ends, before the next one starts.
+        let mut next = self.special.as_ref().and_then(|s| v::parse_date(&s.from));
+        let rows = earlier.enumerate().map(|(i, s)| (format!("earlier_special.{i}"), s));
+        for (at, s) in self.special.iter().map(|s| ("special".to_string(), s)).chain(rows) {
+            let field = |name: &str| format!("{at}.{name}");
             if !KINDS.contains(&s.kind.as_str()) {
-                e.add("special.kind", "invalid");
+                e.add(field("kind"), "invalid");
             }
-            e.text("special.reference", &s.reference, 1, 100);
-            e.decimal("special.percent", s.percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 0);
+            e.text(&field("reference"), &s.reference, 1, 100);
+            e.decimal(&field("percent"), s.percent, Decimal::ZERO, Decimal::ONE_HUNDRED, 0);
             let from = v::parse_date(&s.from);
             match from {
-                None => e.add("special.from", if s.from.is_empty() { "required" } else { "invalid_date" }),
-                Some(d) if d.day() != 1 => e.add("special.from", "invalid"), // VAT periods start on the 1st
+                None => e.add(field("from"), if s.from.is_empty() { "required" } else { "invalid_date" }),
+                Some(d) if d.day() != 1 => e.add(field("from"), "invalid"), // VAT periods start on the 1st
                 _ => {}
             }
             match (s.until.as_deref().map(v::parse_date), from) {
-                (Some(None), _) => e.add("special.until", "invalid_date"),
-                (Some(Some(u)), Some(f)) if u < f => e.add("special.until", "out_of_range"),
+                (Some(None), _) => e.add(field("until"), "invalid_date"),
+                (Some(Some(u)), Some(f)) if u < f => e.add(field("until"), "out_of_range"),
+                (None, _) if at != "special" => e.add(field("until"), "required"),
+                (Some(Some(u)), _) if at != "special" && next.is_some_and(|n| n <= u) => {
+                    e.add(field("until"), "out_of_range")
+                }
                 _ => {}
             }
+            next = from.or(next);
         }
         e.finish()
     }
 
     /// The special method that applies to the VAT period starting on `start`, if any.
     fn special_for(&self, start: Date) -> Option<&Special> {
-        self.special.as_ref().filter(|s| s.covers(start))
+        self.special.iter().chain(self.earlier_special.iter().flatten()).find(|s| s.covers(start))
+    }
+
+    /// Keeps the approval `before` had for the days until the new one starts, the latest first: a renewal for later periods
+    /// leaves the returns of the old one alone. One that starts on or before it replaces it. The earlier ones stay as they
+    /// were unless sent.
+    fn keep_approvals(&mut self, before: &Settings) {
+        let mut kept = self.earlier_special.take().or_else(|| before.earlier_special.clone()).unwrap_or_default();
+        if let Some(from) = self.special.as_ref().and_then(|s| v::parse_date(&s.from))
+            && let Some(last) = from.previous_day()
+        {
+            kept.extend(before.special.clone().filter(|old| !kept.iter().any(|k| k.from == old.from)));
+            kept.retain(|k| v::parse_date(&k.from).is_none_or(|d| d < from));
+            for k in &mut kept {
+                if k.until.as_deref().and_then(v::parse_date).is_none_or(|u| u > last) {
+                    k.until = Some(last.to_string());
+                }
+            }
+        }
+        kept.sort_by(|a, b| b.from.cmp(&a.from));
+        self.earlier_special = Some(kept).filter(|k| !k.is_empty());
     }
 
     /// The tax year ending on `d` ends with deregistration: there is no next one. A VAT group's ends with the group.
@@ -302,24 +339,16 @@ impl Settings {
         out.into_iter().min()
     }
 
-    /// The first VAT period start whose figures differ between two approvals.
+    /// The first VAT period start whose figures differ between the approvals of two settings.
     fn special_change(&self, other: &Settings) -> Option<Date> {
-        let key = |s: &Settings| {
-            s.special.as_ref().map(|x| {
-                (x.kind.clone(), x.percent, v::parse_date(&x.from), x.until.as_deref().and_then(v::parse_date))
-            })
-        };
-        match (key(self), key(other)) {
-            (a, b) if a == b => None,
-            // Only the end moved: the periods after the earlier end.
-            (Some((ka, pa, fa, ua)), Some((kb, pb, fb, ub))) if ka == kb && pa == pb && fa == fb => match (ua, ub) {
-                (Some(a), Some(b)) => a.min(b).next_day(),
-                (Some(a), None) | (None, Some(a)) => a.next_day(),
-                (None, None) => None,
-            },
-            // Anything else changes the whole approved range.
-            (a, b) => [a.and_then(|x| x.2), b.and_then(|x| x.2)].into_iter().flatten().min(),
-        }
+        let key = |s: &Settings, d: Date| s.special_for(d).map(|x| (x.kind.clone(), x.percent));
+        let approvals =
+            [self, other].into_iter().flat_map(|s| s.special.iter().chain(s.earlier_special.iter().flatten()));
+        // An approval starts to count, and stops, on these days only.
+        let days = approvals.flat_map(|x| {
+            [v::parse_date(&x.from), x.until.as_deref().and_then(v::parse_date).and_then(Date::next_day)]
+        });
+        days.flatten().filter(|d| key(self, *d) != key(other, *d)).min()
     }
 }
 
@@ -380,6 +409,7 @@ async fn put_settings(
         return Err(AppError::conflict("not_configured", "Set up the tax calendar first"));
     }
     let before = load(&st, &ctx).await?;
+    s.keep_approvals(&before);
     s.membership = before.membership.clone();
     s.rules_from = before.rules_from;
     s.validate(cal.as_ref())?;
@@ -770,7 +800,9 @@ impl Docs<'_> {
         out
     }
 
-    pub fn supplies(&self, start: Date, end: Date) -> Supplies {
+    /// `rules_from`: `Settings::rules_from`; what ended before it keeps the net of its foreign supplies before document
+    /// discounts and charges.
+    pub fn supplies(&self, start: Date, end: Date, rules_from: Option<Date>) -> Supplies {
         let mut out = Supplies::default();
         // Art. 55(7) as amended: the supplies of the return (an agent's sales are its principal's, Decree-Law
         // Art. 9(1)), valued as in its boxes.
@@ -783,8 +815,13 @@ impl Docs<'_> {
             // Out-of-scope lines are no supplies of the return, except one made outside the UAE that would be taxable
             // had it been made here (Decree-Law Art. 54(1)(b)), which counts as taxable.
             let counted = |l: &crate::invoices::Line| l.tax_category != "O" || l.would_be_taxable;
-            for (_, lt) in s.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.tax_category == "O" && counted(l)) {
-                let amount = sign * lt.net_aed;
+            let values = match rules_from.is_none_or(|from| from <= end) {
+                true => s.doc.line_values_by_category(&t),
+                false => t.lines.iter().map(|x| x.net_aed).collect(),
+            };
+            for (_, value) in s.doc.input.lines.iter().zip(values).filter(|(l, _)| l.tax_category == "O" && counted(l))
+            {
+                let amount = sign * value;
                 (out.taxable, out.total) = (out.taxable + amount, out.total + amount);
             }
             // A line selling a fixed asset is a supply of a capital asset: left out of both (Art. 55(7)(b)).
@@ -884,7 +921,7 @@ impl Apportionment {
 pub fn period(s: &Settings, cal: &Calendar, docs: &Docs, start: Date, end: Date) -> Apportionment {
     let supplies_basis = on_supplies_basis(s, cal, start);
     let it = docs.input_tax(start, end);
-    let sup = supplies_basis.then(|| docs.supplies(start, end));
+    let sup = supplies_basis.then(|| docs.supplies(start, end, s.rules_from));
     let (method, reference, percent) = match s.special_for(start) {
         Some(x) => (x.kind.clone(), Some(x.reference.clone()), Some(x.percent)),
         None => ("standard".to_string(), None, standard_percent(supplies_basis, &it, &sup.unwrap_or_default())),
@@ -1125,7 +1162,7 @@ fn year(s: &Settings, cal: &Calendar, docs: &Docs, (year_start, year_end): (Date
     let recoverable = round2(it.residual * percent.unwrap_or_default() / Decimal::ONE_HUNDRED);
     let actual_use = s.actual_use.iter().find(|a| v::parse_date(&a.year_end) == Some(year_end)).map(|a| {
         let percent = a.percent.or_else(|| {
-            let x = docs.supplies(year_start, year_end);
+            let x = docs.supplies(year_start, year_end, s.rules_from);
             whole_percent(x.taxable, x.total)
         });
         let actual = round2(it.residual * percent.unwrap_or_default() / Decimal::ONE_HUNDRED);
@@ -2225,7 +2262,7 @@ mod tests {
             capital: &[],
             income: &[],
         };
-        let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
+        let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"), None);
         assert_eq!((sup.taxable, sup.total), (d("26500.00"), d("30500.00")));
         assert_eq!(whole_percent(sup.taxable, sup.total), Some(d("87")));
         // Income booked from bank lines counts as its box does: exempt interest (5), zero-rated (4), out of scope.
@@ -2239,14 +2276,44 @@ mod tests {
             amount: d(amount),
             currency: "AED".into(),
             treatment: treatment.into(),
+            unchosen: false,
             counterparty: String::new(),
             reference: String::new(),
             description: String::new(),
         };
         let income = [line("4000", "exempt"), line("1000", "zero"), line("9000", "out_of_scope")];
         let docs = Docs { income: &income, ..docs };
-        let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"));
+        let sup = docs.supplies(day("2028-05-01"), day("2028-05-31"), None);
         assert_eq!((sup.taxable, sup.total), (d("27500.00"), d("35500.00")));
+    }
+
+    /// A service for a client abroad at 100,000 less 20,000 on the document counts at 80,000 (Decree-Law Arts. 39, 54),
+    /// as one with the discount on its line: with 80,000 of exempt supplies, 50% of 9,000 is 4,500. A year that ended
+    /// before the rules in force keeps 100 of 180.
+    #[test]
+    fn a_foreign_supply_counts_net_of_the_documents_discount() {
+        let mut abroad = sale("2028-01-10", "O", "100000", "00000000", None);
+        abroad.doc.input.lines[0].would_be_taxable = true;
+        let mut on_line = sale("2028-01-10", "O", "100000", "00000000", None);
+        on_line.doc.input.lines[0].would_be_taxable = true;
+        on_line.doc.input.lines[0].discount_percent = Some(d("20"));
+        abroad.doc.input.adjustments =
+            vec![crate::calc::Adjustment { amount: Some(d("20000")), tax_category: "O".into(), ..Default::default() }];
+        for s in [abroad, on_line] {
+            let sales = [s, sale("2028-01-11", "E", "80000", "00000000", None)];
+            let docs = docs_of(&sales, &[], &[]);
+            let sup = docs.supplies(day("2028-01-01"), day("2028-01-31"), None);
+            assert_eq!((sup.taxable, sup.total), (d("80000.00"), d("160000.00")));
+            let percent = whole_percent(sup.taxable, sup.total).unwrap();
+            assert_eq!(round2(d("9000") * percent / d("100")), d("4500.00"));
+        }
+        let mut kept = sale("2027-01-10", "O", "100000", "00000000", None);
+        kept.doc.input.lines[0].would_be_taxable = true;
+        kept.doc.input.adjustments =
+            vec![crate::calc::Adjustment { amount: Some(d("20000")), tax_category: "O".into(), ..Default::default() }];
+        let sales = [kept, sale("2027-01-11", "E", "80000", "00000000", None)];
+        let old = docs_of(&sales, &[], &[]).supplies(day("2027-01-01"), day("2027-01-31"), Some(day("2027-02-01")));
+        assert_eq!((old.taxable, old.total), (d("100000.00"), d("180000.00")));
     }
 
     #[test]
@@ -2309,6 +2376,24 @@ mod tests {
         assert_eq!(s.special_change(&sp("2026-04-01", None, "40")), Some(day("2027-04-01")));
         assert_eq!(s.special_change(&sp("2026-07-01", Some("2027-03-31"), "45")), Some(day("2026-04-01")));
         assert_eq!(s.special_change(&Settings::default()), Some(day("2026-04-01")));
+        // A renewal for later periods keeps the approval before it for its own days: nothing changes before April 2027.
+        let mut renewed = sp("2027-04-01", None, "70");
+        renewed.keep_approvals(&s);
+        let at = |s: &Settings, d: &str| s.special_for(day(d)).map(|x| x.percent);
+        assert_eq!((at(&renewed, "2027-03-01"), at(&renewed, "2027-04-01")), (Some(d("40")), Some(d("70"))));
+        assert_eq!(renewed.special_change(&s), Some(day("2027-04-01")));
+        assert!(renewed.validate(None).is_ok());
+        // One without an end stops the day before the next one; one from the same day replaces it.
+        let mut next = sp("2028-04-01", None, "80");
+        next.keep_approvals(&renewed);
+        assert_eq!(
+            ["2026-04-01", "2028-03-01", "2028-04-01"].map(|x| at(&next, x)),
+            ["40", "70", "80"].map(|x| Some(d(x)))
+        );
+        assert_eq!(next.earlier_special.as_ref().unwrap()[0].until.as_deref(), Some("2028-03-31"));
+        let mut replaced = sp("2026-04-01", None, "45");
+        replaced.keep_approvals(&s);
+        assert_eq!((replaced.earlier_special.is_none(), at(&replaced, "2026-04-01")), (true, Some(d("45"))));
         assert!(sp("2026-04-02", None, "40").validate(None).is_err(), "periods start on the 1st");
         assert!(sp("2026-04-01", None, "40.5").validate(None).is_err(), "a whole number");
         assert!(sp("2026-04-01", Some("2026-03-31"), "40").validate(None).is_err());

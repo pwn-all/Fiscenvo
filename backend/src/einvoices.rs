@@ -1043,7 +1043,7 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
 
 /// Records (or clears) the invoice's replacement. The invoice may be written meanwhile (a payment, a status check):
 /// each try reloads it, and the last one's refusal is the error.
-async fn reissued_as(st: &AppState, ctx: &CompanyCtx, id: Uuid, copy: Option<Uuid>) -> AppResult<()> {
+pub(crate) async fn reissued_as(st: &AppState, ctx: &CompanyCtx, id: Uuid, copy: Option<Uuid>) -> AppResult<()> {
     let mut tries = 1;
     loop {
         let mut o = invoices::load(st, ctx, id).await?;

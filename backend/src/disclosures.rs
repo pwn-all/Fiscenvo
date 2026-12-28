@@ -13,8 +13,9 @@
 //! - Submitting books the tax difference against the account the disclosure names (none: the books already hold it)
 //!   and the penalty on 7370 Tax penalties (`ledger::acct::TAX_PENALTIES`, added back for Corporate Tax), and puts the
 //!   tax in the FTA account. A submitted disclosure is final; a second one for the same return starts from its figures.
-//! - Later VAT and Excise returns refuse a correction of a box a disclosure already corrected (`already_disclosed`),
-//!   and the FTA Audit File lists the disclosure's rows (`OA`/`IA`) on the day it was submitted.
+//! - Later VAT and Excise returns refuse a correction a disclosure already made (`already_disclosed`); another error of
+//!   the same box is one of its own. What filed returns corrected of the return is in the figures a disclosure starts from
+//!   (`corrections_in_returns`) and counts towards the AED 10,000. The FTA Audit File lists the disclosure's rows (`OA`/`IA`) on the day it was submitted.
 
 use std::collections::BTreeMap;
 
@@ -159,13 +160,25 @@ async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored
     decode(ctx, &r)
 }
 
-/// Boxes of `kind`'s return that submitted disclosures of the return starting `start` corrected: a later return may
-/// not correct them again (`filings::update`).
-pub async fn disclosed_boxes(
+/// The rows submitted disclosures of `kind`'s returns corrected, each with the first day of its return: a later return
+/// may not make the same correction again (`filings::update`).
+pub async fn disclosed_boxes(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<(Date, Row)>> {
+    let submitted = submitted(tx, ctx, kind).await?;
+    Ok(submitted.into_iter().flat_map(|d| d.data.rows.into_iter().map(move |r| (d.period_start, r))).collect())
+}
+
+/// A submitted disclosure starts from what the `kind` return ending `end` corrected (`with_returns`).
+pub(crate) async fn starts_from(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     kind: &str,
-) -> AppResult<Vec<(Date, String)>> {
+    end: Date,
+) -> AppResult<bool> {
+    let submitted = submitted(tx, ctx, kind).await?;
+    Ok(submitted.iter().filter_map(|d| d.data.figures.as_ref()).any(|f| counted(f).contains(&end.to_string())))
+}
+
+async fn submitted(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, kind: &str) -> AppResult<Vec<Stored>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM disclosures WHERE company_id = $1 AND kind = $2 AND status = 'submitted'"
     )))
@@ -173,13 +186,7 @@ pub async fn disclosed_boxes(
     .bind(kind)
     .fetch_all(tx)
     .await?;
-    Ok(rows
-        .iter()
-        .map(|r| decode(ctx, r))
-        .collect::<AppResult<Vec<_>>>()?
-        .into_iter()
-        .flat_map(|d| d.data.rows.into_iter().map(move |r| (d.period_start, r.box_id)))
-        .collect())
+    rows.iter().map(|r| decode(ctx, r)).collect()
 }
 
 /// Submitted `kind` disclosures in `[from, to]` as corrections reported on their submission day: the VAT FTA Audit
@@ -230,6 +237,9 @@ fn num(v: &Value) -> Decimal {
 /// what a disclosure of an earlier period left it, `filings::ct_carried_in`; `None`: its own).
 pub fn corrected(kind: &str, figures: &Value, rows: &[Row], end: Date, carried: Option<Carried>) -> Value {
     let mut out = figures.clone();
+    if let Some(o) = out.as_object_mut() {
+        o.remove("corrected_in_returns"); // the figures corrected from there on hold them
+    }
     match kind {
         "vat" => {
             let mut boxes: BTreeMap<String, (Decimal, Decimal, Decimal)> = BTreeMap::new();
@@ -579,22 +589,37 @@ pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -
 /// No return is left to correct an error of `d`'s return in (Art. 10(1)(b)(2)). VAT: the registration ended (a final
 /// period) and its final return is filed, or was due, by the day the error was found. A VAT group's return (its
 /// representative's) has only the group's own left: none once the group ended (its last day in `Membership`), whatever
-/// the representative files on its own after. Corporate Tax: `filings::ct_return_left`.
+/// the representative files on its own after; a company's own return only its own, none while it is in a group. Corporate Tax: `filings::ct_return_left`.
 async fn no_return_left(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<bool> {
     let Some(cal) = filings::settings(&st.db, ctx.id).await? else { return Ok(false) };
+    let (on, aware) = (d.period_start, d.aware_on);
     match d.kind.as_str() {
         "ct" => return Ok(!filings::ct_return_left(st, ctx, &cal, d.period_start, d.aware_on).await?),
         "vat" => {}
         _ => return Ok(false),
     }
     let m = crate::vat_group::Membership::load(st, ctx).await?;
-    let on = d.period_start;
-    let group_end = match m.days.iter().find(|(a, b)| *a <= on && on <= *b) {
-        Some((_, end)) if !m.theirs(on) => Some(*end).filter(|e| *e != Date::MAX),
+    let run = |p: &filings::Period| m.days.iter().find(|(a, b)| *a <= p.end && p.start <= *b);
+    let (filed_in, found_in) = (filings::vat_period(&cal, on), filings::vat_period(&cal, aware));
+    let person = m.filer(&filed_in);
+    let last = match person {
+        Some(Some(_)) => run(&filed_in).map(|r| r.1).filter(|end| *end != Date::MAX),
+        // Its own, found while its VAT group files for it, or it for the group: its last own return is the one before.
+        Some(None) if m.filer(&found_in) != person => run(&found_in).and_then(|r| r.0.previous_day()),
         _ => None,
     };
-    let Some(last) = group_end.or(cal.vat_final) else { return Ok(false) };
-    let p = filings::vat_period(&cal, last);
+    let Some(last) = last.or(cal.vat_final) else { return Ok(false) };
+    let mut p = filings::vat_period(&cal, last);
+    if m.filer(&p) != person
+        && let Some(before) = p.start.previous_day()
+    {
+        p = filings::vat_period(&cal, before);
+    }
+    if person == Some(None)
+        && let Ok(Some(own)) = m.own(&p, &cal.holidays)
+    {
+        p.due = own.due;
+    }
     let filed: bool = sqlx::query_scalar(
         "SELECT EXISTS (SELECT 1 FROM filings WHERE company_id = $1 AND kind = 'vat' AND period_start = $2 \
          AND status = 'filed')",
@@ -603,7 +628,7 @@ async fn no_return_left(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResul
     .bind(p.start)
     .fetch_one(&st.db)
     .await?;
-    Ok(filed || d.aware_on > p.due)
+    Ok(filed || aware > p.due)
 }
 
 /// What disclosing costs: the months or part counted, the rate (a month's, or the fixed one of the rule before 14 April
@@ -725,8 +750,8 @@ pub(crate) async fn open_deadlines(
     Ok(due.into_iter().map(|((aware, kind), by)| (kind, aware, by)).collect())
 }
 
-/// The return's approved figures and due date, or the last submitted disclosure's figures before `id`; a Corporate Tax
-/// return's with the errors later filed returns corrected (`filings::ct_with_errors`).
+/// The return's approved figures and due date, or the last submitted disclosure's figures before `id`, with the errors
+/// later filed returns corrected (`with_returns`, `filings::ct_with_errors`).
 async fn base(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<(Value, filings::Period)> {
     prior_figures(st, ctx, &d.kind, d.period_start, Some(d)).await
 }
@@ -739,6 +764,14 @@ async fn prior_figures(
     current: Option<&Stored>,
 ) -> AppResult<(Value, filings::Period)> {
     let (approved, period) = filings::filed_figures(st, ctx, kind, start).await?;
+    let submitted = current.filter(|d| d.status == "submitted");
+    // Submitted: from its own figures, as returns filed since may have corrected more.
+    if let Some(d) = submitted.filter(|_| kind != "ct")
+        && let Some(after) = d.data.figures.as_ref().filter(|f| !counted(f).is_empty())
+    {
+        let back: Vec<Row> = d.data.rows.iter().map(|r| Row { amount: -r.amount, vat: -r.vat, ..r.clone() }).collect();
+        return Ok((corrected(kind, after, &back, period.end, None), period));
+    }
     let mut earlier = load_all(st, ctx).await?.into_iter().filter(|x| {
         x.kind == kind
             && x.period_start == start
@@ -753,7 +786,77 @@ async fn prior_figures(
         None if kind == "ct" => filings::ct_with_errors(st, ctx, approved, start, period.end).await?,
         None => approved,
     };
+    let figures = match kind {
+        "ct" => figures,
+        _ if submitted.is_some() => figures,
+        _ => with_returns(st, ctx, kind, start, figures, period.end).await?,
+    };
     Ok((figures, period))
+}
+
+/// The returns (by their last day) whose corrections `figures` hold (`corrections_in_returns`).
+fn counted(figures: &Value) -> Vec<String> {
+    let rows = figures["corrections_in_returns"].as_array().into_iter().flatten();
+    rows.filter_map(|r| r["return_end"].as_str()).map(str::to_string).collect()
+}
+
+/// A VAT or Excise return's `figures` with what later filed returns corrected of it and they do not hold yet: listed in
+/// `corrections_in_returns`, `corrected_in_returns` being what those changed its payable tax by.
+async fn with_returns(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+    figures: Value,
+    end: Date,
+) -> AppResult<Value> {
+    let held = counted(&figures);
+    let mut new = filings::filed_corrections(st, ctx, kind, start).await?;
+    new.retain(|(to, _)| !held.contains(&to.to_string()));
+    if new.is_empty() {
+        return Ok(figures);
+    }
+    let rows: Vec<Row> = new
+        .iter()
+        .map(|(_, c)| Row {
+            box_id: c.box_id.clone(),
+            online: c.online,
+            amount: c.amount,
+            vat: c.vat,
+            ..Row::default()
+        })
+        .collect();
+    let mut out = corrected(kind, &figures, &rows, end, None);
+    out["corrected_in_returns"] = json!(round2(num(&out["payable"]) - num(&figures["payable"])));
+    let mut listed = figures["corrections_in_returns"].as_array().cloned().unwrap_or_default();
+    listed.extend(new.iter().map(|(to, c)| {
+        json!({ "return_end": to.to_string(), "box": c.box_id, "online": c.online, "amount": round2(c.amount),
+                "vat": round2(c.vat), "note": c.note })
+    }));
+    out["corrections_in_returns"] = json!(listed);
+    Ok(out)
+}
+
+/// What `kind` returns filed for periods ending before `until` changed the payable tax of the return starting `start` by,
+/// but for those a submitted disclosure of it holds: that one restated the return.
+pub(crate) async fn corrected_in_returns(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+    until: Date,
+) -> AppResult<Decimal> {
+    let mut rows = filings::filed_corrections(st, ctx, kind, start).await?;
+    rows.retain(|(to, _)| *to < until);
+    if rows.is_empty() {
+        return Ok(Decimal::ZERO);
+    }
+    let all = load_all(st, ctx).await?;
+    let ours = all.iter().filter(|d| d.kind == kind && d.period_start == start && d.status == "submitted");
+    let held: Vec<String> = ours.filter_map(|d| d.data.figures.as_ref()).flat_map(counted).collect();
+    let deductible = |b: &str| if kind == "excise" { b == "7" } else { b == "9" || b == "10" };
+    let left = rows.iter().filter(|(to, _)| !held.contains(&to.to_string()));
+    Ok(left.map(|(_, c)| if deductible(&c.box_id) { -round2(c.vat) } else { round2(c.vat) }).sum())
 }
 
 /// The losses and R&D credits a Corporate Tax disclosure's return carries in now, when a submitted disclosure of an
@@ -802,8 +905,11 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
     // Out of time (Tax Procedures Law Art. 46(6)) it has no route left; an approval covers the route its figures take,
     // and the time limit is checked on the day it is recorded as submitted (`submit`).
     // The errors of one period count together (Art. 10(1)(b)), those later returns corrected too.
-    let together =
-        if difference > Decimal::ZERO { difference + num(&before["corrected_in_returns"]) } else { difference };
+    let together = if difference > Decimal::ZERO {
+        difference + num(&before["corrected_in_returns"]).max(Decimal::ZERO)
+    } else {
+        difference
+    };
     let legal = route(&d.kind, together, &d.data.rows, !no_return_left(st, ctx, d).await?);
     let route = if deadline.is_none() && d.submitted_on.is_none() { "time_barred" } else { legal };
     let refunds: Vec<_> = account

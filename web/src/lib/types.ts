@@ -1029,6 +1029,8 @@ export type VatRecoverySettings = {
 	ecommerce?: { exceeded_on: string; taxable: string; qualifying: boolean }[];
 	exempt_supplies: boolean;
 	special: { kind: 'specified' | 'alternative'; reference: string; percent: string; from: string; until?: string | null } | null;
+	/** The approvals before it, each with the days it held. */
+	earlier_special?: { kind: 'specified' | 'alternative'; reference: string; percent: string; from: string; until?: string | null }[];
 	year_ends: { date: string; reason: VatYearEndReason }[];
 	actual_use: { year_end: string; method: ActualUseMethod; percent?: string | null }[];
 };
@@ -1102,15 +1104,18 @@ export type FilingNotice = { code: string; date: string };
 /** The VAT registration thresholds over the last 12 months (B097). */
 export type Registration = {
 	registered: boolean;
-	from: string;
-	to: string;
-	supplies: string;
-	expenses: string;
-	upcoming: string;
-	upcoming_expenses: string;
+	from?: string;
+	to?: string;
+	supplies?: string;
+	expenses?: string;
+	upcoming?: string;
+	upcoming_expenses?: string;
 	status: 'required' | 'expected' | 'voluntary' | 'deregistration_due' | null;
 	since?: string;
 	apply_by?: string;
+	/** In a VAT group: the figures are the group's (`representative`); a member's card has none (`member`), nor the
+	 * representative's while a member's books cannot be read (`unread`). */
+	group?: 'representative' | 'member' | 'unread';
 };
 export type FilingsOverview = {
 	configured: boolean;
@@ -1324,12 +1329,16 @@ export const CT_ADJUSTMENTS = [
 export type CtAdjustment = (typeof CT_ADJUSTMENTS)[number];
 
 export type VatCorrection = { period: string; box: string; online?: boolean; amount: string; vat: string; note: string; found_on?: string };
+/** What a filed return corrected of an earlier one (`corrections_in_returns` of a disclosure's figures). */
+export type ReturnCorrection = { return_end: string; box: string; amount: string; vat: string; note: string };
 export type BoxFigure = { amount: string; vat: string };
 /** Box 7: a net amount and its VAT, with the customs declaration and the reason. */
 export type ImportAdjustment = BoxFigure & { reference?: string | null; note: string };
 /** One side of the reconciliation of a VAT return with the books' VAT accounts. */
 export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; opening: string; unexplained: string; previous_app?: string };
 
+/** A sale billed without VAT before the company was registered, supplied since its registration took effect. */
+export type UnregisteredSale = { id: string; number: string | null; date: string | null; customer: string | null; currency: string; amount: string };
 export type Filing = {
 	/** The version shown, with its figures: sent back with every change, which the server refuses once the return (or, for
 	 * an approval, its figures) changed (`409 filing_changed`). */
@@ -1358,6 +1367,9 @@ export type Filing = {
 	 * box (none: confirmed that there were none). */
 	previous_app_days?: { company: string; from: string; to: string }[];
 	previous_app?: Record<string, { from: string; to: string; boxes: Record<string, BoxFigure> }>;
+	/** VAT: of the sales billed before the company was registered (check `sales_before_registration`), those the user says
+	 * were outside the scope of VAT. */
+	out_of_scope_sales?: string[];
 	/** VAT: the books' VAT accounts against boxes 12 and 13. */
 	vat_accounts?: { output: VatAccountsSide; input: VatAccountsSide; ok: boolean; basis: 'accrual' | 'cash' } | null;
 	notes?: string;

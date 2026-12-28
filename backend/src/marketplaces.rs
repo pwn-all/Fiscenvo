@@ -317,7 +317,7 @@ pub(crate) fn sums(rows: &[Row], dates: &[Date], part: impl Fn(Date) -> Date) ->
 
 /// The net of a VAT-inclusive amount on one standard-rated line, such that the engine's net + round(5% × net)
 /// gives the amount back; one in 21 amounts cannot be reached and ends one fil above or below.
-fn net_of(gross: Decimal, standard: bool) -> Decimal {
+pub(crate) fn net_of(gross: Decimal, standard: bool) -> Decimal {
     if !standard {
         return gross;
     }

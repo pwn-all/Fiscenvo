@@ -601,6 +601,16 @@ pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIte
     Ok(())
 }
 
+/// `409 period_locked` when the VAT return of `date` is filed; closed books do not matter (`InvoiceDoc::retaxed_on`: its
+/// tax is reported on a day nothing posts on).
+pub(crate) async fn ensure_vat_unfiled(db: &PgPool, company: Uuid, date: Date) -> AppResult<()> {
+    let filed = filed_vat_periods(db, company).await?;
+    if filed.iter().any(|(s, e)| *s != Date::MIN && *s <= date && date <= *e) {
+        return Err(AppError::conflict("period_locked", "The VAT return of this date is filed"));
+    }
+    Ok(())
+}
+
 /// `409 ct_return_approved` when an approved or filed Corporate Tax return, the company's or its Tax Group's, counted the
 /// books of `day`. Such a return locks no period (docs/CORPORATE-TAX.md "Filing"): this is for taking back an entry it was
 /// approved with.
@@ -991,6 +1001,11 @@ struct Inputs {
     income: Vec<crate::bank::Income>,
     /// Corrections of earlier returns reported in this one.
     corrections: Vec<Correction>,
+    /// The returns among them another taxable person filed (`foreign_corrections`).
+    foreign: Vec<String>,
+    /// By the first day of each return they correct, what other filed returns raised its tax by already
+    /// (`disclosures::corrected_in_returns`).
+    corrected_before: BTreeMap<String, Decimal>,
     /// Purchases of the period claiming input tax more than one period after the one they could first be claimed in
     /// (`vat_inputs`).
     late: Vec<Uuid>,
@@ -1006,6 +1021,8 @@ struct Inputs {
     /// entered from the apps before it, by company.
     cutovers: Vec<CutOver>,
     previous_app: BTreeMap<Uuid, PreviousApp>,
+    /// `FilingData::out_of_scope_sales`.
+    out_of_scope_sales: std::collections::BTreeSet<Uuid>,
     /// Manual journals dated in the period that credit an income account (`income_outside_documents`).
     income_journals: Vec<Uuid>,
     /// The return's period and the VAT calendar, for the return a correction belongs in.
@@ -1146,6 +1163,15 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
 }
 
 impl Inputs {
+    /// The return's sales billed out of scope because the company was not registered then, although its registration took
+    /// effect by their date of supply: it owes the tax on those that were taxable (Executive Regulation Art. 7(4), (7)).
+    /// One taken back by a credit note, as charging its VAT does (`invoices::charge`), is answered.
+    fn unregistered_sales(&self) -> Vec<&Stored> {
+        let notes = || self.invoices.iter().chain(&self.others);
+        let open = |s: &&Stored| invoices::charge::before_registration(s) && !invoices::charge::taken_back(s, notes());
+        self.invoices.iter().filter(open).collect()
+    }
+
     fn empty(period: Period) -> Self {
         Self {
             ref_companies: BTreeMap::new(),
@@ -1162,6 +1188,8 @@ impl Inputs {
             residual: Default::default(),
             income: Vec::new(),
             corrections: Vec::new(),
+            foreign: Vec::new(),
+            corrected_before: BTreeMap::new(),
             late: Vec::new(),
             expired: Vec::new(),
             unverified: Vec::new(),
@@ -1169,6 +1197,7 @@ impl Inputs {
             box7: None,
             cutovers: Vec::new(),
             previous_app: BTreeMap::new(),
+            out_of_scope_sales: Default::default(),
             income_journals: Vec::new(),
             period,
             calendar: None,
@@ -1925,8 +1954,30 @@ fn ct_working_copy(kind: &str, data: &FilingData) -> Option<Value> {
     Some(figures)
 }
 
-/// A submitted disclosure must not repeat a correction carried by a later return, even a draft. A Corporate Tax one
-/// starts from the errors filed returns corrected (`ct_with_errors`).
+/// What later filed `kind` returns corrected of the return starting `start`, each with the last day of the return that
+/// took it.
+pub(crate) async fn filed_corrections(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    kind: &str,
+    start: Date,
+) -> AppResult<Vec<(Date, Correction)>> {
+    let end: Option<Date> =
+        sqlx::query_scalar("SELECT period_end FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3")
+            .bind(ctx.id)
+            .bind(kind)
+            .bind(start)
+            .fetch_optional(&st.db)
+            .await?;
+    let ours = |c: &Correction| v::parse_date(&c.period).is_some_and(|d| start <= d && d <= end.unwrap_or(start));
+    let later = (start.next_day().expect("period start"), Date::MAX);
+    let stored = stored_returns(&st.db, ctx, kind, later, false).await?;
+    let filed = stored.into_iter().filter(|(_, data)| data.is_filed());
+    Ok(filed.flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).filter(|x| ours(&x.1)).collect())
+}
+
+/// A submitted disclosure must not repeat a correction a later return still open carries. It starts from what filed ones
+/// corrected (`filed_corrections`, `ct_with_errors`).
 pub(crate) async fn ensure_uncorrected(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -1944,8 +1995,13 @@ pub(crate) async fn ensure_uncorrected(
     for (_, data) in
         stored_returns(tx, ctx, &disclosure.kind, (start.next_day().expect("period start"), Date::MAX), false).await?
     {
-        if data.corrections.iter().any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id))
-            || (!data.is_filed() && data.ct_errors.iter().any(|c| same(&c.period)))
+        // What a filed return corrected stays there: the disclosure starts from it (`filed_corrections`).
+        if !data.is_filed()
+            && (data
+                .corrections
+                .iter()
+                .any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id))
+                || data.ct_errors.iter().any(|c| same(&c.period)))
         {
             return Err(AppError::conflict("already_corrected", "A later return already includes this correction"));
         }
@@ -2374,10 +2430,15 @@ fn vat_figures(
     check(&mut checks, "drafts_in_period", "warning", inp.drafts.iter().map(|s| s.id.to_string()).collect());
     let reported = inp.income.iter().filter(|i| i.treatment != "out_of_scope");
     check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
+    // Of it, lines in box 5 because nobody chose a treatment: interest a bank pays on a deposit is outside the scope
+    // (VATP010), and choosing one, exempt too, answers it.
+    let unchosen = inp.income.iter().filter(|i| i.unchosen);
+    check(&mut checks, "bank_income_treatment_unchosen", "warning", unchosen.map(|i| i.id.to_string()).collect());
     // Of it, zero-rated income on or after the e-invoicing go-live that records no reason (a consumer, an exclusion;
     // B065): a supply that needs an e-invoice (MD 243/2025 Art. 3, 6(1)). Lines booked before the guard have none.
     check(&mut checks, "bank_income_zero_rated", "warning", inp.zero_missing.clone());
-    correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref());
+    correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref(), &inp.corrected_before);
+    check(&mut checks, "correction_other_taxable_person", "error", inp.foreign.clone());
     // One return covers the whole period (Executive Regulation Art. 62), the days before the cut-over too, whose
     // documents are not here.
     let unreported: Vec<&CutOver> =
@@ -2385,6 +2446,17 @@ fn vat_figures(
     check(&mut checks, PREVIOUS_MISSING, "error", unreported.iter().map(|c| c.company.to_string()).collect());
     if let Some(c) = checks.iter_mut().find(|c| c.code == PREVIOUS_MISSING) {
         c.detail = Some(cut_over_rows(unreported.into_iter()));
+    }
+    let sales = inp.unregistered_sales().into_iter().filter(|s| !inp.out_of_scope_sales.contains(&s.id));
+    let sales: Vec<&Stored> = sales.collect();
+    check(&mut checks, UNREGISTERED_SALES, "error", sales.iter().map(|s| s.id.to_string()).collect());
+    if let Some(c) = checks.iter_mut().find(|c| c.code == UNREGISTERED_SALES) {
+        let row = |s: &&Stored| {
+            let customer = s.doc.customer.as_ref().map(|c| c.data.name.clone());
+            json!({ "id": s.id, "number": s.number, "date": tax_date(s).map(|d| d.to_string()), "customer": customer,
+                    "currency": s.doc.input.currency, "amount": s.doc.totals().tax_inclusive })
+        };
+        c.detail = Some(sales.iter().map(row).collect());
     }
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     check(&mut checks, "expense_dated_ahead", "warning", inp.ahead.iter().map(Uuid::to_string).collect());
@@ -2735,6 +2807,32 @@ fn einvoice_missing(
     (warning, info)
 }
 
+/// Corrections of one return that change its tax by `net` go beyond AED 10,000, the amount by which it was less than it
+/// should have been (Executive Regulation of the Tax Procedures Law Art. 10(1)): with what filed returns raised it by
+/// `before`. A lowering is measured on its own.
+pub(crate) fn over_limit(net: Decimal, before: Decimal) -> bool {
+    let whole = if net > Decimal::ZERO { net + before.max(Decimal::ZERO) } else { net };
+    whole.abs() > CORRECTION_LIMIT
+}
+
+/// The periods of `corrections` whose returns another taxable person files than the VAT return of `p`
+/// (`vat_group::Membership::filer`).
+async fn foreign_corrections(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    p: &Period,
+    corrections: &[Correction],
+) -> AppResult<Vec<String>> {
+    let Some(cal) = settings(&st.db, ctx.id).await?.filter(|_| !corrections.is_empty()) else { return Ok(Vec::new()) };
+    let m = crate::vat_group::Membership::load(st, ctx).await?;
+    let here = m.filer(p);
+    let other = |c: &&Correction| v::parse_date(&c.period).is_some_and(|d| m.filer(&vat_period(&cal, d)) != here);
+    let mut out: Vec<String> = corrections.iter().filter(other).map(|c| c.period.clone()).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 /// Where the law sends the corrections of each earlier return (Executive Regulation of the Tax Procedures Law, Cabinet
 /// Decision 74/2023 as amended by 17/2026, Art. 10(1); FTA Decision 8/2024 Art. 1-2):
 /// - payable tax raised by more than AED 10,000: a voluntary disclosure, not this return (blocks approval);
@@ -2747,7 +2845,15 @@ fn einvoice_missing(
 ///   (information);
 /// - found on a day when an earlier return was not due yet: that return, or the one of the period it was found in,
 ///   whichever is earlier, takes it (Art. 10(1)(b)(1)).
-fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Period, cal: Option<&Settings>) {
+///
+/// `before`: what other filed returns raised the tax of each by already, which counts towards the AED 10,000 (`over_limit`).
+fn correction_checks(
+    out: &mut Vec<Check>,
+    corrections: &[Correction],
+    p: &Period,
+    cal: Option<&Settings>,
+    before: &BTreeMap<String, Decimal>,
+) {
     // By the return each corrects: rows saved before `update` asked for its first day name any day of it.
     let mut by_period: BTreeMap<String, Vec<&Correction>> = BTreeMap::new();
     for c in corrections {
@@ -2758,7 +2864,7 @@ fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Perio
     for (period, rows) in &by_period {
         let net: Decimal = rows.iter().map(|c| c.payable()).sum();
         let boxes = rows.iter().map(|c| (c.box_id.as_str(), c.amount, c.vat));
-        if net.abs() > CORRECTION_LIMIT {
+        if over_limit(net, before.get(period).copied().unwrap_or_default()) {
             disclose.push(period.to_string());
         } else if disclosure_for_boxes(boxes, net) {
             no_difference.push(period.to_string());
@@ -2788,12 +2894,16 @@ fn correction_checks(out: &mut Vec<Check>, corrections: &[Correction], p: &Perio
 const PREVIOUS_MISSING: &str = "previous_app_figures_missing";
 const PREVIOUS_UNREPORTED: &str = "previous_app_figures_unreported";
 
+/// Sales of the period billed without VAT before the company was registered (`Inputs::unregistered_sales`), not answered.
+const UNREGISTERED_SALES: &str = "sales_before_registration";
+
 fn cut_over_rows<'a>(rows: impl Iterator<Item = &'a CutOver>) -> Value {
     rows.map(|c| json!({ "company": c.company, "from": c.from.to_string(), "to": c.on.to_string() })).collect()
 }
 
 /// Checks of a VAT return that stop its approval: what they flag goes to the FTA as a voluntary disclosure instead.
-const DISCLOSURE_CHECKS: [&str; 4] = [
+const DISCLOSURE_CHECKS: [&str; 5] = [
+    "correction_other_taxable_person",
     "correction_needs_voluntary_disclosure",
     "correction_no_tax_difference",
     "excise_correction_needs_voluntary_disclosure",
@@ -4760,6 +4870,10 @@ struct FilingData {
     box7: Option<ImportAdjustment>,
     /// VAT: the figures of the days before the cut-over, by company (`PreviousApp`).
     previous_app: BTreeMap<Uuid, PreviousApp>,
+    /// VAT: sales billed before the company was registered (`Inputs::unregistered_sales`) that the user says were outside
+    /// the scope of VAT.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    out_of_scope_sales: std::collections::BTreeSet<Uuid>,
     /// CT: errors of earlier Tax Periods corrected in this return (`CtError`).
     ct_errors: Vec<CtError>,
 }
@@ -5425,8 +5539,21 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
             Box::pin(vat_inputs(st, ctx, &Box::pin(own_days(st, ctx, &f.period)).await?, None)).await?
         };
         inp.corrections = f.data.corrections.clone();
+        inp.foreign = foreign_corrections(st, ctx, &f.period, &inp.corrections).await?;
+        let corrected: std::collections::BTreeSet<Date> = match &inp.calendar {
+            Some(cal) => {
+                let days = f.data.corrections.iter().filter_map(|c| v::parse_date(&c.period));
+                days.map(|d| vat_period(cal, d).start).collect()
+            }
+            None => Default::default(),
+        };
+        for start in corrected {
+            let before = crate::disclosures::corrected_in_returns(st, ctx, "vat", start, f.period.end).await?;
+            inp.corrected_before.insert(start.to_string(), before);
+        }
         inp.prefilled = f.data.prefilled.clone();
         inp.box7 = f.data.box7.clone();
+        inp.out_of_scope_sales = f.data.out_of_scope_sales.clone();
         // Only while the period holds the cut-over: a journal reversed since, or a document before it, may end that.
         let within = |id: &Uuid| inp.cutovers.iter().any(|c| c.within && c.company == *id);
         inp.previous_app = f.data.previous_app.clone().into_iter().filter(|(id, _)| within(id)).collect();
@@ -5447,6 +5574,11 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         && let Some(c) = checks.iter_mut().find(|c| c.code == PREVIOUS_MISSING)
     {
         (c.code, c.severity) = (PREVIOUS_UNREPORTED.into(), "warning".into());
+    }
+    if frozen_figures(f).is_some()
+        && let Some(c) = checks.iter_mut().find(|c| c.code == UNREGISTERED_SALES)
+    {
+        c.severity = "warning".into(); // declared by a correction or a disclosure of it
     }
     // An Excise return is a calendar month of the movements recorded here: those before the cut-over are recorded too.
     if f.kind == "excise"
@@ -5877,6 +6009,7 @@ async fn render(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<Value> {
         // The section "From your previous app": whose figures the return needs, and those entered.
         "previous_app_days": cut_over_rows(inp.cutovers.iter().filter(|c| c.within)),
         "previous_app": f.data.previous_app,
+        "out_of_scope_sales": f.data.out_of_scope_sales,
         "ai_review": f.data.ai_review,
         "approved": f.data.approved.as_ref().map(|a| json!({ "by": a.by, "at": a.at })),
         "changed_since_approval": frozen.is_some_and(|a| changed_since(&f.kind, a, &live)),
@@ -6726,6 +6859,11 @@ impl Thresholds {
     }
 }
 
+/// The last of the 30 days from `since`, moved to the next business day (Tax Procedures Law Art. 49).
+fn within_30_days(h: &Holidays, since: Date) -> Date {
+    business_day(h, since + Duration::days(30))
+}
+
 /// The registration a company's last 12 months call for, as of `today` (`registered`: it is registered for VAT):
 /// `required` (supplies above AED 375,000 at the end of a month, `since` that month's end, apply within 30 days:
 /// Executive Regulation Art. 7(2)), `expected` (above it within the next 30 days, `upcoming` supplies), `voluntary`
@@ -6752,10 +6890,10 @@ pub(crate) fn registration(
         if let Some(m) = (last - 23..=last).find(|m| Thresholds::rolling(&t.supplies, *m) > MANDATORY_THRESHOLD) {
             let since = expected.map_or(last_of(m), |d| last_of(m).min(d));
             (out["status"], out["since"]) = (json!("required"), json!(since.to_string()));
-            out["apply_by"] = json!((since + Duration::days(30)).to_string());
+            out["apply_by"] = json!(within_30_days(h, since).to_string());
         } else if let Some(since) = expected {
             (out["status"], out["since"]) = (json!("expected"), json!(since.to_string()));
-            out["apply_by"] = json!((since + Duration::days(30)).to_string());
+            out["apply_by"] = json!(within_30_days(h, since).to_string());
         } else if upcoming > VOLUNTARY_THRESHOLD
             || upcoming_expenses(today) > VOLUNTARY_THRESHOLD
             || Thresholds::rolling(&t.supplies, last) > VOLUNTARY_THRESHOLD
@@ -6832,6 +6970,36 @@ fn exemption_period_end(cal: &Settings, today: Date, h: &Holidays) -> Date {
     last.unwrap_or(current).end
 }
 
+/// Sales, purchases (from `from` on) and income from bank lines, of a company or a VAT group.
+type Turnover = (Vec<Stored>, Vec<StoredExpense>, Vec<crate::bank::Income>);
+
+/// What the thresholds count of VAT group `g`: each member's documents of its days in it, but for supplies between
+/// members, read with its key as the group's return does; `None` while one cannot be.
+async fn group_turnover(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    g: &crate::vat_group::Group,
+    from: Date,
+) -> AppResult<Option<Turnover>> {
+    let mut out: Turnover = Default::default();
+    for m in &g.members {
+        let c = match crate::vat_group::member_ctx(st, ctx, g, m.company).await {
+            Ok(c) => c,
+            Err(e @ AppError::Internal(_)) => return Err(e),
+            Err(_) => return Ok(None),
+        };
+        let ours = |s: &Stored| tax_date(s).is_some_and(|d| m.covers(d)) && !g.internal_sale(c.id, s);
+        out.0.extend(invoices::load_all(st, &c).await?.into_iter().filter(ours));
+        let bought = |e: &StoredExpense| {
+            let day = e.data.liability_day().or_else(|| e.data.tax_point());
+            day.is_some_and(|d| m.covers(d)) && !g.internal_purchase(c.id, &e.data)
+        };
+        out.1.extend(expenses::load_range(st, &c, Some(from), None).await?.into_iter().filter(bought));
+        out.2.extend(crate::bank::income(st, &c).await?.into_iter().filter(|i| m.covers(i.date)));
+    }
+    Ok(Some(out))
+}
+
 /// The registration block and the Exempt Person deadline with their notices: for a member who reaches sales and
 /// purchases (the block) and Corporate Tax (the deadline).
 async fn registration_data(
@@ -6844,16 +7012,40 @@ async fn registration_data(
     let h = holidays(&st.db, ctx.id).await?;
     let mut block = Value::Null;
     if ctx.reaches(crate::access::Area::Sales, false) && ctx.reaches(crate::access::Area::Purchases, false) {
-        let invoices = invoices::load_all(st, ctx).await?;
         let from = first_of(month_index(today) - 35);
-        let expenses = expenses::load_range(st, ctx, Some(from), None).await?;
         let profile = ctx.profile(&st.db).await?;
-        let registered = profile.vat_registered;
-        let income = crate::bank::income(st, ctx).await?;
-        let t = Thresholds::of(&invoices, &expenses, &income, registered);
-        let forecast = t.expected(today, profile.vat_expected_on.as_deref().and_then(v::parse_date));
-        block = registration(&t, registered, forecast, today, &h);
-        notices.extend(registration_notices(&block, ctx.id));
+        let mut registered = profile.vat_registered;
+        let group = crate::vat_group::load(st, ctx).await?;
+        let group = group.filter(|g| g.member(ctx.id).is_some_and(|m| m.covers(today)));
+        // The group is one taxable person (Decree-Law Art. 14(4), Executive Regulation Art. 12): its representative counts
+        // every member's supplies to outsiders, a member's own say nothing.
+        let books = match &group {
+            Some(g) if g.representative == ctx.id => group_turnover(st, ctx, g, from).await?,
+            Some(_) => None,
+            None => Some((
+                invoices::load_all(st, ctx).await?,
+                expenses::load_range(st, ctx, Some(from), None).await?,
+                crate::bank::income(st, ctx).await?,
+            )),
+        };
+        registered |= group.is_some();
+        match books {
+            Some((invoices, expenses, income)) => {
+                let t = Thresholds::of(&invoices, &expenses, &income, registered);
+                let forecast = t.expected(today, profile.vat_expected_on.as_deref().and_then(v::parse_date));
+                block = registration(&t, registered, forecast, today, &h);
+                if group.is_some() {
+                    block["group"] = json!("representative");
+                }
+                notices.extend(registration_notices(&block, ctx.id));
+            }
+            // Counted at the representative, or there once it may read every member's books (`vat_group::member_ctx`).
+            None => {
+                let representative = group.is_some_and(|g| g.representative == ctx.id);
+                let group = if representative { "unread" } else { "member" };
+                block = json!({ "registered": true, "status": null, "group": group });
+            }
+        }
     }
     if let Some(cal) = cal.filter(|_| ctx.reaches(crate::access::Area::Tax, false)) {
         let profile = corporate_tax::load_profile(st, ctx).await?;
@@ -7274,6 +7466,8 @@ struct UpdateIn {
     /// VAT: amount and VAT by box from the previous app for the days before the cut-over, by company, all of them (left
     /// out: unchanged); a company without boxes had none (`PreviousApp`).
     previous_app: Option<BTreeMap<Uuid, BTreeMap<String, Prefilled>>>,
+    /// VAT: of the sales billed before the registration, those outside the scope of VAT, all of them (left out: unchanged).
+    out_of_scope_sales: Option<std::collections::BTreeSet<Uuid>>,
     notes: Option<String>,
     sbr_elected: Option<bool>,
     refund_requested: Option<bool>,
@@ -7369,11 +7563,14 @@ async fn update(
     let first_day = |d: Date| {
         if kind == "excise" { d.day() == 1 } else { calendar.as_ref().is_some_and(|s| vat_period(s, d).start == d) }
     };
+    let foreign =
+        if kind == "vat" { foreign_corrections(&st, &ctx, &f.period, &corrections).await? } else { Vec::new() };
     for (i, c) in corrections.iter().enumerate() {
         let field = |name: &str| format!("corrections.{i}.{name}");
         match v::parse_date(&c.period) {
             None => e.add(field("period"), "invalid_date"),
             Some(d) if d >= f.period.start || !first_day(d) => e.add(field("period"), "out_of_range"),
+            Some(_) if foreign.contains(&c.period) => e.add(field("period"), "other_taxable_person"),
             Some(_) => {}
         }
         if !boxes.contains(&c.box_id.as_str()) || (kind == "vat" && c.box_id == "6") {
@@ -7446,6 +7643,18 @@ async fn update(
                 |(k, x): (&String, &Prefilled)| (k.clone(), Prefilled { amount: round2(x.amount), vat: round2(x.vat) });
             let row = PreviousApp { from: c.from.to_string(), to: c.on.to_string(), boxes: boxes.map(round).collect() };
             previous_app.insert(*company, row);
+        }
+    }
+    if let Some(sales) = req.out_of_scope_sales.as_ref().filter(|s| **s != f.data.out_of_scope_sales) {
+        let known: Vec<Uuid> = match kind.as_str() {
+            "vat" => {
+                let inp = Box::pin(figures(&st, &ctx, &f)).await?.2;
+                inp.unregistered_sales().iter().map(|s| s.id).collect()
+            }
+            _ => Vec::new(),
+        };
+        if sales.iter().any(|id| !known.contains(id) && !f.data.out_of_scope_sales.contains(id)) {
+            e.add("out_of_scope_sales", "invalid");
         }
     }
     e.opt_text("notes", &req.notes, 4000);
@@ -7598,6 +7807,9 @@ async fn update(
     if req.previous_app.is_some() {
         f.data.previous_app = previous_app;
     }
+    if let Some(sales) = req.out_of_scope_sales {
+        f.data.out_of_scope_sales = sales;
+    }
     f.data.ct_errors = ct_errors
         .into_iter()
         .map(|x| CtError { increase: round2(x.increase), description: x.description.trim().into(), ..x })
@@ -7643,7 +7855,11 @@ async fn update(
         let disclosed = crate::disclosures::disclosed_boxes(&mut tx, &ctx, &kind).await?;
         let mut errors = Errors::default();
         for (i, c) in f.data.corrections.iter().enumerate() {
-            if disclosed.iter().any(|(p, b)| Some(*p) == v::parse_date(&c.period) && *b == c.box_id) {
+            // The error a disclosure corrected, not another one of the same box.
+            if disclosed.iter().any(|(p, r)| {
+                Some(*p) == v::parse_date(&c.period)
+                    && (&r.box_id, r.amount, r.vat) == (&c.box_id, round2(c.amount), round2(c.vat))
+            }) {
                 errors.add(format!("corrections.{i}.box"), "already_disclosed");
             }
         }
@@ -7792,6 +8008,12 @@ pub async fn approve(
         return Err(AppError::conflict(
             "previous_app_required",
             "The books were brought over within this period: enter the figures of your previous app for the days before, or confirm that there were none",
+        ));
+    }
+    if checks.iter().any(|c| c.code == UNREGISTERED_SALES) {
+        return Err(AppError::conflict(
+            "unregistered_sales",
+            "Sales billed before the company was registered fall in this period: say for each what it was, or charge its VAT",
         ));
     }
     if kind == "ct" {
@@ -8868,6 +9090,13 @@ async fn ensure_unrelied(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, f: &Ctx,
         return Err(AppError::conflict(
             "return_disclosed",
             "A return with a voluntary disclosure stays filed: delete the disclosure first if it was not submitted",
+        ));
+    }
+    // A disclosure of an earlier return started from what this one corrected of it.
+    if crate::disclosures::starts_from(&mut *tx, ctx, &f.kind, end).await? {
+        return Err(AppError::conflict(
+            "return_disclosed",
+            "A voluntary disclosure of an earlier return counts what this one corrected of it: this return stays filed",
         ));
     }
     let same = |p: &str| v::parse_date(p).is_some_and(|d| start <= d && d <= end);
@@ -10538,6 +10767,12 @@ mod tests {
             (r["status"].as_str(), r["since"].as_str(), r["apply_by"].as_str()),
             (Some("required"), Some("2026-10-31"), Some("2026-11-30"))
         );
+        // 30 days after 31 July 2026 is a Sunday: the next business day (Tax Procedures Law Art. 49), the day after a
+        // holiday on it.
+        let july = Thresholds { supplies: months(&[(6, "375000.01")]), ..Default::default() };
+        let by = |h: &Holidays| registration(&july, false, (Decimal::ZERO, None), today, h)["apply_by"].clone();
+        assert_eq!(by(&Holidays::default()), "2026-08-31");
+        assert_eq!(by(&Holidays::of([date!(2026 - 08 - 31)])), "2026-09-01");
         let expected =
             registration(&Thresholds::default(), false, ("375000.01".parse().unwrap(), Some(today)), today, &h);
         assert_eq!(
@@ -10562,6 +10797,51 @@ mod tests {
         assert_eq!(r["status"], Value::Null);
         let r = registration(&t(months(&[(5, "1000")]), BTreeMap::new()), true, (Decimal::ZERO, None), today, &h);
         assert_eq!(r["status"], Value::Null, "less than 12 months in the books");
+    }
+
+    /// Income a bank line booked while exempt was the default stays in box 5 and is listed until somebody chooses; a chosen
+    /// exemption is not questioned, and deposit interest outside the scope (VATP010) is in no box.
+    #[test]
+    fn income_nobody_chose_a_treatment_for_is_listed() {
+        let line = |treatment: &str, unchosen: bool, aed: &str| crate::bank::Income {
+            id: Uuid::now_v7(),
+            known_on: date!(2028 - 01 - 10),
+            part: 1,
+            date: date!(2028 - 01 - 10),
+            aed: aed.parse().unwrap(),
+            amount: aed.parse().unwrap(),
+            currency: "AED".into(),
+            treatment: treatment.into(),
+            unchosen,
+            counterparty: String::new(),
+            reference: String::new(),
+            description: String::new(),
+            einvoice_reason: None,
+        };
+        let period = Period { start: date!(2028 - 01 - 01), end: date!(2028 - 01 - 31), due: date!(2028 - 02 - 28) };
+        let mut inp = Inputs::empty(period);
+        inp.income =
+            vec![line("exempt", true, "100"), line("exempt", false, "200"), line("out_of_scope", false, "400")];
+        let (figures, checks) = vat_figures(&CompanyProfile::default(), &inp, &BTreeMap::new(), false);
+        assert_eq!(box_value(&figures, "5", "amount"), Decimal::from(300));
+        let listed = checks.iter().find(|c| c.code == "bank_income_treatment_unchosen").unwrap();
+        assert_eq!(listed.refs, [inp.income[0].id.to_string()]);
+    }
+
+    /// Tax Procedures Executive Regulation Art. 10(1): corrected by 1,000 in a filed return, a return takes 9,000 more; a
+    /// fils above goes to a disclosure, as 12,000 does. A lowering, before or now, never makes room.
+    #[test]
+    fn errors_of_one_return_add_up_to_the_limit() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        for (net, before, over) in [
+            ("9000", "1000", false),
+            ("9000.01", "1000", true),
+            ("12000", "-5000", true),
+            ("-10000", "1000", false),
+            ("-10000.01", "0", true),
+        ] {
+            assert_eq!(over_limit(d(net), d(before)), over, "{net} after {before}");
+        }
     }
 
     /// B097: a supplier credit note lowers what the thresholds count, once; goods under a customs suspension count when

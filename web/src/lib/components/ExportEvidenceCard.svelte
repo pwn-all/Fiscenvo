@@ -4,6 +4,7 @@
 	// documents; otherwise the supply is taxed at 5%. Recorded after issue: it changes no figure of the invoice.
 	import { goto } from '$app/navigation';
 	import { post, put } from '#lib/api.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
@@ -68,12 +69,14 @@
 		}
 	}
 
-	/** Taxed after all (Art. 30(9)): a debit note at 5%, drafted from the invoice. */
+	/** Taxed after all (Art. 30(9)): a credit note takes the zero-rated goods back and a debit note charges them with 5%,
+	 * both issued now; the customer owes the VAT more. */
 	async function charge() {
+		if (!(await ask({ title: t('xp.charge_title'), body: t('xp.charge_body'), confirm: t('xp.charge') }))) return;
 		busy = true;
 		try {
-			const dn = await post<Invoice>(`/api/companies/${cid}/invoices/${inv.id}/debit-note`);
-			await goto(`/c/${cid}/invoices/${dn.id}/edit`);
+			const { invoice } = await post<{ invoice: Invoice }>(`/api/companies/${cid}/invoices/${inv.id}/charge-vat`);
+			await goto(`/c/${cid}/invoices/${invoice.id}`);
 		} catch (err) {
 			toastError(err);
 		} finally {

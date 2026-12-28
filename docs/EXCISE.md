@@ -247,7 +247,8 @@ usual stock are taxed on the difference (Executive Regulation Art. 11, as amende
 the return of that month, **Stockpiling (EX203D)** lists stock-tracked excise goods. Reopening an
 approved return refreshes the list. The schedule takes each affected item (stock-tracked excise goods) with the day
 the tax rose, the tax already paid per unit and any units to exclude, and works out from its stock history outside
-designated zones:
+designated zones (goods on their way between two of the company's warehouses included: they stay its own; a transfer out
+of a zone counts from its dispatch, when the goods are released, one into a zone until it arrives):
 
 - the units held on that day and acquired before it (Art. 11(2)(a), (c));
 - the average monthly stock: the stock at the end of each of the 12 months before that day, over 12 (Art. 11(2)(b));

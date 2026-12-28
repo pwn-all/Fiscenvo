@@ -1333,6 +1333,31 @@ struct Schedule {
     categories: std::collections::BTreeMap<String, (Decimal, Decimal)>,
 }
 
+/// The day-by-day changes of the stock of `item` in free circulation, in date order: what each movement outside the
+/// designated zones takes or brings, goods on their way between two of the company's warehouses included (Executive
+/// Regulation Art. 11: they stay its own). A transfer out of a zone brings them on dispatch, the day they are released for
+/// consumption; one into a zone takes them on arrival.
+fn free_stock(b: &Books, item: Uuid, history: &[items::Applied]) -> Vec<(Date, EventKind, Decimal)> {
+    let mut out: Vec<_> = history
+        .iter()
+        .filter(|a| a.kind != EventKind::Transfer && b.zone(a.location_id).is_none())
+        .map(|a| (a.date, a.kind, a.quantity))
+        .collect();
+    for t in b.transfers.iter().filter(|t| t.status == "sent" || t.status == "received") {
+        let zoned = |l: Uuid| b.zone(l).is_some();
+        let (day, sign) = match (zoned(t.doc.input.from_location_id), zoned(t.doc.input.to_location_id)) {
+            (true, false) => (&t.doc.sent_date, Decimal::ONE),
+            (false, true) => (&t.doc.received_date, Decimal::NEGATIVE_ONE),
+            _ => continue,
+        };
+        let Some(day) = day.as_deref().and_then(v::parse_date) else { continue };
+        let units: Decimal = t.doc.input.lines.iter().filter(|l| l.item_id == item).map(|l| l.quantity).sum();
+        out.push((day, EventKind::Transfer, sign * units));
+    }
+    out.sort_by_key(|x| x.0);
+    out
+}
+
 async fn schedule(st: &AppState, ctx: &CompanyCtx, b: &Books, p: &Period, rows: &[Stockpile]) -> AppResult<Schedule> {
     let mut schedule = Schedule::default();
     if rows.is_empty() {
@@ -1360,7 +1385,7 @@ async fn schedule(st: &AppState, ctx: &CompanyCtx, b: &Books, p: &Period, rows: 
         let mut e = Errors::default();
         e.decimal("stockpile.previous_duty", r.previous_duty, Decimal::ZERO, duty, 4);
         e.text("stockpile.reason", r.reason.trim(), usize::from(!r.excluded.is_zero() || !r.audited), 300);
-        let history = &vals[&r.item_id].history;
+        let history = free_stock(b, r.item_id, &vals[&r.item_id].history);
         let mut pool = Decimal::ZERO;
         let mut balances = Decimal::ZERO;
         let mut acquired = Decimal::ZERO;
@@ -1370,17 +1395,15 @@ async fn schedule(st: &AppState, ctx: &CompanyCtx, b: &Books, p: &Period, rows: 
             let first = filings::first_of(m);
             first.replace_day(date.day()).unwrap_or_else(|_| filings::last_of(m))
         };
-        let mut moves = history.iter().filter(|a| a.date < date && b.zone(a.location_id).is_none()).peekable();
+        let mut moves = history.into_iter().filter(|(day, ..)| *day < date).peekable();
         for n in (0..=12).rev() {
             let until = cutoff(n);
-            while let Some(a) = moves.next_if(|a| a.date < until) {
-                pool += a.quantity;
+            while let Some((_, kind, quantity)) = moves.next_if(|(day, ..)| *day < until) {
+                pool += quantity;
                 if n < 12 {
-                    match a.kind {
-                        EventKind::Receipt | EventKind::Assembly if a.quantity > Decimal::ZERO => {
-                            acquired += a.quantity
-                        }
-                        EventKind::Sale | EventKind::Return | EventKind::Delivery => sold -= a.quantity,
+                    match kind {
+                        EventKind::Receipt | EventKind::Assembly if quantity > Decimal::ZERO => acquired += quantity,
+                        EventKind::Sale | EventKind::Return | EventKind::Delivery => sold -= quantity,
                         _ => {}
                     }
                 }
@@ -1547,7 +1570,7 @@ pub async fn figures(
     rows.insert("5", (a("5_value") + value, a("5") + tax));
     // Errors of earlier months corrected here, in the box they belong to (B096; Executive Regulation of the Tax
     // Procedures Law Art. 10(1)(b): up to AED 10,000 of tax for one month either way, else a voluntary disclosure, as
-    // `filings::correction_checks`). By month: rows saved before `filings::update` asked for its first day.
+    // `filings::over_limit`). By month: rows saved before `filings::update` asked for its first day.
     let mut by_month: std::collections::BTreeMap<String, Decimal> = std::collections::BTreeMap::new();
     for c in corrections {
         if let Some(r) = rows.get_mut(c.box_id.as_str()) {
@@ -1598,8 +1621,16 @@ pub async fn figures(
         "warning",
         events.iter().filter(|e| e.missing).map(|e| e.source_id.to_string()).collect(),
     );
-    let limit = Decimal::from(10_000);
-    let over: Vec<String> = by_month.iter().filter(|(_, t)| t.abs() > limit).map(|(m, _)| m.to_string()).collect();
+    let mut over = Vec::new();
+    for (month, tax) in by_month {
+        let before = match v::parse_date(&month) {
+            Some(m) => crate::disclosures::corrected_in_returns(st, ctx, "excise", m, p.end).await?,
+            None => Decimal::ZERO,
+        };
+        if filings::over_limit(tax, before) {
+            over.push(month);
+        }
+    }
     check("excise_correction_needs_voluntary_disclosure", "error", over);
     let in_period = |d: &str| v::parse_date(d).is_some_and(|d| p.start <= d && d <= p.end);
     let has_excise = |s: &Stored| s.doc.input.lines.iter().any(|l| l.item_id.is_some_and(|i| b.excise(i).is_some()));

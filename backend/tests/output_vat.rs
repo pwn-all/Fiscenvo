@@ -435,6 +435,27 @@ async fn domestic_reverse_charge_needs_declarations() {
     body["rc_declared_on"] = json!("2026-01-31");
     owner.ok("PUT", &format!("{base}/invoices/{scrap}"), Some(body)).await;
     owner.ok("POST", &format!("{base}/invoices/{scrap}/issue"), None).await;
+    // Cabinet Decision 153/2025 applies to supplies from 14 January 2026, whatever evidence there is of an earlier one.
+    let trader = customer(
+        &mut owner,
+        &base,
+        json!({ "name": "Scrap Traders", "legal_name": "Scrap Traders LLC", "trn": "100888777600003",
+                "trn_verified_on": "2026-01-12" }),
+    )
+    .await;
+    for (date, refused) in [("2026-01-13", true), ("2026-01-14", false)] {
+        let mut early = invoice(&trader, date, json!([rc("DL8.48.8.3")]));
+        early["rc_declared_on"] = json!("2026-01-12");
+        let draft = id(&owner.ok("POST", &format!("{base}/invoices"), Some(early)).await);
+        let res = owner.call("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+        assert_eq!(
+            field(&res, "lines.0.tax_category").as_deref(),
+            refused.then_some("rc_not_in_force"),
+            "{date}: {}",
+            res.1
+        );
+        assert_eq!(res.0 == StatusCode::OK, !refused);
+    }
     // Electronics: covered after 20 January, not on the 15th; a gold declaration does not cover them.
     let phones = |date: &str| invoice(&buyer, date, json!([rc("DL8.48.8.2")]));
     let early = id(&owner.ok("POST", &format!("{base}/invoices"), Some(phones("2026-01-15"))).await);
@@ -443,7 +464,7 @@ async fn domestic_reverse_charge_needs_declarations() {
     assert_eq!(field(&res, "customer.trn_verified_on").as_deref(), Some("required"), "verified on the 31st");
     issued(&mut owner, &base, phones("2026-02-20")).await;
 
-    // No box moves: 20,000 of reverse-charge sales reported in none, RC with no VAT in the FAF.
+    // No box moves: 30,000 of reverse-charge sales reported in none, RC with no VAT in the FAF.
     let q1 = owner.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
     for b in ["1a", "1b", "1c", "1d", "1e", "1f", "1g", "3", "4", "5", "8"] {
         let (amount, vat, _) = vat_box(&q1, b);
@@ -454,12 +475,12 @@ async fn domestic_reverse_charge_needs_declarations() {
         );
     }
     assert_eq!((vat_box(&q1, "12").1, vat_box(&q1, "14").1), ("0.00".into(), "0.00".into()));
-    assert_eq!(q1["vat"]["reverse_charge_sales"], "20000.00");
-    assert_eq!(refs(&q1, "domestic_reverse_charge_sales"), vec!["20000.00"]);
-    assert!(check(&q1, "domestic_reverse_charge_conditions").is_none(), "both issued with their conditions");
+    assert_eq!(q1["vat"]["reverse_charge_sales"], "30000.00");
+    assert_eq!(refs(&q1, "domestic_reverse_charge_sales"), vec!["30000.00"]);
+    assert!(check(&q1, "domestic_reverse_charge_conditions").is_none(), "all issued with their conditions");
     let faf = owner.ok("GET", &format!("{base}/faf?from=2026-01-01&to=2026-03-31"), None).await;
     let rows: Vec<&str> = faf["content"].as_str().unwrap().lines().filter(|l| l.contains(",RC,")).collect();
-    assert_eq!(rows.len(), 2, "{}", faf["content"]);
+    assert_eq!(rows.len(), 3, "{}", faf["content"]);
     assert!(rows.iter().all(|r| r.contains(",10000.00,0.00,RC,")), "{rows:?}");
     assert_eq!(faf["summary"]["ok"], true, "{}", faf["summary"]);
 
@@ -470,7 +491,7 @@ async fn domestic_reverse_charge_needs_declarations() {
     let other = customer(
         &mut owner,
         &base,
-        json!({ "name": "New Buyer", "legal_name": "New Buyer LLC", "trn": "100888777600003" }),
+        json!({ "name": "New Buyer", "legal_name": "New Buyer LLC", "trn": "100888777500003" }),
     )
     .await;
     let warned = id(&issued(&mut owner, &base, invoice(&other, "2026-03-01", json!([rc("DL8.48.8.2")]))).await);
@@ -786,6 +807,12 @@ async fn tax_free_tags_need_the_scheme_and_its_minimum() {
     let low = id(&owner.ok("POST", &format!("{base}/invoices"), Some(tagged("249.99"))).await);
     let res = owner.call("POST", &format!("{base}/invoices/{low}/issue"), None).await;
     assert_eq!(field(&res, "tax_free_tag").as_deref(), Some("below_minimum"));
+    // 300 less 100 on the document is 200 excluding VAT.
+    let mut less = tagged("300");
+    less["adjustments"] = json!([{ "charge": false, "amount": "100", "reason": "Discount", "tax_category": "S" }]);
+    let less = id(&owner.ok("POST", &format!("{base}/invoices"), Some(less)).await);
+    let res = owner.call("POST", &format!("{base}/invoices/{less}/issue"), None).await;
+    assert_eq!(field(&res, "tax_free_tag").as_deref(), Some("below_minimum"), "{}", res.1);
     // A catalogue item outside the scheme does not count towards it.
     let car = owner
         .ok(
@@ -2114,4 +2141,58 @@ async fn a_bank_line_never_takes_a_recovery_before_its_write_off() {
         rows.map(|r| n(r, "debit") - n(r, "credit")).sum::<f64>()
     };
     assert_eq!((bal("1100"), bal("6950")), (0.0, 0.0), "both debts came back in full");
+}
+
+/// An export of 10,000 without evidence after its 90 days is taxed at 5% as a supply in the State (Executive Regulation
+/// Art. 30(9)): charged in one step, box 4 gives the 10,000 back and box 1 takes them with 500. The customer owes 10,500,
+/// or 500 where it had paid the price.
+#[tokio::test]
+async fn charging_an_overdue_export_adds_the_vat_only() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let abroad = json!({ "trn": null, "legal_id": "1010123456",
+        "address": { "street": "King Fahd Road", "city": "Riyadh", "region": "Riyadh", "country": "SA" } });
+    let buyer = customer(&mut b, &base, abroad).await;
+    let export = |date: &str| {
+        let mut body = invoice(&buyer, date, json!([line("Cars", "G", "10000", "Z")]));
+        body["transaction_flags"] = json!("00000001");
+        body
+    };
+    let owed = id(&issued(&mut b, &base, export("2026-06-01")).await);
+    let paid = id(&issued(&mut b, &base, export("2026-06-02")).await);
+    let pay = json!({ "date": "2026-06-05", "amount": "10000", "method": "30" });
+    b.ok("POST", &format!("{base}/invoices/{paid}/payments"), Some(pay)).await;
+    let today = fiscenvo::filings::today();
+    let fresh = id(&issued(&mut b, &base, export(&today.to_string())).await);
+    let res = b.call("POST", &format!("{base}/invoices/{fresh}/charge-vat"), None).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_charge")), "still in time");
+
+    for (sale, due) in [(&owed, "10500.00"), (&paid, "500.00")] {
+        let done = b.ok("POST", &format!("{base}/invoices/{sale}/charge-vat"), None).await;
+        let (credit, charge) = (&done["credit_note"], &done["invoice"]);
+        assert_eq!((credit["status"].as_str(), charge["status"].as_str()), (Some("issued"), Some("issued")), "{done}");
+        assert_eq!(
+            (&credit["totals"]["tax_exclusive"], &credit["totals"]["due"]),
+            (&json!("10000.00"), &json!("0.00"))
+        );
+        assert_eq!(charge["debit_note"]["original_invoice_id"], json!(sale));
+        assert_eq!((&charge["totals"]["tax_total"], &charge["totals"]["due"]), (&json!("500.00"), &json!(due)));
+    }
+    let quarter = today
+        .replace_day(1)
+        .unwrap()
+        .replace_month(time::Month::try_from((today.month() as u8 - 1) / 3 * 3 + 1).unwrap());
+    let now = b.ok("GET", &format!("{base}/filings/vat/{}", quarter.unwrap()), None).await;
+    // The export of today is 10,000 of box 4.
+    assert_eq!(vat_box(&now, "4").0, "-10000.00");
+    assert_eq!((vat_box(&now, "1b").0, vat_box(&now, "1b").1), ("20000.00".into(), "1000.00".into()));
+    assert!(check(&now, "export_evidence_missing").is_none());
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&q2, "4").0, "20000.00", "as it was");
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
+    let row = |code: &str| {
+        let r = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap();
+        let n = |k: &str| r[k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+        (n("debit") - n("credit")).normalize().to_string()
+    };
+    assert_eq!((row("1100"), row("4000"), row("2100")), ("21000".into(), "-30000".into(), "-1000".into()));
 }

@@ -306,6 +306,12 @@ export const en = {
 	'vd.assessment_record': 'Record the assessment',
 	'vd.assessment_record_hint': 'The penalty was estimated to the submission. Once the FTA’s tax assessment is received, record its day: the rest of the penalty is booked today.',
 	'vd.penalty_on': 'Penalty for a submission on {date}',
+	'reg.st.group': 'Counted for the VAT group',
+	'reg.group.representative': 'These are the figures of your VAT group: every member\'s sales and purchases with outsiders, without those between members.',
+	'reg.group.member': 'Your company is in a VAT group: the thresholds count the whole group, and its representative sees them.',
+	'reg.group.unread': 'The thresholds count your whole VAT group. They show once an owner of every member is signed in, or each member granted the group return access to its books.',
+	'vd.corrected_before': 'Corrected before in later returns',
+	'vd.corrected_row': 'Return to {end}, box {box}: {amount}, VAT {vat}',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -612,4 +618,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'vd.assessment_record': 'تسجيل التقييم',
 	'vd.assessment_record_hint': 'قُدّرت الغرامة حتى تاريخ تقديم التصريح الطوعي. بمجرد استلام التقييم الضريبي من الهيئة الاتحادية للضرائب، سجّل تاريخه: يُقيَّد باقي الغرامة اليوم.',
 	'vd.penalty_on': 'الغرامة عند التقديم في {date}',
+	'reg.st.group': 'تُحتسب على مستوى المجموعة الضريبية',
+	'reg.group.representative': 'هذه أرقام مجموعتك الضريبية: مبيعات ومشتريات جميع الأعضاء مع الغير، دون المعاملات بين الأعضاء.',
+	'reg.group.member': 'شركتك عضو في مجموعة ضريبية: تُحتسب الحدود للمجموعة كلها، ويطّلع عليها ممثلها.',
+	'reg.group.unread': 'تُحتسب الحدود لمجموعتك الضريبية كلها. وتظهر عندما يسجّل الدخول مالكٌ لجميع الأعضاء، أو يمنح كل عضو إقرار المجموعة حق الوصول إلى دفاتره.',
+	'vd.corrected_before': 'صُحّح من قبل في إقرارات لاحقة',
+	'vd.corrected_row': 'الإقرار المنتهي في {end}، الخانة {box}: {amount}، الضريبة {vat}',
 };

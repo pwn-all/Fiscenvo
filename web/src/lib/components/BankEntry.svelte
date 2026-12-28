@@ -22,7 +22,7 @@
 
 	type Kind = 'spend' | 'receive' | 'top_up' | 'move_out';
 	let kind = $state<Kind>('spend');
-	let form = $state({ date: today(), amount: '', description: '', counterparty: '', target: '', vat: 'exempt', other: '' });
+	let form = $state({ date: today(), amount: '', description: '', counterparty: '', target: '', vat: 'out_of_scope', other: '' });
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 	const transfer = $derived(kind === 'top_up' || kind === 'move_out');
@@ -85,7 +85,7 @@
 				id="be-vat"
 				label={t('bank.income_vat')}
 				bind:value={form.vat}
-				options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
+				options={(['out_of_scope', 'exempt', 'zero'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))}
 				error={errors.vat}
 			/>
 		{/if}

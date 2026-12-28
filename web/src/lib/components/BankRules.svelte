@@ -46,7 +46,7 @@
 		priority: '0',
 		action: 'post',
 		account: '',
-		vat: 'exempt',
+		vat: 'out_of_scope',
 		dims: {},
 		splits: [],
 		supplier: '',
@@ -267,13 +267,13 @@
 					label={t('bank.rule.action')}
 					bind:value={form.action}
 					options={[{ value: 'post', label: t('bank.rule.post') }, { value: 'split', label: t('tr.rule_split') }, { value: 'expense', label: t('bank.rule.expense') }]}
-					oninput={() => form.action === 'split' && !form.splits.length && (form.splits = [{ account: '', how: 'rest', value: '', vat: 'exempt', dims: {} }, { account: '7100', how: 'percent', value: '', vat: 'exempt', dims: {} }])}
+					oninput={() => form.action === 'split' && !form.splits.length && (form.splits = [{ account: '', how: 'rest', value: '', vat: 'out_of_scope', dims: {} }, { account: '7100', how: 'percent', value: '', vat: 'out_of_scope', dims: {} }])}
 				/>
 				<Field id="rl-priority" label={t('tr.priority')} bind:value={form.priority} type="number" step="1" hint={t('tr.priority_hint')} error={errors.priority} />
 			</div>
 			{#if form.action === 'post'}
 				<Field id="rl-account" label={t('bank.account')} bind:value={form.account} options={[{ value: '', label: t('common.select') }, ...postable]} error={errors.account} />
-				{#if /^4/.test(form.account)}<Field id="rl-vat" label={t('bank.income_vat')} bind:value={form.vat} options={(['exempt', 'zero', 'out_of_scope'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))} error={errors.vat} />{/if}
+				{#if /^4/.test(form.account)}<Field id="rl-vat" label={t('bank.income_vat')} bind:value={form.vat} options={(['out_of_scope', 'exempt', 'zero'] as const).map((v) => ({ value: v, label: tc('bank.income_vat', v) }))} error={errors.vat} />{/if}
 				<div class="cond"><DimsPicker {cid} id="rl-dims" bind:value={form.dims} error={errors.dims} /></div>
 			{:else if form.action === 'split'}
 				{#each form.splits as s, i (i)}
@@ -286,7 +286,7 @@
 					</div>
 				{/each}
 				<div class="row between">
-					<button type="button" class="btn sm ghost" disabled={form.splits.length >= 10} onclick={() => form.splits.push({ account: '', how: 'percent', value: '', vat: 'exempt', dims: {} })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
+					<button type="button" class="btn sm ghost" disabled={form.splits.length >= 10} onclick={() => form.splits.push({ account: '', how: 'percent', value: '', vat: 'out_of_scope', dims: {} })}><Icon name="plus" size={16} />{t('tr.add_split')}</button>
 					{#if errors.splits}<span class="small err">{tc('v', errors.splits)}</span>{:else}<span class="hint">{t('tr.split_rule_hint')}</span>{/if}
 				</div>
 			{:else}

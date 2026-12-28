@@ -3530,3 +3530,12 @@ test('What an expected bill passes on comes back from the form as it was', () =>
 	assert.equal(keptForm(kept).lines[0]!.account, '');
 	assert.deepEqual(keptInput(keptForm(kept)), kept);
 });
+
+test('an e-invoice dated today keeps its date of supply, but for a continuous supply', () => {
+	const inv = (transaction_flags: string, supply_date?: string) => ({ issue_date: '2027-09-30', supply_date, transaction_flags });
+	assert.equal(calendar.redatedSupply(inv('00000000'), '2027-10-01'), '2027-09-30');
+	assert.equal(calendar.redatedSupply(inv('00000000', '2027-09-20'), '2027-10-01'), '2027-09-20');
+	assert.equal(calendar.redatedSupply(inv('00001000'), '2027-10-01'), undefined);
+	assert.equal(calendar.redatedSupply(inv('00011000', '2027-09-30'), '2027-10-01'), '2027-10-01');
+	assert.equal(calendar.redatedSupply(inv('00000000'), '2027-09-30'), undefined);
+});

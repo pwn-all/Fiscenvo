@@ -2232,3 +2232,36 @@ async fn production_is_not_owed_to_a_supplier() {
     assert_eq!((of("2000"), of("5100"), of("5180")), (d("0"), d("800"), d("-1000")), "{tb}");
     assert_eq!((of("1200"), of("2150"), of("5150")), (d("2090"), d("-1090"), d("0")), "{tb}");
 }
+
+/// The rate rises from 0.80 to 1.09 a litre on 1 January. 100 bottles sent from one mainland warehouse to another on 31
+/// December and received on 2 January are the company's stock on the day (Executive Regulation Art. 11): 100 × 0.29 = 29,
+/// as had they stayed.
+#[tokio::test]
+async fn stock_on_its_way_between_warehouses_is_in_the_stockpile() {
+    let Some(mut w) = warehouse("2025-12-01").await else { return };
+    let drink = json!({ "category": "sweetened", "retail_price": "3", "volume_l": "1" });
+    let (moved, still) = (
+        item(&mut w.b, &w.base, "Moved", "M1", drink.clone()).await,
+        item(&mut w.b, &w.base, "Still", "S1", drink).await,
+    );
+    for id in [&moved, &still] {
+        let receipt = json!({ "kind": "receipt", "quantity": "100", "unit_cost": "1", "date": "2025-12-10", "location_id": w.main });
+        movement(&mut w.b, &w.base, id, receipt).await;
+    }
+    let stock = format!("{}/stock", w.base);
+    let shop = w.b.ok("POST", &format!("{stock}/locations"), Some(json!({ "name": "Shop", "code": "SH" }))).await;
+    let body = json!({ "from_location_id": w.main, "to_location_id": shop["id"], "lines": [{ "item_id": moved, "quantity": "100" }] });
+    let transfer = w.b.ok("POST", &format!("{stock}/transfers"), Some(body)).await;
+    let path = format!("{stock}/transfers/{}", transfer["id"].as_str().unwrap());
+    w.b.ok("POST", &format!("{path}/send"), Some(json!({ "date": "2025-12-31" }))).await;
+    w.b.ok("POST", &format!("{path}/receive"), Some(json!({ "date": "2026-01-02" }))).await;
+    let row = |id: &str| json!({ "date": "2026-01-01", "item_id": id, "previous_duty": "0.80", "excluded": "0", "reason": "", "audited": true });
+    let jan = format!("{}/filings/excise/2026-01-01", w.base);
+    let r = w.b.ok("PUT", &jan, Some(json!({ "stockpile": [row(&moved), row(&still)] }))).await;
+    let lines = r["excise"]["declarations"]["stockpile"].as_array().unwrap();
+    for l in lines {
+        assert_eq!((num(&l["on_hand"]), num(&l["tax"])), (d("100"), d("29.00")), "{l}");
+        assert_eq!(l["average_stock"], lines[0]["average_stock"], "{l}");
+    }
+    assert_eq!(boxed(&r, "5").1, d("58.00"));
+}

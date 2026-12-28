@@ -11,6 +11,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, dateTime, money, today } from '#lib/format.ts';
+	import { redatedSupply } from '#lib/dates.ts';
 	import { isDecimal, safeUrl } from '#lib/validators.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import {
@@ -136,19 +137,18 @@
 
 	// An e-invoice is dated the day it is issued (docs/E-INVOICING.md "Issue date"): the server refuses another date
 	// (`issue_date: must_be_today`). Fixed here: today, with the draft's date as the date of supply (its VAT period
-	// stays), or the draft's date kept with the reason (a tax invoice issued on paper during an outage).
+	// stays; a continuous supply's is its invoice's day: `redatedSupply`), or the draft's date kept with the reason (a tax invoice issued on paper during an outage).
 	const mustBeToday = $derived(problems.some(([f, c]) => f === 'issue_date' && c === 'must_be_today'));
 	let keepReason = $state('');
 	let keepOpen = $state(false);
 	async function redate(keep: boolean) {
 		if (!inv) return;
-		const old = inv.issue_date;
 		const body = keep
 			? { ...inv, issue_date_reason: keepReason.trim(), updated_at: inv.updated_at }
 			: {
 					...inv,
 					issue_date: today(),
-					supply_date: inv.supply_date || (old < today() ? old : undefined),
+					supply_date: redatedSupply(inv, today()),
 					due_date: undefined, // the payment terms again, from today
 					updated_at: inv.updated_at
 				};

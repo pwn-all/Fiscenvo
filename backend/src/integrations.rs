@@ -383,6 +383,8 @@ const CRITICAL_VERBS: &[&str] = &[
     "resolve",
     "correct",
     "reissue",
+    // Issues a credit note and a debit note with VAT (docs/TAX-FILING.md "Exports").
+    "charge-vat",
     "peppol-check",
     // An IBAN check asks the company's bank (`verify_iban`), which counts every call.
     "iban-check",

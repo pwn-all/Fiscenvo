@@ -29,6 +29,8 @@
 	let form = $state({ exempt: 'no', kind: 'none', reference: '', percent: '', from: '', until: '' });
 	let years = $state<NonNullable<VatRecoverySettings['ecommerce']>>([]);
 	let yearEnds = $state<VatRecoverySettings['year_ends']>([]);
+	// The approvals before the one in the form, each with the days it held: a new one starts after them.
+	let earlier = $state<NonNullable<VatRecoverySettings['earlier_special']>>([]);
 	let actualUse = $state<{ year_end: string; method: ActualUseMethod; percent: string }[]>([]);
 
 	function reset(s: VatRecoverySettings) {
@@ -40,6 +42,7 @@
 			from: s.special?.from ?? '',
 			until: s.special?.until ?? ''
 		};
+		earlier = (s.earlier_special ?? []).map((x) => ({ ...x }));
 		years = (s.ecommerce ?? []).map((y) => ({ ...y }));
 		yearEnds = s.year_ends.map((y) => ({ ...y }));
 		actualUse = s.actual_use.map((a) => ({ ...a, percent: a.percent ?? '' }));
@@ -116,6 +119,7 @@
 				special: special
 					? { kind: form.kind as 'specified' | 'alternative', reference: form.reference.trim(), percent: form.percent.trim(), from: form.from, until: form.until || null }
 					: null,
+				earlier_special: earlier,
 				year_ends: yearEnds,
 				// Actual use only adjusts the recovery of a company with exempt supplies.
 				actual_use: form.exempt === 'yes' ? actualUse.map((a) => ({ ...a, percent: a.percent.trim() || null })) : []
@@ -177,6 +181,16 @@
 							<Field id="vr-from" label={t('vr.from')} type="date" bind:value={form.from} hint={t('vr.from_hint')} error={errs['special.from']} />
 							<Field id="vr-until" label={t('vr.until')} type="date" bind:value={form.until} optional hint={t('vr.until_hint')} error={errs['special.until']} />
 						</div>
+						{#if saved?.special}<p class="small muted">{t('vr.renew_hint')}</p>{/if}
+					{/if}
+					{#if earlier.length}
+						<h3>{t('vr.earlier')}</h3>
+						{#each earlier as x, i (x.from)}
+							<div class="row line">
+								<span class="grow">{x.percent}% · {date(x.from)} – {x.until ? date(x.until) : ''} · <span dir="ltr">{x.reference}</span></span>
+								<button type="button" class="btn ghost icon" aria-label={t('common.delete')} onclick={() => (earlier = earlier.filter((_, n) => n !== i))}><Icon name="trash" size={18} /></button>
+							</div>
+						{/each}
 					{/if}
 				{:else if step === 3}
 					<p class="small muted">{t('vr.years_how')}</p>
