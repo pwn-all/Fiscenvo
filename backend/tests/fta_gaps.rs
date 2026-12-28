@@ -2801,6 +2801,14 @@ async fn goods_owned_when_the_registration_ends_are_named_in_its_last_return() {
         (Some("50000.00"), Some("200000.00")),
         "at cost: {check}"
     );
+    // Written down by 30,000, then to nothing: they are still owned, and cost what they cost (Art. 37).
+    for (date, value) in [("2026-05-01", "-30000"), ("2026-06-01", "-20000")] {
+        let down = json!({ "kind": "value", "date": date, "quantity": "0", "value": value, "reason": "NRV" });
+        b.ok("POST", &format!("{base}/items/{chair}/movements"), Some(down)).await;
+        let ret = b.ok("GET", &last, None).await;
+        let check = has_check(&ret, code).expect("still owned");
+        assert_eq!(check["detail"][0]["stock"], "50000.00", "written down by {value}: {check}");
+    }
     let before = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
     assert_eq!(has_check(&before, code), None, "only the return that ends the registration");
 

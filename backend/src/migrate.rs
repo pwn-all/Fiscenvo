@@ -2461,8 +2461,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
     let (mut ar_docs, mut ap_docs) = (Decimal::ZERO, Decimal::ZERO);
     let now = rfc3339(OffsetDateTime::now_utc());
     let mut taxes_seen: BTreeMap<String, Decimal> = BTreeMap::new();
-    // Sales documents whose lines do not give the source's total and VAT.
-    let mut by_total: Vec<String> = Vec::new();
+    // Documents that do not come over with the source's lines, or with its VAT: the number, and both VATs where they differ.
+    let mut by_total: Vec<(String, Option<(Decimal, Decimal)>)> = Vec::new();
     // Bills whose due date is worked out from the company's payment terms.
     let mut by_terms: Vec<String> = Vec::new();
     let supplier_profiles = crate::suppliers::load_all(st, ctx).await?;
@@ -2526,12 +2526,17 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         entry.0 += 1;
         entry.1 += d.balance * fx;
         let origin = format!("{} {}", source_name(source), d.number);
-        // The VAT in a document kept by its total: the source's own, else what its lines come to. Without either nobody
-        // knows, and it is entered on the document here (`opening::invoice_vat`).
+        // The VAT in a document kept by its total: the source's own, else what its lines come to, unless they give the total
+        // without it (a reverse charge). Without either nobody knows, and it is entered on the document here
+        // (`opening::invoice_vat`).
         let line_tax = |l: &SrcLine| Some(l.quantity.checked_mul(l.price)?.checked_mul(l.rate)? / Decimal::ONE_HUNDRED);
         let of_lines = || round2(d.lines.iter().filter_map(line_tax).fold(Decimal::ZERO, |a, x| a.saturating_add(x)));
-        let tax = if d.tax.is_zero() { of_lines() } else { round2(d.tax) }.abs();
-        let tax = if registered { tax } else { Decimal::ZERO };
+        let stated = if d.tax.is_zero() { of_lines() } else { round2(d.tax) }.abs();
+        let net_of = |l: &SrcLine| l.quantity.checked_mul(l.price);
+        let net = d.lines.iter().filter_map(net_of).fold(Decimal::ZERO, |a, x| a.saturating_add(x)).abs();
+        let held = !d.tax.is_zero() || net.saturating_sub(money(d.total)).abs() >= stated / Decimal::TWO;
+        let tax = if registered && held { stated } else { Decimal::ZERO };
+        let two_vats = |here: Decimal| (registered && here != stated).then_some((stated, here));
         if registered && d.lines.is_empty() && tax.is_zero() {
             without_vat.push(d.number.clone());
         }
@@ -2600,12 +2605,14 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
             let t = doc.totals();
             let fits = t.tax_inclusive == total && (!registered || (t.tax_total - tax).abs() <= Decimal::new(5, 2));
             if doc.input.lines.is_empty() || !fits {
-                if !doc.input.lines.is_empty() {
-                    by_total.push(d.number.clone());
+                // 5% of no net may give the source's VAT: the nearest does.
+                let vat = tax.min(crate::opening::most_vat(total));
+                let vats = two_vats(vat);
+                if !doc.input.lines.is_empty() || vats.is_some() {
+                    by_total.push((d.number.clone(), vats));
                 }
-                let vat = if registered { round2(d.tax).abs() } else { Decimal::ZERO };
-                let of = |vat| crate::opening::lines(&format!("Total from {origin}"), total, vat);
-                doc.input.lines = of(vat).or_else(|| of(Decimal::ZERO)).unwrap_or_default();
+                doc.input.lines =
+                    crate::opening::lines(&format!("Total from {origin}"), total, vat).unwrap_or_default();
             }
             // Only the source total less its open balance evidences prior settlement.
             if total > balance {
@@ -2658,9 +2665,13 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
                 notes: Some(format!("Total {} {}; still due at the cut-over {}", d.total, d.currency, d.balance)),
                 ..Default::default()
             };
-            // The share of its input tax in what is still due; VAT that is not 5% of it stays in the amount.
+            // The share of its input tax in what is still due, at most 5% of the net.
             let share = tax.checked_mul(d.balance).and_then(|x| x.checked_div(d.total)).map(round2).unwrap_or_default();
-            crate::opening::bill_vat(&mut e, money(d.balance), share);
+            if !crate::opening::bill_vat(&mut e, money(d.balance), share) {
+                let most = share.min(crate::opening::most_vat(money(d.balance)));
+                crate::opening::bill_vat(&mut e, money(d.balance), most);
+                by_total.push((d.number.clone(), Some((share, most))));
+            }
             e.normalize();
             if crate::opening::due_by_terms(&mut e, date, &supplier_profiles, profile.payment_terms_days) {
                 by_terms.push(d.number.clone());
@@ -2680,7 +2691,12 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, m: &Move, b: &Bundle, mapping: &M
         problems.push(json!({ "code": "document_without_vat", "count": without_vat.len(), "numbers": first }));
     }
     if !by_total.is_empty() {
-        let first = &by_total[..by_total.len().min(20)];
+        by_total.sort_by_key(|(_, vats)| vats.is_none());
+        let first = by_total.iter().take(20).map(|(number, vats)| match vats {
+            Some((stated, here)) => format!("{number} (VAT {stated} / {here})"),
+            None => number.clone(),
+        });
+        let first: Vec<String> = first.collect();
         problems.push(json!({ "code": "document_by_total", "count": by_total.len(), "numbers": first }));
     }
     if !by_terms.is_empty() {

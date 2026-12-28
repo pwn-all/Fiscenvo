@@ -1303,7 +1303,7 @@ export function checkLinks(code: string, refs: string[], company: (id: string) =
 						? `/c/${c}/tax/excise/${id}`
 						: code === 'income_outside_documents'
 							? `/c/${c}/accounting?tab=journal`
-							: code === 'excise_content_missing' || code === 'designated_zone_shortage'
+							: ['excise_content_missing', 'excise_excluded_units_deducted', 'designated_zone_shortage'].includes(code)
 								? `/c/${c}/items?open=${id}`
 								: code === 'excise_foreign_receipts'
 									? `/c/${c}/purchase-orders/${id}`

@@ -498,6 +498,8 @@ pub struct Raised {
     item_id: Uuid,
     units: Decimal,
     tax: Decimal,
+    /// Units the schedule left out: they paid none of its tax, and nothing says which they are.
+    excluded: Decimal,
 }
 
 impl Raised {
@@ -510,6 +512,7 @@ impl Raised {
                 item_id: l["item_id"].as_str()?.parse().ok()?,
                 units: num(&l["on_hand"])?,
                 tax: num(&l["tax"])?,
+                excluded: num(&l["excluded"]).unwrap_or_default(),
             })
         })
     }
@@ -789,8 +792,8 @@ pub struct Books {
     /// From this day the legs of transfers replay in the order they took place, before it in the order the transfers were
     /// drafted (`ledger::Rules::credited`); `None`: always.
     legs_from: Option<Date>,
-    /// The tax of approved EX203D schedules, by day, which deductions give back from `legs_from` on. Only the return and the
-    /// ledger read it: box 5 is in no stock cost, so neither is what comes back of it (`cost_events`).
+    /// The tax of approved EX203D schedules, by day, which deductions give back from `legs_from` on. The return, the ledger
+    /// and the audit file read it (`events`): box 5 is in no stock cost, so neither is what comes back of it (`cost_events`).
     raised: Vec<Raised>,
 }
 
@@ -1112,6 +1115,49 @@ pub fn derive(b: &Books) -> Vec<Ev> {
     out
 }
 
+/// The events with the tax of the approved schedules in their deductions, for the ledger and the audit file. The return of a
+/// month adds its own schedule as it stands (`figures`).
+pub(crate) async fn events(st: &AppState, ctx: &CompanyCtx, b: &mut Books) -> AppResult<Vec<Ev>> {
+    let events = derive(b);
+    if !events.iter().any(|e| e.box_id == "7") {
+        return Ok(events);
+    }
+    b.raise(filings::excise_schedules(st, ctx, None).await?);
+    Ok(if b.raised.is_empty() { events } else { derive(b) })
+}
+
+/// The first month after the return starting on `start` whose filed return would no longer agree with the ledger if the
+/// schedule `lines` of that return began or stopped counting.
+pub(crate) async fn filed_month_moved(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    start: Date,
+    lines: &Value,
+) -> AppResult<Option<Date>> {
+    let own: Vec<Raised> = Raised::of(lines.as_array().map_or(&[][..], Vec::as_slice)).collect();
+    let filed: Vec<(Date, Date)> = sqlx::query_as(
+        "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'excise' \
+         AND status IN ('submitted', 'filed') AND period_start > $2 ORDER BY period_start",
+    )
+    .bind(ctx.id)
+    .bind(start)
+    .fetch_all(&st.db)
+    .await?;
+    if own.is_empty() || filed.is_empty() {
+        return Ok(None);
+    }
+    let Some(mut b) = Books::load(st, ctx, true).await? else { return Ok(None) };
+    let mut raised = filings::excise_schedules(st, ctx, Some(start)).await?;
+    b.raise(raised.clone());
+    let without = derive(&b);
+    raised.extend(own);
+    b.raise(raised);
+    let with = derive(&b);
+    // The same events in the same order: only the deductions differ.
+    let moved: Vec<Date> = without.iter().zip(&with).filter(|(x, y)| x.tax != y.tax).map(|(x, _)| x.date).collect();
+    Ok(filed.iter().find(|(from, to)| moved.iter().any(|d| from <= d && d <= to)).map(|p| p.0))
+}
+
 // ---------------------------------------------------------------------------
 // Ledger
 // ---------------------------------------------------------------------------
@@ -1121,14 +1167,8 @@ pub fn derive(b: &Books) -> Vec<Ev> {
 /// 5150 into Inventory through the valuation (`cost_events`), like the cost of digital tax stamps.
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
     let Some(mut b) = Books::load(st, ctx, true).await? else { return Ok(Vec::new()) };
-    let mut events = derive(&b);
-    if events.iter().any(|e| e.box_id == "7") {
-        b.raise(filings::excise_schedules(st, ctx, None).await?);
-        if !b.raised.is_empty() {
-            events = derive(&b);
-        }
-    }
-    Ok(events
+    Ok(events(st, ctx, &mut b)
+        .await?
         .iter()
         .filter(|e| !e.tax.is_zero())
         .map(|e| {
@@ -1713,6 +1753,23 @@ pub async fn figures(
         "excise_deduction_evidence_missing",
         "warning",
         events.iter().filter(|e| e.missing).map(|e| e.source_id.to_string()).collect(),
+    );
+    // shortcut: a schedule's tax is shared over all units on hand, those it left out too; keep them by batch on the
+    // schedule once somebody exports excluded goods apart from the others.
+    let left_out = |e: &&Ev| {
+        e.paid.iter().any(|l| !l.stockpile_tax.is_zero())
+            && b.raised.iter().any(|r| r.item_id == e.item_id && r.date <= e.date && !r.excluded.is_zero())
+    };
+    check(
+        "excise_excluded_units_deducted",
+        "warning",
+        events
+            .iter()
+            .filter(left_out)
+            .map(|e| e.item_id.to_string())
+            .collect::<std::collections::BTreeSet<_>>()
+            .into_iter()
+            .collect(),
     );
     let mut over = Vec::new();
     for (month, tax) in by_month {
@@ -2603,6 +2660,7 @@ mod tests {
             item_id: bought.item_id,
             units: d("3"),
             tax: d("21"),
+            excluded: Decimal::ZERO,
         };
         let events = || {
             vec![

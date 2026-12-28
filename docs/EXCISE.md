@@ -51,7 +51,7 @@ The law needs some decisions the software cannot make. Fiscenvo asks for them in
 | Question | Where | Why |
 | -------- | ----- | --- |
 | Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Invoices issued from 14 December 2026 on are decided one by one by their own export evidence (below); the switch decides only for invoices issued before, so filed returns keep their figures. Off: those exports are listed in the return checks, not deducted. |
-| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a [natural shortage](#natural-shortage) that meets the FTA's conditions; destruction needs FTA approval (Executive Regulation Art. 12). What a stock count finds short in a zone is recorded as `lost`, less what it finds of the same item under another batch or bin there: record an excused shortage as a `destroyed` adjustment before approving the count. |
+| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a [natural shortage](#natural-shortage) that meets the FTA's conditions; destruction needs FTA approval (Executive Regulation Art. 12). What a stock count finds short in a zone is recorded as `lost`, less what it finds of the same item under another batch or bin there: record an excused shortage as a `destroyed` adjustment before approving the count. VAT has no such excuse: where no VAT was paid on the goods, any shortage is an import (VAT Executive Regulation Art. 51(9)(b)), so the VAT return names the items of `destroyed` adjustments too (`designated_zone_shortage`); nothing is due there on goods really destroyed. |
 | Does the zone release through customs? | The location | EX200 box 4 (with customs clearance) or box 3 (without). |
 | How much was stockpiled? | Each return, box 5 | Tax on stockpiling is due only on excess stock: above the average monthly stock of the last 12 months, or above two months of average sales (Executive Regulation Art. 11, form EX203D). |
 | Sugar content | The item | From an accepted laboratory report. Left empty (no accepted report), the highest band applies (Cabinet Decision No. 197 of 2025, Art. 13(4)). The ready-to-drink volume is always required for drinks. |
@@ -178,7 +178,10 @@ Notes:
   goods"). 500 units imported at AED 3, AED 2,100 of box 5 when the tax rose to AED 10, all exported: 1,500 + 2,100 = AED 3,600 in box 7.
   The return holding the schedule counts it as saved, later returns once it is approved. A schedule corrected by a voluntary
   disclosure keeps its approved figures here: enter the difference in manual box 7. Units bought before the excise registration have no recorded
-  duty and give nothing back by themselves. Deductions of days before a company's `ledger_rules2_from` keep the receipts' duty alone.
+  duty and give nothing back by themselves. The ledger, the return and the audit file read these deductions the same way.
+  The app does not know which units a schedule left out (`excluded`), so they take their share like the others: of 500 units with 100
+  left out and AED 1,400 charged, 100 exported give back 280 of it, also when they are the ones left out and paid none. The return
+  that deducts such goods says so (`excise_excluded_units_deducted`): correct box 7 by hand. Deductions of days before a company's `ledger_rules2_from` keep the receipts' duty alone.
 - Manual box 7 remains available for price or rate falls and the additional sugar transition relief
   (FTA Decision 11/2025 Arts. 2–3, including the laboratory report and January–June 2026 window).
   Check prior claims before entering adjustments. The resulting box cannot be negative.
@@ -202,7 +205,10 @@ Notes:
   earlier movements and sales would land in a filed return.
 - The registration settings (registered, its date, export evidence) change only where no event of a
   filed return moves (`409 excise_filed`), registering from an earlier date included.
-- Closed books ([LEDGER.md](LEDGER.md#closing-the-books)) count as filed for all of these: excise events
+- An EX203D whose tax the deductions of a later filed month give back is not reopened, and one that would change such a month is
+  not approved (`409 schedule_in_use`, naming the month). Correct an approved schedule by a voluntary disclosure or in a later
+  return; for a new one enter the tax in box 5 by hand, and what the filed month should have given back in a correction of box 7.
+- Closed books ([LEDGER.md](LEDGER.md#closing-the-books)) count as filed for the points on locations, items and settings: excise events
   post to the ledger, so none dated on or before the close date may move.
 
 ### Natural shortage

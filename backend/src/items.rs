@@ -1052,6 +1052,13 @@ pub struct Pool {
     short: Vec<(Uuid, Decimal)>,
 }
 
+impl Valuation {
+    /// What write-downs took off the units still held.
+    pub(crate) fn written_down(&self) -> Decimal {
+        self.pools.values().map(|p| p.written_down).sum()
+    }
+}
+
 impl Pool {
     fn take_loss(&mut self, units: Decimal) -> Decimal {
         if self.qty <= Decimal::ZERO || units <= Decimal::ZERO {

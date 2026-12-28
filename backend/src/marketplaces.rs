@@ -191,8 +191,8 @@ struct ImportIn {
     overlap_ok: bool,
     /// The fee invoice's number is recorded already, on another document (`Settlement::allow_duplicate`).
     allow_duplicate: bool,
-    /// The refunded orders (`Row::order`, "" for refunds without one) that were sold before the VAT registration. Asked
-    /// (`422 required`) while a summary of those days has something left.
+    /// The refunded orders (`Row::order`; refunds without one: their day) that were sold before the VAT registration. Asked
+    /// (`422 required`) while a summary of those days has something left, and in the first months of a registration.
     before_registration: Option<Vec<String>>,
     mapping: Option<Value>,
 }
@@ -240,7 +240,7 @@ pub(crate) struct Sums {
     parts: BTreeMap<DestinationPart, (Date, Date, Decimal, Decimal)>,
     /// Per order (any month), for orders mode.
     by_order: BTreeMap<String, Decimal>,
-    /// Per part and order: what was refunded.
+    /// Per part and order (refunds without one: their day): what was refunded.
     refunded: BTreeMap<(DestinationPart, String), Decimal>,
     fees: Decimal,
     fee_vat: Decimal,
@@ -290,9 +290,13 @@ pub(crate) fn sums(rows: &[Row], dates: &[Date], part: impl Fn(Date) -> Date) ->
             "other" => s.other += r.amount,
             _ => {
                 let part = (part(*d), r.emirate.clone());
-                let order = r.order.clone().unwrap_or_default();
-                *nets.entry((part.clone(), order.clone())).or_default() += r.amount;
-                if !order.is_empty() {
+                // Without an order number nothing says which sale came back: a refund is one of its own, known by its day.
+                let key = match &r.order {
+                    None if r.amount < Decimal::ZERO => d.to_string(),
+                    order => order.clone().unwrap_or_default(),
+                };
+                *nets.entry((part.clone(), key)).or_default() += r.amount;
+                if let Some(order) = r.order.clone() {
                     *s.by_order.entry(order).or_default() += r.amount;
                 }
                 let m = s.parts.entry(part).or_insert((*d, *d, Decimal::ZERO, Decimal::ZERO));
@@ -831,7 +835,12 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
             Some(c) => summaries(&docs, c, None, &end, false, establishment),
             None => Vec::new(),
         };
-        if !untaxed.is_empty() {
+        // Those sales can be in another app: goods come back within months of a registration (its day is known when its
+        // first period is).
+        let new = |c: &crate::filings::Settings| {
+            c.vat_first_end.is_some() && sums.start.is_some_and(|d| (d - c.vat_anchor).whole_days() < 183)
+        };
+        if !untaxed.is_empty() || (registered && cal.as_ref().is_some_and(new)) {
             for ((_, order), amount) in &sums.refunded {
                 *refunds_to_date.entry(order.clone()).or_default() += *amount;
             }
@@ -884,7 +893,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Bui
                 let here = (*part, emirate.clone());
                 let before =
                     sums.refunded.range((here.clone(), String::new())..).take_while(|((to, _), _)| *to == here);
-                let before = before.filter(|((_, order), _)| !untaxed.is_empty() && sold_before.contains(order));
+                let before = before.filter(|((_, order), _)| registered && sold_before.contains(order));
                 let before = round2(before.map(|(_, x)| *x).sum::<Decimal>()).min(*gross_refunds);
                 nearest(&mut untaxed, emirate.as_deref());
                 let mut amount = Decimal::ZERO;
@@ -1673,7 +1682,10 @@ fn plan_json(b: &Built) -> Value {
         "documents": d.steps.iter().filter(|x| x.kind != "payment").map(step_json).collect::<Vec<_>>(),
         "payments": d.steps.iter().filter(|x| x.kind == "payment").map(|x| json!({ "order": x.order, "amount": x.amount, "invoice": x.number })).collect::<Vec<_>>(),
         "warnings": b.warnings,
-        "refunds_to_date": b.refunds_to_date.iter().map(|(order, x)| json!({ "order": order, "amount": round2(*x) })).collect::<Vec<_>>(),
+        "refunds_to_date": b.refunds_to_date.iter().map(|(order, x)| match v::parse_date(order) {
+            Some(day) => json!({ "order": order, "date": day.to_string(), "amount": round2(*x) }),
+            None => json!({ "order": order, "amount": round2(*x) }),
+        }).collect::<Vec<_>>(),
         "fee_document": b.fee_document.as_ref().map(|(e, pays)| json!({ "id": e.id, "date": e.data.date,
             "number": e.data.document_number, "open": e.open_balance(), "pays": pays })),
         "duplicate": b.duplicate.as_ref().map(brief),
@@ -1934,6 +1946,23 @@ mod tests {
         assert_eq!((s.fees, s.fee_vat, s.other), (d("30.00"), d("1.50"), d("-40.00")));
         assert_eq!(s.by_order["A1"], d("95.00"));
         assert_eq!(s.by_order["C3"], d("0.00"));
+    }
+
+    /// Without order numbers a sale of 10,500 and refunds of 2,100 and 105 are not one sale of 8,295: each day's refund is
+    /// asked about, also one on the day of the sale.
+    #[test]
+    fn refunds_without_an_order_are_no_part_of_a_sale() {
+        let rows = [
+            row("2026-04-04", None, "sale", "10500"),
+            row("2026-04-04", None, "sale", "-105"),
+            row("2026-04-10", None, "sale", "-2100"),
+        ];
+        let s = sums_of(&rows);
+        let april = &s.parts[&(time::macros::date!(2026 - 04 - 01), None)];
+        assert_eq!((april.2, april.3), (d("10500"), d("2205")));
+        let refunded: Vec<_> = s.refunded.iter().map(|((_, order), x)| (order.as_str(), *x)).collect();
+        assert_eq!(refunded, [("2026-04-04", d("105")), ("2026-04-10", d("2100"))]);
+        assert!(s.by_order.is_empty());
     }
 
     /// Days a VAT group's representative reports are another return's, though the month and the company are the same.

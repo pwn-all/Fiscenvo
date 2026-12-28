@@ -3,13 +3,13 @@
 	// off), downloads, and a search that opens the full history of one batch or serial.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
-	import { sumAmounts, wholeInput } from '#lib/calc.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num, today } from '#lib/format.ts';
 	import { expiryState } from '#lib/items.ts';
-	import { locName, type ExpiryReport, type Location, type LotRow } from '#lib/inventory.ts';
+	import { expiryQuery, locName, type ExpiryReport, type Location, type LotRow } from '#lib/inventory.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
 	import Icon from './Icon.svelte';
@@ -28,20 +28,14 @@
 	let open = $state(false);
 	let traced = $state<{ item_id: string; lot: string } | null>(null);
 
-	const query = (format?: string) => {
-		const p = new URLSearchParams();
-		const within = wholeInput(days, 999);
-		if (within) p.set('days', within);
-		if (location) p.set('location', location);
-		if (format) p.set('format', format);
-		return `/api/companies/${cid}/stock/expiry?${p}`;
-	};
+	const query = $derived(expiryQuery(days, location));
+	const path = (q: string | null) => `/api/companies/${cid}/stock/expiry?${q}`;
 
 	const [last, lastFound] = [latest(), latest()];
 	$effect(() => {
-		const path = query();
+		if (query === null) return; // the field says what is wrong
 		error = '';
-		last(get<ExpiryReport>(path)).then(
+		last(get<ExpiryReport>(path(query))).then(
 			(r) => {
 				report = r;
 				days ||= String(r.days); // the company's warning window
@@ -65,7 +59,7 @@
 	async function exportAs(format: 'csv' | 'xlsx' | 'pdf') {
 		busy = format;
 		try {
-			downloadBlob(await getBlob(query(format)), `stock-expiry-${today()}.${format}`);
+			downloadBlob(await getBlob(path(expiryQuery(days, location, format))), `stock-expiry-${today()}.${format}`);
 		} catch (e) {
 			toastError(e);
 		} finally {
@@ -94,7 +88,7 @@
 <div class="stack loose">
 	<section class="stack">
 		<div class="row filters">
-			<div class="days"><Field id="exp-days" label={t('lot.within_days')} bind:value={days} inputmode="numeric" dir="ltr" /></div>
+			<div class="days"><Field id="exp-days" label={t('lot.within_days')} bind:value={days} inputmode="numeric" dir="ltr" error={query === null ? 'out_of_range' : null} /></div>
 			<Field
 				id="exp-loc"
 				label={t('stk.location')}
@@ -103,7 +97,7 @@
 			/>
 			<div class="row exports">
 				{#each ['csv', 'xlsx', 'pdf'] as const as f (f)}
-					<button type="button" class="btn sm" disabled={!!busy} onclick={() => exportAs(f)}><Icon name="download" size={16} />{f.toUpperCase()}</button>
+					<button type="button" class="btn sm" disabled={!!busy || query === null} onclick={() => exportAs(f)}><Icon name="download" size={16} />{f.toUpperCase()}</button>
 				{/each}
 			</div>
 		</div>
