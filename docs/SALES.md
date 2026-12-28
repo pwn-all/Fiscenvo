@@ -170,7 +170,7 @@ RecurringIn = { updated_at?: string; name?: string; template: InvoiceInput; freq
 | Method | Path | |
 | ------ | ---- | - |
 | GET/POST | `/api/companies/:cid/recurring` | list / create |
-| GET/PUT/DELETE | `/api/companies/:cid/recurring/:id` | detail with `upcoming` (next 5 dates) and `history`; DELETE keeps created invoices |
+| GET/PUT/DELETE | `/api/companies/:cid/recurring/:id` | detail with `upcoming` (next 5 dates) and `history`; DELETE keeps created invoices. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/api/companies/:cid/recurring/:id/pause` | `{ paused: boolean }`; resuming clears the last error |
 | POST | `/api/companies/:cid/recurring/:id/change` | a subscription's change of plan (see Subscriptions); `{ …, prorated_document_id, prorated_credit_id }` (both `null` when the next invoice carries `subscription.pending`); `409 nothing_to_credit`, `409 credit_exceeds_period`, `422 date: beyond_next_period \| out_of_range` |
 | POST | `/api/companies/:cid/recurring/:id/cancel` | a subscription's cancellation |

@@ -6,6 +6,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
@@ -47,6 +48,7 @@
 
 	let meta = $state<Sources | null>(null);
 	let def = $state<ReportDef | null>(null);
+	let version: string | undefined; // of the definition read
 	let saved = $state(''); // the definition as last saved, to spot unsaved changes
 	let out = $state<Output | null>(null);
 	let errs = $state<Record<string, string>>({});
@@ -89,7 +91,9 @@
 			[meta, customers, accounts] = [m, cs, as];
 			rememberCustom(await loadFields(c).catch(() => []));
 			rememberDimensions(m.sources.flatMap((s) => s.fields));
-			def = rid === 'new' ? starter(m.sources[0]!) : fromServer(await get<SavedReport>(`/api/companies/${c}/custom-reports/${rid}`));
+			const stored = rid === 'new' ? null : await get<SavedReport>(`/api/companies/${c}/custom-reports/${rid}`);
+			version = stored?.updated_at;
+			def = stored ? fromServer(stored) : starter(m.sources[0]!);
 			saved = JSON.stringify(def);
 			currencyText = def.filters.currency.join(', ');
 			step = 1;
@@ -199,13 +203,15 @@
 			const body = $state.snapshot(def);
 			const isNew = id === 'new';
 			const url = `/api/companies/${cid}/custom-reports`;
-			const r = isNew ? await post<SavedReport>(url, body) : await put<SavedReport>(`${url}/${id}`, body);
+			const r = isNew ? await post<SavedReport>(url, body) : await put<SavedReport>(`${url}/${id}`, { ...body, updated_at: version });
 			toast(t('rb.saved'));
 			saved = JSON.stringify($state.snapshot(def));
 			if (isNew) return goto(`/c/${cid}/reports/${r.id}`, { replaceState: true });
 			def = fromServer(r);
+			version = r.updated_at;
 			saved = JSON.stringify(def);
 		} catch (e) {
+			if (await changedMeanwhile(e, () => load(cid, id))) return;
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs).filter((k) => k !== 'name');
 			if (keys.length) step = Math.min(...keys.map(stepOf));

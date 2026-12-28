@@ -3,6 +3,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post, put, del, downloadBlob } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -116,6 +117,7 @@
 	let editing = $state(false);
 	let lines = $state<Record<string, string[]>>({});
 	let name = $state('');
+	let version: string | undefined;
 	let editErrs = $state<Record<string, string>>({});
 	let adding = $state('');
 	let focus = $state<{ code: string; i: number } | null>(null);
@@ -126,6 +128,7 @@
 		if (!budget) return;
 		lines = Object.fromEntries(Object.entries(budget.lines).map(([k, v]) => [k, v.map(String)]));
 		name = budget.name;
+		version = budget.updated_at;
 		editErrs = {};
 		adding = addable[0]?.code ?? '';
 		editing = true;
@@ -153,13 +156,15 @@
 		busy = true;
 		try {
 			const months = Object.fromEntries(Object.entries(lines).map(([code, values]) => [code, values.map(decimalInput)]));
-			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines: months, value_id: budget.value_id });
+			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name, start: budget.start, is_default: budget.is_default, lines: months, value_id: budget.value_id, updated_at: version });
 			editing = false;
 			toast(t('bud.saved'));
 			await loadList();
 			report = null;
 			await loadReport(reportPath);
 		} catch (err) {
+			const { id } = budget;
+			if (await changedMeanwhile(err, async () => (await loadList(), present(budgets, id), openEditor()))) return;
 			editErrs = fieldErrors(err);
 			toastError(err);
 		} finally {
@@ -170,9 +175,10 @@
 	async function makeDefault() {
 		if (!budget) return;
 		try {
-			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name: budget.name, start: budget.start, is_default: true, lines: budget.lines, value_id: budget.value_id });
+			await put(`/api/companies/${cid}/budgets/${budget.id}`, { name: budget.name, start: budget.start, is_default: true, lines: budget.lines, value_id: budget.value_id, updated_at: budget.updated_at });
 			await loadList();
 		} catch (err) {
+			if (await changedMeanwhile(err, loadList)) return;
 			toastError(err);
 		}
 	}

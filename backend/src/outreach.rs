@@ -36,7 +36,7 @@ use crate::crypto::{self, Secret32};
 use crate::error::{AppError, AppResult};
 use crate::integrations::{Scope, insert_token_tx, open_token};
 use crate::registry::Rotated;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, crm, customers, invoices, rfc3339};
 use mail_parser::MimeHeaders;
 
@@ -801,21 +801,24 @@ struct Campaign {
     status: String,
     data: CampaignData,
     created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 async fn load_campaign(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Campaign> {
-    let r =
-        sqlx::query("SELECT id, status, data, created_at FROM outreach_campaigns WHERE id = $1 AND company_id = $2")
-            .bind(id)
-            .bind(ctx.id)
-            .fetch_optional(&st.db)
-            .await?
-            .ok_or_else(AppError::not_found)?;
+    let r = sqlx::query(
+        "SELECT id, status, data, created_at, updated_at FROM outreach_campaigns WHERE id = $1 AND company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&st.db)
+    .await?
+    .ok_or_else(AppError::not_found)?;
     Ok(Campaign {
         id,
         status: r.get("status"),
         data: open_doc(&ctx.dek, "outreach_campaigns", id, &r.get::<Vec<u8>, _>("data"))?,
         created_at: r.get("created_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 
@@ -844,6 +847,7 @@ async fn campaign_json(st: &AppState, c: &Campaign) -> AppResult<Value> {
     o.insert("id".into(), json!(c.id));
     o.insert("status".into(), json!(c.status));
     o.insert("created_at".into(), json!(rfc3339(c.created_at)));
+    o.insert("updated_at".into(), json!(rfc3339(c.updated_at)));
     o.insert(
         "results".into(),
         json!({ "targets": total, "states": by_state, "outcomes": by_outcome, "converted": won,
@@ -904,7 +908,7 @@ async fn update_campaign(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut req): Input<CampaignData>,
+    Edit(mut req, seen): Edit<CampaignData>,
 ) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
@@ -914,6 +918,7 @@ async fn update_campaign(
     }
     req.check()?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "outreach_campaigns", ctx.id, id, seen).await?;
     sqlx::query("UPDATE outreach_campaigns SET data = $2, updated_at = now() WHERE id = $1")
         .bind(id)
         .bind(seal_doc(&ctx.dek, "outreach_campaigns", id, &req))

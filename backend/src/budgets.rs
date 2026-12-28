@@ -21,7 +21,7 @@ use crate::dimensions::Filter;
 use crate::error::{AppError, AppResult};
 use crate::ledger::{self, Account, AccountType, Basis, Books};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, invoices, rfc3339};
 
 /// The encrypted part of a budget (`budgets.data`).
@@ -340,8 +340,12 @@ async fn save(
     start: Date,
     is_default: bool,
     data: &BudgetData,
+    seen: Option<time::OffsetDateTime>,
 ) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    if seen.is_some() {
+        v::hold_seen(&mut tx, "budgets", ctx.id, id, seen).await?;
+    }
     // The first budget of a year is its default; a new default replaces the old one.
     let others: i64 =
         sqlx::query_scalar("SELECT count(*) FROM budgets WHERE company_id = $1 AND start_date = $2 AND id <> $3")
@@ -352,12 +356,15 @@ async fn save(
             .await?;
     let is_default = is_default || others == 0;
     if is_default {
-        sqlx::query("UPDATE budgets SET is_default = false WHERE company_id = $1 AND start_date = $2 AND id <> $3")
-            .bind(ctx.id)
-            .bind(start)
-            .bind(id)
-            .execute(&mut *tx)
-            .await?;
+        sqlx::query(
+            "UPDATE budgets SET is_default = false, updated_at = now() \
+             WHERE company_id = $1 AND start_date = $2 AND id <> $3 AND is_default",
+        )
+        .bind(ctx.id)
+        .bind(start)
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
     }
     sqlx::query(
         "INSERT INTO budgets (id, company_id, start_date, is_default, data) VALUES ($1, $2, $3, $4, $5) \
@@ -387,7 +394,7 @@ pub async fn create_budget(st: &AppState, ctx: &CompanyCtx, mut req: BudgetIn) -
     }
     let id = Uuid::now_v7();
     let data = BudgetData { name: req.name, lines: req.lines, value_id: req.value_id };
-    save(st, ctx, id, start, req.is_default, &data).await?;
+    save(st, ctx, id, start, req.is_default, &data, None).await?;
     ctx.audit(&st.db, "budget.created", json!({ "budget_id": id })).await;
     Ok(id)
 }
@@ -435,14 +442,14 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut req): Input<BudgetIn>,
+    Edit(mut req, seen): Edit<BudgetIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let kept = load(&st, &ctx, id).await?.start;
     req.from_actuals_percent = None;
     let start = validate(&st, &ctx, &mut req, Some(kept)).await?;
     let data = BudgetData { name: req.name, lines: req.lines, value_id: req.value_id };
-    save(&st, &ctx, id, start, req.is_default, &data).await?;
+    save(&st, &ctx, id, start, req.is_default, &data, seen).await?;
     ctx.audit(&st.db, "budget.updated", json!({ "budget_id": id })).await;
     let b = load(&st, &ctx, id).await?;
     Ok(Json(b.to_json(&chart(&st, &ctx).await?)))

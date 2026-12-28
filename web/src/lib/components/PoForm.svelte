@@ -2,6 +2,7 @@
 	// Purchase order editor (drafts only): supplier, dates, currency, lines from the catalogue or free text.
 	import { onMount } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { trackEdits } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -104,12 +105,14 @@
 		};
 		try {
 			const po = order
-				? await put<PurchaseOrder>(`/api/companies/${cid}/purchase-orders/${order.id}`, body)
+				? await put<PurchaseOrder>(`/api/companies/${cid}/purchase-orders/${order.id}`, { ...body, updated_at: order.updated_at })
 				: await post<PurchaseOrder>(`/api/companies/${cid}/purchase-orders`, body);
 			toast(t('po.saved'));
 			edits.edited = false;
 			onsaved(po);
 		} catch (err) {
+			// The page mounts the form anew on the order as it is now.
+			if (order && (await changedMeanwhile(err, async () => onsaved(await get<PurchaseOrder>(`/api/companies/${cid}/purchase-orders/${order.id}`))))) return;
 			errs = fieldErrors(err);
 			toastError(err);
 		} finally {

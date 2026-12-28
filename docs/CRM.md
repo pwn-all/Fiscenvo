@@ -267,12 +267,12 @@ All paths are under `/api/companies/:cid`.
 | PUT, DELETE | `/crm/notes/:id` | `{text, kind?}` | `Note`, `204` |
 | GET | `/crm/tasks` | `?scope=mine\|all&include_done&customer_id&deal_id` | `Task[]` |
 | POST | `/crm/tasks` | `{title, notes?, due_date?, due_at?, assignee_id?, customer_id?, deal_id?}` | `201 Task` |
-| PUT, DELETE | `/crm/tasks/:id` | as POST plus `done` | `Task`, `204` |
+| PUT, DELETE | `/crm/tasks/:id` | as POST plus `done` | `Task`, `204`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | GET | `/notifications` | `?notices=true` | `{tasks, notices?, low_stock?, expiring?, to_invoice?, hr_documents?, alerts}` (`alerts`: notices from automation rules, [CUSTOMIZATION.md](CUSTOMIZATION.md#api)) |
 | GET | `/customers/:id/timeline` | – | events, newest first |
 | GET | `/contracts` | `?customer_id&invoice_id` | `Contract[]` |
 | POST | `/contracts` | terms + `{file, filename}` | `201 Contract` |
-| GET, PUT, DELETE | `/contracts/:id` | terms (partial) | `Contract`, `204` |
+| GET, PUT, DELETE | `/contracts/:id` | terms (partial) | `Contract`, `204`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | GET | `/contracts/:id/file` | – | the file |
 | POST | `/contracts/:id/read` | – | `Contract` with `suggestion` |
 | POST | `/justification` | `{bank_tx_id}` or `{invoice_id, payment_id?}`, `contract_ids?` | `Facts` |

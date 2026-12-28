@@ -18,7 +18,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::items::Item;
 use crate::registry::Rotated;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[Rotated {
@@ -255,19 +255,17 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(d): Input<PriceListData>,
+    Edit(d, seen): Edit<PriceListData>,
 ) -> AppResult<Json<PriceList>> {
     let d = checked(&st, &ctx, d).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let done = sqlx::query("UPDATE price_lists SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+    v::hold_seen(&mut tx, "price_lists", ctx.id, id, seen).await?;
+    sqlx::query("UPDATE price_lists SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "price_lists", id, &d))
         .execute(&mut *tx)
         .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::not_found());
-    }
     tx.commit().await?;
     ctx.audit(&st.db, "price_list.updated", json!({ "price_list_id": id })).await;
     Ok(Json(one(&st, &ctx, id).await?))

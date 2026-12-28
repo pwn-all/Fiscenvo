@@ -3,6 +3,7 @@
 	// up step by step (docs/PURCHASING.md "Recurring bills", docs/LEDGER.md "Recurring journals").
 	import { untrack } from 'svelte';
 	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -21,6 +22,7 @@
 	type Line = { account: string; debit: string; credit: string; dims?: Record<string, string> };
 	type Schedule = {
 		id: string;
+		updated_at?: string;
 		name: string;
 		frequency: string;
 		interval: number;
@@ -168,12 +170,14 @@
 					})
 		};
 		try {
-			if (editing) await put(`${url}/${editing.id}`, body);
+			if (editing) await put(`${url}/${editing.id}`, { ...body, updated_at: editing.updated_at });
 			else await post(url, body);
 			open = false;
 			toast(t('wf.rec.saved'));
 			await load();
 		} catch (err) {
+			const id = editing?.id;
+			if (id && (await changedMeanwhile(err, async () => edit(await get<Schedule>(`${url}/${id}`))))) return;
 			errs = fieldErrors(err);
 			toastError(err);
 		} finally {

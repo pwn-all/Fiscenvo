@@ -4,6 +4,7 @@
 	import { onDestroy, untrack } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -134,7 +135,8 @@
 			description: description || null,
 			archived: patch.archived ?? file.archived,
 			links: (patch.links ?? links).map((l) => ({ kind: l.kind, id: l.id })),
-			custom_fields: $state.snapshot(custom)
+			custom_fields: $state.snapshot(custom),
+			updated_at: file.updated_at
 		};
 		try {
 			const saved = await put<FileItem>(base, body);
@@ -142,6 +144,7 @@
 			onchange(saved);
 			toast(t('fl.saved'));
 		} catch (e) {
+			if (await changedMeanwhile(e, () => load(base))) return;
 			if (e instanceof ApiError && e.error === 'retention' && file.keep_until) toast(t('fl.keep_until', { date: date(file.keep_until) }), 'err');
 			else {
 				errors = fieldErrors(e);

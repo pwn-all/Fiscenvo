@@ -212,10 +212,12 @@ pub(super) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid
 
 pub(super) async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let s = enabled(&st, &ctx).await?;
+    let seen = v::versions(&st.db, "leases", ctx.id).await?;
     let mut list = Vec::new();
     for (id, l) in load(&st, &ctx).await? {
         let mut row = json!(l);
         row["id"] = json!(id);
+        row["updated_at"] = json!(seen.get(&id));
         row["plan"] = json!(l.plan(id, &s.accounts)?);
         list.push(row);
     }
@@ -263,12 +265,13 @@ pub(super) async fn modify(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut t): Input<Terms>,
+    Edit(mut t, seen): Edit<Terms>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let start = t.validate()?;
     let s = enabled(&st, &ctx).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "leases", ctx.id, id, seen).await?;
     let data: Vec<u8> = sqlx::query_scalar("SELECT data FROM leases WHERE company_id=$1 AND id=$2 FOR UPDATE")
         .bind(ctx.id)
         .bind(id)
@@ -293,7 +296,7 @@ pub(super) async fn modify(
     t.principal_maturity = true;
     l.modifications.push(t);
     let plan = l.plan(id, &s.accounts)?;
-    sqlx::query("UPDATE leases SET data=$3 WHERE company_id=$1 AND id=$2")
+    sqlx::query("UPDATE leases SET data=$3, updated_at=now() WHERE company_id=$1 AND id=$2")
         .bind(ctx.id)
         .bind(id)
         .bind(seal_doc(&ctx.dek, "leases", id, &l))

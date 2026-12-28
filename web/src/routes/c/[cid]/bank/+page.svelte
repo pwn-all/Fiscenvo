@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import ProviderBalance from '#lib/components/ProviderBalance.svelte';
 	import { ApiError, del, get, post, put, getBlob, downloadBlob } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -201,12 +202,14 @@
 			fee_tax_invoice: clearing && form.fee_vat === 'standard' && form.fee_tax_invoice
 		};
 		try {
-			if (editing) await put(`${api}/accounts/${editing.id}`, body);
+			if (editing) await put(`${api}/accounts/${editing.id}`, { ...body, updated_at: editing.updated_at });
 			else await post(`${api}/accounts`, body);
 			accountOpen = false;
 			toast(t('bank.account_saved'));
 			loadOverview();
 		} catch (err) {
+			const id = editing?.id;
+			if (id && (await changedMeanwhile(err, async () => (await loadOverview(), editAccount(present(overview?.accounts, id)))))) return;
 			formErrors = fieldErrors(err);
 			if (!Object.keys(formErrors).length) toastError(err);
 		} finally {

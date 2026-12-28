@@ -12,15 +12,12 @@
 	let existing = $state<Recurring | null>(null);
 	let error = $state('');
 
+	async function load() {
+		existing = await get<Recurring>(`/api/companies/${cid}/recurring/${id}`);
+	}
 	$effect(() => {
-		const path = `/api/companies/${cid}/recurring/${id}`;
-		untrack(async () => {
-			try {
-				existing = await get<Recurring>(path);
-			} catch (e) {
-				error = errorText(e);
-			}
-		});
+		void [cid, id];
+		untrack(() => load().catch((e) => (error = errorText(e))));
 	});
 </script>
 
@@ -38,6 +35,6 @@
 	{:else if !existing}
 		<div class="skeleton" style="height: 320px"></div>
 	{:else}
-		<RecurringForm {cid} {existing} />
+		{#key existing.updated_at}<RecurringForm {cid} {existing} onreload={load} />{/key}
 	{/if}
 </div>

@@ -26,7 +26,7 @@ use crate::error::{AppError, AppResult};
 use crate::items::{self, Event, EventKind, Item, Valuation};
 use crate::purchasing::{self, PoInput, PoLine, Supplier};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, invoices, rfc3339};
 
 const MAX: i64 = 1_000_000_000;
@@ -96,6 +96,7 @@ pub struct Location {
     pub main: bool,
     #[serde(flatten)]
     pub data: LocationData,
+    pub updated_at: String,
 }
 
 impl Location {
@@ -105,11 +106,12 @@ impl Location {
 }
 
 async fn select_locations(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Location>> {
-    let rows =
-        sqlx::query("SELECT id, main, data FROM stock_locations WHERE company_id = $1 ORDER BY main DESC, created_at")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+    let rows = sqlx::query(
+        "SELECT id, main, data, updated_at FROM stock_locations WHERE company_id = $1 ORDER BY main DESC, created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     rows.iter()
         .map(|r| {
             let id: Uuid = r.get("id");
@@ -117,6 +119,7 @@ async fn select_locations(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Loca
                 id,
                 main: r.get("main"),
                 data: open_doc(&ctx.dek, "stock_locations", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                updated_at: rfc3339(r.get("updated_at")),
             })
         })
         .collect()
@@ -277,22 +280,24 @@ async fn create_location(
     load_locations(&st, &ctx).await?; // the main location comes first
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("INSERT INTO stock_locations (id, company_id, data) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "stock_locations", id, &d))
-        .execute(&mut *tx)
-        .await?;
+    let at = sqlx::query_scalar(
+        "INSERT INTO stock_locations (id, company_id, data) VALUES ($1, $2, $3) RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "stock_locations", id, &d))
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "stock.location_created", json!({ "location_id": id })).await;
-    Ok((StatusCode::CREATED, Json(Location { id, main: false, data: d })))
+    Ok((StatusCode::CREATED, Json(Location { id, main: false, data: d, updated_at: rfc3339(at) })))
 }
 
 async fn update_location(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut d): Input<LocationData>,
+    Edit(mut d, seen): Edit<LocationData>,
 ) -> AppResult<Json<Location>> {
     ctx.require(Role::Admin)?;
     let list = load_locations(&st, &ctx).await?;
@@ -312,11 +317,14 @@ async fn update_location(
         ));
     }
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("UPDATE stock_locations SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+    v::hold_seen(&mut tx, "stock_locations", ctx.id, id, seen).await?;
+    let at = sqlx::query_scalar(
+        "UPDATE stock_locations SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "stock_locations", id, &d))
-        .execute(&mut *tx)
+        .fetch_one(&mut *tx)
         .await?;
     tx.commit().await?;
     ctx.audit(
@@ -325,7 +333,7 @@ async fn update_location(
         json!({ "location_id": id, "archived": d.archived, "designated_zone": d.designated_zone.is_some() }),
     )
     .await;
-    Ok(Json(Location { id, main, data: d }))
+    Ok(Json(Location { id, main, data: d, updated_at: rfc3339(at) }))
 }
 
 async fn get_settings(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Settings>> {
@@ -467,6 +475,7 @@ impl<T: Serialize> Stored<T> {
         out["number"] = json!(self.number);
         out["status"] = json!(self.status);
         out["created_at"] = json!(rfc3339(self.created_at));
+        out["updated_at"] = json!(rfc3339(self.updated_at));
         out
     }
 }
@@ -789,10 +798,11 @@ async fn put_transfer(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(input): Input<TransferInput>,
+    Edit(input, seen): Edit<TransferInput>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut t: Stored<TransferDoc> = load_one(&st, &ctx, TRANSFERS, id).await?;
+    v::check_seen(seen, t.updated_at)?;
     let status = t.status.clone();
     if status == "sent" || status == "received" {
         // The FTA's reference often comes after the goods moved: it alone can still be entered.
@@ -811,7 +821,7 @@ async fn put_transfer(
         t.doc.input = input.checked(&load_locations(&st, &ctx).await?, &items::load_items(&st, &ctx).await?)?;
     }
     let mut tx = ctx.begin(&st.db).await?;
-    save(&mut tx, &ctx, TRANSFERS, &t, &status).await?;
+    t.updated_at = save(&mut tx, &ctx, TRANSFERS, &t, &status).await?;
     ctx.audit_tx(&mut tx, "stock_transfer.updated", json!({ "transfer_id": id })).await?;
     tx.commit().await?;
     Ok(Json(t.to_json()))
@@ -901,7 +911,7 @@ async fn transfer_action(
             t.doc.received_order = Some(sequence);
         }
     }
-    save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
+    t.updated_at = save(&mut tx, &ctx, TRANSFERS, &t, &from).await?;
     ctx.audit_tx(&mut tx, &format!("stock_transfer.{}", t.status), json!({ "transfer_id": id })).await?;
     tx.commit().await?;
     Ok(Json(t.to_json()))
@@ -979,7 +989,6 @@ async fn count_json(st: &AppState, ctx: &CompanyCtx, mut c: Stored<CountDoc>) ->
         }
     }
     let mut out = c.to_json();
-    out["updated_at"] = json!(rfc3339(c.updated_at));
     let mut total = Decimal::ZERO;
     for (i, l) in c.doc.lines.iter().enumerate() {
         let item = catalogue.iter().find(|it| it.id == l.item_id);
@@ -2042,7 +2051,12 @@ mod tests {
     }
 
     fn loc(main: bool, archived: bool) -> Location {
-        Location { id: Uuid::now_v7(), main, data: LocationData { archived, ..Default::default() } }
+        Location {
+            id: Uuid::now_v7(),
+            main,
+            data: LocationData { archived, ..Default::default() },
+            updated_at: String::new(),
+        }
     }
 
     #[test]

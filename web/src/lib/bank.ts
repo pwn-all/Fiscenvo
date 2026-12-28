@@ -13,6 +13,7 @@ export function entryAmount(typed: string, out: boolean): { amount: string } | {
 
 export type ProviderBalance = { date: string | null; currency: string; provider?: string; book?: string; difference?: string; ok: boolean };
 export type BankAccount = {
+	updated_at?: string;
 	comparison?: ProviderBalance;
 	id: string;
 	name: string;
@@ -177,6 +178,7 @@ export type RuleSplit = { account: string; percent?: string | null; amount?: str
 export const unchosenVat = (splits: { account: string; vat: string }[]): Record<string, string> =>
 	Object.fromEntries(splits.flatMap((s, i) => (/^4/.test(s.account) && !s.vat ? [[`splits.${i}.vat`, 'required']] : [])));
 export type BankRule = {
+	updated_at?: string;
 	id: string;
 	contains: string;
 	direction: 'in' | 'out' | 'any';
@@ -228,6 +230,7 @@ export function facilityEventCurrency(kind: string, facilityCurrency: string, bi
 export type FacilityEvent = { kind: string; date: string; amount?: string | null; amount_currency?: string | null; expiry?: string | null; expense_id?: string | null; loan_id?: string | null; note?: string | null; by?: string | null };
 /** A bank facility (docs/FACILITIES.md): a credit line, a loan, a letter of credit or a guarantee, with its figures. */
 export type Facility = {
+	updated_at?: string;
 	id: string;
 	kind: FacilityKind;
 	status: 'open' | 'closed';

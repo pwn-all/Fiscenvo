@@ -239,7 +239,7 @@ export type RuleDef = {
 	actions: Action[];
 };
 export type Run = { id: string; rule_id: string; record_id: string | null; trigger: string; status: 'ok' | 'failed' | 'skipped'; error: string | null; actions: number; at: string };
-export type Rule = RuleDef & { id: string; saved_by: string | null; saved_by_name: string | null; next_run: string | null; runs?: Run[] };
+export type Rule = RuleDef & { id: string; updated_at?: string; saved_by: string | null; saved_by_name: string | null; next_run: string | null; runs?: Run[] };
 export type TestResult = {
 	matched: boolean;
 	trigger: boolean;

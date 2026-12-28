@@ -13579,4 +13579,7 @@ export const es: Record<string, string> = {
   "po.back_done": "Recepción retirada",
   "po.back_locked": "Esta recepción está en un periodo cerrado: su declaración está presentada o los libros están cerrados. Corrija las existencias con un ajuste con fecha de hoy.",
   "err.not_opening": "Esto no se trajo con los saldos iniciales. Elija un documento de la importación o importe primero los saldos iniciales.",
+  "err.record_changed": "Otra persona modificó este registro después de que usted lo abriera, por lo que no se guardó nada. Lo que escribió sigue aquí. Cargue la versión actual para ver sus cambios y haga después los suyos: sustituirá lo que escribió.",
+  "changed.title": "Modificado por otra persona",
+  "changed.load": "Cargar la versión actual",
 };

@@ -6,6 +6,7 @@
 	import { askDuplicate } from '#lib/duplicate.ts';
 	import { untrack } from 'svelte';
 	import { downloadBlob, get, post, postBlob, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
@@ -183,6 +184,8 @@
 		actErrors = {};
 		const day = c.cheque_date > today() ? c.cheque_date : today();
 		act = { date: day, account: c.account_id ?? banks.find((b) => b.currency === c.currency)?.id ?? '', reason: '', amount: '', number: '', cheque_date: today() };
+		// A correction starts from the cheque as it is: what is left alone stays.
+		if (a === 'edit') [act.number, act.cheque_date] = [c.number, c.cheque_date];
 		if (a === 'allocate') startAllocate(c);
 	}
 
@@ -222,7 +225,7 @@
 				if (!made) return;
 				saved = made;
 			} else if (action === 'edit') {
-				saved = await put<Cheque>(`${base}/cheques/${c.id}`, { number: act.number.trim() || undefined, cheque_date: act.cheque_date, reason: undefined });
+				saved = await put<Cheque>(`${base}/cheques/${c.id}`, { number: act.number.trim() || undefined, cheque_date: act.cheque_date, updated_at: c.updated_at });
 			} else {
 				const body: Record<string, unknown> = { date: act.date, reason: act.reason.trim() || undefined };
 				if (['deposit', 'clear'].includes(action)) body.account_id = act.account || undefined;
@@ -235,6 +238,7 @@
 			current = list?.items.find((x) => x.id === saved.id) ?? saved;
 			action = '';
 		} catch (err) {
+			if (action === 'edit' && (await changedMeanwhile(err, async () => (view(await get<Cheque>(`${base}/cheques/${c.id}`)), begin('edit'))))) return;
 			actErrors = fieldErrors(err);
 			if (!Object.keys(actErrors).length) toastError(err);
 		} finally {

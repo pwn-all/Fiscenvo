@@ -27,6 +27,7 @@
 	let aiOpen = $state(false);
 	let detail = $state<ItemDetail | null>(null);
 	let detailOpen = $state(false);
+	let reads = $state(0);
 	let tab = $state<'details' | 'stock'>('details');
 
 	const last = latest();
@@ -212,7 +213,7 @@
 		{#if tab === 'stock' && detail.track_stock}
 			<ItemStock {cid} item={detail} onchange={stockChanged} />
 		{:else if canWrite()}
-			{#key detail.id}<ItemForm {cid} item={detail} onsaved={saved} oncancel={() => (detailOpen = false)} />{/key}
+			{#key `${detail.id} ${reads}`}<ItemForm {cid} item={detail} onreload={async () => ((detail = await get<ItemDetail>(`/api/companies/${cid}/items/${detail!.id}`)), reads++)} onsaved={saved} oncancel={() => (detailOpen = false)} />{/key}
 		{:else}
 			<dl class="facts">
 				<dt>{t('items.type')}</dt><dd>{tc('item', detail.item_type)}</dd>

@@ -1,7 +1,9 @@
 <script lang="ts">
 	// Build or edit an outreach campaign: goal, sequence, language and tone, limits and mode. The
 	// server repeats every check and enforces the contact rules in code.
-	import { post, put } from '#lib/api.ts';
+	import { untrack } from 'svelte';
+	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { GOALS, blankCampaign, type Campaign, type CampaignInput } from '#lib/outreach.ts';
@@ -30,6 +32,11 @@
 		};
 	};
 	let d = $state(initial());
+	let version = untrack(() => campaign?.updated_at);
+	async function reload() {
+		campaign = await get<Campaign>(`/api/companies/${cid}/outreach/campaigns/${campaign!.id}`);
+		[d, version, error] = [initial(), campaign.updated_at, ''];
+	}
 	let busy = $state(false);
 	let error = $state('');
 	let errors = $state<Record<string, string>>({});
@@ -53,8 +60,9 @@
 		errors = {};
 		try {
 			const url = `/api/companies/${cid}/outreach/campaigns`;
-			onsaved(campaign ? await put<Campaign>(`${url}/${campaign.id}`, body) : await post<Campaign>(url, body));
+			onsaved(campaign ? await put<Campaign>(`${url}/${campaign.id}`, { ...body, updated_at: version }) : await post<Campaign>(url, body));
 		} catch (err) {
+			if (campaign && (await changedMeanwhile(err, reload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

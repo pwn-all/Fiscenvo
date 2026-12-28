@@ -13007,4 +13007,7 @@ export const zh: Record<string, string> = {
   "po.back_done": "收货已撤回",
   "po.back_locked": "此收货在已关闭的期间内：申报表已提交或账目已结账。请用今天日期的库存调整来更正。",
   "err.not_opening": "这不是随期初余额导入的。请选择导入的单据，或先导入期初余额。",
+  "err.record_changed": "您打开后，其他人修改了此记录，因此未保存任何内容。您输入的内容仍在这里。请加载当前版本查看对方的修改，然后再进行您的修改：它会替换您输入的内容。",
+  "changed.title": "已被他人修改",
+  "changed.load": "加载当前版本",
 };

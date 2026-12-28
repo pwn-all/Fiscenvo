@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { page } from '$app/state';
 	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -171,6 +172,7 @@
 			const saved = await put<Task>(`/api/companies/${cid}/crm/tasks/${x.id}`, { ...x, done: !x.done });
 			tasks = tasks.map((y) => (y.id === x.id ? saved : y));
 		} catch (err) {
+			if (await changedMeanwhile(err, refresh)) return;
 			toastError(err);
 		}
 	}
@@ -371,9 +373,10 @@
 {#if customer && settings}
 	<Modal bind:open={editOpen} title={t('cust.edit')} wide>
 		{#if editOpen}
-			<CustomerForm
+			{#key customer.updated_at}<CustomerForm
 				{cid}
 				{customer}
+				onreload={async () => (customer = await get<Customer>(`/api/companies/${cid}/customers/${id}`))}
 				onsaved={(c) => {
 					customer = c;
 					editOpen = false;
@@ -381,7 +384,7 @@
 				}}
 				oncancel={() => (editOpen = false)}
 				ondelete={removeCustomer}
-			/>
+			/>{/key}
 		{/if}
 	</Modal>
 

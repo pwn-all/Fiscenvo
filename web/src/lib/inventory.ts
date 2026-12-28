@@ -5,6 +5,7 @@ import type { Emirate } from './types.ts';
 import type { LotLine, Movement, Tracking } from './items.ts';
 
 export type Location = {
+	updated_at?: string;
 	id: string;
 	main: boolean;
 	name: string;
@@ -29,6 +30,7 @@ export type TransferStatus = 'draft' | 'sent' | 'received' | 'cancelled';
 /** `lots`: taken from the source (resolved when sent); `to_bin`: where they go at the destination. */
 export type TransferLine = { item_id: string; quantity: string; lots?: LotLine[]; to_bin?: string | null };
 export type Transfer = {
+	updated_at?: string;
 	id: string;
 	number: string;
 	status: TransferStatus;

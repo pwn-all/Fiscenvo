@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { wholeInput } from '#lib/calc.ts';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { EMIRATES, type Member } from '#lib/types.ts';
@@ -80,13 +81,15 @@
 				dims: f.dims
 			};
 			const l = editing
-				? await put<Location>(`/api/companies/${cid}/stock/locations/${editing.id}`, body)
+				? await put<Location>(`/api/companies/${cid}/stock/locations/${editing.id}`, { ...body, updated_at: editing.updated_at })
 				: await post<Location>(`/api/companies/${cid}/stock/locations`, body);
 			const at = locs.locations.findIndex((x) => x.id === l.id);
 			locs.locations = at >= 0 ? locs.locations.with(at, l) : [...locs.locations, l];
 			open = false;
 			toast(t('stk.saved'));
 		} catch (err) {
+			const id = editing?.id;
+			if (id && (await changedMeanwhile(err, async () => ((locs = await get<Locations>(`/api/companies/${cid}/stock/locations`)), edit(present(locs.locations, id)))))) return;
 			errs = fieldErrors(err);
 			toastError(err);
 		} finally {

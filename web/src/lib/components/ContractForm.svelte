@@ -1,8 +1,9 @@
 <script lang="ts">
 	// Upload a contract (no `contract`), or check and edit its terms and links. AI reading only suggests terms;
 	// nothing is stored as confirmed until a person saves. The server repeats every check.
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { del, get, getBlob, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -51,6 +52,11 @@
 		};
 	};
 	let d = $state(initial());
+	let version = untrack(() => contract?.updated_at);
+	async function reload() {
+		contract = await get<Contract>(`/api/companies/${cid}/contracts/${contract!.id}`);
+		[d, version, error] = [initial(), contract.updated_at, ''];
+	}
 	let file = $state<File | null>(null);
 	let busy = $state(false);
 	let reading = $state(false);
@@ -117,7 +123,7 @@
 		busy = true;
 		try {
 			if (contract) {
-				onsaved(await put<Contract>(`/api/companies/${cid}/contracts/${contract.id}`, terms()));
+				onsaved(await put<Contract>(`/api/companies/${cid}/contracts/${contract.id}`, { ...terms(), updated_at: version }));
 				toast(t('ctr.saved'));
 			} else {
 				if (!file) {
@@ -133,6 +139,7 @@
 				toast(t('ctr.uploaded'));
 			}
 		} catch (err) {
+			if (contract && (await changedMeanwhile(err, reload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

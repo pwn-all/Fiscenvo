@@ -20,7 +20,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, InvoiceInput, Line};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, contracts, customers, rfc3339, sales};
 
 pub const NOTE_KINDS: [&str; 4] = ["note", "call", "meeting", "email"];
@@ -151,6 +151,7 @@ struct Task {
     done: bool,
     data: TaskData,
     created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 // ---------------------------------------------------------------------------
@@ -320,7 +321,7 @@ async fn tasks_where(
     due_by: Option<Date>,
 ) -> AppResult<Vec<Task>> {
     let rows = sqlx::query(
-        "SELECT id, assignee_id, due_date, due_at, done, data, created_at FROM crm_tasks WHERE company_id = $1 \
+        "SELECT id, assignee_id, due_date, due_at, done, data, created_at, updated_at FROM crm_tasks WHERE company_id = $1 \
          AND deleted_at IS NULL AND ($2::uuid IS NULL OR assignee_id = $2) \
          AND ($3::date IS NULL OR (NOT done AND due_date <= $3)) \
          ORDER BY done, due_date NULLS LAST, due_at NULLS LAST, created_at",
@@ -341,6 +342,7 @@ async fn tasks_where(
                 done: r.get("done"),
                 data: open_doc(&ctx.dek, "crm_tasks", id, r.get::<Vec<u8>, _>("data").as_slice())?,
                 created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
             })
         })
         .collect()
@@ -614,7 +616,7 @@ fn task_json(t: &Task, names: &HashMap<Uuid, String>, now: OffsetDateTime) -> Va
             "assignee_name": t.assignee_id.and_then(|u| names.get(&u).cloned()),
             "due_date": t.due_date.map(|d| d.to_string()), "due_at": t.due_at.map(rfc3339), "done": t.done,
             "overdue": !t.done && overdue(t.due_date, t.due_at, now), "source": t.data.source,
-            "created_at": rfc3339(t.created_at) })
+            "created_at": rfc3339(t.created_at), "updated_at": rfc3339(t.updated_at) })
 }
 
 // ---------------------------------------------------------------------------
@@ -1324,7 +1326,7 @@ async fn update_task(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<TaskIn>,
+    Edit(req, seen): Edit<TaskIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let old = load_tasks(&st, &ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
@@ -1332,6 +1334,7 @@ async fn update_task(
     data.source = old.data.source; // an edit keeps where an imported task came from
     let done = req.done.unwrap_or(old.done);
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "crm_tasks", ctx.id, id, seen).await?;
     // A new due date, time (a snooze) or assignee gets a fresh reminder.
     sqlx::query(
         "UPDATE crm_tasks SET data = $3, due_date = $4, assignee_id = $5, done = $6, due_at = $7, updated_at = now(), \

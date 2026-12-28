@@ -23,7 +23,7 @@ use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::registry::Rotated;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, invoices};
 
 pub const ROTATED: &[Rotated] = &[
@@ -641,8 +641,13 @@ pub fn sheet_rows(periods: &[Period]) -> Vec<Vec<String>> {
 }
 
 async fn list_items(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
-    let items = load_items(&st, &ctx).await?;
-    Ok(Json(items.into_iter().map(|(id, i)| item_json(id, &i)).collect()))
+    let seen = v::versions(&st.db, "forecast_items", ctx.id).await?;
+    let row = |(id, i): &(Uuid, ItemData)| {
+        let mut out = item_json(*id, i);
+        out["updated_at"] = json!(seen.get(id));
+        out
+    };
+    Ok(Json(load_items(&st, &ctx).await?.iter().map(row).collect()))
 }
 
 fn item_json(id: Uuid, i: &ItemData) -> Value {
@@ -728,21 +733,19 @@ async fn update_item(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(i): Input<ItemData>,
+    Edit(i, seen): Edit<ItemData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let i = checked(i)?;
     check_document(&st, &ctx, &i).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    let done = sqlx::query("UPDATE forecast_items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
+    v::hold_seen(&mut tx, "forecast_items", ctx.id, id, seen).await?;
+    sqlx::query("UPDATE forecast_items SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .bind(seal_doc(&ctx.dek, "forecast_items", id, &i))
         .execute(&mut *tx)
         .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::not_found());
-    }
     tx.commit().await?;
     ctx.audit(&st.db, "cash_forecast.item_updated", json!({ "item_id": id })).await;
     Ok(Json(item_json(id, &i)))

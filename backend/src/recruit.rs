@@ -26,7 +26,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::people::{self, ProfileIn};
 use crate::registry::Rotated;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, crypto, mail, rfc3339};
 
 /// A CV: PDF or a picture, up to 3 MB.
@@ -59,6 +59,7 @@ struct Job {
     id: Uuid,
     status: String,
     data: JobData,
+    updated_at: OffsetDateTime,
 }
 
 impl Job {
@@ -66,6 +67,7 @@ impl Job {
         let mut o = serde_json::to_value(&self.data).expect("serialises");
         o["id"] = json!(self.id);
         o["status"] = json!(self.status);
+        o["updated_at"] = json!(rfc3339(self.updated_at));
         o
     }
 }
@@ -128,6 +130,7 @@ struct Applicant {
     has_cv: bool,
     created_at: OffsetDateTime,
     decided_at: Option<OffsetDateTime>,
+    updated_at: OffsetDateTime,
 }
 
 fn uae_now() -> String {
@@ -145,6 +148,7 @@ impl Applicant {
             "email": d.email, "phone": d.phone, "source": d.source, "rating": d.rating, "has_cv": self.has_cv,
             "next_interview": next, "notes_count": d.notes.len(), "employee_id": d.employee_id,
             "created_at": rfc3339(self.created_at), "decided_at": self.decided_at.map(rfc3339),
+            "updated_at": rfc3339(self.updated_at),
         });
         if full {
             for (k, val) in [
@@ -242,10 +246,11 @@ fn sealed_aad(cid: Uuid, id: Uuid) -> Vec<u8> {
 // ---------------------------------------------------------------------------
 
 async fn load_jobs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Job>> {
-    let rows = sqlx::query("SELECT id, status, data FROM job_positions WHERE company_id = $1 ORDER BY created_at")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+    let rows =
+        sqlx::query("SELECT id, status, data, updated_at FROM job_positions WHERE company_id = $1 ORDER BY created_at")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
     rows.iter()
         .map(|r| {
             let id: Uuid = r.get("id");
@@ -253,13 +258,14 @@ async fn load_jobs(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Job>> {
                 id,
                 status: r.get("status"),
                 data: open_doc(&ctx.dek, "job_positions", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                updated_at: r.get("updated_at"),
             })
         })
         .collect()
 }
 
 const APPLICANT_COLS: &str =
-    "id, job_id, status, stage, data, cv_file_enc IS NOT NULL AS has_cv, created_at, decided_at";
+    "id, job_id, status, stage, data, cv_file_enc IS NOT NULL AS has_cv, created_at, decided_at, updated_at";
 
 fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Applicant> {
     let id: Uuid = r.get("id");
@@ -272,6 +278,7 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Applicant> {
         has_cv: r.get("has_cv"),
         created_at: r.get("created_at"),
         decided_at: r.get("decided_at"),
+        updated_at: r.get("updated_at"),
     })
 }
 
@@ -366,10 +373,10 @@ async fn load_applicant(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uui
     decode(ctx, &r)
 }
 
-async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, a: &Applicant) -> AppResult<()> {
-    sqlx::query(
+async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, a: &mut Applicant) -> AppResult<()> {
+    a.updated_at = sqlx::query_scalar(
         "UPDATE applicants SET job_id = $3, status = $4, stage = $5, data = $6, decided_at = $7, updated_at = now() \
-         WHERE id = $1 AND company_id = $2",
+         WHERE id = $1 AND company_id = $2 RETURNING updated_at",
     )
     .bind(a.id)
     .bind(ctx.id)
@@ -378,7 +385,7 @@ async fn save(conn: &mut sqlx::PgConnection, ctx: &CompanyCtx, a: &Applicant) ->
     .bind(&a.stage)
     .bind(seal_doc(&ctx.dek, "applicants", a.id, &a.data))
     .bind(a.decided_at)
-    .execute(conn)
+    .fetch_one(conn)
     .await?;
     Ok(())
 }
@@ -399,7 +406,7 @@ async fn modify(
     let mut tx = ctx.begin(&st.db).await?;
     let mut a = load_applicant(&mut tx, ctx, id, true).await?;
     change(&mut a)?;
-    save(&mut tx, ctx, &a).await?;
+    save(&mut tx, ctx, &mut a).await?;
     tx.commit().await?;
     Ok(a)
 }
@@ -649,44 +656,45 @@ async fn create_job(State(st): State<AppState>, ctx: CompanyCtx, Input(j): Input
     check_job(&j)?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query("INSERT INTO job_positions (id, company_id, status, data) VALUES ($1, $2, $3, $4)")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(&j.status)
-        .bind(seal_doc(&ctx.dek, "job_positions", id, &j.data))
-        .execute(&mut *tx)
-        .await?;
+    let updated_at = sqlx::query_scalar(
+        "INSERT INTO job_positions (id, company_id, status, data) VALUES ($1, $2, $3, $4) RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(&j.status)
+    .bind(seal_doc(&ctx.dek, "job_positions", id, &j.data))
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "recruitment.job_created", json!({ "job_id": id, "status": j.status })).await;
     refresh_careers(&st, &ctx).await;
-    Ok((StatusCode::CREATED, Json(Job { id, status: j.status, data: j.data }.to_json())).into_response())
+    Ok((StatusCode::CREATED, Json(Job { id, status: j.status, data: j.data, updated_at }.to_json())).into_response())
 }
 
 async fn update_job(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(j): Input<JobIn>,
+    Edit(j, seen): Edit<JobIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     check_job(&j)?;
     let mut tx = ctx.begin(&st.db).await?;
-    let done = sqlx::query(
-        "UPDATE job_positions SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2",
+    v::hold_seen(&mut tx, "job_positions", ctx.id, id, seen).await?;
+    let updated_at = sqlx::query_scalar(
+        "UPDATE job_positions SET status = $3, data = $4, updated_at = now() WHERE id = $1 AND company_id = $2 \
+         RETURNING updated_at",
     )
     .bind(id)
     .bind(ctx.id)
     .bind(&j.status)
     .bind(seal_doc(&ctx.dek, "job_positions", id, &j.data))
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
-    if done.rows_affected() == 0 {
-        return Err(AppError::not_found());
-    }
     tx.commit().await?;
     ctx.audit(&st.db, "recruitment.job_updated", json!({ "job_id": id, "status": j.status })).await;
     refresh_careers(&st, &ctx).await;
-    Ok(Json(Job { id, status: j.status, data: j.data }.to_json()))
+    Ok(Json(Job { id, status: j.status, data: j.data, updated_at }.to_json()))
 }
 
 async fn delete_job(
@@ -813,13 +821,14 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(input): Input<ApplicantIn>,
+    Edit(input, seen): Edit<ApplicantIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let stage = check_applicant(&st, &ctx, &input).await?;
     let mut moved = false;
     let a = modify(&st, &ctx, id, |a| {
         active(a)?;
+        v::check_seen(seen, a.updated_at)?;
         let d = &mut a.data;
         (d.name, d.email, d.phone, d.message, d.rating, d.offer) =
             (input.name, input.email, input.phone, input.message, input.rating, input.offer);
@@ -1092,7 +1101,7 @@ async fn hire(
     a.status = "hired".into();
     a.decided_at = Some(OffsetDateTime::now_utc());
     a.data.employee_id = Some(person.id);
-    save(&mut tx, &ctx, &a).await?;
+    save(&mut tx, &ctx, &mut a).await?;
     tx.commit().await?;
     ctx.audit(
         &st.db,

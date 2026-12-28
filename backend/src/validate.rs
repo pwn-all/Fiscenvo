@@ -105,6 +105,65 @@ pub fn version(s: &Option<String>) -> AppResult<Option<time::OffsetDateTime>> {
         .transpose()
 }
 
+/// A whole record as an edit form saves it ([`Input`]), with the version the form read ([`version`] of the body's
+/// `updated_at`): the save asks [`check_seen`] or [`hold_seen`]. Left out: the last write wins.
+pub struct Edit<T>(pub T, pub Option<time::OffsetDateTime>);
+
+impl<S: Send + Sync, T: DeserializeOwned> FromRequest<S> for Edit<T> {
+    type Rejection = AppError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        let value = json_body(req, state).await?;
+        let shown: Shown = typed(serde_json::json!({ "updated_at": value.get("updated_at") }))?;
+        Ok(Edit(typed(value)?, version(&shown.updated_at)?))
+    }
+}
+
+/// Someone else saved the record a form is open on.
+pub fn record_changed() -> AppError {
+    AppError::conflict("record_changed", "Someone else changed this meanwhile; reload it")
+}
+
+/// `409 record_changed` when the record, stored at version `stored`, is no longer the one a form read (`seen`).
+pub fn check_seen(seen: Option<time::OffsetDateTime>, stored: time::OffsetDateTime) -> AppResult<()> {
+    if seen.is_some_and(|seen| seen != stored) {
+        return Err(record_changed());
+    }
+    Ok(())
+}
+
+/// [`check_seen`] of a row of `table` (404 when it is gone), held until the transaction ends: of two saves from one
+/// version the second one waits for the first and is refused.
+pub async fn hold_seen(
+    db: &mut sqlx::PgConnection,
+    table: &'static str,
+    company: uuid::Uuid,
+    id: uuid::Uuid,
+    seen: Option<time::OffsetDateTime>,
+) -> AppResult<()> {
+    let sql = format!("SELECT updated_at FROM {table} WHERE id = $1 AND company_id = $2 FOR UPDATE");
+    let stored = sqlx::query_scalar(sqlx::AssertSqlSafe(sql))
+        .bind(id)
+        .bind(company)
+        .fetch_optional(db)
+        .await?
+        .ok_or_else(AppError::not_found)?;
+    check_seen(seen, stored)
+}
+
+/// `updated_at` of the company's rows of `table`, by id, for a list whose records are loaded without it. Read before
+/// the records: one changed in between is shown with the older version, whose save is refused, never the other way round.
+pub async fn versions(
+    db: impl sqlx::PgExecutor<'_>,
+    table: &'static str,
+    company: uuid::Uuid,
+) -> AppResult<std::collections::HashMap<uuid::Uuid, String>> {
+    let sql = format!("SELECT id, updated_at FROM {table} WHERE company_id = $1");
+    let rows: Vec<(uuid::Uuid, time::OffsetDateTime)> =
+        sqlx::query_as(sqlx::AssertSqlSafe(sql)).bind(company).fetch_all(db).await?;
+    Ok(rows.into_iter().map(|(id, at)| (id, crate::rfc3339(at))).collect())
+}
+
 /// `?updated_at=` of a deletion: the version the person saw, as an edit sends it. Left out: not checked.
 #[derive(serde::Deserialize, Default)]
 pub struct Shown {

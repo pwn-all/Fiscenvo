@@ -31,7 +31,7 @@ use crate::expenses::{self, CATEGORIES, ExpenseData, TREATMENTS};
 use crate::invoices::{self, PaymentIn};
 use crate::ledger::{self, PostLine, Posting, acct};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, crypto};
 pub use statement::{CsvMapping, Line};
 
@@ -1828,6 +1828,7 @@ fn idle(id: Uuid, a: &AccountData, txs: &[Tx]) -> bool {
 }
 
 async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let seen = v::versions(&st.db, "bank_accounts", ctx.id).await?;
     let accounts = load_accounts(st, ctx).await?;
     let custom = ledger::settings(st, ctx).await?.accounts;
     let txs = load_txs(st, ctx, None, None).await?;
@@ -1850,6 +1851,7 @@ async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> 
         .map(|(id, a)| {
             let lines = txs.iter().filter(|t| t.account_id == *id).collect::<Vec<_>>();
             let mut row = account_json(*id, a, &lines, books.get(id).copied());
+            row["updated_at"] = json!(seen.get(id));
             if let Some(c) = comparison.as_ref().filter(|c| c["account_id"] == json!(id)) {
                 row["comparison"] = c.clone();
             }
@@ -2076,10 +2078,11 @@ async fn update_account(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<AccountIn>,
+    Edit(req, seen): Edit<AccountIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "bank_accounts", ctx.id, id, seen).await?;
     let mut a = lock_account(&mut tx, &ctx, id).await?;
     let old = a.clone();
     let (currency, rate) = (a.currency.clone(), a.rate());
@@ -7030,25 +7033,28 @@ async fn update_rule(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut r): Input<RuleData>,
+    Edit(mut r, seen): Edit<RuleData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let old = load_rules(&st, &ctx).await?.into_iter().find(|(x, _)| *x == id).ok_or_else(AppError::not_found)?.1;
     validate_rule(&st, &ctx, &mut r, Some(&old)).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "bank_rules", ctx.id, id, seen).await?;
     crate::revisions::track(&mut tx, &ctx, "bank_rules", id, &r).await?;
-    let n = sqlx::query("UPDATE bank_rules SET data = $3 WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "bank_rules", id, &r))
-        .execute(&mut *tx)
-        .await?;
-    if n.rows_affected() == 0 {
-        return Err(AppError::not_found());
-    }
+    let at: time::OffsetDateTime = sqlx::query_scalar(
+        "UPDATE bank_rules SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
+         WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "bank_rules", id, &r))
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "bank.rule_updated", json!({ "rule_id": id })).await;
-    Ok(Json(rule_json(id, &r)))
+    let mut out = rule_json(id, &r);
+    out["updated_at"] = json!(crate::rfc3339(at));
+    Ok(Json(out))
 }
 
 /// A dry run (B079): the lines of the last 90 days the rule (saved or not) matches, and what it would post; nothing is
@@ -7090,8 +7096,14 @@ fn rule_json(id: Uuid, r: &RuleData) -> Value {
 }
 
 async fn list_rules(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    let seen = v::versions(&st.db, "bank_rules", ctx.id).await?;
     let rules = ordered(load_rules(&st, &ctx).await?);
-    Ok(Json(json!(rules.iter().map(|(id, r)| rule_json(*id, r)).collect::<Vec<_>>())))
+    let row = |(id, r): &(Uuid, RuleData)| {
+        let mut j = rule_json(*id, r);
+        j["updated_at"] = json!(seen.get(id));
+        j
+    };
+    Ok(Json(json!(rules.iter().map(row).collect::<Vec<_>>())))
 }
 
 async fn create_rule(State(st): State<AppState>, ctx: CompanyCtx, Input(r): Input<RuleData>) -> AppResult<Response> {

@@ -88,7 +88,7 @@ admins: others get `403` when building one and `404` for a saved one.
 | GET | `/custom-reports/sources` | viewer | `{periods, sources: [{key, label, admin, allowed, date, fields: [{key, label, kind, group, values}]}], max_rows, preview_rows}` |
 | GET | `/custom-reports` | viewer | `SavedReport[]` (payroll ones for owners and admins only) |
 | POST | `/custom-reports` | accountant | `ReportDef` → `201 SavedReport` |
-| GET / PUT / DELETE | `/custom-reports/:id` | viewer / accountant / accountant | `SavedReport` / `ReportDef` → `SavedReport` / `204` |
+| GET / PUT / DELETE | `/custom-reports/:id` | viewer / accountant / accountant | `SavedReport` / `ReportDef` → `SavedReport` / `204`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/custom-reports/preview` | accountant | `ReportDef` (no name needed) → `Output` (200 rows) |
 | GET | `/custom-reports/:id/run` | viewer | `Output` (5,000 rows) |
 | GET | `/custom-reports/:id/export?format=csv\|xlsx\|pdf` | accountant | the file; `422 format: invalid` |
@@ -203,7 +203,7 @@ Mail goes through the company's SMTP server when one is configured, else the ins
 | GET | `/report-packs` | `Pack[]`, each with its last delivery |
 | POST | `/report-packs` | `PackDef` → `201 Pack` |
 | GET | `/report-packs/:id` | `Pack` with the last 20 deliveries |
-| PUT | `/report-packs/:id` | `PackDef` → `Pack` (the schedule restarts from today) |
+| PUT | `/report-packs/:id` | `PackDef` → `Pack` (the schedule restarts from today). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | DELETE | `/report-packs/:id` | `204` |
 | POST | `/report-packs/:id/email` | **Send now**, for the period as of today → `Delivery`; the schedule is unchanged |
 

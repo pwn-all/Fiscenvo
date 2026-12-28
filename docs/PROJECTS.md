@@ -167,7 +167,7 @@ All routes are under `/api/companies/:cid`.
 | GET | `/projects` | – | `{ projects: Project[], members: { id, name }[] }` |
 | POST | `/projects` | `ProjectData` | `201 ProjectDetail` |
 | GET | `/projects/:id` | – | `ProjectDetail`: the project, `figures`, `entries` (newest first), `expenses`, `invoices`, `team` |
-| PUT | `/projects/:id` | `ProjectData` | `ProjectDetail` |
+| PUT | `/projects/:id` | `ProjectData` | `ProjectDetail`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/projects/:id/invoice` | `{ entry_ids, entry_versions?, expense_ids, fixed_amount?, issue_date?, exchange_rate? }` | `201 { invoice_id, project }` |
 | GET | `/time-entries?project_id=&from=&to=&mine=true` | – | `TimeEntry[]` (at most 500) |
 | POST | `/time-entries` | `{ project_id, date, minutes, task?, description?, billable?, user_id? }` | `201 TimeEntry` |

@@ -1,11 +1,12 @@
 <script lang="ts">
 	// Log or edit one time entry. Durations accept 1.5, 1:30 or 90m.
-	import { del, post, put } from '#lib/api.ts';
+	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { today } from '#lib/format.ts';
-	import { formatDuration, parseDuration, type TimeEntry } from '#lib/projects.ts';
+	import { formatDuration, parseDuration, type ProjectDetail, type TimeEntry } from '#lib/projects.ts';
 	import Field from './Field.svelte';
 
 	let {
@@ -34,6 +35,11 @@
 		reprice: false
 	});
 	let f = $state(init());
+	async function reload() {
+		const { entries } = await get<ProjectDetail>(`/api/companies/${cid}/projects/${entry!.project_id}`);
+		entry = present(entries, entry!.id);
+		[f, error] = [init(), ''];
+	}
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -54,6 +60,7 @@
 			toast(t('pj.entry_saved'));
 			onsaved();
 		} catch (err) {
+			if (entry && (await changedMeanwhile(err, reload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

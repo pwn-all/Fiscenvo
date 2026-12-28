@@ -23,7 +23,7 @@ use crate::ledger::{self, Books, statements};
 use crate::mail::{FOOTER, Outgoing};
 use crate::registry::Rotated;
 use crate::reports;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, filings, rfc3339};
 
 /// Standard statements a pack can hold, in the order they appear.
@@ -247,18 +247,21 @@ struct Pack {
     id: Uuid,
     next_run: Date,
     def: PackDef,
+    updated_at: time::OffsetDateTime,
 }
 
 async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Pack>> {
-    let rows = sqlx::query("SELECT id, next_run, data FROM report_packs WHERE company_id = $1 ORDER BY created_at")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT id, next_run, data, updated_at FROM report_packs WHERE company_id = $1 ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     rows.iter()
         .map(|r| {
             let id: Uuid = r.get("id");
             let def = open_doc(&ctx.dek, "report_packs", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            Ok(Pack { id, next_run: r.get("next_run"), def })
+            Ok(Pack { id, next_run: r.get("next_run"), def, updated_at: r.get("updated_at") })
         })
         .collect()
 }
@@ -283,6 +286,7 @@ impl Pack {
         let mut out = serde_json::to_value(&self.def).expect("pack serialises");
         out["id"] = json!(self.id);
         out["next_run"] = json!(self.next_run.to_string());
+        out["updated_at"] = json!(crate::rfc3339(self.updated_at));
         out["deliveries"] = json!(deliveries);
         out
     }
@@ -364,9 +368,19 @@ async fn validate(st: &AppState, ctx: &CompanyCtx, p: &mut PackDef, old: Option<
     Ok(())
 }
 
-async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, new: bool) -> AppResult<()> {
+async fn store(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    p: &PackDef,
+    new: bool,
+    seen: Option<time::OffsetDateTime>,
+) -> AppResult<()> {
     let next = next_after(&p.schedule, invoices::today());
     let mut tx = ctx.begin(&st.db).await?;
+    if !new {
+        v::hold_seen(&mut tx, "report_packs", ctx.id, id, seen).await?;
+    }
     let data = seal_doc(&ctx.dek, "report_packs", id, p);
     let done = if new {
         sqlx::query("INSERT INTO report_packs (id, company_id, next_run, data) VALUES ($1, $2, $3, $4)")
@@ -633,7 +647,7 @@ async fn read(
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut p): Input<PackDef>) -> AppResult<Response> {
     validate(&st, &ctx, &mut p, None).await?;
     let id = Uuid::now_v7();
-    store(&st, &ctx, id, &p, true).await?;
+    store(&st, &ctx, id, &p, true, None).await?;
     ctx.audit(&st.db, "report_pack.created", json!({ "pack_id": id, "external": p.emails.len() })).await;
     Ok((StatusCode::CREATED, Json(load(&st, &ctx, id).await?.to_json(Vec::new()))).into_response())
 }
@@ -642,11 +656,11 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut p): Input<PackDef>,
+    Edit(mut p, seen): Edit<PackDef>,
 ) -> AppResult<Json<Value>> {
     let old = load(&st, &ctx, id).await?;
     validate(&st, &ctx, &mut p, Some(&old.def)).await?;
-    store(&st, &ctx, id, &p, false).await?;
+    store(&st, &ctx, id, &p, false, seen).await?;
     ctx.audit(&st.db, "report_pack.updated", json!({ "pack_id": id, "external": p.emails.len() })).await;
     read(State(st), ctx, Path((Uuid::nil(), id))).await
 }

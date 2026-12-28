@@ -13,20 +13,17 @@
 	let invoice = $state<Invoice | null>(null);
 	let error = $state('');
 
-	$effect(() => {
-		const path = `/api/companies/${cid}/invoices/${id}`;
+	async function load() {
 		const here = page.url.pathname;
-		untrack(async () => {
-			try {
-				const found = await get<Invoice>(path);
-				if (page.url.pathname !== here) return;
-				// Issued meanwhile (Back after issuing it, a bookmark): its own page, which Back then leaves too.
-				if (found.status !== 'draft') return void (await goto(here.replace(/\/edit\/?$/, ''), { replaceState: true }));
-				invoice = found;
-			} catch (e) {
-				error = errorText(e);
-			}
-		});
+		const found = await get<Invoice>(`/api/companies/${cid}/invoices/${id}`);
+		if (page.url.pathname !== here) return;
+		// Issued meanwhile (Back after issuing it, a bookmark): its own page, which Back then leaves too.
+		if (found.status !== 'draft') return void (await goto(here.replace(/\/edit\/?$/, ''), { replaceState: true }));
+		invoice = found;
+	}
+	$effect(() => {
+		void [cid, id];
+		untrack(() => load().catch((e) => (error = errorText(e))));
 	});
 </script>
 
@@ -39,6 +36,6 @@
 	{:else if !invoice}
 		<div class="skeleton" style="height: 320px"></div>
 	{:else}
-		<InvoiceEditor {cid} {invoice} kind={invoice.kind} />
+		{#key invoice.updated_at}<InvoiceEditor {cid} {invoice} kind={invoice.kind} onreload={load} />{/key}
 	{/if}
 </div>

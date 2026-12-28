@@ -33,7 +33,7 @@ use crate::expenses::{self, StoredExpense};
 use crate::invoices::{self, Stored};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::transfer_pricing::{Gap, Gaps};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, registry};
 
 mod assets;
@@ -3048,13 +3048,16 @@ struct StoredAsset {
     id: Uuid,
     expense_id: Option<Uuid>,
     data: AssetData,
+    updated_at: time::OffsetDateTime,
 }
 
 async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAsset>> {
-    let rows = sqlx::query("SELECT id, expense_id, data FROM fixed_assets WHERE company_id = $1 ORDER BY created_at")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+    let rows = sqlx::query(
+        "SELECT id, expense_id, data, updated_at FROM fixed_assets WHERE company_id = $1 ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&st.db)
+    .await?;
     rows.iter()
         .map(|r| {
             let id: Uuid = r.get("id");
@@ -3062,6 +3065,7 @@ async fn load_assets(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<StoredAss
                 id,
                 expense_id: r.get("expense_id"),
                 data: open_doc(&ctx.dek, "fixed_assets", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+                updated_at: r.get("updated_at"),
             })
         })
         .collect()
@@ -6104,12 +6108,29 @@ fn asset_json(a: &Asset, today: Date) -> Value {
     out
 }
 
+/// The version of each asset an edit is checked against, by the id the register shows: a capitalised purchase and what
+/// the register keeps of it are one asset, so the later change of either counts.
+fn asset_versions(stored: &[StoredAsset], expenses: &[StoredExpense]) -> HashMap<Uuid, time::OffsetDateTime> {
+    let mut out: HashMap<Uuid, _> =
+        expenses.iter().filter(|e| e.data.capitalize).map(|e| (e.id, e.updated_at)).collect();
+    for s in stored {
+        out.entry(s.expense_id.unwrap_or(s.id)).and_modify(|at| *at = s.updated_at.max(*at)).or_insert(s.updated_at);
+    }
+    out
+}
+
 /// The register, then the reversed manual assets (`reversal` set) the history keeps.
 async fn list_assets(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     let src = Box::pin(sources(&st, &ctx)).await?;
     let today = invoices::today();
     let reversed = reversed_assets(&src.assets, &[]);
-    Ok(Json(register(&src).iter().chain(&reversed).map(|a| asset_json(a, today)).collect()))
+    let seen = asset_versions(&src.assets, &src.expenses);
+    let row = |a: &Asset| {
+        let mut out = asset_json(a, today);
+        out["updated_at"] = json!(seen.get(&a.id).map(|at| crate::rfc3339(*at)));
+        out
+    };
+    Ok(Json(register(&src).iter().chain(&reversed).map(row).collect()))
 }
 
 /// `linked`: the posting date and capitalised purchase an overlay belongs to.
@@ -6324,7 +6345,8 @@ pub(crate) async fn sell_assets(
         let invalid = || AppError::field(format!("lines.{i}.asset_id"), "invalid");
         // Read under the row lock: two documents selling the same asset at once do not both pass.
         let rows = sqlx::query(
-            "SELECT id, expense_id, data FROM fixed_assets WHERE company_id = $1 AND (id = $2 OR expense_id = $2) \
+            "SELECT id, expense_id, data, updated_at FROM fixed_assets \
+             WHERE company_id = $1 AND (id = $2 OR expense_id = $2) \
              FOR UPDATE",
         )
         .bind(ctx.id)
@@ -6336,7 +6358,7 @@ pub(crate) async fn sell_assets(
             .map(|r| {
                 let rid: Uuid = r.get("id");
                 let data = open_doc(&ctx.dek, "fixed_assets", rid, r.get::<Vec<u8>, _>("data").as_slice())?;
-                Ok(StoredAsset { id: rid, expense_id: r.get("expense_id"), data })
+                Ok(StoredAsset { id: rid, expense_id: r.get("expense_id"), data, updated_at: r.get("updated_at") })
             })
             .collect::<AppResult<_>>()?;
         let before = assets(&stored, &expenses).into_iter().find(|a| a.id == id).ok_or_else(invalid)?;
@@ -6433,8 +6455,9 @@ pub(crate) async fn sell_assets(
         let expense_id = if before.source == "expense" { Some(id) } else { None };
         crate::revisions::record(tx, ctx, "fixed_assets", id, row.map(|r| &r.data), &data).await?;
         sqlx::query(
-            "INSERT INTO fixed_assets (id, company_id, expense_id, data) VALUES ($1, $2, $3, $4) \
-             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+            "INSERT INTO fixed_assets (id, company_id, expense_id, data, updated_at) \
+             VALUES ($1, $2, $3, $4, clock_timestamp()) \
+             ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at",
         )
         .bind(row_id)
         .bind(ctx.id)
@@ -6451,7 +6474,7 @@ async fn update_asset(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut a): Input<AssetData>,
+    Edit(mut a, seen): Edit<AssetData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let chart = Chart::load(&st, &ctx).await?;
@@ -6459,6 +6482,9 @@ async fn update_asset(
     lock_assets(&mut tx, &ctx, &[id]).await?;
     let stored = load_assets(&st, &ctx).await?;
     let expenses = expenses::load_range(&st, &ctx, None, None).await?;
+    if let Some(at) = asset_versions(&stored, &expenses).get(&id) {
+        v::check_seen(seen, *at)?;
+    }
     let (row_id, expense_id, mut after) = if let Some(s) = stored.iter().find(|s| s.id == id && s.expense_id.is_none())
     {
         if s.data.reversal.is_some() {
@@ -6519,8 +6545,9 @@ async fn update_asset(
     // Under the asset id the register shows (the expense id for a capitalised expense).
     crate::revisions::record(&mut tx, &ctx, "fixed_assets", id, before, &a).await?;
     sqlx::query(
-        "INSERT INTO fixed_assets (id, company_id, expense_id, data) VALUES ($1, $2, $3, $4) \
-         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+        "INSERT INTO fixed_assets (id, company_id, expense_id, data, updated_at) \
+         VALUES ($1, $2, $3, $4, clock_timestamp()) \
+         ON CONFLICT (id) DO UPDATE SET data = EXCLUDED.data, updated_at = EXCLUDED.updated_at",
     )
     .bind(row_id)
     .bind(ctx.id)
@@ -7693,6 +7720,7 @@ mod tests {
         let sold = |expense_id: Option<Uuid>| StoredAsset {
             id: Uuid::now_v7(),
             expense_id,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
             data: AssetData {
                 name: "Van".into(),
                 acquired: "2026-01-15".into(),
@@ -9202,7 +9230,12 @@ mod tests {
         });
         let limited = limited.then_some(e.id).into_iter().collect();
         let gaps = Gaps { cost: HashMap::from([(e.id, share)]), limited, ..Default::default() };
-        let asset = StoredAsset { id: Uuid::now_v7(), expense_id: Some(e.id), data };
+        let asset = StoredAsset {
+            id: Uuid::now_v7(),
+            expense_id: Some(e.id),
+            data,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
         let src = Sources { assets: vec![asset], ..sources_of(vec![], vec![e]) };
         move |from, to, basis| {
             let t = profit_and_loss_with(&src, &chart0(), day(from), day(to), basis, None, &gaps).tax;
@@ -9536,6 +9569,7 @@ mod tests {
             let van = StoredAsset {
                 id: Uuid::now_v7(),
                 expense_id: None,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
                 data: AssetData {
                     name: "Van".into(),
                     acquired: "2026-01-10".into(),
@@ -9589,7 +9623,12 @@ mod tests {
             ..Default::default()
         };
         let src = Sources {
-            assets: vec![StoredAsset { id: Uuid::now_v7(), expense_id: None, data }],
+            assets: vec![StoredAsset {
+                id: Uuid::now_v7(),
+                expense_id: None,
+                data,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            }],
             ..sources_of(vec![], vec![])
         };
         for basis in [Basis::Accrual, Basis::Cash] {
@@ -9613,7 +9652,10 @@ mod tests {
             reversal: Some(Reversal { at: "2026-02-09T21:00:00Z".into(), by: Uuid::nil(), replaced_by: None }),
             ..Default::default()
         };
-        let src = Sources { assets: vec![StoredAsset { id, expense_id: None, data }], ..sources_of(vec![], vec![]) };
+        let src = Sources {
+            assets: vec![StoredAsset { id, expense_id: None, data, updated_at: time::OffsetDateTime::UNIX_EPOCH }],
+            ..sources_of(vec![], vec![])
+        };
         let dates: Vec<Date> =
             derive(&src, Basis::Accrual).iter().filter(|p| p.source_id == Some(id)).map(|p| p.date).collect();
         // The acquisition and January's depreciation, each with its reversal.

@@ -44,6 +44,7 @@ export type Target = {
 };
 
 export type Campaign = CampaignInput & {
+	updated_at?: string;
 	id: string;
 	status: 'draft' | 'active' | 'paused' | 'ended';
 	created_at: string;

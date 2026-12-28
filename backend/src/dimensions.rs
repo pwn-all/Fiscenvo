@@ -24,7 +24,7 @@ use crate::company::{CompanyCtx, Role};
 use crate::error::{AppError, AppResult};
 use crate::ledger::{self, Posting};
 use crate::registry::{Access, Tool, ToolResult};
-use crate::validate::{Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 
 /// The dimension values of a line: value id → its share in percent (100 unless the line is split between values).
 pub type Dims = BTreeMap<Uuid, Decimal>;
@@ -47,6 +47,9 @@ pub struct Dimension {
     pub required_on: Vec<String>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub archived: bool,
+    /// The version an edit is checked against; the settings that hold every dimension have a version of their own.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub updated_at: Option<String>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -59,6 +62,10 @@ pub struct DimValue {
 }
 
 impl Dimension {
+    /// [`Dimension::updated_at`]; one saved without it is as old as time, so its first edit is checked too.
+    fn version(&self) -> AppResult<time::OffsetDateTime> {
+        Ok(v::version(&self.updated_at)?.unwrap_or(time::OffsetDateTime::UNIX_EPOCH))
+    }
     fn holds(&self, value: &Uuid) -> bool {
         self.values.iter().any(|v| v.id == *value)
     }
@@ -350,7 +357,13 @@ fn apply(all: &[Dimension], d: &mut Dimension, input: DimensionIn, new: bool) ->
     Ok(())
 }
 
-async fn save(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, input: DimensionIn) -> AppResult<Dimension> {
+async fn save(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+    input: DimensionIn,
+    seen: Option<time::OffsetDateTime>,
+) -> AppResult<Dimension> {
     ctx.require(Role::Admin)?;
     let mut tx = ctx.begin(&st.db).await?;
     // The settings are rewritten whole: one writer at a time (as the chart's accounts).
@@ -360,7 +373,9 @@ async fn save(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, input: Dimensio
         Some(id) => s.dimensions.iter().find(|d| d.id == id).cloned().ok_or_else(AppError::not_found)?,
         None => Dimension { id: Uuid::now_v7(), ..Default::default() },
     };
+    v::check_seen(seen, d.version()?)?;
     apply(&s.dimensions, &mut d, input, id.is_none())?;
+    d.updated_at = Some(crate::rfc3339(time::OffsetDateTime::now_utc()));
     match s.dimensions.iter_mut().find(|x| x.id == d.id) {
         Some(x) => *x = d.clone(),
         None => s.dimensions.push(d.clone()),
@@ -373,11 +388,15 @@ async fn save(st: &AppState, ctx: &CompanyCtx, id: Option<Uuid>, input: Dimensio
 }
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Dimension>>> {
-    Ok(Json(load(&st, &ctx).await?))
+    let mut list = load(&st, &ctx).await?;
+    for d in &mut list {
+        d.updated_at = Some(crate::rfc3339(d.version()?));
+    }
+    Ok(Json(list))
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(input): Input<DimensionIn>) -> AppResult<Response> {
-    let d = save(&st, &ctx, None, input).await?;
+    let d = save(&st, &ctx, None, input, None).await?;
     Ok((StatusCode::CREATED, Json(d)).into_response())
 }
 
@@ -385,9 +404,9 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(input): Input<DimensionIn>,
+    Edit(input, seen): Edit<DimensionIn>,
 ) -> AppResult<Json<Dimension>> {
-    Ok(Json(save(&st, &ctx, Some(id), input).await?))
+    Ok(Json(save(&st, &ctx, Some(id), input, seen).await?))
 }
 
 pub fn routes() -> Router<AppState> {
@@ -431,6 +450,7 @@ mod tests {
             values: vec![value(10, "Dubai"), value(11, "Abu Dhabi"), value(12, "Old")],
             required_on: vec!["purchases".into()],
             archived: false,
+            updated_at: None,
         }
     }
 

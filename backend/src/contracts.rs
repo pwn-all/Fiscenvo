@@ -59,6 +59,7 @@ struct Contract {
     size: i32,
     data: ContractData,
     created_at: OffsetDateTime,
+    updated_at: OffsetDateTime,
 }
 
 pub const ROTATED: &[Rotated] = &[
@@ -94,7 +95,7 @@ pub fn routes() -> Router<AppState> {
 
 async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Contract>> {
     let rows = sqlx::query(
-        "SELECT id, mime, size, data, created_at FROM contracts WHERE company_id = $1 AND deleted_at IS NULL \
+        "SELECT id, mime, size, data, created_at, updated_at FROM contracts WHERE company_id = $1 AND deleted_at IS NULL \
          ORDER BY created_at DESC",
     )
     .bind(ctx.id)
@@ -109,6 +110,7 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Contract>> {
                 size: r.get("size"),
                 data: open_doc(&ctx.dek, "contracts", id, r.get::<Vec<u8>, _>("data").as_slice())?,
                 created_at: r.get("created_at"),
+                updated_at: r.get("updated_at"),
             })
         })
         .collect()
@@ -230,6 +232,7 @@ fn out(c: &Contract, customers: &std::collections::HashMap<Uuid, String>, today:
     m.insert("notice_date".into(), json!(notice.map(|d| d.to_string())));
     m.insert("customer_name".into(), json!(c.data.customer_id.and_then(|id| customers.get(&id).cloned())));
     m.insert("created_at".into(), json!(rfc3339(c.created_at)));
+    m.insert("updated_at".into(), json!(rfc3339(c.updated_at)));
     o
 }
 
@@ -259,6 +262,8 @@ pub struct TermsIn {
     /// Upload only.
     pub file: Option<String>,
     pub filename: Option<String>,
+    /// The version the form read ([`v::version`]).
+    pub updated_at: Option<String>,
 }
 
 /// Empties the optional terms an edit sent as `null` or blank (absent ones are kept).
@@ -535,18 +540,21 @@ async fn update(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut c = load(&st, &ctx, id).await?;
+    let seen = v::version(&req.updated_at)?;
     clear(&mut c.data, &cleared);
     apply(&st, &ctx, &mut c.data, req).await?;
     // Confirmed terms replace what the AI suggested.
     c.data.suggestion = None;
-    save(&st, &ctx, &c).await?;
+    save(&st, &ctx, &c, seen).await?;
     ctx.audit(&st.db, "contract.updated", json!({ "contract_id": id })).await;
+    let c = load(&st, &ctx, id).await?;
     Ok(Json(out(&c, &names(&st, &ctx).await?, invoices::today())))
 }
 
-async fn save(st: &AppState, ctx: &CompanyCtx, c: &Contract) -> AppResult<()> {
+async fn save(st: &AppState, ctx: &CompanyCtx, c: &Contract, seen: Option<OffsetDateTime>) -> AppResult<()> {
     let (end, notice) = dates(&c.data, invoices::today());
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "contracts", ctx.id, c.id, seen).await?;
     // New dates get a fresh reminder.
     sqlx::query(
         "UPDATE contracts SET data = $3, updated_at = now(), end_date = $4, notice_date = $5, \
@@ -641,12 +649,15 @@ async fn read_with_ai(
     .ok_or_else(AppError::not_found)?;
     c.data = open_doc(&ctx.dek, "contracts", id, &data)?;
     c.data.suggestion = Some(sanitize(&raw));
-    sqlx::query("UPDATE contracts SET data = $3, updated_at = clock_timestamp() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "contracts", id, &c.data))
-        .execute(&mut *tx)
-        .await?;
+    c.updated_at = sqlx::query_scalar(
+        "UPDATE contracts SET data = $3, updated_at = clock_timestamp() WHERE id = $1 AND company_id = $2 \
+         RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "contracts", id, &c.data))
+    .fetch_one(&mut *tx)
+    .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "contract.read_by_ai", json!({ "contract_id": id })).await;
     Ok(Json(out(&c, &names(&st, &ctx).await?, invoices::today())))

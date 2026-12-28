@@ -20,7 +20,7 @@ use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::ledger::{PostLine, Posting};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
@@ -53,11 +53,12 @@ pub struct Loan {
     pub id: Uuid,
     pub employee_id: Uuid,
     pub data: LoanData,
+    pub updated_at: time::OffsetDateTime,
 }
 
 pub async fn load(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> AppResult<Vec<Loan>> {
     let rows = sqlx::query(
-        "SELECT id, employee_id, data FROM employee_loans WHERE company_id = $1 AND ($2::uuid IS NULL OR employee_id = $2) \
+        "SELECT id, employee_id, data, updated_at FROM employee_loans WHERE company_id = $1 AND ($2::uuid IS NULL OR employee_id = $2) \
          ORDER BY created_at",
     )
     .bind(ctx.id)
@@ -68,7 +69,7 @@ pub async fn load(st: &AppState, ctx: &CompanyCtx, employee: Option<Uuid>) -> Ap
         .map(|r| {
             let id: Uuid = r.get("id");
             let data = open_doc(&ctx.dek, "employee_loans", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            Ok(Loan { id, employee_id: r.get("employee_id"), data })
+            Ok(Loan { id, employee_id: r.get("employee_id"), data, updated_at: r.get("updated_at") })
         })
         .collect()
 }
@@ -206,6 +207,7 @@ fn to_json(l: &Loan, runs: &[Run], name: Option<&str>) -> Value {
     let mut o = serde_json::to_value(&l.data).expect("serialises");
     let left = round2(balance(l, runs));
     o["id"] = json!(l.id);
+    o["updated_at"] = json!(crate::rfc3339(l.updated_at));
     o["employee_id"] = json!(l.employee_id);
     o["employee_name"] = json!(name);
     o["recovered"] = json!(round2(l.data.amount - left));
@@ -238,14 +240,14 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQ
 }
 
 async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Loan> {
-    let r = sqlx::query("SELECT employee_id, data FROM employee_loans WHERE id = $1 AND company_id = $2")
+    let r = sqlx::query("SELECT employee_id, data, updated_at FROM employee_loans WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?;
     let data = open_doc(&ctx.dek, "employee_loans", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-    Ok(Loan { id, employee_id: r.get("employee_id"), data })
+    Ok(Loan { id, employee_id: r.get("employee_id"), data, updated_at: r.get("updated_at") })
 }
 
 /// Holds a loan until the transaction ends, as an approval taking its instalments does (`approve_run`).
@@ -341,7 +343,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
         .await?;
     ctx.audit_tx(&mut tx, "payroll.loan_created", json!({ "loan_id": id, "employee_id": employee })).await?;
     tx.commit().await?;
-    let loan = Loan { id, employee_id: employee, data: req.data };
+    let loan = load_one(&st, &ctx, id).await?;
     let name = super::load_employee(&st, &ctx, employee).await?.data.name;
     Ok((StatusCode::CREATED, Json(to_json(&loan, &super::load_runs(&st, &ctx).await?, Some(&name)))).into_response())
 }
@@ -352,7 +354,7 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut req): Input<LoanIn>,
+    Edit(mut req, seen): Edit<LoanIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let old = load_one(&st, &ctx, id).await?;
@@ -361,6 +363,7 @@ async fn update(
     // An approval taking instalments holds the loan (`approve_run`): wait for it, then see them.
     lock(&mut tx, &ctx, id).await?;
     let (old, runs) = (load_one(&st, &ctx, id).await?, super::load_runs(&st, &ctx).await?);
+    v::check_seen(seen, old.updated_at)?;
     let terms = |d: &LoanData| {
         (d.kind.clone(), d.date.clone(), d.amount, d.paid_from.clone(), d.instalment, d.start_month.clone())
     };
@@ -383,7 +386,7 @@ async fn update(
     ctx.audit_tx(&mut tx, "payroll.loan_updated", json!({ "loan_id": id, "employee_id": old.employee_id })).await?;
     tx.commit().await?;
     let name = super::load_employee(&st, &ctx, old.employee_id).await?.data.name;
-    Ok(Json(to_json(&Loan { data: req.data, ..old }, &runs, Some(&name))))
+    Ok(Json(to_json(&load_one(&st, &ctx, id).await?, &runs, Some(&name))))
 }
 
 async fn remove(
@@ -450,7 +453,7 @@ mod tests {
             loan_id: Some(id),
             note: None,
         };
-        let loans = [Loan { id, employee_id: employee, data }];
+        let loans = [Loan { id, employee_id: employee, data, updated_at: time::OffsetDateTime::UNIX_EPOCH }];
         // Nothing before the start month; then the instalment.
         assert!(due(&loans, &[], employee, date!(2026 - 09 - 01)).is_empty());
         assert_eq!(due(&loans, &[], employee, date!(2026 - 10 - 01))[0].amount, Decimal::from(1_000));

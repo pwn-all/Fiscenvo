@@ -110,6 +110,8 @@ export type Tender = { method: TenderMethod; amount: string; currency?: string; 
 export type PosCurrency = { code: string; rate: string; date: string };
 export type ForeignCash = { currency: string; amount: string; rate: string; value: string };
 export type PosSettings = {
+	/** The version an edit of the settings is checked against. */
+	updated_at?: string;
 	prefix: string;
 	cashier_max_discount: string;
 	cashier_refunds: boolean;

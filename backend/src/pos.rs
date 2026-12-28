@@ -28,7 +28,7 @@ use crate::ledger::{PostLine, Posting, acct};
 use crate::plugins::terminal::{self, Terminal, TerminalTx};
 use crate::registry::Rotated;
 use crate::sales::grouped;
-use crate::validate::{Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, inventory, items, pdf, pint_ae, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[
@@ -143,6 +143,9 @@ pub struct PosSettings {
     pub loyalty: Option<Loyalty>,
     #[serde(skip_serializing_if = "Option::is_none")]
     legacy_terms: Option<LoyaltyTerms>,
+    /// The version read, which an edit is checked against; before the first save, as old as time.
+    #[serde(skip)]
+    updated_at: Option<OffsetDateTime>,
 }
 
 /// A register and the stock location it sells from (`None`: the default location, `inventory::location_for`).
@@ -238,6 +241,7 @@ impl Default for PosSettings {
             price_list_id: None,
             loyalty: None,
             legacy_terms: None,
+            updated_at: None,
         }
     }
 }
@@ -257,23 +261,35 @@ pub async fn uses_price_list(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppRe
 }
 
 async fn load_settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<PosSettings> {
-    let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM pos_settings WHERE company_id = $1")
-        .bind(ctx.id)
-        .fetch_optional(&st.db)
-        .await?;
-    data.map_or(Ok(PosSettings::default()), |d| open_doc(&ctx.dek, "pos_settings", ctx.id, &d))
+    let row: Option<(Vec<u8>, OffsetDateTime)> =
+        sqlx::query_as("SELECT data, updated_at FROM pos_settings WHERE company_id = $1")
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+    let Some((data, at)) = row else { return Ok(PosSettings::default()) };
+    Ok(PosSettings { updated_at: Some(at), ..open_doc(&ctx.dek, "pos_settings", ctx.id, &data)? })
 }
 
-async fn store_settings(st: &AppState, ctx: &CompanyCtx, s: &PosSettings) -> AppResult<()> {
+/// Writes the settings, only over the version `seen` when one is given (`409 record_changed` otherwise).
+async fn store_settings(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    s: &mut PosSettings,
+    seen: Option<OffsetDateTime>,
+) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
-    sqlx::query(
+    let at: Option<OffsetDateTime> = sqlx::query_scalar(
         "INSERT INTO pos_settings (company_id, data) VALUES ($1, $2) \
-         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, updated_at = now()",
+         ON CONFLICT (company_id) DO UPDATE SET data = EXCLUDED.data, \
+         updated_at = greatest(now(), pos_settings.updated_at + interval '1 microsecond') \
+         WHERE $3::timestamptz IS NULL OR pos_settings.updated_at = $3 RETURNING updated_at",
     )
     .bind(ctx.id)
     .bind(seal_doc(&ctx.dek, "pos_settings", ctx.id, s))
-    .execute(&mut *tx)
+    .bind(seen)
+    .fetch_optional(&mut *tx)
     .await?;
+    s.updated_at = Some(at.ok_or_else(v::record_changed)?);
     tx.commit().await?;
     Ok(())
 }
@@ -325,7 +341,7 @@ async fn walk_in(st: &AppState, ctx: &CompanyCtx, settings: &mut PosSettings) ->
     };
     let id = customers::insert(st, &engine(ctx), data, true).await?.id;
     settings.walk_in_customer_id = Some(id);
-    store_settings(st, ctx, settings).await?;
+    store_settings(st, ctx, settings, None).await?;
     Ok(id)
 }
 
@@ -1006,7 +1022,8 @@ fn settings_json(ctx: &CompanyCtx, s: &PosSettings) -> Value {
         "settings": { "prefix": s.prefix, "cashier_max_discount": s.cashier_max_discount,
                       "cashier_refunds": s.cashier_refunds, "walk_in_customer_id": s.walk_in_customer_id,
                       "currencies": s.currencies, "registers": s.registers, "price_list_id": s.price_list_id,
-                      "loyalty": s.loyalty },
+                      "loyalty": s.loyalty,
+                      "updated_at": rfc3339(s.updated_at.unwrap_or(OffsetDateTime::UNIX_EPOCH)) },
         "max_discount": max_discount(ctx, s), "can_refund": can_refund(ctx, s),
     })
 }
@@ -1049,7 +1066,7 @@ struct SettingsIn {
 async fn put_settings(
     State(st): State<AppState>,
     ctx: CompanyCtx,
-    Input(req): Input<SettingsIn>,
+    Edit(req, seen): Edit<SettingsIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let profile = ctx.profile(&st.db).await?;
@@ -1134,7 +1151,7 @@ async fn put_settings(
     s.prefix = req.prefix;
     s.cashier_max_discount = req.cashier_max_discount;
     s.cashier_refunds = req.cashier_refunds;
-    store_settings(&st, &ctx, &s).await?;
+    store_settings(&st, &ctx, &mut s, seen).await?;
     ctx.audit(&st.db, "pos.settings_updated", json!({ "cashier_refunds": s.cashier_refunds })).await;
     Ok(Json(settings_json(&ctx, &s)))
 }

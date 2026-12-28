@@ -38,7 +38,7 @@ use crate::invoices::{self, Attribute, BilledDelivery, Certificate, InvoiceInput
 use crate::items::{Component, Event, EventKind, LotLine};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::sales::{DocKind, DocView, SendReq};
-use crate::validate::{self as v, Errors, Input, InputOr};
+use crate::validate::{self as v, Edit, Errors, Input, InputOr};
 use crate::{AppState, crypto, inventory, pdf, rfc3339};
 
 const ORDERS: &str = "sales_orders";
@@ -2290,11 +2290,12 @@ async fn update_order(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(OrderEdit { input, credit_override_reason }): Input<OrderEdit>,
+    Edit(OrderEdit { input, credit_override_reason }, seen): Edit<OrderEdit>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let b = Book::load(&st, &ctx).await?;
     let mut o = load_order(&st, &ctx, id).await?;
+    v::check_seen(seen, o.updated_at)?;
     if !["draft", "confirmed"].contains(&o.status.as_str()) || !untouched(&o, &b) {
         return Err(AppError::conflict("conflict", "Only orders with nothing delivered or invoiced can be edited"));
     }
@@ -3177,11 +3178,12 @@ async fn update_note(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut req): Input<NoteIn>,
+    Edit(mut req, seen): Edit<NoteIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let b = Book::load(&st, &ctx).await?;
     let mut n = load_note(&st, &ctx, id).await?;
+    v::check_seen(seen, n.updated_at)?;
     if n.status != "draft" {
         return Err(AppError::conflict("status", "Only drafts can be edited"));
     }

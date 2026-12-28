@@ -24,7 +24,7 @@ use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::ledger::{self, PostLine, Posting, acct};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 
 /// `line`: a credit line with a limit the others draw on; `loan`; `lc`: a letter of credit; `guarantee`.
 pub const KINDS: [&str; 4] = ["line", "loan", "lc", "guarantee"];
@@ -169,6 +169,7 @@ pub struct Stored {
     pub id: Uuid,
     pub kind: String,
     pub data: FacilityData,
+    pub updated_at: time::OffsetDateTime,
 }
 
 /// Money a facility expects to move (bank suggestions): signed as the line would be, in `currency`, on the account
@@ -225,19 +226,21 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Stored> {
         id,
         kind: r.get("kind"),
         data: open_doc(&ctx.dek, "bank_facilities", id, r.get::<Vec<u8>, _>("data").as_slice())?,
+        updated_at: r.get("updated_at"),
     })
 }
 
 pub async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
-    let rows = sqlx::query("SELECT id, kind, data FROM bank_facilities WHERE company_id = $1 ORDER BY created_at")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+    let rows =
+        sqlx::query("SELECT id, kind, data, updated_at FROM bank_facilities WHERE company_id = $1 ORDER BY created_at")
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
     rows.iter().map(|r| decode(ctx, r)).collect()
 }
 
 async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Stored> {
-    let r = sqlx::query("SELECT id, kind, data FROM bank_facilities WHERE id = $1 AND company_id = $2")
+    let r = sqlx::query("SELECT id, kind, data, updated_at FROM bank_facilities WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
         .fetch_optional(&st.db)
@@ -1512,6 +1515,7 @@ fn json_of(f: &Stored, m: &Moved, all: &[Stored], moved: &HashMap<Uuid, Moved>, 
     let d = &f.data;
     let mut j = json!(d);
     j.as_object_mut().expect("facility object").remove("legacy_periods");
+    j["updated_at"] = json!(crate::rfc3339(f.updated_at));
     (j["id"], j["kind"], j["status"]) = (json!(f.id), json!(f.kind), json!(if closed(f) { "closed" } else { "open" }));
     j["expiry"] = json!(expiry(d).map(|x| x.to_string()));
     j["margin_held"] = json!(margin_held(f, m));
@@ -1588,11 +1592,12 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<F
     validate(&st, &ctx, &req.kind, &mut data, None).await?;
     // A loan's interest accrues from its start: none of it may land in a closed period.
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0)).await?;
-    let f = Stored { id: Uuid::now_v7(), kind: req.kind, data };
+    let f = Stored { id: Uuid::now_v7(), kind: req.kind, data, updated_at: time::OffsetDateTime::now_utc() };
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &f, true).await?;
     ctx.audit_tx(&mut tx, "facility.created", json!({ "facility_id": f.id, "kind": f.kind })).await?;
     tx.commit().await?;
+    let f = load(&st, &ctx, f.id).await?;
     let all = load_all(&st, &ctx).await?;
     let out = json_of(&f, &Moved::default(), &all, &HashMap::new(), crate::filings::today());
     Ok((StatusCode::CREATED, Json(out)).into_response())
@@ -1604,7 +1609,7 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((cid, id)): Path<(Uuid, Uuid)>,
-    req: Input<FacilityIn>,
+    req: Edit<FacilityIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let lease = hold(&st, id).await?;
@@ -1617,7 +1622,7 @@ async fn update_held(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<FacilityIn>,
+    Edit(req, seen): Edit<FacilityIn>,
 ) -> AppResult<Json<Value>> {
     let old = load(&st, &ctx, id).await?;
     let mut data = req.data;
@@ -1647,9 +1652,11 @@ async fn update_held(
     }
     let f = Stored { data, ..old };
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "bank_facilities", ctx.id, id, seen).await?;
     save(&mut tx, &ctx, &f, false).await?;
     ctx.audit_tx(&mut tx, "facility.updated", json!({ "facility_id": id })).await?;
     tx.commit().await?;
+    let f = load(&st, &ctx, id).await?;
     let all = load_all(&st, &ctx).await?;
     let moved = moved(&st, &ctx).await?;
     Ok(Json(json_of(&f, moved.get(&id).unwrap_or(&Moved::default()), &all, &moved, crate::filings::today())))
@@ -1864,7 +1871,12 @@ async fn add_event_held(
                 validate(&st, &ctx, "loan", &mut data, None).await?;
                 crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0))
                     .await?;
-                new_loan = Stored { id: Uuid::now_v7(), kind: "loan".into(), data };
+                new_loan = Stored {
+                    id: Uuid::now_v7(),
+                    kind: "loan".into(),
+                    data,
+                    updated_at: time::OffsetDateTime::now_utc(),
+                };
                 save(&mut tx, &ctx, &new_loan, true).await?;
                 event.amount = Some(open);
                 event.loan_id = Some(new_loan.id);

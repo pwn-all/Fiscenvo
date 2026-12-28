@@ -3,6 +3,7 @@
 	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
@@ -209,6 +210,7 @@
 			const saved = await put<Task>(`/api/companies/${cid}/crm/tasks/${x.id}`, { ...x, done: !x.done });
 			tasks = (tasks ?? []).map((y) => (y.id === x.id ? saved : y)).filter((y) => showDone || !y.done);
 		} catch (e) {
+			if (await changedMeanwhile(e, loadTasks)) return;
 			toastError(e);
 		}
 	}

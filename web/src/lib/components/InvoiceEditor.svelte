@@ -2,6 +2,7 @@
 	import { onMount, untrack, type Snippet } from 'svelte';
 	import { goto } from '$app/navigation';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { trackEdits } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import { beforeRetention, deemedPrice, computeTotals, decimalInput, fmtCents, retentionParts, suggestCategory, sumAmounts } from '#lib/calc.ts';
@@ -63,6 +64,7 @@
 		kind = 'invoice',
 		mode = 'invoice',
 		onsave,
+		onreload,
 		extra
 	}: {
 		cid: string;
@@ -71,6 +73,8 @@
 		mode?: 'invoice' | 'quote' | 'order' | 'template';
 		/** Saves it; answers the page to go to. */
 		onsave?: (input: InvoiceInput) => Promise<string | undefined>;
+		/** Reads the document again and mounts the editor on it, when somebody else saved it meanwhile. */
+		onreload?: () => Promise<void>;
 		extra?: Snippet;
 	} = $props();
 
@@ -736,6 +740,7 @@
 			edits.edited = false; // saved, the page is left without a question
 			await goto(to);
 		} catch (err) {
+			if (onreload && (await changedMeanwhile(err, onreload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

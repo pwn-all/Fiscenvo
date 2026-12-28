@@ -3,7 +3,7 @@
 import { get } from '#lib/api.ts';
 
 export type DimValue = { id: string; name: string; archived?: boolean };
-export type Dimension = { id: string; name: string; values: DimValue[]; required_on?: string[]; archived?: boolean };
+export type Dimension = { id: string; name: string; values: DimValue[]; required_on?: string[]; archived?: boolean; updated_at?: string };
 /** Value id → share in percent ("100" for one value). */
 export type Dims = Record<string, string>;
 

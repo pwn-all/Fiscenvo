@@ -250,6 +250,11 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
   in the background and tells you if your action went through after all. After reloading the app, look first whether the
   record is there. If the AI provider stops in the middle of a request to the assistant,
   the chat shows what was already done.
+- **When two people change one record**, the first one to save is kept. The second one is told **Changed by someone else**:
+  nothing of theirs was saved, and what they typed is still in the form. **Load the present version** puts the record as it
+  is now into the form, with the other person's change; make yours there and save. **Cancel** leaves the form as typed, to
+  copy from it first. This goes for every record with a form: orders, schedules, price lists, projects, bank rules, fixed
+  assets, budgets, tasks and the rest.
 - **Amounts** can be typed as `1500.50`, `1,500.50`, `1500,50` or `1 500,50`; when you leave the field you see how the amount
   was read. In Russian and Spanish `1,500` and `15.000` could mean two amounts, so the app asks you to write them another
   way: `15000`, or `15,0`.
@@ -1755,9 +1760,8 @@ yes/no credit column. Enter amounts as positive values. Lines for the same docum
 on header details such as currency. The credit reduces input VAT when received (Decree-Law
 8 of 2017, Article 63(2)).
 
-**Someone else changed it.** If another user saved a change to the same expense after you opened it,
-your save is refused with "Someone else changed this purchase after you opened it". Close the expense,
-open it again to see their change, and make yours. Customers and items work the same way.
+**Someone else changed it.** If another user saved a change to the same expense after you opened it, your save is
+refused with **Changed by someone else** and what you typed stays in the form ([2.8](#28-theme-codes-and-suggestions)).
 
 ### 5.3 Supplier credit and debit notes
 

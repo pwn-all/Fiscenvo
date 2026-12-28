@@ -124,6 +124,7 @@ export const signedBy = (e: Evidence) =>
 	e.method === 'uaepass' ? { name: e.certificate_name ?? e.signer ?? '—', at: e.timestamp ?? e.signed_at } : { name: e.typed_name, at: e.accepted_at };
 export type FileDetail = FileItem & { history: Version[]; public_links: PublicLink[] };
 export type Folder = {
+	updated_at?: string;
 	id: string;
 	parent_id: string | null;
 	name: string;

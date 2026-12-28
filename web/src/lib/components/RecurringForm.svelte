@@ -12,7 +12,7 @@
 	import InvoiceEditor from './InvoiceEditor.svelte';
 	import Field from './Field.svelte';
 
-	let { cid, existing = null }: { cid: string; existing?: Recurring | null } = $props();
+	let { cid, existing = null, onreload }: { cid: string; existing?: Recurring | null; onreload?: () => Promise<void> } = $props();
 
 	const initial = () => ({
 		name: existing?.name ?? '',
@@ -118,7 +118,7 @@
 	</section>
 {/snippet}
 
-<InvoiceEditor {cid} invoice={template} mode="template" onsave={save} extra={schedule} />
+<InvoiceEditor {cid} invoice={template} mode="template" onsave={save} {onreload} extra={schedule} />
 
 <style>
 	.sub {

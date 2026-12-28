@@ -2663,6 +2663,9 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
     let mut tx = ctx.begin(&st.db).await?;
     let before = lock_recurring(&mut tx, ctx, id, kind).await?;
     let mut data = data;
+    if before.data.subscription.is_none() {
+        v::check_seen(v::version(&data.updated_at)?, before.updated_at)?;
+    }
     if before.data.subscription.is_some() {
         if data.updated_at.as_deref() != Some(&rfc3339(before.updated_at)) {
             return Err(AppError::conflict("recurring_changed", "Reload the changed schedule before saving"));

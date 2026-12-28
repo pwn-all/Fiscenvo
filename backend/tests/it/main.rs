@@ -147,6 +147,8 @@ mod program;
 mod projects;
 #[path = "../purchasing.rs"]
 mod purchasing;
+#[path = "../record_versions.rs"]
+mod record_versions;
 #[path = "../reporting.rs"]
 mod reporting;
 #[path = "../reports.rs"]

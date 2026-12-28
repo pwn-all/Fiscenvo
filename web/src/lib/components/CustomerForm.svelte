@@ -2,6 +2,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { today } from '#lib/format.ts';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { askDuplicate } from '#lib/duplicate.ts';
 	import { emptyAddress, normalizeAddress, validateAddress } from '#lib/profile.ts';
 	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
@@ -23,8 +24,9 @@
 		customer = null,
 		onsaved,
 		oncancel,
-		ondelete
-	}: { cid: string; customer?: Customer | null; onsaved: (c: Customer) => void; oncancel?: () => void; ondelete?: () => void } = $props();
+		ondelete,
+		onreload
+	}: { cid: string; customer?: Customer | null; onsaved: (c: Customer) => void; oncancel?: () => void; ondelete?: () => void; onreload?: () => Promise<unknown> } = $props();
 
 	const initial = (): CustomerInput => {
 		if (!customer) return { kind: 'business', name: '', address: emptyAddress(), custom_fields: {}, cdd: {} };
@@ -177,6 +179,7 @@
 			);
 			if (saved) onsaved(saved);
 		} catch (err) {
+			if (onreload && (await changedMeanwhile(err, onreload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {
