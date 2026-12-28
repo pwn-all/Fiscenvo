@@ -2749,13 +2749,14 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
         }
     }
     // Nor does a price announced for a later day come on an earlier one: the next invoice bills the new prices whole.
-    // The invoice a difference waits for bills the days before the change apart, also taken up again after the schedule ended.
+    // The invoice a difference waits for bills the days before the change apart, also taken up again after the schedule ended,
+    // unless the edit drops the difference (below).
     if let Some(sub) = before.data.subscription.as_ref()
         && let Some(day) = sub.announced()
         && let Some(next) = next_run(&mut tx, id, &data).await?
         && next < day
         && before.next_run.is_none_or(|b| next < b)
-        && (period || sub.adjustments_on(next).is_empty())
+        && (currency || period || sub.adjustments_on(next).is_empty())
     {
         return Err(pending_start());
     }
