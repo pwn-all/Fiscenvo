@@ -13578,4 +13578,5 @@ export const es: Record<string, string> = {
   "po.back_none": "Indique al menos una cantidad. Las unidades cubiertas por una factura se mantienen: anule o elimine antes esa factura.",
   "po.back_done": "Recepción retirada",
   "po.back_locked": "Esta recepción está en un periodo cerrado: su declaración está presentada o los libros están cerrados. Corrija las existencias con un ajuste con fecha de hoy.",
+  "err.not_opening": "Esto no se trajo con los saldos iniciales. Elija un documento de la importación o importe primero los saldos iniciales.",
 };

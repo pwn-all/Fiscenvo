@@ -13006,4 +13006,5 @@ export const zh: Record<string, string> = {
   "po.back_none": "请至少填写一个数量。供应商账单已涵盖的数量保留不变：请先冲销或删除该账单。",
   "po.back_done": "收货已撤回",
   "po.back_locked": "此收货在已关闭的期间内：申报表已提交或账目已结账。请用今天日期的库存调整来更正。",
+  "err.not_opening": "这不是随期初余额导入的。请选择导入的单据，或先导入期初余额。",
 };

@@ -1,6 +1,7 @@
 // What the server refuses and why, by the code it answers with (`errorText`): what to do first, where something has to
 // come before. `ar` must cover every key of `en`; the self-check finds a code of the server without a text.
 export const en = {
+	'err.not_opening': 'This was not brought over with the opening balances. Choose a document of the import, or import the opening balances first.',
 	'err.agent_unavailable': 'The assistant’s background work is switched off on this server. Ask whoever runs the server to set it up first.',
 	'err.already_approved': 'This timesheet is already approved. Reopen it first if it must change.',
 	'err.already_billed': 'Some of this work was just invoiced elsewhere. Reload the page and choose what is left.',
@@ -173,6 +174,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.not_opening': 'لم يُنقل هذا مع الأرصدة الافتتاحية. اختر مستندًا من الاستيراد، أو استورد الأرصدة الافتتاحية أولًا.',
 	'err.agent_unavailable': 'عمل المساعد في الخلفية متوقف على هذا الخادم. اطلب ممن يدير الخادم إعداده أولًا.',
 	'err.already_approved': 'كشف الحضور هذا معتمد بالفعل. أعد فتحه أولًا إذا كان يجب تغييره.',
 	'err.already_billed': 'صدرت فاتورة ببعض هذا العمل من مكان آخر للتو. أعد تحميل الصفحة واختر ما تبقى.',
