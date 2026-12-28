@@ -2597,20 +2597,37 @@ pub(crate) fn participation_lines(
 }
 
 /// Marks the impairments and exchange differences the accounts `held` (result and entries of each) hold too, each amount
-/// once.
+/// once: an entry of that amount, whatever else the account nets it with, or all that is left of an account. Those that
+/// other entries may hold are `unmatched`.
 fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<Decimal>)>) {
-    // Within what is left of the account's result: an entry reversed in the period leaves nothing to take out.
-    let fits = |left: Decimal, amount: Decimal| {
-        !amount.is_zero() && left.is_sign_negative() == amount.is_sign_negative() && left.abs() >= amount.abs()
-    };
+    let same_sign = |a: Decimal, b: Decimal| !b.is_zero() && a.is_sign_negative() == b.is_sign_negative();
     let counted = |l: &participations::Line| {
-        !l.election && matches!(l.kind.as_str(), "impairment" | "fx") && l.reason != "outside_period"
+        !l.election
+            && !l.amount.is_zero()
+            && matches!(l.kind.as_str(), "impairment" | "fx")
+            && l.reason != "outside_period"
     };
+    // Gains and losses the accounts hold, before anything is matched.
+    let of_sign = |sign: Decimal| -> Decimal {
+        held.iter().flat_map(|(_, entries)| entries).filter(|x| same_sign(sign, **x)).sum()
+    };
+    let (mut gains, mut losses) = (of_sign(Decimal::ONE), of_sign(Decimal::NEGATIVE_ONE));
+    // An entry reversed in the period leaves nothing to take out.
+    for (_, entries) in &mut held {
+        let mut kept: Vec<Decimal> = Vec::new();
+        for x in entries.drain(..) {
+            match kept.iter().position(|y| *y == -x) {
+                Some(i) => drop(kept.swap_remove(i)),
+                None => kept.push(x),
+            }
+        }
+        *entries = kept;
+    }
     for whole in [false, true] {
         for l in lines.iter_mut().filter(|l| counted(l)) {
-            let on = held.iter_mut().find(|(left, entries)| {
-                fits(*left, l.amount) && if whole { *left == l.amount } else { entries.contains(&l.amount) }
-            });
+            let on = held
+                .iter_mut()
+                .find(|(left, entries)| if whole { *left == l.amount } else { entries.contains(&l.amount) });
             if let Some((left, entries)) = on {
                 *left -= l.amount;
                 if let Some(i) = entries.iter().position(|x| *x == l.amount) {
@@ -2621,10 +2638,16 @@ fn mark_elected(lines: &mut [participations::Line], mut held: Vec<(Decimal, Vec<
         }
     }
     for (left, _) in held.into_iter().filter(|(left, _)| !left.is_zero()) {
-        let same = |l: &participations::Line| counted(l) && fits(left, l.amount);
+        let same = |l: &participations::Line| counted(l) && same_sign(left, l.amount) && left.abs() >= l.amount.abs();
         if lines.iter().filter(|l| same(l)).map(|l| l.amount).sum::<Decimal>() == left {
             lines.iter_mut().filter(|l| same(l)).for_each(|l| l.election = true);
         }
+    }
+    for l in lines.iter().filter(|l| l.election) {
+        *(if l.amount.is_sign_negative() { &mut losses } else { &mut gains }) -= l.amount;
+    }
+    for l in lines.iter_mut().filter(|l| counted(l)) {
+        l.unmatched = (if l.amount.is_sign_negative() { losses } else { gains }).abs() >= l.amount.abs();
     }
 }
 
@@ -3934,5 +3957,38 @@ mod tests {
             assert_eq!((r.losses_forfeited, r.rd.unwrap().forfeited), (d(losses), d(credits)));
             assert_eq!(r.continuity_cut, None);
         }
+    }
+
+    /// An impairment of 100,000 on an account of the realisation basis is found by its entry, also where a gain of 40,000 on
+    /// another investment nets the account to 60,000. Reversed in full, or booked in other parts, the user is asked; an
+    /// account that does not hold as much is no question.
+    #[test]
+    fn an_impairment_is_matched_before_its_account_is_netted() {
+        let line = || participations::Line {
+            participation: uuid::Uuid::nil(),
+            name: "Gulf Logistics SA".into(),
+            kind: "impairment".into(),
+            date: "2026-12-31".into(),
+            amount: d("-100000"),
+            exempt: true,
+            exempt_portion: None,
+            reason: "art_23".into(),
+            recaptured: None,
+            election: false,
+            unmatched: false,
+        };
+        let marked = |entries: &[&str], rows: usize| {
+            let entries: Vec<Decimal> = entries.iter().map(|x| d(x)).collect();
+            let mut lines = vec![line(); rows];
+            mark_elected(&mut lines, vec![(entries.iter().sum(), entries)]);
+            lines.iter().map(|l| (l.election, l.unmatched)).collect::<Vec<_>>()
+        };
+        assert_eq!(marked(&["-100000", "40000"], 1), [(true, false)]);
+        assert_eq!(marked(&["-100000", "100000", "-100000"], 1), [(true, false)], "entered again");
+        assert_eq!(marked(&["-60000", "-40000"], 1), [(true, false)], "all of the account");
+        assert_eq!(marked(&["-100000", "100000"], 1), [(false, true)]);
+        assert_eq!(marked(&["-60000", "-60000", "40000"], 1), [(false, true)]);
+        assert_eq!(marked(&["-50000"], 1), [(false, false)]);
+        assert_eq!(marked(&["-100000", "40000"], 2), [(true, false), (false, false)], "each amount once");
     }
 }

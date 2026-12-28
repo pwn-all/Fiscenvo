@@ -240,6 +240,24 @@ fn default_purchase_type(e: &StoredExpense) -> &'static str {
     }
 }
 
+/// The type of a charge that belongs to no line of its document (delivery, say).
+pub(crate) const STANDALONE_TYPE: &str = "services";
+
+/// The document's charges less allowances, in AED, in VAT categories none of its lines has: transactions of their own
+/// (`STANDALONE_TYPE`). The others are part of the lines of their category (IBG-20/21).
+pub(crate) fn standalone_charges(s: &Stored, totals: &crate::calc::Totals) -> Decimal {
+    let input = &s.doc.input;
+    let mut changes = BTreeMap::<&str, Decimal>::new();
+    for (a, t) in input.adjustments.iter().zip(&totals.adjustments).filter(|(a, _)| !a.on_behalf) {
+        *changes.entry(&a.tax_category).or_default() += if a.charge { t.amount } else { -t.amount };
+    }
+    let has_lines = |category: &str| {
+        let mut lines = input.lines.iter().zip(&totals.lines);
+        lines.any(|(l, t)| l.is_supply() && l.tax_category == category && t.net > Decimal::ZERO)
+    };
+    changes.into_iter().filter(|(c, _)| !has_lines(c)).map(|(_, x)| round2(x * s.doc.fx())).sum()
+}
+
 /// CT Law Art. 34. Compare arm's length values with the consideration actually
 /// booked. A header discount or charge is for its own VAT category (IBG-20/21).
 fn sale_amounts<'a>(s: &Stored, override_kind: Option<&'a str>) -> BTreeMap<&'a str, Decimal> {
@@ -267,15 +285,14 @@ fn sale_amounts<'a>(s: &Stored, override_kind: Option<&'a str>) -> BTreeMap<&'a 
             }
         }
         let aed = round2(change * s.doc.fx());
-        if weights.is_empty() {
-            // A standalone charge (e.g. delivery) can have its own VAT category.
-            *amounts.entry(override_kind.unwrap_or("services")).or_default() += aed;
-        } else {
-            let parts = crate::assembly::shares(aed, &weights.values().copied().collect::<Vec<_>>());
-            for (key, part) in weights.keys().zip(parts) {
-                *amounts.entry(key).or_default() += part;
-            }
+        let parts = crate::assembly::shares(aed, &weights.values().copied().collect::<Vec<_>>());
+        for (key, part) in weights.keys().zip(parts) {
+            *amounts.entry(key).or_default() += part;
         }
+    }
+    let alone = standalone_charges(s, &totals);
+    if !alone.is_zero() {
+        *amounts.entry(override_kind.unwrap_or(STANDALONE_TYPE)).or_default() += alone;
     }
     // AED is rounded for the document as a whole. Leave any conversion
     // difference with the largest type, excluding charges collected for others.

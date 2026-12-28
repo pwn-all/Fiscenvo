@@ -306,8 +306,8 @@ struct Gratuity {
     unpaid: u32,
     insured: bool,
     scheme: Option<(Date, Option<Decimal>)>,
-    /// Unpaid days left out of `unpaid` as a pension or a scheme covered them.
-    covered: u32,
+    /// The lines with unpaid days so far: which of the days count follows the first day of the cover, as it stands now.
+    away: Vec<RunLine>,
 }
 
 /// What the leave-salary (2330) and air-ticket (2340) provisions hold per employee, run after run. An employee is in
@@ -429,19 +429,24 @@ impl Held {
     /// The change to 2300. Both the ledger and the as-of report use the same approved service history.
     pub fn accrue(&mut self, l: &RunLine, employee: Option<&super::Employee>, month_end: Date) -> Decimal {
         let g = self.gratuities.entry(l.employee_id).or_default();
-        let unpaid = super::not_service(l);
-        g.unpaid += unpaid;
         g.insured |= super::covered(l);
+        if super::unpaid_in(l, Date::MAX) > 0 {
+            g.away.push(l.clone());
+        }
+        let whole_cover = l.service.is_some_and(|s| s.whole_cover);
         if let Some(terms) = l.savings() {
             g.scheme = Some(terms);
-        } else if l.service.is_some_and(|s| s.whole_cover) {
-            // Enrolled by mistake before: the gratuity runs on, less the unpaid days of those months too.
+        } else if whole_cover {
+            // Enrolled by mistake before: the gratuity runs on.
             g.scheme = None;
-            if !super::covered(l) {
-                g.unpaid += std::mem::take(&mut g.covered);
-            }
         }
-        g.covered += super::unpaid_in(l, Date::MAX) - unpaid;
+        // An enrolment taken off or moved since an earlier month: its unpaid days before the cover count, no others.
+        g.unpaid = if whole_cover {
+            let by = super::before_cover(l).unwrap_or(Date::MAX);
+            g.away.iter().map(|x| super::unpaid_in(x, by)).sum()
+        } else {
+            g.unpaid + super::not_service(l)
+        };
         let Some(dates) = l.service.or_else(|| {
             let d = &employee?.data;
             d.legacy_service.or_else(|| d.service())

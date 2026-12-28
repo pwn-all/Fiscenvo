@@ -3915,7 +3915,8 @@ fn cash_provisions(out: &mut [Posting], accounts: [(String, String); 4], rules_f
 /// whose pay could not carry them are a claim on them (1460). A payment clears the runs' shares oldest first, in each run
 /// the claim last. Pay that gives a share back clears its claim; given back before the fund was paid here it is only a
 /// lower salary cost, and no claim follows. A settlement can take a share back before the run that advanced it is booked, at
-/// the month end: from `rules_from` on, the payment to the fund makes no claim of it.
+/// the month end: from `rules_from` on, the payment to the fund makes no claim of it, and one reversed takes back what it did,
+/// the last cleared share first: the claim as far as the employee still owes it, else cost.
 fn pension_claims(
     out: &mut Vec<Posting>,
     module: &[(Option<Basis>, Posting)],
@@ -3949,6 +3950,8 @@ fn pension_claims(
         }
     }
     let (mut held, mut early) = (Decimal::ZERO, Decimal::ZERO);
+    // What the payments cleared: the run (none: paid beyond what was owed), its cost and its claim.
+    let mut cleared: Vec<(Option<usize>, Decimal, Decimal)> = Vec::new();
     for day in out.chunk_by_mut(|a, b| a.date == b.date) {
         for p in day.iter_mut().filter(|p| p.lines.iter().any(|l| l.account.starts_with("10"))) {
             // The pair of lines `cash_provisions` added.
@@ -3963,11 +3966,13 @@ fn pension_claims(
                 }
             }
             let (mut left, mut claim) = (p.lines[at].debit, Decimal::ZERO);
-            for o in owed.iter_mut().filter(|o| o.0 <= p.date) {
+            for (k, o) in owed.iter_mut().enumerate().filter(|(_, o)| o.0 <= p.date) {
                 let x = left.min(o.1);
                 let y = (left - x).min(o.2);
                 (o.1, o.2, left, claim) = (o.1 - x, o.2 - y, left - x - y, claim + y);
+                cleared.push((Some(k), x, y));
             }
+            cleared.push((None, left, Decimal::ZERO));
             if !claim.is_zero() {
                 p.lines[at].debit -= claim;
                 p.lines.push(PostLine::debit(advances, claim));
@@ -3975,17 +3980,48 @@ fn pension_claims(
                 held += claim;
             }
         }
+        for p in day.iter_mut().filter(|p| rules_from.is_none_or(|from| p.date >= from)) {
+            let undone = |w: &[PostLine]| {
+                w[0].account == *cost && w[1].account == *fund && !w[0].credit.is_zero() && w[0].credit == w[1].debit
+            };
+            if !p.lines.iter().any(|l| l.account.starts_with("10")) {
+                continue;
+            }
+            let Some(at) = p.lines.windows(2).position(undone) else { continue };
+            let (mut left, mut claim) = (p.lines[at].credit, Decimal::ZERO);
+            while !left.is_zero()
+                && let Some((run, x, y)) = cleared.pop()
+            {
+                let b = left.min(y);
+                let a = (left - b).min(x);
+                left -= a + b;
+                let still = b.min(held);
+                (held, claim) = (held - still, claim + still);
+                if let Some(k) = run {
+                    let o = &mut owed[k];
+                    (o.1, o.2) = (o.1 + a + b - still, o.2 + still);
+                }
+                if a < x || b < y {
+                    cleared.push((run, x - a, y - b));
+                }
+            }
+            if !claim.is_zero() {
+                p.lines[at].credit -= claim;
+                p.lines.push(PostLine::credit(advances, claim));
+                p.lines.retain(|l| !(l.debit.is_zero() && l.credit.is_zero()));
+            }
+        }
         for p in day.iter_mut().filter(|p| p.source == "payroll" && p.memo == crate::payroll::SHARE_GIVEN_BACK) {
             let back = sum(p, advances, |l| l.credit);
-            let cleared = back.min(held);
-            held -= cleared;
-            let mut rest = back - cleared;
+            let owed_back = back.min(held);
+            held -= owed_back;
+            let mut rest = back - owed_back;
             for o in owed.iter_mut().filter(|o| o.0 <= p.date) {
                 let y = rest.min(o.2);
                 (o.1, o.2, rest) = (o.1 + y, o.2 - y, rest - y);
             }
             early += rest;
-            let mut over = [back - cleared; 2];
+            let mut over = [back - owed_back; 2];
             for l in &mut p.lines {
                 for (amount, over) in [&mut l.debit, &mut l.credit].into_iter().zip(&mut over) {
                     let x = (*amount).min(*over);
@@ -6737,6 +6773,59 @@ mod tests {
         };
         assert_eq!(books(None), (d("2350"), d("0"), d("0")));
         assert_eq!(books(Some("2027-02-01")), (d("2217.74"), d("0"), d("132.26")));
+    }
+
+    /// A month's shares of 2,350, 1,100 of them paid for an employee without pay, paid to the fund by a journal reversed five
+    /// days later: neither a cost nor a claim is left. Where his pay gave the 1,100 back in between, the reversal takes them
+    /// off the cost, and the next payment costs all 2,350. Books whose rules start later keep the reversal as it was.
+    #[test]
+    fn a_reversed_payment_to_the_fund_takes_back_its_claim() {
+        let post = |date: &str, source: &'static str, memo: &str, lines: Vec<PostLine>| Posting {
+            date: day(date),
+            source,
+            source_id: None,
+            reference: String::new(),
+            memo: memo.into(),
+            lines,
+        };
+        let shares = vec![PostLine::credit("2310", d("1100")), PostLine::debit("1460", d("1100"))];
+        let module = [
+            (Some(Basis::Accrual), post("2026-11-30", "payroll", "Salaries", shares)),
+            (
+                Some(Basis::Accrual),
+                post("2026-11-30", "payroll", "Employer", vec![PostLine::credit("2310", d("1250"))]),
+            ),
+        ];
+        let fund = |date: &str| {
+            post(
+                date,
+                "journal",
+                "GPSSA",
+                vec![PostLine::debit("2310", d("2350")), PostLine::credit("1010", d("2350"))],
+            )
+        };
+        let given_back = || {
+            let lines = vec![PostLine::debit("6300", d("1100")), PostLine::credit("1460", d("1100"))];
+            post("2026-12-12", "payroll", crate::payroll::SHARE_GIVEN_BACK, lines)
+        };
+        let books = |mut out: Vec<Posting>, rules_from: Option<&str>| {
+            let pairs = [("2300", "6310"), ("2310", "6305"), ("2320", "6310"), ("2150", "7150")];
+            cash_provisions(&mut out, pairs.map(|(a, b)| (a.into(), b.into())), None);
+            pension_claims(&mut out, &module, &["2310", "6305", "1460"].map(String::from), rules_from.map(day));
+            let of = |code: &str| -> Decimal {
+                out.iter().flat_map(|p| &p.lines).filter(|l| l.account == code).map(|l| l.debit - l.credit).sum()
+            };
+            (of("6305"), of("6300"), of("1460"), of("2310"))
+        };
+        let undone = || flipped(fund("2026-12-15"));
+        let (paid, again) = (|| fund("2026-12-10"), || fund("2026-12-20"));
+        let zero = Decimal::ZERO;
+        assert_eq!(books(vec![paid()], None), (d("1250"), zero, d("1100"), zero));
+        assert_eq!(books(vec![paid(), undone()], None), (zero, zero, zero, zero));
+        assert_eq!(books(vec![paid(), undone()], Some("2027-01-01")), (d("-1100"), zero, d("1100"), zero));
+        assert_eq!(books(vec![paid(), undone(), again()], None), (d("1250"), zero, d("1100"), zero));
+        assert_eq!(books(vec![paid(), given_back(), undone()], None), (d("-1100"), d("1100"), zero, zero));
+        assert_eq!(books(vec![paid(), given_back(), undone(), again()], None), (d("1250"), d("1100"), zero, zero));
     }
 
     #[test]

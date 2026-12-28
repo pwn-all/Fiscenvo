@@ -1350,32 +1350,50 @@ impl Eliminations {
     /// (`margins`, by receipt).
     fn stock_changes(&mut self, i: usize, history: &[crate::items::Applied], margins: &HashMap<Uuid, Internal>) {
         use crate::items::EventKind;
-        // The margin still held, by the member that sold the goods inside the group.
-        let (mut held, mut loss, mut seller) = (vec![Decimal::ZERO; self.adjustments.len()], Decimal::ZERO, i);
-        // The same by receipt: each keeps its part of what is left of its seller's.
-        let mut receipts: Vec<Held> = Vec::new();
+        let received = |seller: usize, date: Date, numbers: &[String], amount: Decimal| Held {
+            seller,
+            buyer: i,
+            kind: "goods",
+            number: numbers.join(", "),
+            date,
+            amount,
+        };
+        let Some(first) = history.first() else { return };
+        // The margin still held, by receipt, and what write-downs took of it on the goods still there. The first row is the
+        // buyer's own, for a value raised before any internal receipt.
+        let mut held = vec![(received(i, first.date, &[], Decimal::ZERO), Decimal::ZERO)];
+        let mut loss = Decimal::ZERO;
         for a in history {
-            let total: Decimal = held.iter().sum();
+            let total: Decimal = held.iter().map(|x| x.0.amount).sum();
             if a.kind == EventKind::Receipt {
                 if let Some(x) = margins.get(&a.source_id) {
-                    held[x.seller] += x.margin;
-                    seller = x.seller;
                     self.margin(i, a.date, -x.margin, DIFFERENCES);
-                    receipts.push(Held {
-                        seller,
-                        buyer: i,
-                        kind: "goods",
-                        number: x.numbers.join(", "),
-                        date: a.date,
-                        amount: x.margin,
-                    });
+                    held.push((received(x.seller, a.date, &x.numbers, x.margin), Decimal::ZERO));
                 }
             } else if a.kind == EventKind::Value {
                 // At net realisable value, first absorb the internal profit. On a reversal
                 // restore only the loss on the group's remaining units (IAS 2.9, 33–34).
                 let release = if a.value < Decimal::ZERO { total.min(-a.value) } else { loss.min(a.value) - a.value };
                 loss -= a.value + release;
-                self.release(&mut held, seller, a.date, release, acct::STOCK_ADJUSTMENTS);
+                if release.is_zero() {
+                    continue;
+                }
+                // A reversal goes back to the receipts it was taken from, more than that to the latest.
+                let taken: Decimal = held.iter().map(|x| x.1).sum();
+                let (amount, of) = match a.value < Decimal::ZERO {
+                    true => (release, total),
+                    false => (release.max(-taken).min(Decimal::ZERO), taken),
+                };
+                let weights = held.iter().map(|x| if a.value < Decimal::ZERO { x.0.amount } else { x.1 });
+                let mut gone = match amount.is_zero() {
+                    true => vec![Decimal::ZERO; held.len()],
+                    false => parts(weights, |x| crate::calc::round2(amount * x / of)),
+                };
+                for (x, part) in held.iter_mut().zip(&gone) {
+                    x.1 += part;
+                }
+                *gone.last_mut().expect("the buyer's own") += release - amount;
+                self.release(&mut held, &gone, a.date, acct::STOCK_ADJUSTMENTS);
             } else if a.quantity < Decimal::ZERO && !self.links[i].contains_key(&a.source_id) {
                 let account = match a.kind {
                     EventKind::Sale | EventKind::Delivery => acct::COST_OF_SALES,
@@ -1390,25 +1408,27 @@ impl Eliminations {
                     }
                 };
                 loss -= share(loss);
-                self.release(&mut held, seller, a.date, share(total), account);
+                // Each by the quantity, also where the margins of several receipts add up to nothing.
+                let gone = parts(held.iter().map(|x| x.0.amount), share);
+                for x in &mut held {
+                    x.1 -= share(x.1);
+                }
+                self.release(&mut held, &gone, a.date, account);
             }
-            keep_parts(&mut receipts, &held);
         }
-        self.held.extend(receipts.into_iter().filter(|x| !x.amount.is_zero()));
+        self.held.extend(held.into_iter().map(|x| x.0).filter(|x| x.seller != i && !x.amount.is_zero()));
     }
 
-    /// The realised margin belongs to the member that sold the goods inside the group (CTGTGR1 example 29):
-    /// split by what each still holds, the last taking the rounding; `seller` (the latest) when none holds any.
-    fn release(&mut self, held: &mut [Decimal], seller: usize, date: Date, amount: Decimal, against: &'static str) {
-        let total: Decimal = held.iter().sum();
-        let sellers: Vec<usize> =
-            if total.is_zero() { vec![seller] } else { (0..held.len()).filter(|&j| !held[j].is_zero()).collect() };
-        let mut left = amount;
-        for (n, &j) in sellers.iter().enumerate() {
-            let part = if n + 1 == sellers.len() { left } else { crate::calc::round2(amount * held[j] / total) };
-            left -= part;
-            held[j] -= part;
-            self.margin(j, date, part, against);
+    /// The realised margin (`gone`, of each row of `held`) belongs to the member that sold the goods inside the group
+    /// (CTGTGR1 example 29).
+    fn release(&mut self, held: &mut [(Held, Decimal)], gone: &[Decimal], date: Date, against: &'static str) {
+        let mut sellers = BTreeMap::<usize, Decimal>::new();
+        for ((x, _), part) in held.iter_mut().zip(gone) {
+            x.amount -= part;
+            *sellers.entry(x.seller).or_default() += part;
+        }
+        for (seller, amount) in sellers {
+            self.margin(seller, date, amount, against);
         }
     }
 
@@ -1434,29 +1454,15 @@ impl Eliminations {
     }
 }
 
-/// Leaves the receipts of each seller their parts of what is still `held` of its margins, to the fils.
-fn keep_parts(receipts: &mut [Held], held: &[Decimal]) {
-    for (seller, &left) in held.iter().enumerate() {
-        let mut of = receipts.iter_mut().filter(|x| x.seller == seller).collect::<Vec<_>>();
-        let total: Decimal = of.iter().map(|x| x.amount).sum();
-        if total == left {
-            continue;
-        }
-        if total.is_zero() {
-            // A write-down reversed: the latest receipt's.
-            if let Some(last) = of.last_mut() {
-                last.amount = left;
-            }
-            continue;
-        }
-        let (mut seen, mut given) = (Decimal::ZERO, Decimal::ZERO);
-        for x in of {
-            seen += x.amount;
-            let through = crate::calc::round2(left * seen / total);
-            x.amount = through - given;
-            given = through;
-        }
-    }
+/// What `through` gives of the running total of `weights`, row by row: the parts add up to it, to the fils.
+fn parts(weights: impl Iterator<Item = Decimal>, through: impl Fn(Decimal) -> Decimal) -> Vec<Decimal> {
+    let (mut seen, mut given) = (Decimal::ZERO, Decimal::ZERO);
+    let part = |w| {
+        seen += w;
+        let upto = through(seen);
+        upto - std::mem::replace(&mut given, upto)
+    };
+    weights.map(part).collect()
 }
 
 #[derive(Default, Clone, Copy)]
@@ -1815,34 +1821,123 @@ mod tests {
         assert_eq!(counterpart(&all, 1, Some("100999999900003"), None, "x"), Ok(Some(0)));
         assert_eq!(counterpart(&all, 1, None, None, "Palm"), Ok(None));
     }
-
-    /// Two receipts with margins of 40 and 30 from one seller, half of the goods sold on: 20 and 15 are left, to the
-    /// fils of the seller's total; a write-down given back once nothing is left is the latest one's.
-    #[test]
-    fn each_receipt_keeps_its_part_of_the_margin() {
-        let held = |seller: usize, amount: &str| Held {
-            seller,
-            buyer: 2,
-            kind: "goods",
-            number: String::new(),
-            date: time::macros::date!(2026 - 01 - 01),
-            amount: amount.parse().unwrap(),
-        };
-        let amounts = |rows: &[Held]| rows.iter().map(|x| x.amount.to_string()).collect::<Vec<_>>();
-        let mut rows = [held(0, "40.00"), held(1, "9.00"), held(0, "30.00")];
-        keep_parts(&mut rows, &["35.00".parse().unwrap(), "9.00".parse().unwrap()]);
-        assert_eq!(amounts(&rows), ["20.00", "9.00", "15.00"]);
-        keep_parts(&mut rows, &["0.01".parse().unwrap(), "9.00".parse().unwrap()]);
-        assert_eq!(rows[0].amount + rows[2].amount, "0.01".parse::<Decimal>().unwrap());
-        keep_parts(&mut rows, &[Decimal::ZERO, "9.00".parse().unwrap()]);
-        keep_parts(&mut rows, &["5.00".parse().unwrap(), "9.00".parse().unwrap()]);
-        assert_eq!(amounts(&rows)[2], "5.00");
-    }
     use crate::ledger::PostLine;
     use time::macros::date;
 
     fn d(s: &str) -> Decimal {
         s.parse().unwrap()
+    }
+
+    /// What the stock events `(day, kind, quantity, value, on hand after)` leave of the margins of the receipts `margins`
+    /// (`(event, seller, margin)`), received by the third member: each receipt's day and part, and what came out of them for
+    /// each member.
+    fn stock_margins(
+        events: &[(Date, crate::items::EventKind, &str, &str, &str)],
+        margins: &[(usize, usize, &str)],
+    ) -> (Vec<(usize, Date, Decimal)>, Vec<Decimal>) {
+        let history: Vec<_> = events
+            .iter()
+            .enumerate()
+            .map(|(k, &(date, kind, quantity, value, on_hand))| crate::items::Applied {
+                date,
+                kind,
+                quantity: d(quantity),
+                unit_cost: Decimal::ZERO,
+                value: d(value),
+                on_hand: d(on_hand),
+                average: Decimal::ZERO,
+                location_id: Uuid::nil(),
+                location_on_hand: d(on_hand),
+                source_id: Uuid::from_u128(k as u128 + 1),
+                reference: String::new(),
+                lots: Vec::new(),
+                expense_linked: false,
+                produced: false,
+                variance: Decimal::ZERO,
+                written_down: Decimal::ZERO,
+                dims: Default::default(),
+            })
+            .collect();
+        let margins = margins
+            .iter()
+            .map(|&(k, seller, margin)| {
+                (Uuid::from_u128(k as u128 + 1), Internal { seller, margin: d(margin), numbers: Vec::new() })
+            })
+            .collect();
+        let mut out = Eliminations {
+            links: vec![HashMap::new(); 3],
+            adjustments: vec![Vec::new(); 3],
+            capital: vec![HashMap::new(); 3],
+            held: Vec::new(),
+        };
+        out.stock_changes(2, &history, &margins);
+        let stock = |p: &Posting| -> Decimal {
+            p.lines.iter().filter(|l| l.account == acct::INVENTORY).map(|l| l.debit - l.credit).sum()
+        };
+        let released = |list: &Vec<Posting>| -> Decimal {
+            let differs = |p: &&Posting| p.lines.iter().any(|l| l.account == DIFFERENCES);
+            list.iter().filter(|p| !differs(p)).map(stock).sum()
+        };
+        let released = out.adjustments.iter().map(released).collect();
+        (out.held.iter().map(|x| (x.seller, x.date, x.amount)).collect(), released)
+    }
+
+    /// Two members sold the third the same goods for 500,000 each, at costs of 400,000 and 600,000: margins of 100,000 and
+    /// -100,000. Half sold on, each has half of its own left; all sold on, nothing is.
+    #[test]
+    fn margins_that_cancel_go_out_with_the_goods() {
+        use crate::items::EventKind::{Receipt, Sale};
+        let day = |n: u8| date!(2025 - 03 - 01).replace_day(n).unwrap();
+        let events = [
+            (day(1), Receipt, "10", "500000", "10"),
+            (day(2), Receipt, "10", "500000", "20"),
+            (day(3), Sale, "-10", "-500000", "10"),
+            (day(4), Sale, "-10", "-500000", "0"),
+        ];
+        let margins = [(0, 0, "100000"), (1, 1, "-100000")];
+        let (left, out) = stock_margins(&events[..3], &margins);
+        assert_eq!(left, [(0, day(1), d("50000")), (1, day(2), d("-50000"))]);
+        assert_eq!(out, [d("50000"), d("-50000"), d("0")]);
+        let (left, out) = stock_margins(&events, &margins);
+        assert!(left.is_empty(), "{left:?}");
+        assert_eq!(out, [d("100000"), d("-100000"), d("0")]);
+    }
+
+    /// Two receipts with 40,000 of margin each, written down by 80,000 and back: each has its 40,000 again, on its own day.
+    /// Half of the goods sold in between, 40,000 comes back, 20,000 to each.
+    #[test]
+    fn a_write_down_taken_back_returns_to_its_receipts() {
+        use crate::items::EventKind::{Receipt, Sale, Value};
+        let day = |n: u8| date!(2024 - 01 - 01).replace_day(n).unwrap();
+        let margins = [(0, 0, "40000"), (1, 0, "40000")];
+        let down = [
+            (day(1), Receipt, "10", "200000", "10"),
+            (day(2), Receipt, "10", "200000", "20"),
+            (day(3), Value, "0", "-80000", "20"),
+        ];
+        assert!(stock_margins(&down, &margins).0.is_empty());
+        let back = [&down[..], &[(day(4), Value, "0", "80000", "20")]].concat();
+        let (left, out) = stock_margins(&back, &margins);
+        assert_eq!(left, [(0, day(1), d("40000")), (0, day(2), d("40000"))]);
+        assert_eq!(out[0], d("0"));
+        let sold = [&down[..], &[(day(4), Sale, "-10", "-160000", "10"), (day(5), Value, "0", "40000", "10")]].concat();
+        let (left, _) = stock_margins(&sold, &margins);
+        assert_eq!(left, [(0, day(1), d("20000")), (0, day(2), d("20000"))]);
+    }
+
+    /// Margins of 40 and 30 of one seller and 9 of another, half of the goods sold on: 20, 4.50 and 15 are left.
+    #[test]
+    fn each_receipt_keeps_its_part_of_the_margin() {
+        use crate::items::EventKind::{Receipt, Sale};
+        let day = |n: u8| date!(2026 - 01 - 01).replace_day(n).unwrap();
+        let events = [
+            (day(1), Receipt, "10", "400", "10"),
+            (day(2), Receipt, "10", "400", "20"),
+            (day(3), Receipt, "20", "800", "40"),
+            (day(4), Sale, "-20", "-800", "20"),
+        ];
+        let (left, _) = stock_margins(&events, &[(0, 0, "40"), (1, 1, "9"), (2, 0, "30")]);
+        assert_eq!(left, [(0, day(1), d("20")), (1, day(2), d("4.50")), (0, day(3), d("15"))]);
     }
 
     fn post(date: Date, id: Uuid, lines: Vec<PostLine>) -> Posting {

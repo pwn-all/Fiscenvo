@@ -12280,6 +12280,7 @@ export const zh: Record<string, string> = {
   "bank.booked_on": "银行于 {date} 入账。重置该行即可将其移至该日期。",
   "v.released_later": "其中包含将在以后日期释放的质保金，目前尚未到期。请先登记支票而不关联发票，待释放当日再进行分配。",
   "err.unpaid_days_in_draft": "某份工资发放草稿中有该员工的无薪天数，这些天数不计入工龄。请先批准该草稿，或从中移除这些天数。",
+  "err.timesheet_in_draft": "某份工资发放草稿中含有该员工的工时表。请先将其从草稿中移除，以便最终结算计入。",
   "err.attendance_changed": "本次工资发放所含工时表的数据在添加后已变更。请在“来自已批准的工时表”下更新，并复核工资。",
   "v.attendance_changed": "其工时表的数据在添加后已变更：请更新",
   "stl.timesheets_taken": "此结算已计入上述已批准的工时表。如需排除，请删除草稿，并在不勾选该选项的情况下重新创建。",

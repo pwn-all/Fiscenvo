@@ -108,6 +108,9 @@ pub struct Line {
     /// once; another only as unrealised (`corporate_tax::participation_lines`).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub election: bool,
+    /// Those accounts may hold it among other entries, and nothing says so: the user is asked.
+    #[serde(skip)]
+    pub unmatched: bool,
 }
 
 /// The first day of its 12 months, that of the first exchange of a continuous series (MD 302/2024 Art. 4).
@@ -268,6 +271,7 @@ pub(crate) fn lines_with_holdings(
                 reason: reason.into(),
                 recaptured: None,
                 election: false,
+                unmatched: false,
             }
         })
         .collect()

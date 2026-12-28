@@ -8,7 +8,7 @@
 //! - Gratuity (Federal Decree-Law No. 33 of 2021, Art. 51): last basic wage; 21 days per year for the
 //!   first five years and 30 days per further year; part-years pro rata; nothing before one year;
 //!   unpaid absence excluded; capped at two years' wage; a day's wage is the monthly basic / 30.
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
@@ -402,6 +402,9 @@ pub struct RunLine {
     pub deductions: Decimal,
     /// Unpaid leave days in the period.
     pub leave_days: u32,
+    /// Those of them an approved settlement dated and left to this run (`Settlement::unpaid_on`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub settled_on: Vec<String>,
     /// Pay period inside the salary month (shorter for joiners and leavers).
     pub start: String,
     pub end: String,
@@ -1554,8 +1557,9 @@ fn check_attendance(lines: &[RunLine], covered: &HashSet<(Uuid, Date)>) -> AppRe
     Ok(())
 }
 
-/// The approved timesheets none of `runs` took and no register covers, their leave days at the pay of now, and those the
-/// runs took (`recount`).
+/// The approved timesheets none of `runs` took and no register covers, their leave days at the pay of now, and those an
+/// approved run took (`recount`). A draft paid nothing yet: it counts its own again before it is approved
+/// (`stale_attendance`).
 fn unclaimed<'a>(
     sheets: Vec<crate::attendance::Sheet>,
     runs: impl Iterator<Item = &'a Run> + Clone,
@@ -1563,10 +1567,14 @@ fn unclaimed<'a>(
     let lines = runs.clone().flat_map(|r| r.data.lines.iter().map(move |l| (r, l)));
     let covered: HashSet<(Uuid, Date)> =
         lines.clone().filter(|(r, _)| imported(r)).map(|(r, l)| (l.employee_id, r.month)).collect();
-    let taken: HashSet<Uuid> =
-        lines.filter_map(|(_, l)| l.attendance.as_ref()).flat_map(|a| a.timesheets.iter().copied()).collect();
+    // Whether the run that took it is approved.
+    let taken: HashMap<Uuid, bool> = lines
+        .filter_map(|(r, l)| Some((r.status != "draft", l.attendance.as_ref()?)))
+        .flat_map(|(approved, a)| a.timesheets.iter().map(move |id| (*id, approved)))
+        .collect();
     let sheets = sheets.into_iter().filter(|s| !covered.contains(&(s.employee_id, s.month)));
-    let (theirs, free): (Vec<_>, Vec<_>) = sheets.partition(|s| taken.contains(&s.id));
+    let (mut theirs, free): (Vec<_>, Vec<_>) = sheets.partition(|s| taken.contains_key(&s.id));
+    theirs.retain(|s| taken[&s.id]);
     (free.into_iter().map(crate::attendance::Sheet::current).collect(), theirs)
 }
 
@@ -1676,10 +1684,10 @@ async fn update_settings(
     Ok(s)
 }
 
-/// The dated unpaid days of a line's timesheets up to `by`: of its own month, or of earlier ones.
+/// The unpaid days of a line that its timesheets, or a settlement, dated up to `by`: of its own month, or of earlier ones.
 fn dated(l: &RunLine, own: bool, by: Date) -> u32 {
     let month = month_bounds(l.period().0).0;
-    let dates = l.attendance.iter().flat_map(|a| &a.unpaid_on).filter_map(|d| v::parse_date(d));
+    let dates = l.attendance.iter().flat_map(|a| &a.unpaid_on).chain(&l.settled_on).filter_map(|d| v::parse_date(d));
     dates.filter(|d| (*d >= month) == own && *d <= by).count() as u32
 }
 
@@ -1710,16 +1718,19 @@ fn unpaid_in(l: &RunLine, until: Date) -> u32 {
 /// The same as a line's own terms had it when it was approved, for the provision (`provisions::Held::accrue`): where a
 /// pension or a savings scheme covered the employee, only days dated before the cover count.
 fn not_service(l: &RunLine) -> u32 {
-    let end = l.period().1;
-    let covers = [l.savings().map(|(from, _)| from), l.service.and_then(|s| s.insured_from)];
-    match covers.into_iter().flatten().filter(|from| *from <= end).min() {
-        Some(from) => {
-            let by = from.previous_day().expect("valid date");
-            dated(l, true, by).min(l.leave_days) + dated(l, false, by)
-        }
+    match before_cover(l) {
+        Some(by) => dated(l, true, by).min(l.leave_days) + dated(l, false, by),
         None if covered(l) => 0,
         None => unpaid_in(l, Date::MAX),
     }
+}
+
+/// The day before a pension or a savings scheme took over from the gratuity, on a line's own terms.
+fn before_cover(l: &RunLine) -> Option<Date> {
+    let end = l.period().1;
+    let covers = [l.savings().map(|(from, _)| from), l.service.and_then(|s| s.insured_from)];
+    let first = covers.into_iter().flatten().filter(|from| *from <= end).min()?;
+    Some(first.previous_day().expect("valid date"))
 }
 
 /// Whether unpaid days typed without dates on a line can have fallen on either side of the day a pension or a savings scheme
@@ -5379,6 +5390,39 @@ mod tests {
         assert_eq!(held(0, true), [d("5247.12"), d("6300.00")]);
         assert_eq!(held(1, true), [d("5247.12"), d("6282.74")]);
         assert_eq!(held(0, false), [d("5247.12"), d("5247.12")]);
+    }
+
+    /// Joined on 1 January 2025 on 9,000, the first ten days of November 2026 unpaid. In a savings scheme from 1 November the
+    /// gratuity stops at 669 days, 6,300 × 669 / 365. December's run, approved with the enrolment moved to 1 December, counts
+    /// November and its unpaid days: 689 days. Moved the other way, those ten days are no longer taken off.
+    #[test]
+    fn an_enrolment_moved_takes_its_unpaid_days_along() {
+        let id = Uuid::now_v7();
+        let data = |from: &str| EmployeeData {
+            joining_date: "2025-01-01".into(),
+            nationality: "IN".into(),
+            basic: d("9000"),
+            eos: Some(provisions::Eos { scheme: "savings".into(), from: from.into(), basic: Some(d("9000")) }),
+            ..Default::default()
+        };
+        let months = [date!(2026 - 11 - 01), date!(2026 - 12 - 01)];
+        let held = |from: [&str; 2]| {
+            let run = |k: usize| {
+                run_of(id, months[k], "9000", |l| {
+                    let e = data(from[k]);
+                    if k == 0 {
+                        unpaid_november(l, 1..=10);
+                    }
+                    l.scheme = provisions::contribution(&e, months[k], month_bounds(months[k]).1);
+                    l.service = e.service();
+                })
+            };
+            let runs = [run(0), run(1)];
+            let employee = Employee { id, data: data(from[1]) };
+            months.map(|m| held_at(&runs, std::slice::from_ref(&employee), month_bounds(m).1).gratuity(id))
+        };
+        assert_eq!(held(["2026-11-01", "2026-12-01"]), [d("11547.12"), d("11892.33")]);
+        assert_eq!(held(["2026-12-01", "2026-11-01"]), [d("11892.33"), d("11547.12")]);
     }
 
     /// A fine of 400 withheld from 10,000 is owed to the Ministry on both bases, and the salary costs 10,000; its payment

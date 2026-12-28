@@ -12852,6 +12852,7 @@ export const es: Record<string, string> = {
   "bank.booked_on": "El banco la contabilizó el {date}. Restablezca la línea para pasarla a ese día.",
   "v.released_later": "Este importe incluye retenciones de garantía que se devuelven en una fecha posterior y que aún no han vencido. Registre el cheque sin facturas y asígnelo el día de la devolución.",
   "err.unpaid_days_in_draft": "Un borrador de nómina contiene días no retribuidos de este empleado, que no cuentan como tiempo de servicio. Apruébelo primero o quite esos días del borrador.",
+  "err.timesheet_in_draft": "Un borrador de nómina contiene hojas de horas de este empleado. Quítelas primero del borrador para que las cuente la liquidación final.",
   "err.attendance_changed": "Las cifras de las hojas de horas de esta nómina han cambiado desde que se añadieron. Actualícelas en «A partir de las hojas de horas aprobadas» y revise la retribución.",
   "v.attendance_changed": "Las cifras de sus hojas de horas han cambiado desde que se añadieron: actualícelas",
   "stl.timesheets_taken": "Esta liquidación incluye las hojas de horas aprobadas indicadas arriba. Para excluirlas, elimine el borrador y vuelva a crearlo sin esa opción.",

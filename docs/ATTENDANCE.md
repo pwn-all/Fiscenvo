@@ -317,8 +317,9 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
   makes that month's later days later ones: 15 sick days of October were paid in full, and are the 16th to 30th, at half pay,
   once 15 of September are recorded. Recording or approving such leave says how many days of which months it moves (`moved`),
   and the next run proposes the difference like other days of paid months, at the pay of their month: 9,000 × 15 / 60 =
-  2,250 (`recounted` lists the days; test `sickness_recorded_late_is_settled_by_the_next_run`). Leave cancelled later gives
-  back what was taken (`owed`, variable pay). A timesheet no run took yet is suggested at the pay of now. The approved
+  2,250 (`recounted` lists the days; test `sickness_recorded_late_is_settled_by_the_next_run`). A timesheet a draft run
+  holds is counted again by that draft, and by no other run (test `days_a_draft_holds_are_corrected_by_it_alone`). Leave
+  cancelled later gives back what was taken (`owed`, variable pay). A timesheet no run took yet is suggested at the pay of now. The approved
   timesheet itself does not change.
 - **A leaver's timesheets** no run took are taken by the [final settlement](PAYROLL.md#final-settlement).
 - **Applying twice counts once.** The amounts added are kept on the line (`attendance`), so applying again

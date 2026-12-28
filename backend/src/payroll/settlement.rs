@@ -119,6 +119,12 @@ impl Settlement {
         between(&self.unpaid_on, from, to)
     }
 
+    /// The dates of `unpaid_between`.
+    pub(super) fn unpaid_dates(&self, from: Date, to: Date) -> Vec<String> {
+        let within = |d: &&String| v::parse_date(d).is_some_and(|d| from <= d && d <= to);
+        self.unpaid_on.iter().filter(within).cloned().collect()
+    }
+
     /// The days its salary covers: the last `salary_days` of the service that are paid, with the unpaid ones among them
     /// and right before them. The month's regular run has the days before.
     pub(super) fn salary_period(&self) -> Option<(Date, Date)> {
@@ -243,7 +249,11 @@ async fn timesheets(
 ) -> AppResult<(Vec<Sheet>, Vec<Sheet>, calc::Rates)> {
     let (sheets, rates) = crate::attendance::approved_until(st, ctx, month_bounds(last).0).await?;
     // A draft settlement is of this employee: its sheets are the ones asked about.
-    let (free, theirs) = super::unclaimed(sheets, others(runs, employee));
+    let (free, mut theirs) = super::unclaimed(sheets, others(runs, employee));
+    // What the days after the last one were paid comes back by itself (`half_withheld`).
+    for s in &mut theirs {
+        s.data.recounted.retain(|(day, _)| v::parse_date(day).is_some_and(|d| d <= last));
+    }
     Ok((free.into_iter().filter(|s| s.employee_id == employee).collect(), theirs, rates))
 }
 
@@ -384,6 +394,22 @@ async fn draft(
             format!(
                 "The draft pay run of {} has unpaid days of this employee, which are not service: approve it first, or \
                  take them out of it",
+                super::month_key(r.month)
+            ),
+        ));
+    }
+    // Nor would its half-pay days and overtime be anybody's: the draft loses the days settled here, and its timesheets.
+    let holds = |r: &Run| {
+        (r.month > first || r.month == first && req.salary_days > 0)
+            && r.data.lines.iter().any(|l| l.employee_id == id && l.attendance.is_some())
+    };
+    let mut drafts = runs.iter().filter(|r| r.status == "draft" && r.kind == "regular" && !req.without_timesheets);
+    if let Some(r) = drafts.find(|r| holds(r)) {
+        return Err(AppError::conflict(
+            "timesheet_in_draft",
+            format!(
+                "The draft pay run of {} holds timesheets of this employee: take them out of it first, so that the \
+                 settlement counts them",
                 super::month_key(r.month)
             ),
         ));
@@ -533,12 +559,15 @@ async fn draft(
     // days typed on the run have no date, so only what is overpaid wherever they fell is deducted (a deduction from a
     // leaver's pay needs its basis), and `undated_overpayment` says what more was overpaid if they fell before it.
     if let Some(l) = paid.filter(|_| req.salary_days == 0) {
+        let taken = match l.attendance {
+            Some(_) => crate::attendance::approved_until(st, ctx, first).await?.0,
+            None => Vec::new(),
+        };
         let (before, undated) = match (&l.attendance, own) {
             // The timesheet the settlement takes dates the month: only days typed beyond its own have no date.
             (_, Some((dated, all))) => (dated, l.leave_days.saturating_sub(all)),
             (Some(a), None) if l.leave_days > 0 => {
-                let (sheets, _) = crate::attendance::approved_until(st, ctx, first).await?;
-                let dated = sheets
+                let dated = taken
                     .iter()
                     // Earlier months' unpaid days are in the line's own only where it was made so (`by_month`).
                     .filter(|x| a.timesheets.contains(&x.id) && (x.month == first || !a.by_month))
@@ -571,6 +600,7 @@ async fn draft(
                 let month_days = Decimal::from(month_bounds(last).1.day());
                 owed = round2(l.fixed_over(after, end) * Decimal::from(s.overpaid_days) / (rest * month_days));
             }
+            owed = (owed - half_withheld(l, &taken, last)).max(Decimal::ZERO);
             let mut note = format!("Salary paid for {} days beyond those worked to the last day", s.overpaid_days);
             if before > 0 {
                 note.push_str(&format!(" ({before} unpaid days of the month counted before it)"));
@@ -579,6 +609,18 @@ async fn draft(
         }
     }
     Ok((line, s))
+}
+
+/// What the month's run `l` took off for the half-pay days after `last`, as it counted them in the timesheets it took.
+fn half_withheld(l: &RunLine, sheets: &[Sheet], last: Date) -> Decimal {
+    let Some(a) = &l.attendance else { return Decimal::ZERO };
+    let month = month_bounds(last).0;
+    let days = sheets.iter().filter(|s| s.month == month && a.timesheets.contains(&s.id)).flat_map(|s| &s.data.days);
+    let after = days.filter(|d| v::parse_date(&d.date).is_some_and(|d| d > last)).filter(|d| {
+        let recounted = a.recounted.iter().find(|(day, _)| *day == d.date);
+        recounted.map(|(_, pay)| *pay).or(d.leave_pay) == Some(calc::Pay::Half)
+    });
+    round2(l.pay().fixed() * Decimal::from(after.count()) / Decimal::from(60)).min(a.deductions)
 }
 
 /// Deducts what the benefits and the wages within their limits still cover of `d` (`RunLine::room`); the rest stays owed.

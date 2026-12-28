@@ -564,7 +564,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    What the leaver owes comes off the gratuity, leave, notice pay and ticket in full, and off the last
    salary and overtime within the limits on deductions from wages; the rest is shown as still owed. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
-   paid once: a settlement never pays days the month's approved run already counted, paid or unpaid. If you approve the settlement
+   paid once: a settlement never pays days the month's approved run already counted, paid or unpaid. If a draft pay run holds the
+   leaver's timesheets, take them out of it first, so that the settlement counts them. If you approve the settlement
    first, recreate any overlapping draft pay run. It will cover only the days left after the settlement, less the unpaid and
    half-pay days among them. If the month's run already paid days after the last working day, the
    settlement takes their pay back as an overpayment deduction. Unpaid days dated by an approved timesheet before

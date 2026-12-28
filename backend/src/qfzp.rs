@@ -226,6 +226,17 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<Share> {
     let any = s.doc.input.lines.iter().any(|l| l.is_supply() && booked(l));
     let totals = s.doc.totals();
     let values = s.doc.line_values_by_category(&totals);
+    // The books spread a charge that belongs to no line over the revenue of all (`ledger::apportion`): the class follows the
+    // lines, the type is its own.
+    let alone = crate::transfer_pricing::standalone_charges(s, &totals);
+    let sold: Decimal = (s.doc.input.lines.iter().zip(&values))
+        .filter(|(l, _)| l.is_supply() && l.asset_id.is_none())
+        .map(|(_, value)| *value)
+        .sum();
+    let charged = |l: &crate::invoices::Line| match l.asset_id.is_some() || (sold + alone).is_zero() {
+        true => Decimal::ZERO,
+        false => alone / (sold + alone),
+    };
     for ((l, t), value) in s
         .doc
         .input
@@ -249,7 +260,11 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<Share> {
             out.len() - 1
         });
         out[at].1 += revenue;
-        *out[at].2.entry(crate::transfer_pricing::default_sale_type(&l.item_type)).or_default() += revenue;
+        let charge = revenue * charged(l);
+        *out[at].2.entry(crate::transfer_pricing::default_sale_type(&l.item_type)).or_default() += revenue - charge;
+        if !charge.is_zero() {
+            *out[at].2.entry(crate::transfer_pricing::STANDALONE_TYPE).or_default() += charge;
+        }
     }
     if out.is_empty() {
         // A release alone can still produce a cash-basis posting. Classify the account in that case.
@@ -679,6 +694,83 @@ mod tests {
             (result.de_minimis_revenue, result.de_minimis_limit, result.de_minimis_met),
             (d("60000"), d("50500"), false)
         );
+    }
+
+    /// Zero-rated goods of 30,000 with a standard-rated delivery charge of 10,000, sold to a Related Party beside qualifying
+    /// sales of 960,000. Goods and delivery are worth 30,000 each: the delivery is a service in the schedule and here, so the
+    /// other revenue is 60,000, above 5% of 1,020,000.
+    #[test]
+    fn a_charge_of_no_line_is_a_service_in_both_calculations() {
+        use crate::customers::{Customer, CustomerData};
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line as InvLine};
+        use crate::transfer_pricing::{self as tp, Party, TpValue};
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let customer = Customer {
+            id: Uuid::now_v7(),
+            data: CustomerData::default(),
+            created_at: String::new(),
+            updated_at: String::new(),
+        };
+        let p = Party { id: Uuid::now_v7(), related_party: true, customer_id: Some(customer.id), ..Default::default() };
+        let day = date!(2026 - 03 - 01);
+        let rules = [
+            Rule { by: "item".into(), key: a.to_string(), class: "qualifying".into() },
+            Rule { by: "item".into(), key: b.to_string(), class: "non_qualifying".into() },
+        ];
+        for allocate_adjustments in [true, false] {
+            let sale = |item: Uuid, price: &str, customer: Option<Customer>, adjustments| Stored {
+                id: Uuid::now_v7(),
+                kind: "invoice".into(),
+                status: "issued".into(),
+                number: Some("INV-7".into()),
+                doc: InvoiceDoc {
+                    input: InvoiceInput {
+                        issue_date: "2026-03-01".into(),
+                        lines: vec![InvLine {
+                            item_type: "G".into(),
+                            quantity: Decimal::ONE,
+                            unit_price: d(price),
+                            tax_category: "Z".into(),
+                            item_id: Some(item),
+                            ..Default::default()
+                        }],
+                        adjustments,
+                        ..Default::default()
+                    },
+                    customer,
+                    allocate_adjustments,
+                    ..Default::default()
+                },
+                imported: None,
+                created_at: time::OffsetDateTime::UNIX_EPOCH,
+                updated_at: time::OffsetDateTime::UNIX_EPOCH,
+            };
+            let delivery = crate::calc::Adjustment {
+                charge: true,
+                amount: Some(d("10000")),
+                reason: Some("Delivery".into()),
+                tax_category: "S".into(),
+                ..Default::default()
+            };
+            let invoices =
+                [sale(a, "960000", None, Vec::new()), sale(b, "30000", Some(customer.clone()), vec![delivery])];
+            let txns = tp::collect(std::slice::from_ref(&p), &invoices, &[], &BTreeMap::new(), &[]);
+            let sold: Vec<_> = txns.iter().map(|t| (t.kind.as_str(), t.amount)).collect();
+            assert_eq!(sold, [("goods", d("30000")), ("services", d("10000"))]);
+            let worth = || TpValue { market_income: Some(d("30000")), ..Default::default() };
+            let values =
+                BTreeMap::from([(tp::value_key(p.id, "goods"), worth()), (tp::value_key(p.id, "services"), worth())]);
+            let gaps = tp::gaps(&tp::schedule(std::slice::from_ref(&p), &txns, &values), &txns);
+            let postings: Vec<Posting> = invoices
+                .iter()
+                .flat_map(|s| crate::ledger::invoice_postings(s, crate::ledger::Basis::Accrual))
+                .collect();
+            let mut lines = classify(&postings, &invoices, |a| a.starts_with('4'), day, day, &rules, &BTreeMap::new());
+            market_revenue(&mut lines, date!(2026 - 01 - 01), &gaps);
+            let r = revenue(&lines, &[]);
+            assert_eq!((r.qualifying, r.de_minimis_revenue), (d("960000"), d("60000")), "{allocate_adjustments}");
+            assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("51000"), false));
+        }
     }
 
     /// One invoice of 960,000 of goods and 40,000 of consultancy worth 60,000: the 20,000 is the consultancy's, so other
