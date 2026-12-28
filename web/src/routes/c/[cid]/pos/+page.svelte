@@ -189,9 +189,9 @@
 		openErrors = {};
 		try {
 			const s = await post<Session>(`${base}/sessions`, { float: float.trim() || '0', register: register.trim() || undefined, device });
-			pos = { ...pos!, session: s };
 			// The till's catalogue as of the opening: offline prices are checked against the prices since then, and the one
 			// read before has another register's prices. Without it there is nothing to sell until it is read.
+			[items, pos] = [[], { ...pos!, session: s }];
 			items = await get<PosItem[]>(`${base}/items`).catch((e) => {
 				offline = isNetwork(e);
 				toastError(e);
@@ -1042,7 +1042,7 @@
 					</div>
 				{/if}
 				{#if !items.length}
-					<p class="empty">{t(noNetwork ? 'pos.no_catalogue' : 'pos.no_items')}</p>
+					<p class="empty">{t(busy ? 'common.loading' : noNetwork ? 'pos.no_catalogue' : 'pos.no_items')}</p>
 				{:else if !shown.length}
 					<p class="empty">{t('items.none_found')}</p>
 				{:else}

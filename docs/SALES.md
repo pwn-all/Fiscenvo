@@ -210,8 +210,9 @@ of a month): its start (new), each change of plan and its cancellation.
   - **Before the period's run**, its invoice carries a one-time allowance or charge for the earlier days.
     A monthly upgrade from AED 1,000 to AED 1,500 on 16 January bills AED 1,500 less AED 241.94,
     or AED 1,258.06. The schedule shows the adjustments in `subscription.pending` for `pending_on`.
-    The next month bills AED 1,500. A pending adjustment is an amount in the schedule's currency: until its
-    invoice is made, an edit keeps that currency (`409 pending_currency`).
+    The next month bills AED 1,500. A pending adjustment is an amount in the schedule's currency
+    for one period: until its invoice is made, an edit keeps that currency (`409 pending_currency`) and the start
+    (`409 pending_start`). One left from a skipped period goes when the currency changes.
   - **After the period's run**, the same upgrade drafts an invoice for AED 258.06 (16/31 of AED 500).
     A reduction drafts a credit note against the issued invoice of that exact period (Executive Regulation
     Art. 60(1)(g)). A draft or missing original cannot be credited (`409 nothing_to_credit`).

@@ -4328,6 +4328,54 @@ async fn what_a_float_pays_is_recorded_as_cash_on_its_day() {
     assert_eq!(cases(&mut b).await, 2);
 }
 
+/// Opening 1,000. A line of -100 from a CSV file takes id A from the bank's OFX file, which the preview says. The same amount
+/// under id B in a file of its own is a second movement: 800. Deleting B leaves A (900), which -95 then replaces: 905.
+/// Two coffees of 15 from a CSV file take their ids from two files, one each; a third is new.
+#[tokio::test]
+async fn a_line_with_an_id_is_known_by_it_alone() {
+    let Some((_, mut b, base, _, _)) = bank_fixture("ofx-second").await else { return };
+    let line = |id: &str, amount: &str, more: &str| {
+        let line = format!("<STMTTRN><DTPOSTED>20261205<TRNAMT>{amount}<FITID>{id}{more}<NAME>Shop</STMTTRN>");
+        format!("<OFX><STMTRS><CURDEF>AED{line}</STMTRS></OFX>")
+    };
+    let fix = |of: &str, action: &str| format!("<CORRECTFITID>{of}<CORRECTACTION>{action}");
+    let shop = "Date,Description,Amount\n05/12/2026,Shop,-100\n";
+    let coffees = "Date,Description,Amount\n05/12/2026,Shop,-15\n05/12/2026,Shop,-15\n";
+    // The file, then what it says it brings (new lines, ids, corrections), and the balance after it.
+    let steps = [
+        vec![
+            (shop.to_string(), [1, 0, 0], "900"),
+            (line("A", "-100", ""), [0, 1, 0], "900"),
+            (line("A", "-100", ""), [0, 0, 0], "900"),
+            (line("B", "-100", ""), [1, 0, 0], "800"),
+            (line("C", "-100", &fix("B", "DELETE")), [0, 0, 1], "900"),
+            (line("D", "-95", &fix("A", "REPLACE")), [0, 0, 1], "905"),
+            (shop.to_string(), [0, 0, 0], "905"),
+        ],
+        vec![
+            (coffees.to_string(), [2, 0, 0], "970"),
+            (line("A", "-15", ""), [0, 1, 0], "970"),
+            (line("B", "-15", ""), [0, 1, 0], "970"),
+            (line("C", "-15", ""), [1, 0, 0], "955"),
+        ],
+    ];
+    for (n, files) in steps.into_iter().enumerate() {
+        let acc = json!({ "name": format!("Second {n}"), "opening_balance": "1000" });
+        let acc = b.ok("POST", &format!("{base}/bank/accounts"), Some(acc)).await["id"].as_str().unwrap().to_string();
+        let path = format!("{base}/bank/accounts/{acc}");
+        for (step, (content, brings, balance)) in files.into_iter().enumerate() {
+            let file = json!({ "content": content });
+            let p = b.ok("POST", &format!("{path}/preview"), Some(file.clone())).await;
+            assert_eq!([&p["new"], &p["identified"], &p["corrections"]], brings.each_ref(), "{n}.{step}: {p}");
+            let r = b.ok("POST", &format!("{path}/import"), Some(file)).await;
+            assert_eq!([&r["imported"], &r["identified"], &r["corrected"]], brings.each_ref(), "{n}.{step}: {r}");
+            let rows = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+            let all = rows["items"].as_array().unwrap().iter().map(|t| dec(t["amount"].as_str().unwrap()));
+            assert_eq!(dec("1000") + all.sum::<rust_decimal::Decimal>(), dec(balance), "{n}.{step}: {rows}");
+        }
+    }
+}
+
 /// Lines of -100 and -40 imported from a CSV file, then the bank's OFX file of the same days, which adds nothing. Later files
 /// delete the first by its id and replace the second with -45: 1,000 - 45 = 955.
 #[tokio::test]

@@ -50,3 +50,8 @@ export function redatedSupply(inv: { issue_date: string; supply_date?: string | 
 	if (inv.transaction_flags[4] === '1') return inv.transaction_flags[3] === '1' ? today : undefined;
 	return inv.supply_date || (inv.issue_date < today ? inv.issue_date : undefined);
 }
+
+type Rated = Parameters<typeof redatedSupply>[0] & { kind?: string; exchange_rate?: string | null; credit_note?: unknown; debit_note?: unknown };
+/** Its exchange rate then: of the date of supply (Decree-Law Art. 69), so left to the server when that moves; a note keeps its own. */
+export const redatedRate = (inv: Rated, today: string): string | null | undefined =>
+	inv.kind === 'credit_note' || inv.credit_note || inv.debit_note || (redatedSupply(inv, today) ?? today) === (inv.supply_date || inv.issue_date) ? inv.exchange_rate : undefined;

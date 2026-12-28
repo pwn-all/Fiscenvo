@@ -2573,10 +2573,11 @@ async fn opening_invoices_find_the_member_of_a_vat_group() {
     }
 }
 
-/// What a plan change left for the next invoice is an amount in that currency: the schedule keeps it until then.
+/// What a plan change left for the next invoice is an amount in that currency, for that period: the schedule keeps both
+/// until then. One left from a skipped period never comes back in another currency.
 #[tokio::test]
 async fn a_waiting_difference_keeps_the_schedules_currency() {
-    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subfx").await else { return };
+    let Some((_app, db, _inbox, mut ceo, base, _run)) = company("subfx").await else { return };
     let start = month_start(-1);
     let id = subscription(&mut ceo, &base, json!([plan_line("3672.50", "S")]), start, None).await;
     let path = format!("{base}/recurring/{id}");
@@ -2588,12 +2589,27 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
     let mut usd = changed.clone();
     (usd["template"]["currency"], usd["template"]["exchange_rate"]) = (json!("USD"), json!("3.6725"));
     usd["template"]["lines"] = json!([plan_line("2000", "S")]);
-    let (status, err) = ceo.call("PUT", &path, Some(usd)).await;
+    let (status, err) = ceo.call("PUT", &path, Some(usd.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_currency")), "{err}");
+    let mut later = changed.clone();
+    later["start_date"] = json!(month_start(-2).to_string());
+    let (status, err) = ceo.call("PUT", &path, Some(later)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
     let mut named = changed;
     named["name"] = json!("Analytics for Oasis");
     let saved = ceo.ok("PUT", &path, Some(named)).await;
     assert_eq!((saved["template"]["currency"].as_str(), &saved["subscription"]["pending"]), (Some("AED"), &pending));
+    // The schedule stands a month further: its first period is due again after the edit, at the new price alone.
+    sqlx::query("UPDATE recurring SET next_run = $2 WHERE id = $1::text::uuid")
+        .bind(&id)
+        .bind(month_start(-2))
+        .execute(&db)
+        .await
+        .unwrap();
+    usd["updated_at"] = saved["updated_at"].clone();
+    let saved = ceo.ok("PUT", &path, Some(usd)).await;
+    assert_eq!(saved["next_run"], json!(start.to_string()), "{saved}");
+    assert_eq!((saved["template"]["currency"].as_str(), saved["subscription"].get("pending")), (Some("USD"), None));
 }
 
 /// A run made by an accountant follows the company's approval rules as the accountant would: the recurring invoice

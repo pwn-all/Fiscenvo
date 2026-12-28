@@ -1055,6 +1055,16 @@ impl ExpenseData {
         ((cash + open) / total).min(Decimal::ONE)
     }
 
+    /// Whether a received document of this TRN and name is of the purchase's supplier (`suppliers::received_from`).
+    pub(crate) fn received_from(
+        &self,
+        profiles: &[crate::suppliers::Profile],
+        from: (Option<&str>, &str),
+    ) -> Option<bool> {
+        let of = (self.supplier_trn.as_deref(), self.supplier_name.as_str());
+        crate::suppliers::received_from(profiles, from, self.supplier_id, of)
+    }
+
     /// VAT Decree-Law Art. 69. Receipt may move recovery without changing the supply's rate.
     pub(crate) async fn vat_rate(&mut self, st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
         let day = self.supply_date.as_deref().unwrap_or(&self.date);
@@ -3162,17 +3172,16 @@ async fn confirm(
     Ok(Json(to_json_for(&st, &ctx, &e).await?))
 }
 
-/// The expected bill a supplier invoice most likely is (same supplier: TRN, else name; same currency; net within 1%,
-/// at least 1.00), for the incoming e-invoice to replace. Members of a VAT group share a TRN: one of the invoice's name
-/// comes first.
+/// The expected bill a supplier invoice most likely is (same supplier: `suppliers::received_from`; same currency; net
+/// within 1%, at least 1.00), for the incoming e-invoice to replace, and whether it surely is that supplier's.
 pub async fn expected_for(
     st: &AppState,
     ctx: &CompanyCtx,
-    trn: Option<&str>,
-    name: &str,
+    profiles: &[crate::suppliers::Profile],
+    (trn, name): (Option<&str>, &str),
     currency: &str,
     net: Decimal,
-) -> AppResult<Option<StoredExpense>> {
+) -> AppResult<Option<(StoredExpense, bool)>> {
     let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {COLUMNS} FROM expenses WHERE company_id = $1 AND deleted_at IS NULL AND approval = 'expected' \
          ORDER BY date LIMIT 200"
@@ -3181,17 +3190,17 @@ pub async fn expected_for(
     .fetch_all(&st.db)
     .await?;
     let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
-    let mut best: Option<((bool, Decimal), StoredExpense)> = None;
+    let mut best: Option<((bool, bool, Decimal), StoredExpense)> = None;
     for r in &rows {
         let e = decode(ctx, r)?;
-        let same = crate::suppliers::same(trn, name, e.data.supplier_trn.as_deref(), &e.data.supplier_name);
+        let Some(sure) = e.data.received_from(profiles, (trn, name)) else { continue };
         let gap = (e.data.net_amount - net).abs();
-        let rank = (v::fold(&e.data.supplier_name) != v::fold(name), gap);
-        if same && e.data.currency == currency && gap <= tolerance && best.as_ref().is_none_or(|(b, _)| rank < *b) {
+        let rank = (!sure, v::fold(&e.data.supplier_name) != v::fold(name), gap);
+        if e.data.currency == currency && gap <= tolerance && best.as_ref().is_none_or(|(b, _)| rank < *b) {
             best = Some((rank, e));
         }
     }
-    Ok(best.map(|(_, e)| e))
+    Ok(best.map(|((unsure, ..), e)| (e, !unsure)))
 }
 
 /// `409 period_locked` unless every date `data` posts on is open: its date and, on either basis, its payment and

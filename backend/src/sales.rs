@@ -2674,18 +2674,26 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
         }
     }
     let mut data = checked_recurring(st, ctx, data, kind).await?;
-    // The difference a plan change left for the next invoice is an amount of that invoice's currency.
+    // The difference a plan change left for the next invoice is an amount of that invoice's currency and period.
+    let currency = data.template.currency != before.data.template.currency;
     if let Some(sub) = &before.data.subscription
         && sub.waits(before.next_run)
-        && data.template.currency != before.data.template.currency
     {
-        return Err(AppError::conflict(
-            "pending_currency",
-            format!(
-                "A plan change waits in {} for the next invoice: change the currency once that invoice is made",
-                before.data.template.currency
-            ),
-        ));
+        if currency {
+            return Err(AppError::conflict(
+                "pending_currency",
+                format!(
+                    "A plan change waits in {} for the next invoice: change the currency once that invoice is made",
+                    before.data.template.currency
+                ),
+            ));
+        }
+        if before.next_run.is_some() && data.start_date != before.data.start_date {
+            return Err(AppError::conflict(
+                "pending_start",
+                "A plan change waits for the next invoice: change the start once that invoice is made",
+            ));
+        }
     }
     // A subscription's log is the app's: kept, and a new price recorded from today (`/change` prorates).
     if let Some(sub) = data.subscription.as_mut() {
@@ -2696,6 +2704,10 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
             plan: std::mem::take(&mut sub.plan),
             ..before.data.subscription.clone().unwrap_or_default()
         };
+        // Left from a period that was skipped: an earlier start would bill it in the new currency.
+        if currency {
+            (sub.pending, sub.pending_on) = (Vec::new(), None);
+        }
         if sub.cancelled_on.is_none() {
             let from = v::parse_date(&data.start_date).filter(|s| *s > today).unwrap_or(today);
             sub.record(from, mrr, None, None);
@@ -3183,13 +3195,38 @@ async fn cut_off(st: &AppState, ctx: &CompanyCtx, rid: Uuid) -> AppResult<Vec<(R
 /// An invoice planned for `date` and issued late, on `today`: its own day stays the date of supply (Decree-Law Art. 25).
 /// A continuous supply is taxed on the earliest of its invoice, the due date that names and a payment (Art. 26(1)): today,
 /// as what the customer paid before has a tax invoice of its own, deducted here.
-fn dated_today(i: &mut InvoiceInput, date: Date, today: Date, due: Date) {
+/// Returns the date of supply its exchange rate is of.
+fn dated_today(i: &mut InvoiceInput, date: Date, today: Date, due: Date) -> String {
+    let rated_on = i.supply_date.as_ref().unwrap_or(&i.issue_date).clone();
     if i.flag(crate::pint_ae::FLAG_CONTINUOUS) {
         i.supply_date = i.flag(crate::pint_ae::FLAG_SUMMARY).then(|| today.to_string()); // a summary invoice states it
     } else if i.supply_date.is_none() {
         i.supply_date = Some(date.to_string());
     }
     (i.issue_date, i.due_date) = (today.to_string(), Some(due.to_string()));
+    rated_on
+}
+
+/// Tries to issue the draft of the run of `date`. A rate nobody checked never goes to a customer by itself: that draft
+/// waits, the schedule goes on.
+async fn try_issue(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    rid: Uuid,
+    date: Date,
+    draft: &invoices::Stored,
+    version: OffsetDateTime,
+) -> AppResult<bool> {
+    if draft.doc.rate_unchecked {
+        let message = format!(
+            "{date}: no Central Bank rate for {} was found. Check the exchange rate of the draft invoice and issue it",
+            draft.doc.input.currency
+        );
+        recurring_error(st, ctx, rid, message, false, None).await?;
+        return Ok(false);
+    }
+    let request = invoices::IssueIn { updated_at: Some(rfc3339(version)), ..Default::default() };
+    Box::pin(invoices::issue_or_submit(st, ctx, draft.id, request)).await.map(|s| s.issued())
 }
 
 /// The run was tried, whatever came of it: what is left to do is a person's from here on.
@@ -3212,31 +3249,21 @@ async fn issue_run(
     today: Date,
     terms: u32,
 ) -> AppResult<RunOutcome> {
-    let request = |version| invoices::IssueIn { updated_at: Some(rfc3339(version)), ..Default::default() };
     // The company's approval rules apply to a run as to the member who set the schedule up: the draft then waits.
     let ctx = &on_behalf(st, ctx, data).await?;
     // The draft's own mark: its schedule may name another currency by now.
     let mut draft = invoices::load(st, ctx, inv).await?;
-    let unchecked = draft.doc.rate_unchecked;
-    let mut attempt = if unchecked {
-        // A rate nobody checked never goes to a customer by itself: the draft waits, the schedule goes on.
-        let message = format!(
-            "{date}: no Central Bank rate for {} was found. Check the exchange rate of the draft invoice and issue it",
-            draft.doc.input.currency
-        );
-        recurring_error(st, ctx, rid, message, false, None).await?;
-        Ok(false)
-    } else {
-        Box::pin(invoices::issue_or_submit(st, ctx, inv, request(version))).await.map(|s| s.issued())
-    };
+    let mut attempt = try_issue(st, ctx, rid, date, &draft, version).await;
     // An e-invoice is dated the day it is issued (`invoices::issue_in_series`): a run made late after the go-live is
-    // issued today (`dated_today`), due by the terms from today.
+    // issued today (`dated_today`), due by the terms from today, at the rate of its date of supply (Decree-Law Art. 69).
     if let Err(AppError::Validation(f)) = &attempt
         && f.iter().any(|(field, code)| field == "issue_date" && *code == "must_be_today")
         && date < today
     {
         let due = due_day(st, ctx, data, terms, today).await;
-        dated_today(&mut draft.doc.input, date, today, due);
+        let rated_on = dated_today(&mut draft.doc.input, date, today, due);
+        (draft.doc.fx_source, draft.doc.rate_unchecked) =
+            invoices::generated_rate(st, ctx, &mut draft.doc.input, Some(&rated_on)).await?;
         let mut tx = ctx.begin(&st.db).await?;
         invoices::save_in(&mut tx, ctx, &mut [&mut draft]).await?;
         sqlx::query("UPDATE recurring_runs SET issuing = $3 WHERE recurring_id = $1 AND run_date = $2")
@@ -3246,8 +3273,7 @@ async fn issue_run(
             .execute(&mut *tx)
             .await?;
         tx.commit().await?;
-        attempt =
-            Box::pin(invoices::issue_or_submit(st, ctx, inv, request(draft.updated_at))).await.map(|s| s.issued());
+        attempt = try_issue(st, ctx, rid, date, &draft, draft.updated_at).await;
     }
     if let Err(e) = &attempt {
         // The draft stays (linked to this run); pause so someone fixes and issues it.
@@ -4592,20 +4618,33 @@ mod tests {
     #[test]
     fn a_late_run_of_a_continuous_supply_is_taxed_on_its_invoice() {
         use time::macros::date;
+        // EUR 10,000 with 4.00 for 30 September and 4.10 for 1 October: 41,000 and 2,050 of VAT, or 40,000 and 2,000.
         let taxed = |flags: &str| {
             let mut i = InvoiceInput {
+                currency: "EUR".into(),
+                exchange_rate: Some(Decimal::from(4)),
+                lines: vec![crate::invoices::Line {
+                    quantity: Decimal::ONE,
+                    unit_price: Decimal::from(10_000),
+                    tax_category: "S".into(),
+                    ..Default::default()
+                }],
                 issue_date: "2027-09-30".into(),
                 supply_date: flags.starts_with("0001").then(|| "2027-09-30".into()),
                 transaction_flags: flags.into(),
                 ..Default::default()
             };
-            dated_today(&mut i, date!(2027 - 09 - 30), date!(2027 - 10 - 01), date!(2027 - 10 - 31));
+            let rated_on = dated_today(&mut i, date!(2027 - 09 - 30), date!(2027 - 10 - 01), date!(2027 - 10 - 31));
+            i.reset_rate(Some(&rated_on));
+            let fx = i.exchange_rate.unwrap_or(Decimal::new(410, 2));
+            let t = calc::compute_doc(&i.lines, &[], &[], fx);
             assert_eq!((i.issue_date.as_str(), i.due_date.as_deref()), ("2027-10-01", Some("2027-10-31")));
-            i.supply_date.unwrap_or(i.issue_date)
+            (i.supply_date.unwrap_or(i.issue_date), (t.tax_exclusive * fx).normalize(), t.tax_total_aed.normalize())
         };
-        assert_eq!(taxed("00001000"), "2027-10-01");
-        assert_eq!(taxed("00011000"), "2027-10-01", "a summary invoice of one");
-        assert_eq!(taxed("00000000"), "2027-09-30");
+        let october = ("2027-10-01".to_string(), Decimal::from(41_000), Decimal::from(2_050));
+        assert_eq!(taxed("00001000"), october);
+        assert_eq!(taxed("00011000"), october, "a summary invoice of one");
+        assert_eq!(taxed("00000000"), ("2027-09-30".to_string(), Decimal::from(40_000), Decimal::from(2_000)));
     }
 
     /// A continuous supply billed by summary invoices: each run's period is within one calendar month, or the schedule

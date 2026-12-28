@@ -2,6 +2,7 @@
 export const en = {
 	'po.which_supplier': 'Which supplier is it for?',
 	'po.which_supplier_hint': 'Several suppliers have this name. Until you choose one, the order shows in no supplier\'s portal.',
+	'err.order_answered': 'The supplier has already answered this order, so it stays with that supplier. Make a new order for the other one.',
 	'nav.purchase_orders': 'Purchase orders',
 	'nav.approvals': 'Approvals',
 
@@ -138,6 +139,7 @@ export const en = {
 export const ar: Record<keyof typeof en, string> = {
 	'po.which_supplier': 'لأي مورد هذا الأمر؟',
 	'po.which_supplier_hint': 'يحمل عدة موردين هذا الاسم. إلى أن تختار أحدهم، لا يظهر الأمر في بوابة أي مورد.',
+	'err.order_answered': 'سبق أن ردّ المورد على أمر الشراء هذا، لذا يبقى الأمر لدى ذلك المورد. أنشئ أمر شراء جديدًا للمورد الآخر.',
 	'nav.purchase_orders': 'أوامر الشراء',
 	'nav.approvals': 'الموافقات',
 

@@ -1217,7 +1217,8 @@ AED excluding VAT). On the schedule's page:
   category. An upgrade from AED 1,000 to AED 1,500 on 16 January makes January's scheduled invoice AED 1,258.06
   before VAT. If that invoice already exists, review the separate AED 258.06 draft instead. A downgrade credits
   the issued invoice for that period. Check both drafts in the plan history if some categories go up and others
-  go down. Enter changes in date order, up to the next billing period. For a backdated change, review any
+  go down. While a change waits for the next invoice, the schedule keeps its currency and start.
+  Enter changes in date order, up to the next billing period. For a backdated change, review any
   later invoices separately.
 - **Cancel subscription** stops invoices from the date you enter and keeps the reason. Reload the schedule
   if another editor changed it. Revenue and the customer portal reflect the last service period, including
@@ -1562,7 +1563,8 @@ On a supplier's page an owner, admin or accountant can create a **supplier porta
 year or until revoked) and email it. The supplier sees the purchase orders you sent it and acknowledges or
 rejects them, follows its invoices and their payment state, reads remittance advice, and can send you its
 invoice (PDF or PINT AE XML) against an order. An order that could belong to several suppliers of one name
-shows in no portal until you say **Which supplier is it for?** on the order. The invoice lands in **Incoming e-invoices** (XML) or the
+shows in no portal until you say **Which supplier is it for?** on the order. Once a supplier has answered an order, it
+stays with that supplier: make a new order for another one. The invoice lands in **Incoming e-invoices** (XML) or the
 **Document inbox** (PDF) for you to review and convert; the supplier never writes your books. Details:
 [SUPPLIERS.md](../SUPPLIERS.md).
 
@@ -1847,7 +1849,9 @@ or that names another buyer, is marked **Needs review**: convert it only with a 
 expense. When it matches an open purchase order, Fiscenvo offers to bill that order, line by line. A line whose GTIN
 is one of your items' barcodes, or whose supplier item code is one of your SKUs, shows that item and bills the order
 line of that item. When it is the expected bill of a recurring bill, Fiscenvo offers to book it in its place and shows
-what it takes over from it: the period the cost covers, account, project, tags. Change what does not fit. For goods you
+what it takes over from it: the period the cost covers, account, project, tags. Change what does not fit. An invoice from
+one member of a VAT group takes only that member's orders, expected bills and advances; when it could be from several of
+your suppliers, you choose. For goods you
 imported choose **Imported goods** and enter their value for customs when it is not the invoice's amount: the app adds the
 VAT you account for, and the supplier is still owed what it invoiced. If the invoice does not say its currency, or its
 amounts are in another one, you choose it first. A received e-invoice larger than 2 MB (a

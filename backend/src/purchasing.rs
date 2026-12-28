@@ -810,6 +810,21 @@ async fn pick_supplier(
     let before = po.doc.input.supplier_id.replace(req.supplier_id);
     let mut tx = ctx.begin(&st.db).await?;
     save_in(&mut tx, &ctx, &mut po).await?;
+    // Read under the order's lock, which an answer takes too: accepted by one supplier is not accepted by another.
+    let answered: Option<Uuid> = sqlx::query_scalar(
+        "SELECT p.supplier_id FROM supplier_portal_answers a JOIN supplier_portals p ON p.id = a.portal_id \
+         WHERE a.po_id = $1 AND a.company_id = $2",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .fetch_optional(&mut *tx)
+    .await?;
+    if (po.doc.supplier_ack.is_some() || answered.is_some()) && ![before, answered].contains(&Some(req.supplier_id)) {
+        return Err(AppError::conflict(
+            "order_answered",
+            "The supplier has answered this order: it stays with that supplier. Make a new order for the other one",
+        ));
+    }
     let details = json!({ "purchase_order_id": id, "from": before, "to": req.supplier_id });
     ctx.audit_tx(&mut tx, "purchase_order.supplier_chosen", details).await?;
     tx.commit().await?;
@@ -2254,20 +2269,24 @@ pub(crate) fn order_reference(invoice: &crate::inbound::Parsed) -> Option<String
     Some(n.strip_prefix("po").map_or(n.clone(), |digits| format!("PO-{digits}")))
 }
 
-fn matches_invoice(po: &Po, invoice: &crate::inbound::Parsed) -> bool {
-    let supplier = &po.doc.input.supplier;
-    let same = match (&invoice.supplier.trn, &supplier.trn) {
-        (Some(a), Some(b)) => a == b,
-        _ => supplier.name.trim().eq_ignore_ascii_case(invoice.supplier.name.trim()),
-    };
-    same && po.doc.input.currency == invoice.currency && allowed(&po.status, "bill")
+/// Whether the invoice can bill the order; `Some(false)`: only a person can say (`suppliers::received_from`).
+fn matches_invoice(profiles: &[crate::suppliers::Profile], po: &Po, invoice: &crate::inbound::Parsed) -> Option<bool> {
+    let (order, from) = (&po.doc.input, &invoice.supplier);
+    if order.currency != invoice.currency || !allowed(&po.status, "bill") {
+        return None;
+    }
+    let link = crate::suppliers::of_order(profiles, order).map(|p| p.id).or(order.supplier_id);
+    let supplier = (order.supplier.trn.as_deref(), order.supplier.name.as_str());
+    crate::suppliers::received_from(profiles, (from.trn.as_deref(), &from.name), link, supplier)
 }
 
 /// A named order (including a closed one) prevents substituting another. With a foreign
-/// reference offer deliberate choices only, unless the supplier already chose in the portal.
+/// reference, or when several supplier profiles fit, offer deliberate choices only, unless the supplier already chose in
+/// the portal.
 pub(crate) async fn match_for(
     st: &AppState,
     ctx: &CompanyCtx,
+    profiles: &[crate::suppliers::Profile],
     invoice: &crate::inbound::Parsed,
     selected: Option<Uuid>,
 ) -> AppResult<(Option<Po>, Vec<Po>)> {
@@ -2283,19 +2302,21 @@ pub(crate) async fn match_for(
     }
     if let Some(id) = named.or(selected) {
         return match load(st, ctx, id).await {
-            Ok(po) => Ok((matches_invoice(&po, invoice).then_some(po), vec![])),
+            Ok(po) => Ok((matches_invoice(profiles, &po, invoice).is_some().then_some(po), vec![])),
             // The order the supplier chose was cancelled and deleted since.
             Err(AppError::Api { code: "not_found", .. }) => Ok((None, vec![])),
             Err(e) => Err(e),
         };
     }
-    let candidates = load_where(st, ctx, |p| matches_invoice(p, invoice)).await?;
+    let candidates = load_where(st, ctx, |p| matches_invoice(profiles, p, invoice).is_some()).await?;
     if reference.is_some() {
         return Ok((None, candidates));
     }
     let net = invoice.tax_exclusive;
     let tolerance = (net.abs() / Decimal::ONE_HUNDRED).max(Decimal::ONE);
-    let best = candidates
+    let (own, perhaps): (Vec<Po>, Vec<Po>) =
+        candidates.into_iter().partition(|p| matches_invoice(profiles, p, invoice) == Some(true));
+    let best = own
         .into_iter()
         .filter_map(|p| {
             let target: Decimal = p.doc.billable().iter().map(|b| b.net).sum();
@@ -2303,7 +2324,10 @@ pub(crate) async fn match_for(
             (gap <= tolerance).then_some((gap, p))
         })
         .min_by_key(|(gap, _)| *gap);
-    Ok((best.map(|(_, p)| p), vec![]))
+    Ok(match best {
+        Some((_, p)) => (Some(p), vec![]),
+        None => (None, perhaps),
+    })
 }
 
 /// A supplier invoice line as `map_lines` reads it: the order line it names (BT-132), the company's item it is

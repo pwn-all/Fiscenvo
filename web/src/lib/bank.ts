@@ -157,17 +157,25 @@ export type BankPreview = {
 	new: number;
 	duplicates: number;
 	corrections: number;
+	/** Lines already here that take the bank's id from this file, for its later corrections. */
+	identified: number;
 };
+/** Whether importing the file changes anything. */
+export const brings = (p: Pick<BankPreview, 'new' | 'corrections' | 'identified'>) => p.new + p.corrections + p.identified > 0;
 export type ImportResult = {
 	import_id: string | null;
 	imported: number;
 	corrected: number;
 	duplicates: number;
+	identified: number;
 	automation?: { rules: number; expenses: number; invoices: number };
 };
 export type BankImport = { id: string; account_id: string; filename?: string | null; format: string; lines: number; created_at: string; reconciled: number };
 export type RuleCondition = { field: 'text' | 'description' | 'reference' | 'counterparty' | 'amount'; op: string; value: string; to?: string | null };
 export type RuleSplit = { account: string; percent?: string | null; amount?: string | null; vat?: string | null; dims?: import('./dimensions.ts').Dims };
+/** The parts of a split whose income has no VAT treatment yet: nobody but the person who writes the rule can say. */
+export const unchosenVat = (splits: { account: string; vat: string }[]): Record<string, string> =>
+	Object.fromEntries(splits.flatMap((s, i) => (/^4/.test(s.account) && !s.vat ? [[`splits.${i}.vat`, 'required']] : [])));
 export type BankRule = {
 	id: string;
 	contains: string;

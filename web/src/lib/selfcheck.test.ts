@@ -136,7 +136,7 @@ test('Stock counts send only edited bins with the quantity the counter saw', () 
 	assert.equal(changedCounts([a, b], typed)[0].counted, null);
 });
 
-import { bankPage, entryAmount } from './bank.ts';
+import { bankPage, brings, entryAmount, unchosenVat } from './bank.ts';
 
 test('Bank paging reaches older lines within the selected search', () => {
 	assert.deepEqual(Object.fromEntries(bankPage('ops', 'unmatched', ' July ', 41, 25)),
@@ -3529,7 +3529,7 @@ test('A line of a purchase order shows what its total counts', () => {
 	assert.equal(fmtCents(lineNet({ quantity: '1', unit_price: '1.005' })), '1.01', 'half a fils up, as the server');
 });
 
-import { convertChoices, keptForm, keptInput, needsReason, unreadable, type InboundDetail, type Kept } from './inbound.ts';
+import { convertChoices, keptForm, keptInput, needsReason, stillOffered, unreadable, type InboundDetail, type Kept } from './inbound.ts';
 
 test('A purchase preview is asked for with all that the form says', () => {
 	const typed = { category: '', treatment: '', exchange_rate: '3.67', customs: 'reverse_charge', import_value: '', currency: '' };
@@ -3550,6 +3550,23 @@ test('A purchase preview is asked for with all that the form says', () => {
 	assert.deepEqual(convertChoices({ ...typed, category: 'rent' }, { ...doc, raised_by_buyer: true }), {});
 });
 
+test('A chosen advance or order stays only while the document, read in its currency, offers it', () => {
+	const usd = { advances: [{ id: 'usd' }], order_choices: [{ id: 'po' }] } as Pick<InboundDetail, 'advances' | 'order_choices'>;
+	assert.deepEqual(stillOffered({ advance_id: 'usd', order: 'po' }, usd), { advance_id: 'usd', order: 'po' });
+	assert.deepEqual(stillOffered({ advance_id: 'aed', order: 'po' }, { advances: [] }), { advance_id: '', order: '' });
+});
+
+test('A statement that only gives earlier lines the bank’s ids is imported', () => {
+	assert.deepEqual([{ new: 0, corrections: 0, identified: 1 }, { new: 0, corrections: 0, identified: 0 }].map(brings), [true, false]);
+});
+
+test('Each part of a split rule that is income asks for its VAT treatment', () => {
+	// A loan's repayment: 100 of interest, exempt, and the principal.
+	const parts = [{ account: '4150', vat: '' }, { account: '1500', vat: '' }];
+	assert.deepEqual(unchosenVat(parts), { 'splits.0.vat': 'required' });
+	assert.deepEqual(unchosenVat([{ ...parts[0]!, vat: 'exempt' }, parts[1]!]), {});
+});
+
 test('What an expected bill passes on comes back from the form as it was', () => {
 	const line = { category: 'software', account: null, project_id: null, dims: { branch: 'dxb' }, deductibility: null, attribution: 'residual', recoverable_percent: '60', employee_benefit: null };
 	const kept: Kept = { service_start: '2027-01-01', service_end: '2027-12-31', project_id: null, dims: {}, private_percent: '0', connected_person: false, intended_payment_method: null, custom_fields: {}, lines: [line] };
@@ -3564,4 +3581,7 @@ test('an e-invoice dated today keeps its date of supply, but for a continuous su
 	assert.equal(calendar.redatedSupply(inv('00001000'), '2027-10-01'), undefined);
 	assert.equal(calendar.redatedSupply(inv('00011000', '2027-09-30'), '2027-10-01'), '2027-10-01');
 	assert.equal(calendar.redatedSupply(inv('00000000'), '2027-09-30'), undefined);
+	// The rate of 30 September stays with a supply of that day only.
+	const rate = (flags: string, more = {}) => calendar.redatedRate({ ...inv(flags), exchange_rate: '4', ...more }, '2027-10-01');
+	assert.deepEqual([rate('00000000'), rate('00001000'), rate('00001000', { kind: 'credit_note' })], ['4', undefined, '4']);
 });

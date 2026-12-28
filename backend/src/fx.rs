@@ -874,9 +874,12 @@ pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<u
     let mut filled = 0;
     for mut s in sales {
         let (fx, mut n) = (s.doc.fx(), 0);
+        let mut received = Vec::new();
         for p in &mut s.doc.payments {
             if let Some(rate) = found(p.id, fx) {
                 (p.rate, p.rate_missing, n) = (rate, None, n + 1);
+                // Money through an online provider is no movement of the AML records, nor is a credit applied.
+                received.extend((!p.online && p.applied_with.is_none()).then_some(p.id));
             }
         }
         for r in &mut s.doc.online_refunds {
@@ -889,7 +892,19 @@ pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<u
         }
         // Only over the version read, as any payment is recorded: a change meanwhile leaves it to the next run.
         let details = json!({ "invoice_id": s.id, "count": n });
-        match invoices::save_with(st, ctx, &mut [&mut s], "invoice.payment_rate_filled", details).await {
+        let change = async {
+            let mut tx = ctx.begin(&st.db).await?;
+            invoices::save_in(&mut tx, ctx, &mut [&mut s]).await?;
+            ctx.audit_tx(&mut tx, "invoice.payment_rate_filled", details).await?;
+            // What it brought in AED, for the thresholds too.
+            for p in s.doc.payments.iter().filter(|p| received.contains(&p.id)) {
+                crate::aml::after_save(&mut tx, ctx, &invoices::payment_movement(&s.doc, p)).await?;
+            }
+            tx.commit().await?;
+            invoices::touch_portals(st, ctx, &[&mut s]).await;
+            Ok::<_, AppError>(())
+        };
+        match change.await {
             Ok(()) => filled += n,
             Err(e) => tracing::warn!("exchange rate of invoice {} not filled: {e:?}", s.id),
         }
