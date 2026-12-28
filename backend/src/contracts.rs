@@ -114,22 +114,57 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Contract>> {
         .collect()
 }
 
-/// The contract an invoice bills under, for its e-invoice (B106, IBT-012 and BTAE-05): the customer contract of the CRM
-/// that links the invoice, its title as the reference and its value when it is in the invoice's currency.
+impl ContractData {
+    /// Whether an invoice of `customer` can be linked to it: both are the same customer's.
+    fn customers(&self, customer: Option<Uuid>) -> bool {
+        self.party == "customer" && customer.is_some() && self.customer_id == customer
+    }
+}
+
+/// The contract an invoice bills under, for its e-invoice (B106, IBT-012 and BTAE-05): the contract of the same customer
+/// in the CRM that links the invoice, its title as the reference and its value when it is in the invoice's currency.
 pub(crate) async fn for_invoice(
     st: &AppState,
     ctx: &CompanyCtx,
     invoice: Uuid,
+    customer: Option<Uuid>,
     currency: &str,
 ) -> AppResult<Option<invoices::ContractRef>> {
     let linked = load_all(st, ctx)
         .await?
         .into_iter()
-        .find(|c| c.data.party == "customer" && c.data.invoice_ids.contains(&invoice));
+        .find(|c| c.data.customers(customer) && c.data.invoice_ids.contains(&invoice));
     Ok(linked.map(|c| invoices::ContractRef {
         reference: c.data.title.chars().take(100).collect(),
         value: c.data.value.filter(|_| c.data.currency.as_deref().unwrap_or("AED") == currency),
     }))
+}
+
+/// Drops the links of invoice `id`, now of `customer`, to the contracts of others, in the transaction that saves it.
+pub(crate) async fn unlink_others(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    customer: Option<Uuid>,
+) -> AppResult<()> {
+    let rows: Vec<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, data FROM contracts WHERE company_id = $1 ORDER BY id FOR UPDATE")
+            .bind(ctx.id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (contract, data) in rows {
+        let mut d: ContractData = open_doc(&ctx.dek, "contracts", contract, &data)?;
+        if d.customers(customer) || !d.invoice_ids.contains(&id) {
+            continue;
+        }
+        d.invoice_ids.retain(|i| *i != id);
+        sqlx::query("UPDATE contracts SET data = $2, updated_at = now() WHERE id = $1")
+            .bind(contract)
+            .bind(seal_doc(&ctx.dek, "contracts", contract, &d))
+            .execute(&mut *tx)
+            .await?;
+    }
+    Ok(())
 }
 
 async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Contract> {
@@ -217,6 +252,7 @@ fn blank(o: Option<String>) -> Option<String> {
 
 /// Applies the terms on top of `d` and validates the whole.
 async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn) -> AppResult<()> {
+    let linked = d.invoice_ids.clone();
     if let Some(x) = t.title {
         d.title = x.trim().to_string();
     }
@@ -301,10 +337,21 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
     if d.invoice_ids.len() > 200 || d.expense_ids.len() > 200 {
         e.add("invoice_ids", "too_many");
     }
-    for id in &d.invoice_ids {
-        if invoices::load(st, ctx, *id).await.is_err() {
-            e.add("invoice_ids", "invalid");
-            break;
+    // A contract and its invoices are one customer's: a link made now is refused otherwise, one from before the contract
+    // became another customer's goes.
+    let mut kept = Vec::new();
+    for id in d.invoice_ids.iter().take(200) {
+        match invoices::load(st, ctx, *id).await {
+            Ok(s) if d.customers(s.doc.input.customer_id) => kept.push(*id),
+            Ok(_) if linked.contains(id) => {}
+            Ok(_) => {
+                e.add("invoice_ids", "other_customer");
+                break;
+            }
+            Err(_) => {
+                e.add("invoice_ids", "invalid");
+                break;
+            }
         }
     }
     let all_expenses: Vec<Uuid> = if d.expense_ids.is_empty() {
@@ -315,7 +362,9 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
     if d.expense_ids.iter().any(|id| !all_expenses.contains(id)) {
         e.add("expense_ids", "invalid");
     }
-    e.finish()
+    e.finish()?;
+    d.invoice_ids = kept;
+    Ok(())
 }
 
 /// Plaintext dates the reminders read without a key.
@@ -687,11 +736,12 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
         },
         None => None,
     };
-    let inv_ids: Vec<Uuid> = invs.iter().map(|s| s.id).collect();
     let all = load_all(st, ctx).await?;
-    let (mut chosen, rest): (Vec<Contract>, Vec<Contract>) = all
-        .into_iter()
-        .partition(|c| c.data.invoice_ids.iter().any(|i| inv_ids.contains(i)) || req.contract_ids.contains(&c.id));
+    let linked = |c: &Contract| {
+        invs.iter().any(|s| c.data.customers(s.doc.input.customer_id) && c.data.invoice_ids.contains(&s.id))
+    };
+    let (mut chosen, rest): (Vec<Contract>, Vec<Contract>) =
+        all.into_iter().partition(|c| linked(c) || req.contract_ids.contains(&c.id));
     chosen.sort_by_key(|c| c.created_at);
     let customer_id = customer.as_ref().map(|c| c.id);
     let candidates: Vec<Value> = rest
@@ -717,7 +767,8 @@ pub async fn facts(st: &AppState, ctx: &CompanyCtx, req: &JustifyIn) -> AppResul
         .iter()
         .map(|s| {
             let totals = s.doc.totals();
-            json!({ "id": s.id, "number": s.number, "kind": s.kind, "issue_date": s.doc.input.issue_date,
+            json!({ "id": s.id, "customer_id": s.doc.input.customer_id, "number": s.number, "kind": s.kind,
+                         "issue_date": s.doc.input.issue_date,
                          "total": totals.tax_inclusive, "due": totals.due, "currency": s.doc.input.currency, "status": s.status })
         })
         .collect();

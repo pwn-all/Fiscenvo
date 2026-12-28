@@ -1634,6 +1634,23 @@ async fn self_billed_documents_from_customers_are_booked_as_sales() {
     }
     let multi = cn_xml.replace("SBCN-00001","SBCN-00011").replace("SB-00001","SB-A")
         .replace("</cac:BillingReference>", "</cac:BillingReference><cac:BillingReference><cac:InvoiceDocumentReference><cbc:ID>SB-B</cbc:ID></cac:InvoiceDocumentReference></cac:BillingReference>");
+    // The first invoice with another date than the one booked is not that invoice: nothing is settled.
+    let dated = "<cbc:ID>SB-A</cbc:ID><cbc:IssueDate>";
+    let (before, after) = multi.split_once(dated).expect("the credit note dates its invoice");
+    let odd = format!("{before}{dated}2020-01-01{}", &after[10..]).replace("SBCN-00011", "SBCN-00012");
+    let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":odd}))).await;
+    let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
+    let body = json!({"confirm":"Agreement extended","allow_duplicate":true});
+    let (status, err) = ceo.call("POST", &url, Some(body)).await;
+    assert_eq!(
+        (status, err["fields"]["credit_note.original_issue_date"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")),
+        "{err}"
+    );
+    for id in &booked {
+        let sale = ceo.ok("GET", &format!("{copper}/invoices/{id}"), None).await;
+        assert_eq!(num(&sale["totals"]["due"]), dec("2100"));
+    }
     let up = ceo.ok("POST", &format!("{copper}/inbound"), Some(json!({"xml":multi}))).await;
     let url = format!("{copper}/inbound/{}/convert", up["id"].as_str().unwrap());
     let done = ceo.ok("POST", &url, Some(json!({"confirm":"Agreement extended","allow_duplicate":true}))).await;

@@ -176,7 +176,8 @@ export const en = {
 	'err.source_forbidden': 'The token may not read this. Check its permissions in the other app.',
 	'err.source_error': 'The other app could not be read. Try again later.',
 	'err.invalid_state': 'This sign-in link expired. Start again.',
-	'err.access_denied': 'Access was not granted in the other app.'
+	'err.access_denied': 'Access was not granted in the other app.',
+	'crmi.problem.customer_ambiguous': 'Companies and people were left out because several customers here have their TRN or name',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -356,5 +357,6 @@ export const ar: Record<keyof typeof en, string> = {
 	'err.source_forbidden': 'قد لا تتمكن الرمز المميز من قراءة هذا. تحقق من أذوناته في التطبيق الآخر.',
 	'err.source_error': 'تعذر قراءة التطبيق الآخر. يرجى المحاولة مرة أخرى لاحقًا.',
 	'err.invalid_state': 'انتهت صلاحية رابط تسجيل الدخول هذا. حاول مرة أخرى.',
-	'err.access_denied': 'لم يتم منح حق الوصول في التطبيق الآخر.'
+	'err.access_denied': 'لم يتم منح حق الوصول في التطبيق الآخر.',
+	'crmi.problem.customer_ambiguous': 'تم استبعاد شركات وأشخاص لأن لدى عدة عملاء هنا رقم التسجيل الضريبي أو الاسم نفسه',
 };

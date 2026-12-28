@@ -436,7 +436,13 @@ export type EinvoiceStatus = 'not_sent' | 'queued' | 'submitted' | 'accepted' | 
 /** Where an e-invoice went: an ASP's live service, its test service, or the built-in sandbox (nothing leaves). */
 export type EinvoiceEnv = 'live' | 'test' | 'sandbox';
 /** Delivery to the buyer (corner 4) or reporting to the FTA (corner 5), as the provider said (docs/E-INVOICING.md). */
-export type EinvoiceTrack = { status: string; reference?: string; at?: string | null };
+export type EinvoiceTrack = {
+	status: string;
+	reference?: string;
+	at?: string | null;
+	/** What the provider says now against a report the FTA has taken; `status` stays `reported`. */
+	contradicted?: string;
+};
 export type EinvoiceState = {
 	status: EinvoiceStatus;
 	asp_ref?: string;
@@ -792,6 +798,8 @@ export type EinvoicingSettings = {
 
 // Phase 2 ------------------------------------------------------------------------------
 
+/** Corporate Tax tags of a purchase (expenses.rs `DEDUCTIBILITY`). */
+export const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
 export const EXPENSE_TREATMENTS = ['standard', 'zero', 'exempt', 'out_of_scope', 'reverse_charge', 'import_goods', 'margin_goods'] as const;
 export type ExpenseTreatment = (typeof EXPENSE_TREATMENTS)[number];
 /** What a purchase's input tax is used for (partial exemption, Executive Regulation Art. 55). */

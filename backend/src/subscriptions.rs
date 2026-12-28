@@ -54,11 +54,27 @@ pub struct Change {
     /// A mixed change makes both an invoice and a credit note.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub credit_id: Option<Uuid>,
+    /// The other credit notes of a change that takes back invoices issued at different exchange rates.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub more_credits: Vec<Uuid>,
+}
+
+impl Change {
+    fn documents(&self) -> impl Iterator<Item = Uuid> + '_ {
+        self.document_id.into_iter().chain(self.credit_id).chain(self.more_credits.iter().copied())
+    }
 }
 
 impl Subscription {
     pub(crate) fn adjustments_on(&self, date: Date) -> &[Adjustment] {
         if self.pending_on.as_deref().and_then(v::parse_date) == Some(date) { &self.pending } else { &[] }
+    }
+
+    /// Whether a difference still waits for an invoice of the schedule whose next run is `next`: one of a period that was
+    /// skipped is not billed any more.
+    pub(crate) fn waits(&self, next: Option<Date>) -> bool {
+        let on = self.pending_on.as_deref().and_then(v::parse_date);
+        !self.pending.is_empty() && next.is_none_or(|n| on.is_some_and(|d| d >= n))
     }
 
     /// The MRR on `day`: the last change on or before it.
@@ -71,7 +87,7 @@ impl Subscription {
         if document_id.is_none() && self.changes.last().is_some_and(|c| c.mrr == mrr) {
             return;
         }
-        self.changes.push(Change { date: date.to_string(), mrr, reason, document_id, credit_id: None });
+        self.changes.push(Change { date: date.to_string(), mrr, reason, document_id, ..Default::default() });
         self.changes.sort_by(|a, b| a.date.cmp(&b.date));
     }
 }
@@ -236,13 +252,14 @@ async fn change(
             first.adjustments.extend_from_slice(&sub.pending);
             invoices::validate(&first)?;
         } else if !parts.is_empty() {
-            documents = prorated(&st, &mut tx, &ctx, id, (&d.template, &sub.plan), parts, period.0).await?;
+            documents = prorated(&st, &mut tx, &ctx, id, (&d.template, &sub), parts, period).await?;
         }
     }
     let document = documents.first().copied();
     sub.record(date, mrr, req.reason, document);
-    if let Some(credit) = documents.get(1) {
-        sub.changes.last_mut().expect("recorded change").credit_id = Some(*credit);
+    if let Some((credit, more)) = documents.get(1..).and_then(<[Uuid]>::split_first) {
+        let change = sub.changes.iter_mut().rfind(|c| c.document_id == document).expect("recorded change");
+        (change.credit_id, change.more_credits) = (Some(*credit), more.to_vec());
     }
     d.subscription = Some(sub);
     for doc in &documents {
@@ -316,6 +333,76 @@ fn unavailable_period(parts: &[Adjustment]) -> AppError {
     }
 }
 
+/// The credit notes of a decrease (`parts`), its lines written by `line`: the period's changes were billed on invoices of
+/// their own, so a credit comes off the latest of them first and the period's own invoice last
+/// (`invoices::credits::spread`). One note names all invoices at one exchange rate (Executive Regulation Art. 60(1)(g)).
+async fn taken_back(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    sub: &Subscription,
+    own: &invoices::Stored,
+    parts: &[Adjustment],
+    (start, end): (Date, Date),
+    line: impl Fn(&Adjustment, Decimal) -> Line,
+) -> AppResult<Vec<InvoiceInput>> {
+    let mut docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
+    let made: Vec<Uuid> = sub.changes.iter().flat_map(Change::documents).collect();
+    // Credit notes of earlier changes still to be issued hold what they take back.
+    let mut order = 0;
+    for d in docs.iter_mut().filter(|d| !d.issued() && d.doc.input.credit() && made.contains(&d.id)) {
+        order += 1;
+        (d.status, d.doc.issued_at) = ("issued".into(), Some(format!("9999-{order:04}")));
+    }
+    let of_period = |c: &&Change| v::parse_date(&c.date).is_some_and(|d| start <= d && d <= end);
+    let billed = |id: &Uuid| {
+        docs.iter().any(|d| {
+            d.id == *id
+                && d.issued()
+                && d.kind == "invoice"
+                && d.doc.input.customer_id == own.doc.input.customer_id
+                && d.doc.input.currency == own.doc.input.currency
+        })
+    };
+    let ids: Vec<Uuid> = sub.changes.iter().rev().filter(of_period).filter_map(|c| c.document_id).collect();
+    let ids: Vec<Uuid> = ids.into_iter().filter(billed).chain([own.id]).collect();
+    let asked: Vec<(&str, Decimal)> =
+        parts.iter().map(|a| (a.tax_category.as_str(), a.amount.unwrap_or_default())).collect();
+    let shares = invoices::credits::spread(&docs, own.doc.input.customer_id, &ids, &asked).ok_or_else(|| {
+        AppError::conflict(
+            "credit_exceeds_period",
+            "The issued invoices of this period come to less than this change takes back: issue the invoice of the last \
+             change first, or change the plan without billing the difference",
+        )
+    })?;
+    let mut groups: Vec<(Vec<&invoices::Stored>, Vec<Decimal>)> = Vec::new();
+    for (id, taken) in shares {
+        let Some(doc) = docs.iter().find(|d| d.id == id) else { continue };
+        match groups.iter_mut().find(|(g, _)| g[0].doc.fx() == doc.doc.fx()) {
+            Some((of, sums)) => {
+                of.push(doc);
+                sums.iter_mut().zip(taken).for_each(|(sum, t)| *sum += t);
+            }
+            None => groups.push((vec![doc], taken)),
+        }
+    }
+    let reason = format!("{} · Change of plan for the period starting {start}", sub.plan);
+    let note = |(of, amounts): (Vec<&invoices::Stored>, Vec<Decimal>)| {
+        let lines = parts.iter().zip(amounts).filter(|(_, x)| !x.is_zero()).map(|(a, x)| line(a, x)).collect();
+        let mut input =
+            invoices::note_input(of[0], false, Some(lines), Some("DL8.61.1.C".into()), Some(reason.clone()));
+        if let Some(note) = &mut input.credit_note {
+            let others = of[1..].iter().map(|o| invoices::InvoiceRef {
+                invoice_id: Some(o.id),
+                number: o.original_number().unwrap_or_default(),
+                issue_date: o.doc.input.issue_date.clone(),
+            });
+            note.references = others.collect();
+        }
+        input
+    };
+    Ok(groups.into_iter().map(note).collect())
+}
+
 /// Increases and decreases need separate documents (VAT Decree-Law Art. 62).
 /// Save both with the plan so a failed credit cannot leave a stray invoice.
 async fn prorated(
@@ -323,10 +410,11 @@ async fn prorated(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
-    (t, plan): (&InvoiceInput, &str),
+    (t, sub): (&InvoiceInput, &Subscription),
     parts: Vec<Adjustment>,
-    start: Date,
+    period: (Date, Date),
 ) -> AppResult<Vec<Uuid>> {
+    let (plan, start) = (&sub.plan, period.0);
     let credit = parts.iter().any(|a| !a.charge);
     let unavailable = || unavailable_period(&parts);
     let invoice = crate::sales::period_invoice(tx, ctx, id, start).await?.ok_or_else(unavailable)?;
@@ -337,54 +425,50 @@ async fn prorated(
     {
         return Err(unavailable());
     }
+    let (more, less): (Vec<Adjustment>, Vec<Adjustment>) = parts.into_iter().partition(|a| a.charge);
+    let line = |a: &Adjustment, amount: Decimal| Line {
+        description: format!("{plan} · {}", a.reason.as_deref().unwrap_or_default()),
+        item_type: "S".into(),
+        quantity: Decimal::ONE,
+        unit_code: "C62".into(),
+        unit_price: amount,
+        tax_category: a.tax_category.clone(),
+        exemption_code: a.exemption_code.clone(),
+        ..Default::default()
+    };
+    let mut inputs = Vec::new();
+    if !more.is_empty() {
+        let lines = more.iter().map(|a| line(a, a.amount.unwrap_or_default())).collect();
+        inputs.push(InvoiceInput {
+            customer_id: t.customer_id,
+            issue_date: invoices::today().to_string(),
+            currency: t.currency.clone(),
+            exchange_rate: t.exchange_rate,
+            transaction_flags: t.transaction_flags.clone(),
+            // A summary keeps the original supply's date and covered period.
+            supply_date: orig.doc.input.supply_date.clone().filter(|_| t.flag(crate::pint_ae::FLAG_SUMMARY)),
+            period_start: orig
+                .doc
+                .input
+                .period_start
+                .clone()
+                .filter(|_| t.transaction_flags.as_bytes().get(3) == Some(&b'1')),
+            period_end: orig
+                .doc
+                .input
+                .period_end
+                .clone()
+                .filter(|_| t.transaction_flags.as_bytes().get(3) == Some(&b'1')),
+            payment_means: t.payment_means.clone(),
+            lines,
+            ..Default::default()
+        });
+    }
+    if !less.is_empty() {
+        inputs.extend(taken_back(&mut *tx, ctx, sub, &orig, &less, period, line).await?);
+    }
     let mut documents = Vec::new();
-    for charge in [true, false] {
-        let lines: Vec<Line> = parts
-            .iter()
-            .filter(|a| a.charge == charge)
-            .map(|a| Line {
-                description: format!("{plan} · {}", a.reason.as_deref().unwrap_or_default()),
-                item_type: "S".into(),
-                quantity: Decimal::ONE,
-                unit_code: "C62".into(),
-                unit_price: a.amount.unwrap_or_default(),
-                tax_category: a.tax_category.clone(),
-                exemption_code: a.exemption_code.clone(),
-                ..Default::default()
-            })
-            .collect();
-        if lines.is_empty() {
-            continue;
-        }
-        let input = if charge {
-            InvoiceInput {
-                customer_id: t.customer_id,
-                issue_date: invoices::today().to_string(),
-                currency: t.currency.clone(),
-                exchange_rate: t.exchange_rate,
-                transaction_flags: t.transaction_flags.clone(),
-                // A summary keeps the original supply's date and covered period.
-                supply_date: orig.doc.input.supply_date.clone().filter(|_| t.flag(crate::pint_ae::FLAG_SUMMARY)),
-                period_start: orig
-                    .doc
-                    .input
-                    .period_start
-                    .clone()
-                    .filter(|_| t.transaction_flags.as_bytes().get(3) == Some(&b'1')),
-                period_end: orig
-                    .doc
-                    .input
-                    .period_end
-                    .clone()
-                    .filter(|_| t.transaction_flags.as_bytes().get(3) == Some(&b'1')),
-                payment_means: t.payment_means.clone(),
-                lines,
-                ..Default::default()
-            }
-        } else {
-            let reason = Some(format!("{plan} · Change of plan for the period starting {start}"));
-            invoices::note_input(&orig, false, Some(lines), Some("DL8.61.1.C".into()), reason)
-        };
+    for input in inputs {
         documents.push(invoices::insert_generated(st, ctx, tx, input, None).await?);
     }
     Ok(documents)

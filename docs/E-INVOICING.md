@@ -938,6 +938,8 @@ free [sandbox](https://docs.acubeapi.com/documentation/gov-ae/environments/sandb
   `accepted`, `rejected` as A-Cube says, anything else pending. Reporting: A-Cube sends no event for tax
   reporting and keeps it apart from the document's status, so Fiscenvo asks for the Tax Data Document
   (`GET /invoices/{uuid}/tdd`) until it is there: then *reported*, and the TDD is kept in the [record](#records).
+  Reporting is pending from the hand-over on, also when the buyer's ASP has accepted the document already. An answer
+  with another document's `uuid` is an error (`424`) and changes nothing.
   Only an XML document counts as the TDD: a proxy's or firewall's page in its place (HTML, even with `200`)
   leaves reporting pending, and a `401` there signs in again, as on any other call.
 - **Received documents** (Settings → E-invoicing, *Bring in the e-invoices the provider receives for you*):
@@ -979,7 +981,7 @@ L.L.C. Its UAE API is public
   retrying, so it stays *submitted*); the first live errors are shown. Each track is kept too: delivery
   `delivered` (the recipient's Message Level Status: accepted), `failed` and settled (rejected),
   `not_required`; reporting `reported` (with `reporting_reference` when Flick gives one), `failed` and settled,
-  `not_required`; anything else pending. An answer without a status (a proxy's
+  `not_required`; anything else pending. An answer about another document or without a status (a proxy's
   page, a cut-off body) is an error (`424`) and the stored state stays. `400` on submit → *rejected* with the
   rule ids.
 - **Test**: `GET /v1/participants/{participant}`.
@@ -1184,6 +1186,11 @@ tax data to the FTA (corner 5), and forwards the FTA's confirmation (Guidelines 
 | ----- | ------ |
 | Delivered to the buyer | `pending`, `delivered`, `accepted` (the buyer's ASP's Message Level Status), `rejected`, `not_required` (a predefined endpoint 9900000097–99: reported only, no buyer to deliver to) |
 | Reported to the FTA | `pending`, `reported` (with the FTA's reference when the provider gives one), `failed`, `not_required` |
+
+What the FTA has taken stays known: once *reported*, a later answer changes neither that nor the reference, the document
+counts as transmitted, and it is neither corrected nor sent again under its number. When the provider says otherwise
+later, its word is kept beside it (`reporting.contradicted`) and shown on the invoice: ask the provider, and correct an error
+with a credit note.
 
 Unknown stays unknown: a provider that does not say shows *Not stated by the provider*. Two days after a
 document was sent without a confirmed report it shows *Unconfirmed*, and the VAT return lists sent documents

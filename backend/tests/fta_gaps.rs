@@ -813,6 +813,35 @@ async fn imported_and_restored_duplicate_purchases() {
     assert_eq!((r["created"]["expenses"].as_u64(), r["skipped"].as_u64()), (Some(0), Some(6)), "{r}");
 }
 
+/// Two receipts without a number, alike but for the currency, are two purchases: USD 100 at 3.6725 and AED 100 come to
+/// 467.25. One alike in everything is asked about and comes in when the user says that both are right.
+#[tokio::test]
+async fn receipts_without_a_number_are_told_apart_by_currency() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let mut usd = expense("2026-03-01", "Taxi", None, None);
+    (usd["net_amount"], usd["vat_amount"], usd["treatment"]) = (json!("100"), json!("0"), json!("zero"));
+    let aed = usd.clone();
+    (usd["currency"], usd["exchange_rate"]) = (json!("USD"), json!("3.6725"));
+    b.ok("POST", &format!("{base}/expenses"), Some(usd)).await;
+    let import = format!("{base}/import/expenses");
+    let done = b.ok("POST", &import, Some(json!({ "rows": [aed] }))).await;
+    assert_eq!((done["created"]["expenses"].as_u64(), done["skipped"].as_u64()), (Some(1), Some(0)), "{done}");
+    let total = async |b: &mut Browser| -> rust_decimal::Decimal {
+        let list = b.ok("GET", &format!("{base}/expenses"), None).await;
+        list.as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["totals"]["total_aed"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap())
+            .sum()
+    };
+    assert_eq!(total(&mut b).await, "467.25".parse().unwrap());
+    let again = b.ok("POST", &import, Some(json!({ "rows": [aed, aed], "dry_run": true }))).await;
+    assert_eq!(again["duplicates"], json!([{ "row": 0, "date": "2026-03-01" }, { "row": 1, "date": "2026-03-01" }]));
+    let both = b.ok("POST", &import, Some(json!({ "rows": [aed], "allow_duplicates": [0] }))).await;
+    assert_eq!(both["created"]["expenses"], 1, "{both}");
+    assert_eq!(total(&mut b).await, "567.25".parse().unwrap());
+}
+
 async fn download(b: &Browser, path: &str) -> Vec<u8> {
     let res = tower::ServiceExt::oneshot(b.app.clone(), b.request("GET", path, "", true)).await.unwrap();
     assert_eq!(res.status(), StatusCode::OK, "{path}");

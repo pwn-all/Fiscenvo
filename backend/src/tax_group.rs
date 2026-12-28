@@ -2317,6 +2317,7 @@ struct Member {
     id: Uuid,
     name: String,
     trn: Option<String>,
+    identity: consolidation::Identity,
     ctx: CompanyCtx,
     profile: corporate_tax::Profile,
     settings: Option<filings::Settings>,
@@ -2342,6 +2343,7 @@ async fn member(st: &AppState, auth: &Auth, id: Uuid) -> AppResult<Member> {
         id,
         name: company.display_name().to_string(),
         trn: company.trn.clone(),
+        identity: consolidation::Identity::of(&company),
         profile: corporate_tax::load_profile(st, &ctx).await?,
         settings: filings::settings(&st.db, id).await?,
         ctx,
@@ -3418,7 +3420,7 @@ struct OpenEnv<'a> {
     rd_projects: Vec<Vec<Uuid>>,
     books: Vec<Books>,
     postings: Vec<Vec<Posting>>,
-    trns: Vec<Option<String>>,
+    ids: Vec<consolidation::Identity>,
     cached_elim: Option<(Vec<Option<Date>>, consolidation::Eliminations)>,
     origins: HashMap<(Uuid, Date), Date>,
     /// `left_out` by the period's first day.
@@ -3482,7 +3484,7 @@ impl<'a> OpenEnv<'a> {
             books.push(Books::load(st, &m.ctx).await?);
         }
         let postings: Vec<Vec<Posting>> = books.iter().map(|b| b.group_postings(Basis::Accrual)).collect();
-        let trns: Vec<Option<String>> = all_ms.iter().map(|m| m.trn.clone()).collect();
+        let ids = all_ms.iter().map(|m| m.identity.clone()).collect();
         Ok(Self {
             all_ms,
             parent,
@@ -3493,7 +3495,7 @@ impl<'a> OpenEnv<'a> {
             rd_projects,
             books,
             postings,
-            trns,
+            ids,
             cached_elim: None,
             origins: HashMap::new(),
             cached_left: HashMap::new(),
@@ -3520,10 +3522,10 @@ impl<'a> OpenEnv<'a> {
             return Ok(None);
         }
         let books: Vec<_> = at.iter().map(|&k| (&self.all_ms[k].ctx, &self.books[k])).collect();
-        let trns: Vec<Option<String>> = at.iter().map(|&k| self.trns[k].clone()).collect();
+        let known: Vec<_> = at.iter().map(|&k| self.ids[k].clone()).collect();
         let since: Vec<Option<Date>> =
             ids.iter().map(|id| self.tg.stay_of(*id, self.companies, p.start, p.end)).collect();
-        let out = consolidation::eliminations(st, &books, &trns, Basis::Accrual, &since, p.end).await?;
+        let out = consolidation::eliminations(st, &books, &known, Basis::Accrual, &since, p.end).await?;
         let ms: Vec<&Member> = at.iter().map(|&k| self.all_ms[k]).collect();
         Ok(Some(transfers(&ms, out.held)))
     }
@@ -3596,12 +3598,12 @@ impl<'a> OpenEnv<'a> {
         let left_out = self.left_out(st, &p).await?;
         if self.cached_elim.as_ref().is_none_or(|(s, _)| s != &stays_now) {
             let active_books: Vec<_> = active_idx.iter().map(|&k| (&self.all_ms[k].ctx, &self.books[k])).collect();
-            let active_trns: Vec<Option<String>> = active_idx.iter().map(|&k| self.trns[k].clone()).collect();
+            let active_ids: Vec<_> = active_idx.iter().map(|&k| self.ids[k].clone()).collect();
             let active_since: Vec<Option<Date>> = active_idx.iter().map(|&k| stays_now[k]).collect();
             let raw = consolidation::eliminations(
                 st,
                 &active_books,
-                &active_trns,
+                &active_ids,
                 Basis::Accrual,
                 &active_since,
                 self.elim_end,
@@ -4686,11 +4688,11 @@ async fn group_schedule(st: &AppState, auth: &Auth, l: &Loaded, p: &Period) -> A
     for m in &ms {
         books.push(Books::load(st, &m.ctx).await?);
     }
-    let trns: Vec<Option<String>> = ms.iter().map(|m| m.trn.clone()).collect();
+    let ids: Vec<_> = ms.iter().map(|m| m.identity.clone()).collect();
     let (mut pnl, mut position) = (BTreeMap::new(), BTreeMap::new());
     let mut employees = Decimal::ZERO;
     let members: Vec<_> = ms.iter().map(|m| &m.ctx).zip(&books).collect();
-    let group = consolidation::eliminations(st, &members, &trns, Basis::Accrual, &since, p.end).await?;
+    let group = consolidation::eliminations(st, &members, &ids, Basis::Accrual, &since, p.end).await?;
     for (i, (m, b)) in ms.iter().zip(&books).enumerate() {
         let mut postings = b.group_postings(Basis::Accrual);
         postings.extend_from_slice(&group.adjustments[i]);

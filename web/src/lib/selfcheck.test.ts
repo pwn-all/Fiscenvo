@@ -3477,3 +3477,31 @@ test('Only hourly work bills its hours', () => {
 test('A line of a purchase order shows what its total counts', () => {
 	assert.equal(fmtCents(lineNet({ quantity: '1', unit_price: '1.005' })), '1.01', 'half a fils up, as the server');
 });
+
+import { convertChoices, keptForm, keptInput, needsReason, unreadable, type InboundDetail, type Kept } from './inbound.ts';
+
+test('A purchase preview is asked for with all that the form says', () => {
+	const typed = { category: '', treatment: '', exchange_rate: '3.67', customs: 'reverse_charge', import_value: '', currency: '' };
+	const doc = { status: 'ready', parsed: { currency: 'USD', exchange_rate: '3.67' } } as InboundDetail;
+	assert.deepEqual(convertChoices(typed, doc), {}, 'the document’s own rate');
+	assert.deepEqual(convertChoices({ ...typed, exchange_rate: '3.68' }, doc), { exchange_rate: '3.68' });
+	assert.deepEqual(convertChoices({ ...typed, exchange_rate: '3.' }, doc), {}, 'still being typed');
+	assert.deepEqual([unreadable(typed), unreadable({ ...typed, exchange_rate: '3.6x' }), unreadable({ ...typed, exchange_rate: '' })], [false, true, false]);
+	assert.deepEqual([needsReason(doc), needsReason({ ...doc, totals_match: false }), needsReason({ ...doc, blocking: ['payable'] })], [false, true, true]);
+	const goods = { ...typed, treatment: 'import_goods', import_value: '12,000' };
+	assert.deepEqual(convertChoices(goods, doc), { treatment: 'import_goods', import_value: '12000' });
+	assert.deepEqual(convertChoices({ ...goods, customs: 'suspended' }, doc), { treatment: 'import_goods', customs: 'suspended' });
+	assert.deepEqual(convertChoices({ ...goods, treatment: 'zero' }, doc), { treatment: 'zero' });
+	// A currency is said only where the document leaves it open; a sale raised by the customer takes no purchase options.
+	const open = { ...doc, currency_unsure: true, parsed: { currency: 'AED' } } as InboundDetail;
+	assert.deepEqual(convertChoices({ ...typed, currency: 'USD', exchange_rate: '3.6725' }, open), { currency: 'USD', exchange_rate: '3.6725' });
+	assert.deepEqual(convertChoices({ ...typed, currency: 'USD' }, doc), {});
+	assert.deepEqual(convertChoices({ ...typed, category: 'rent' }, { ...doc, raised_by_buyer: true }), {});
+});
+
+test('What an expected bill passes on comes back from the form as it was', () => {
+	const line = { category: 'software', account: null, project_id: null, dims: { branch: 'dxb' }, deductibility: null, attribution: 'residual', recoverable_percent: '60', employee_benefit: null };
+	const kept: Kept = { service_start: '2027-01-01', service_end: '2027-12-31', project_id: null, dims: {}, private_percent: '0', connected_person: false, intended_payment_method: null, custom_fields: {}, lines: [line] };
+	assert.equal(keptForm(kept).lines[0]!.account, '');
+	assert.deepEqual(keptInput(keptForm(kept)), kept);
+});

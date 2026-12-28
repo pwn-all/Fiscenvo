@@ -763,18 +763,25 @@ impl Builder {
         self.done.insert((kind.to_string(), key.clone()), target);
         self.records.push((kind, key, target));
     }
-    /// An existing customer with the same TRN or name, or a new one.
-    fn customer(&mut self, d: CustomerData) -> Uuid {
-        if let Some(id) = self.index.find(&d) {
-            self.count("customers_matched");
-            return id;
+    /// An existing customer with the same TRN or name, or a new one; none when several fit.
+    fn customer(&mut self, d: CustomerData) -> Option<Uuid> {
+        match self.index.find(&d) {
+            Ok(None) => {}
+            Ok(Some(id)) => {
+                self.count("customers_matched");
+                return Some(id);
+            }
+            Err(_) => {
+                self.problem("customer_ambiguous");
+                return None;
+            }
         }
         let id = Uuid::now_v7();
         self.index.add(&d, id);
         self.live.insert(id);
         self.customers.push((id, d));
         self.count("customers");
-        id
+        Some(id)
     }
     /// A company named in a contact or deal without its own record: an existing customer, or a new one.
     fn company(&mut self, name: &str) -> Option<Uuid> {
@@ -792,7 +799,7 @@ impl Builder {
             legal_name: Some(name.clone()),
             ..Default::default()
         };
-        let id = self.customer(finish(d, ""));
+        let id = self.customer(finish(d, ""))?;
         self.account_names.add(&name, id);
         Some(id)
     }
@@ -1272,7 +1279,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
             x.problem("account_without_name");
             continue;
         };
-        let id = x.customer(d);
+        let Some(id) = x.customer(d) else { continue };
         x.accounts.insert(a.id.trim().to_string(), id);
         x.account_names.add(&a.name, id);
         x.remember("account", k, id);
@@ -1356,7 +1363,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
                 d.address.city = cut(&c.city, 100);
                 d.address.region = opt(&cut(&c.region, 100));
                 d.address.postal_code = opt(&cut(&c.postal_code, 20));
-                x.customer(finish(d, &c.country))
+                match x.customer(finish(d, &c.country)) {
+                    Some(id) => id,
+                    None => continue,
+                }
             }
         };
         register(&mut x, id);

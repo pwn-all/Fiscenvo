@@ -602,27 +602,87 @@ fn too_many(rows: usize) -> AppResult<()> {
     if rows > MAX_ROWS { Err(AppError::field("rows", "too_long")) } else { Ok(()) }
 }
 
-pub(crate) struct CustomerIndex {
-    trns: HashMap<String, Uuid>,
-    names: HashMap<String, Uuid>,
+/// The customers an import finds its contacts among. Members of a VAT group share its TRN, each with a TIN of its own
+/// (MoF e-invoicing guidelines §13.2), so a TRN alone names a customer only where one registration is one company.
+#[derive(Default)]
+pub(crate) struct CustomerIndex(Vec<Known>);
+
+struct Known {
+    id: Uuid,
+    trn: Option<String>,
+    /// Its own TIN, when it is not the first digits of its TRN.
+    tin: Option<String>,
+    names: [String; 2],
+    /// Planned by this import, not here yet.
+    new: bool,
+}
+
+fn member_tin(d: &CustomerData) -> Option<&str> {
+    d.tin.as_deref().filter(|tin| d.trn.as_deref().is_none_or(|trn| !trn.starts_with(tin)))
 }
 
 impl CustomerIndex {
     pub(crate) fn new(existing: &[Customer]) -> Self {
-        let mut idx = Self { trns: HashMap::new(), names: HashMap::new() };
+        let mut idx = Self::default();
         for c in existing {
             idx.add(&c.data, c.id);
         }
+        idx.0.iter_mut().for_each(|c| c.new = false);
         idx
     }
+
     pub(crate) fn add(&mut self, d: &CustomerData, id: Uuid) {
-        if let Some(t) = &d.trn {
-            self.trns.insert(t.clone(), id);
-        }
-        self.names.insert(d.name.to_lowercase(), id);
+        let names = [v::fold(&d.name), v::fold(d.legal_name())];
+        self.0.push(Known { id, trn: d.trn.clone(), tin: member_tin(d).map(str::to_string), names, new: true });
     }
-    pub(crate) fn find(&self, d: &CustomerData) -> Option<Uuid> {
-        d.trn.as_ref().and_then(|t| self.trns.get(t)).or_else(|| self.names.get(&d.name.to_lowercase())).copied()
+
+    /// The customer `d` is: by its TIN, else by its name among those of its TRN, else (a registration known once, as a
+    /// company of its own) by the TRN, else by its name. `422 contact: several_customers` when several fit. Two names
+    /// with one TRN in the import itself stay two customers.
+    pub(crate) fn find(&self, d: &CustomerData) -> AppResult<Option<Uuid>> {
+        let several = || AppError::field("contact", "several_customers");
+        let one = |found: Vec<&Known>| match found.as_slice() {
+            [] => Ok(None),
+            [c] => Ok(Some(c.id)),
+            _ => Err(several()),
+        };
+        let name = v::fold(&d.name);
+        let named = |c: &&Known| c.names.contains(&name);
+        let mut same: Vec<&Known> = self.0.iter().filter(|c| d.trn.is_some() && c.trn == d.trn).collect();
+        if !same.is_empty() {
+            if let Some(tin) = member_tin(d) {
+                let exact: Vec<&Known> = same.iter().copied().filter(|c| c.tin.as_deref() == Some(tin)).collect();
+                match exact.as_slice() {
+                    [] => same.retain(|c| c.tin.is_none()), // the others are other members
+                    [c] => return Ok(Some(c.id)),
+                    _ => {
+                        return one(exact.into_iter().filter(named).collect())
+                            .and_then(|c| c.map(Some).ok_or_else(several));
+                    }
+                }
+            }
+            let by_name: Vec<&Known> = same.iter().copied().filter(named).collect();
+            return match (by_name.as_slice(), same.as_slice()) {
+                ([_, ..], _) => one(by_name),
+                (_, [c]) if c.tin.is_none() && !c.new => Ok(Some(c.id)),
+                (_, all) if all.iter().all(|c| c.new) => Ok(None),
+                _ => Err(several()),
+            };
+        }
+        // By the name it goes by here first: a legal name can be another customer's trading name.
+        let shown: Vec<&Known> = self.0.iter().filter(|c| c.names[0] == name).collect();
+        one(shown)
+    }
+
+    /// Another customer has the TRN and is no other member of a VAT group (`customers::refuse_same_trn`).
+    fn has_trn(&self, d: &CustomerData) -> bool {
+        let other = |c: &Known| c.tin.is_some() && member_tin(d).is_some() && c.tin.as_deref() != member_tin(d);
+        d.trn.is_some() && self.0.iter().any(|c| c.trn == d.trn && !other(c))
+    }
+
+    /// The customer `id` goes by another name here than `name`: it was found by its registration.
+    pub(crate) fn renamed(&self, id: Uuid, name: &str) -> bool {
+        self.0.iter().any(|c| c.id == id && !c.names.contains(&v::fold(name)))
     }
 }
 
@@ -913,12 +973,15 @@ impl<T> Documents<T> {
     }
 }
 
-/// Supplier, document and date. Without a document number, the amounts and the description stand in for
+/// Supplier, document and date. Without a document number, the amounts, their currency and the description stand in for
 /// it: two different receipts from one supplier on one day are not duplicates.
 fn expense_key(d: &ExpenseData) -> ExpenseKey {
     let document = match d.document_number.as_deref().filter(|n| !n.is_empty()) {
         Some(n) => n.to_lowercase(),
-        None => format!("{}|{}|{}", d.net_amount.normalize(), d.vat_amount.normalize(), d.description.to_lowercase()),
+        None => {
+            let (net, vat) = (d.net_amount.normalize(), d.vat_amount.normalize());
+            format!("{} {net}|{vat}|{}", d.currency, d.description.to_lowercase())
+        }
     };
     (
         d.supplier_trn.clone().unwrap_or_else(|| d.supplier_name.to_lowercase()),
@@ -939,7 +1002,7 @@ pub(crate) async fn insert_customers(
 ) -> AppResult<()> {
     if !rows.is_empty() {
         let here = CustomerIndex::new(&customers::lock_all(&mut *tx, ctx).await?);
-        if rows.iter().any(|(_, d)| here.find(d).is_some()) {
+        if rows.iter().any(|(_, d)| !matches!(here.find(d), Ok(None))) {
             return Err(AppError::conflict("conflict", "Customers were added meanwhile: check the import again"));
         }
     }
@@ -1022,17 +1085,24 @@ async fn import_customers(
         };
         match parsed {
             Err(e) => report.error("customers", i, e),
-            Ok(d) => rows.push(d),
+            Ok(d) => rows.push((i, d)),
         }
     }
     // A concurrent import of the same file waits, then finds the customers of the first one.
     let write = if req.dry_run { None } else { Some(ctx.begin_exclusive(&st.db).await?) };
     let mut index = CustomerIndex::new(&customers::load_all(&st.db, &ctx).await?);
     let mut valid = Vec::new();
-    for d in rows {
-        if index.find(&d).is_some() {
-            report.skipped += 1;
-            continue;
+    for (i, d) in rows {
+        match index.find(&d) {
+            Err(e) => {
+                report.error("customers", i, e);
+                continue;
+            }
+            Ok(None) if !index.has_trn(&d) => {}
+            Ok(_) => {
+                report.skipped += 1;
+                continue;
+            }
         }
         let id = Uuid::now_v7();
         index.add(&d, id);
@@ -1160,20 +1230,24 @@ async fn import_expenses(
     for e in &existing {
         documents.add(&e.data, json!({ "date": e.data.date }));
     }
-    let mut seen: HashSet<_> = existing.iter().map(|e| expense_key(&e.data)).collect();
+    let mut receipts: HashMap<_, _> =
+        existing.iter().map(|e| (expense_key(&e.data), json!({ "date": e.data.date }))).collect();
     let (mut valid, mut duplicates) = (Vec::new(), Vec::new());
     for (i, d, date) in rows {
-        if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
+        let earlier = if d.document_number.as_deref().is_some_and(|n| !n.trim().is_empty()) {
             // As in manual entry: the same supplier document on any date waits for the user's confirmation.
             let earlier = documents.find(&d).cloned();
             documents.add(&d, json!({ "of_row": i }));
-            if let Some(mut at) = earlier.filter(|_| !req.allow_duplicates.contains(&i)) {
-                at["row"] = json!(i);
-                duplicates.push(at);
-                report.skipped += 1;
-                continue;
-            }
-        } else if !seen.insert(expense_key(&d)) {
+            earlier
+        } else {
+            // A receipt without a number that is like another one: the user says when both are right.
+            let earlier = receipts.get(&expense_key(&d)).cloned();
+            receipts.entry(expense_key(&d)).or_insert_with(|| json!({ "of_row": i }));
+            earlier
+        };
+        if let Some(mut at) = earlier.filter(|_| !req.allow_duplicates.contains(&i)) {
+            at["row"] = json!(i);
+            duplicates.push(at);
             report.skipped += 1;
             continue;
         }
@@ -1386,11 +1460,15 @@ async fn import_backup(
             Err(e) => report.error("customers", i, e),
             Ok(d) => {
                 let id = match index.find(&d) {
-                    Some(existing) => {
+                    Err(e) => {
+                        report.error("customers", i, e);
+                        continue;
+                    }
+                    Ok(Some(existing)) => {
                         report.skipped += 1;
                         existing
                     }
-                    None => {
+                    Ok(None) => {
                         let id = Uuid::now_v7();
                         index.add(&d, id);
                         new_customers.push((id, d));
@@ -1948,6 +2026,51 @@ mod tests {
         let mut d: ExpenseData = serde_json::from_value(grouped[0].1.clone()).unwrap();
         d.normalize();
         assert_eq!((d.net_amount.to_string(), d.lines.len()), ("1500".to_string(), 2));
+    }
+
+    #[test]
+    fn members_of_a_vat_group_are_told_apart() {
+        let customer = |name: &str, tin: Option<&str>| {
+            let mut d = CustomerData {
+                name: name.into(),
+                legal_name: Some(name.into()),
+                trn: Some("100123456700003".into()),
+                tin: tin.map(str::to_string),
+                ..Default::default()
+            };
+            d.normalize();
+            d
+        };
+        let here = |list: &[(Uuid, CustomerData)]| {
+            let list = list.iter().map(|(id, data)| Customer {
+                id: *id,
+                data: data.clone(),
+                created_at: String::new(),
+                updated_at: String::new(),
+            });
+            CustomerIndex::new(&list.collect::<Vec<_>>())
+        };
+        let (oasis, palm) = (Uuid::from_u128(1), Uuid::from_u128(2));
+        let mut index =
+            here(&[(oasis, customer("Oasis", Some("1111111111"))), (palm, customer("Palm", Some("1222222222")))]);
+        assert_eq!(index.find(&customer("oasis ", None)).unwrap(), Some(oasis), "by name");
+        assert_eq!(index.find(&customer("Palm Trading", Some("1222222222"))).unwrap(), Some(palm), "by TIN");
+        assert!(index.find(&customer("Dana", None)).is_err(), "either of them, or a third");
+        assert_eq!(index.find(&customer("Dana", Some("1333333333"))).unwrap(), None, "a third member");
+        index.add(&customer("Dana", Some("1333333333")), Uuid::from_u128(3));
+        assert_eq!(index.find(&customer("Dana", None)).unwrap(), Some(Uuid::from_u128(3)));
+        // One company of its own, spelled otherwise; two names in one file are two customers.
+        let mut index = here(&[(oasis, customer("Oasis", None))]);
+        assert_eq!(index.find(&customer("Oasis LLC", None)).unwrap(), Some(oasis));
+        assert!(index.renamed(oasis, "Oasis LLC") && !index.renamed(oasis, "OASIS"));
+        index = CustomerIndex::default();
+        index.add(&customer("Oasis", None), oasis);
+        assert_eq!(index.find(&customer("Palm", None)).unwrap(), None);
+        assert!(index.has_trn(&customer("Palm", None)));
+        // Two customers of one name and no TRN to tell them apart.
+        let plain = |name: &str| CustomerData { name: name.into(), ..Default::default() };
+        let index = here(&[(oasis, plain("Oasis")), (palm, plain("Oasis"))]);
+        assert!(index.find(&plain("Oasis")).is_err());
     }
 
     #[test]

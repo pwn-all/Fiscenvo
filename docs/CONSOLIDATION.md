@@ -64,6 +64,10 @@ company taken out of it before then that a return marked filed names gets its re
 - an issued invoice or credit note of member A whose customer TRN is member B's TRN is a sale to B;
 - an expense of member B whose supplier TRN is member A's TRN is a purchase from A.
 
+Members of a VAT group can carry one TRN on their profiles. Of several members with a document's TRN, the one with the
+customer's TIN is meant, else the one of its name (legal or trade name). A document that tells neither is removed all the
+same, as trade with the first of them.
+
 A member without a TRN cannot be matched. The report lists it (`no_trn`), and its trade is not
 removed.
 
@@ -142,8 +146,8 @@ inbox, as a received e-invoice with the seller's number, lines and VAT, to revie
 request, or one for a document the buyer already holds, is refused (`409 already_mirrored`), and the provider's
 copy arriving later with the same invoice UUID joins the draft instead of adding one. It needs the accountant role
 (and access to accounting, sales and purchases) in every company, and write access to purchases in the buyer.
-Members that share a VAT group TRN on their profiles cannot be told apart: keep each member's own TRN on its
-profile ([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)).
+Members that share a VAT group TRN are told apart by TIN, else by name; `422 buyer: ambiguous` when neither says which
+([TAX-FILING.md → VAT groups](TAX-FILING.md#vat-groups)).
 
 **When the two sides differ.**
 
@@ -230,8 +234,8 @@ The web app exports each report as CSV.
 
 ## Limits
 
-- **TRN only.** Matching uses the TRN, not names or e-invoice identifiers. Members whose profiles carry their VAT
-  group's TRN share it, so their trade is attributed to the first other member with that TRN.
+- **By TRN.** Only a document with a member's TRN is matched. Purchases carry no supplier TIN: between members that
+  share a TRN the supplier's name decides.
 - **Full consolidation only.** There are no minority interests, equity method or ownership
   percentages: every member counts 100%.
 - **Share capital and investments in subsidiaries are not eliminated.** If the parent records its

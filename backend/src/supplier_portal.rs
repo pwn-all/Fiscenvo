@@ -91,6 +91,7 @@ struct Books {
     orders: Vec<Po>,
     bills: Vec<BillRow>,
     batches: Vec<Batch>,
+    suppliers: Vec<Profile>,
 }
 
 async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
@@ -101,6 +102,7 @@ async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
         orders: purchasing::load_all(st, ctx).await?,
         bills: supplier_payments::linked_bills(st, ctx).await?,
         batches: supplier_payments::load_batches(st, ctx).await?,
+        suppliers: suppliers::load_all(st, ctx).await?,
     })
 }
 
@@ -114,7 +116,7 @@ struct Snapshot {
 /// One supplier's page: only its own orders, bills and payments ever enter it.
 fn snapshot(b: &Books, p: &Profile, answered: &HashSet<Uuid>) -> Snapshot {
     let d = &p.data;
-    let mine = |trn: Option<&str>, name: &str| d.is(trn, name);
+    let mine = |trn: Option<&str>, name: &str| p.has(&b.suppliers, trn, name);
     let (mut orders, mut open, mut billable) = (Vec::new(), Vec::new(), Vec::new());
     for o in b
         .orders

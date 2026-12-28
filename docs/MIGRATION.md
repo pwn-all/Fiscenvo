@@ -13,7 +13,7 @@ messenger assistant cannot. (The CSV mapping in the same tab remains for spreads
 | ---------------- | ---- |
 | Chart of accounts | Each account maps to one of ours: suggested by name and type, changeable in the wizard. "New account" adds a custom account with the source name and a free code in the right range. The receivables and payables control accounts stay on 1100 and 2000: later payments of the open documents clear those, so another target (a new account included) blocks the import. Our bank accounts' codes (1010, 1011, …) are targets too. |
 | Trial balance at the cut-over | **One opening journal** dated on the cut-over, posted to the mapped accounts. More than 99 accounts split into several journals that balance through account 3999 "Opening balance clearing" (net zero). A rounding difference up to AED 1 goes to 3999; a larger one blocks the import. A trial balance that cannot be read (or comes back empty while there are open documents) blocks the import. A cut-over in a filed VAT period or in closed books is refused at import (`409 period_locked`). |
-| Contacts | Customers (matched on TRN, then name; existing ones are reused). Suppliers stay as names on their bills. |
+| Contacts | Customers (existing ones are reused: matched on the name among those with the TRN, else on a TRN only one customer has, else on the name). Members of a VAT group share a TRN: a contact that fits several customers blocks the import until the right customer has that name; one matched by TRN under another name is listed. Suppliers stay as names on their bills. |
 | Items | Items (matched on name). Stock quantities are not moved. |
 | Invoices and credit notes **open** at the cut-over | Issued documents with their **original numbers**, lines, VAT categories and the customer snapshot. Whatever was already paid before the cut-over is carried as one prior payment, so the amount due matches the source **as of the cut-over** to the fils (Xero and QuickBooks report today's balance; what was paid or credited after the cut-over is added back). |
 | Bills and supplier credits **open** at the cut-over | Unpaid purchases (expenses) for the open amount, out of VAT scope. Bills keep the source due date for ageing and the cash forecast. |
@@ -145,8 +145,10 @@ They behave exactly as the documents a move brings over (above): issued with the
 posting nothing (the opening journal holds them), out of VAT returns and e-invoicing; statements, ageing, reminders and
 the portal show them, and payments after the cut-over clear them (Dr bank, Cr 1100; Dr 2000, Cr bank). An invoice carries
 its total, with what was settled before as one payment on the cut-over; a bill is its open amount
-(as a move brings it), linked to the supplier profile that fits it. New customers are created (matched by TRN, then
-name). Our numbering continues after the imported numbers.
+(as a move brings it), linked to the supplier profile that fits it. New customers are created. A row
+belongs to the customer of its name among those with its TRN, else to the only one with that TRN (listed in `matched`:
+`{contact, customer}`), else to the one of its name; when several fit, as members of a VAT group do, the check answers
+`422 rows.N.contact: several_customers`. Two names with one TRN in the file, neither here yet, stay two customers. Our numbering continues after the imported numbers.
 
 **VAT.** A VAT-registered company says what VAT the totals hold ([The VAT in what is brought
 over](#the-vat-in-what-is-brought-over)): a column with the VAT of each document (`vat`), and for the rows without it one
@@ -293,7 +295,8 @@ by period and run the move once per file, which brings nothing twice).
   bills and supplier credits.
 - Open amounts come from **bill-wise details** (New Ref against Agst Ref). When a purchase
   [splits into several references](https://help.tallysolutions.com/credit-purchases/), the importer
-  nets each reference separately for that party and adds the remainders. Without them every document
+  nets each reference separately for that party and adds the remainders. Entries against a reference count with their
+  sign, so a receipt that bounced and was reversed settles nothing. Without them every document
   goes to the archive and the report warns that receivables come over as one balance.
 
 ## Limits

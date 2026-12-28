@@ -2434,7 +2434,7 @@ fn vat_figures(
         &mut checks,
         "expense_reverse_charge_no_vat",
         "warning",
-        lines(&|d| d.treatment == "reverse_charge" && d.vat_amount.is_zero() && !d.net_amount.is_zero()),
+        lines(&|d| d.self_assessed() && d.vat_amount.is_zero() && !d.net_amount.is_zero()),
     );
     check(
         &mut checks,

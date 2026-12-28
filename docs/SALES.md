@@ -172,7 +172,7 @@ RecurringIn = { updated_at?: string; name?: string; template: InvoiceInput; freq
 | GET/POST | `/api/companies/:cid/recurring` | list / create |
 | GET/PUT/DELETE | `/api/companies/:cid/recurring/:id` | detail with `upcoming` (next 5 dates) and `history`; DELETE keeps created invoices |
 | POST | `/api/companies/:cid/recurring/:id/pause` | `{ paused: boolean }`; resuming clears the last error |
-| POST | `/api/companies/:cid/recurring/:id/change` | a subscription's change of plan (see Subscriptions); `{ …, prorated_document_id, prorated_credit_id }` (both `null` when the next invoice carries `subscription.pending`); `409 nothing_to_credit`, `422 date: beyond_next_period \| out_of_range` |
+| POST | `/api/companies/:cid/recurring/:id/change` | a subscription's change of plan (see Subscriptions); `{ …, prorated_document_id, prorated_credit_id }` (both `null` when the next invoice carries `subscription.pending`); `409 nothing_to_credit`, `409 credit_exceeds_period`, `422 date: beyond_next_period \| out_of_range` |
 | POST | `/api/companies/:cid/recurring/:id/cancel` | a subscription's cancellation |
 | GET | `/api/companies/:cid/reports/mrr` | MRR, ARR, new, expansion, contraction, churn by month |
 
@@ -210,10 +210,15 @@ of a month): its start (new), each change of plan and its cancellation.
   - **Before the period's run**, its invoice carries a one-time allowance or charge for the earlier days.
     A monthly upgrade from AED 1,000 to AED 1,500 on 16 January bills AED 1,500 less AED 241.94,
     or AED 1,258.06. The schedule shows the adjustments in `subscription.pending` for `pending_on`.
-    The next month bills AED 1,500.
+    The next month bills AED 1,500. A pending adjustment is an amount in the schedule's currency: until its
+    invoice is made, an edit keeps that currency (`409 pending_currency`).
   - **After the period's run**, the same upgrade drafts an invoice for AED 258.06 (16/31 of AED 500).
     A reduction drafts a credit note against the issued invoice of that exact period (Executive Regulation
     Art. 60(1)(g)). A draft or missing original cannot be credited (`409 nothing_to_credit`).
+    The credit comes off the issued invoices of that period's earlier changes first, the latest first, then off the
+    period's own invoice, as far as earlier credit notes (drafts of the plan included) left them. One credit note names
+    all of them; invoices at different exchange rates get one each (`more_credits` in the plan's log). When they hold less
+    than the credit, nothing is changed (`409 credit_exceeds_period`): issue the last change's invoice first.
     If some categories increase and others decrease, review both drafts in the plan history.
     `prorated_document_id` identifies the single draft or the invoice of a pair. `prorated_credit_id`
     identifies the second draft when both are needed.

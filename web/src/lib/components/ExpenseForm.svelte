@@ -11,6 +11,7 @@
 	import {
 		BLOCKED_CATEGORIES,
 		CURRENCIES,
+		DEDUCTIBILITY,
 		EXPENSE_ATTRIBUTIONS,
 		EXPENSE_CATEGORIES,
 		EXPENSE_TREATMENTS,
@@ -248,7 +249,6 @@
 	const accountOptions = $derived([{ value: '', label: t('bill.account_default') }, ...accounts]);
 	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
 	const BILL_METHODS = ['bank_transfer', 'cheque', 'cash', 'card'] as const;
-	const DEDUCTIBILITY = ['normal', 'client_entertainment', 'staff_entertainment', 'fine_penalty', 'donation_non_qualifying', 'donation_qualifying', 'bribe', 'distribution', 'corporate_tax', 'foreign_tax', 'owner_drawings', 'pension'] as const;
 	const deductOptions = (category: string) => [
 		{ value: '', label: t('lg.exp.deduct_default', { name: t(`lg.deduct.${category === 'entertainment' ? 'client_entertainment' : 'normal'}`) }) },
 		...DEDUCTIBILITY.map((d) => ({ value: d, label: t(`lg.deduct.${d}`) }))

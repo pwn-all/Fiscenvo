@@ -19,14 +19,17 @@ Bank details are where supplier payments go. **Replacing** an IBAN or BIC alread
 accountant may add them), because "our bank details changed" is the classic supplier-payment fraud; every
 change is audited (`supplier.updated` with `bank_details_changed`, ids only). The ways round it need an admin
 too: **deleting** a profile with bank details (and adding it again with others), and another **TRN or name** on
-one (the bills saved from then on find it by them). Two profiles never share a TRN, nor a name where one of them
-has no TRN (`422 name: taken`).
+one (the bills saved from then on find it by them). Two profiles share neither a TRN nor a name where one of them
+has no TRN (`422 name: taken`), with one exception: members of a VAT group have one TRN and bank details of their own.
+**New supplier** asks when the TRN is on file under another name, and `allow_duplicate: true` keeps both; beside a
+profile with bank details this too needs an admin. Of several profiles with a document's TRN, the one of its name is meant.
 
 **Every bill is linked to one profile**, and is paid to that profile's bank details only: payment batches,
 remittance advice and the supplier portal follow the link and never look the supplier up again. The link is
 set when the bill is saved (entered by hand, from an incoming e-invoice or the supplier portal, a scanned
 document, a purchase order, an import): the profile chosen (`supplier_id`, which must be that supplier's), else
-the one profile that fits it (the same TRN where both have one, else the same name). When several fit (one by
+the one profile that fits it (the same TRN where both have one, else the same name; of members of a VAT group, the one
+with the bill's name). When several fit (one by
 TRN and another by name, or profiles of one name with different TRNs and a bill without a TRN), none is chosen
 for it: an admin links it. Editing the bill's supplier (another TRN or name, folded as above) links it again the same way;
 nothing else does:
@@ -412,9 +415,9 @@ or name to a profile with them: admin):
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers` | – | profiles and suppliers of orders and purchases without one (`id: null`), `{ id, name, trn, email, country, iban, bic, portal }[]` |
-| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month }, einvoicing_since? }` | `201` profile, or `200` the existing profile of that supplier. `422 payment_terms.days: out_of_range` (over 365), `einvoicing_since: invalid_date` |
+| POST | `/api/companies/:cid/suppliers` | `{ name, trn?, email?, country?, iban?, bic?, custom_fields?, payment_terms?: { days, end_of_month }, einvoicing_since?, allow_duplicate? }` | `201` profile, or `200` the existing profile of that supplier (`allow_duplicate: true`: also beside another company with its TRN). `422 payment_terms.days: out_of_range` (over 365), `einvoicing_since: invalid_date` |
 | GET | `/api/companies/:cid/suppliers/:id` | – | `{ supplier, orders, bills }` (orders by TRN, else name; the bills linked to it, with `state`, `due_date`, `paid_at`, `overdue`, `amount` left to pay, `batch`) |
-| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile & `{ updated_at? }` | profile / `204`. `409 supplier_changed` (someone saved the profile since the `updated_at` sent; without it the last save wins), `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
+| PUT / DELETE | `/api/companies/:cid/suppliers/:id` | profile & `{ updated_at?, allow_duplicate? }` | profile / `204`. `409 supplier_changed` (someone saved the profile since the `updated_at` sent; without it the last save wins), `422 name: taken` (another profile of that supplier), `409 supplier_bills` (deleting a profile open bills are linked to), `409 conflict` (another profile is being saved) |
 | PUT | `/api/companies/:cid/expenses/:id/supplier` | `{ supplier_id }` | admin. The expense with its new link; `422 supplier_id: invalid` (no such profile, or not one of the bill's supplier), `409 expense_changed` |
 
 A profile also takes `address?` (as a company address; its country is the profile's), `offices?: { label, address }[]`,
