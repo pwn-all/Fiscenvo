@@ -2157,6 +2157,7 @@ test('files: uploads, tags, the folder tree and link states', () => {
 	assert.equal(fileLinkState({ revoked: true, expired: false, status: 'open', kind: 'request' }), 'revoked');
 	assert.equal(recordHref('c1', { kind: 'invoice', id: 'i1' }), '/c/c1/invoices/i1');
 	assert.equal(recordHref('c1', { kind: 'delivery_note', id: 'd1' }), '/c/c1/deliveries/d1');
+	assert.equal(recordHref('c1', { kind: 'contract', id: 'k1' }), '/c/c1/crm?tab=contracts&contract=k1');
 	assert.deepEqual(Object.keys(LINK_AREAS).sort(), [...LINK_KINDS].sort(), 'every link kind has its areas');
 	const lv = (closed: Area[]) => (a: Area) => (closed.includes(a) ? 'none' : 'full');
 	assert.equal(seesLink('employee', lv([]), false), false, 'an accountant never sees employee files');

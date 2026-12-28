@@ -289,7 +289,8 @@ impl Pack {
 }
 
 /// Checks and normalises a pack; external addresses need the full scope on API tokens.
-async fn validate(st: &AppState, ctx: &CompanyCtx, p: &mut PackDef) -> AppResult<()> {
+/// `old`: the pack an edit changes.
+async fn validate(st: &AppState, ctx: &CompanyCtx, p: &mut PackDef, old: Option<&PackDef>) -> AppResult<()> {
     ctx.require(Role::Admin)?;
     let mut e = Errors::default();
     p.name = p.name.trim().to_string();
@@ -298,8 +299,10 @@ async fn validate(st: &AppState, ctx: &CompanyCtx, p: &mut PackDef) -> AppResult
     if p.reports.len() > 20 {
         e.add("reports", "too_many");
     }
+    let held = |ids: fn(&PackDef) -> &Vec<Uuid>| old.map(ids).cloned().unwrap_or_default();
+    let added = v::new_refs(p.reports.iter().copied(), held(|o| &o.reports));
     for (i, id) in p.reports.iter().enumerate() {
-        if !saved.contains(id) || p.reports[..i].contains(id) {
+        if (added.contains(id) && !saved.contains(id)) || p.reports[..i].contains(id) {
             e.add(format!("reports.{i}"), "invalid");
         }
     }
@@ -328,8 +331,9 @@ async fn validate(st: &AppState, ctx: &CompanyCtx, p: &mut PackDef) -> AppResult
             .bind(&p.members)
             .fetch_all(&st.db)
             .await?;
+    let added = v::new_refs(p.members.iter().copied(), held(|o| &o.members));
     for (i, id) in p.members.iter().enumerate() {
-        if !members.contains(id) || p.members[..i].contains(id) {
+        if (added.contains(id) && !members.contains(id)) || p.members[..i].contains(id) {
             e.add(format!("members.{i}"), "invalid");
         }
     }
@@ -627,7 +631,7 @@ async fn read(
 }
 
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut p): Input<PackDef>) -> AppResult<Response> {
-    validate(&st, &ctx, &mut p).await?;
+    validate(&st, &ctx, &mut p, None).await?;
     let id = Uuid::now_v7();
     store(&st, &ctx, id, &p, true).await?;
     ctx.audit(&st.db, "report_pack.created", json!({ "pack_id": id, "external": p.emails.len() })).await;
@@ -640,7 +644,8 @@ async fn update(
     Path((_, id)): Path<(Uuid, Uuid)>,
     Input(mut p): Input<PackDef>,
 ) -> AppResult<Json<Value>> {
-    validate(&st, &ctx, &mut p).await?;
+    let old = load(&st, &ctx, id).await?;
+    validate(&st, &ctx, &mut p, Some(&old.def)).await?;
     store(&st, &ctx, id, &p, false).await?;
     ctx.audit(&st.db, "report_pack.updated", json!({ "pack_id": id, "external": p.emails.len() })).await;
     read(State(st), ctx, Path((Uuid::nil(), id))).await

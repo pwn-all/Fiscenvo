@@ -6,11 +6,12 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
 	import { errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import Field from '#lib/components/Field.svelte';
 
 	type Settings = { profile: string; window_days: number; enabled_on: string | null };
 	type Retention = { ended_on: string; last_action_on: string; on_hold: boolean };
-	type Case = { id: string; name: string | null; report_kind: string; status: string; due_on: string; goaml_ref: string | null; ended_on: string | null; last_action_on: string | null; on_hold: boolean };
+	type Case = { id: string; name: string | null; report_kind: string; status: string; due_on: string; goaml_ref: string | null; ended_on: string | null; last_action_on: string | null; on_hold: boolean; reason: string | null };
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}/aml`);
@@ -62,6 +63,20 @@
 		busy = true;
 		try {
 			await put(`${base}/cases/${c.id}`, { status: 'filed', evidence: (evidence[c.id] ?? '').trim() });
+			await load();
+		} catch (err) {
+			toastError(err);
+		} finally {
+			busy = false;
+		}
+	}
+
+	async function notReportable(c: Case) {
+		const reason = await ask({ title: t('aml.not_reportable_title'), body: t('aml.not_reportable_body'), reason: t('aml.reason'), confirm: t('aml.not_reportable') });
+		if (!reason) return;
+		busy = true;
+		try {
+			await put(`${base}/cases/${c.id}`, { status: 'not_reportable', reason });
 			await load();
 		} catch (err) {
 			toastError(err);
@@ -140,19 +155,20 @@
 							<button class="btn sm" type="button" onclick={() => pack(c, 'goaml.xml')}>XML</button>
 							<button class="btn sm" type="button" onclick={() => pack(c, 'pack')}>{t('aml.pack')}</button>
 						</div>
-						{#if c.status !== 'filed' && isAdmin()}
+						{#if c.reason}<p class="small" dir="auto">{t('aml.reason')}: {c.reason}</p>{/if}
+						{#if c.status !== 'filed' && c.status !== 'not_reportable' && isAdmin()}
 							<label class="stack tight">
 								<span class="small">{t('aml.evidence')}</span>
 								<input bind:value={evidence[c.id]} />
 							</label>
-							<div class="row end"><button class="btn sm primary" type="button" disabled={busy} onclick={() => file(c)}>{t('aml.file')}</button></div>
+							<div class="row end"><button class="btn sm" type="button" disabled={busy} onclick={() => notReportable(c)}>{t('aml.not_reportable')}</button><button class="btn sm primary" type="button" disabled={busy} onclick={() => file(c)}>{t('aml.file')}</button></div>
 						{/if}
 						{#if isAdmin()}
 							<details>
 								<summary>{t('aml.retention')}{#if c.on_hold} <span class="badge warn">{t('aml.hold')}</span>{/if}</summary>
 								<div class="stack">
 									<p class="small muted">{t('aml.retain_hint')}</p>
-									{#if c.status === 'filed'}
+									{#if c.status === 'filed' || c.status === 'not_reportable'}
 										<div class="grid c2">
 											<Field id="aml-end-{c.id}" type="date" max={today()} label={t('aml.end')} optional bind:value={retention[c.id]!.ended_on} />
 											<Field id="aml-action-{c.id}" type="date" max={today()} label={t('aml.action')} optional bind:value={retention[c.id]!.last_action_on} />

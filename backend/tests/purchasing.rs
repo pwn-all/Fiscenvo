@@ -3131,3 +3131,59 @@ async fn a_draft_changed_since_it_was_read_is_not_deleted() {
         assert!(b.call("DELETE", &delete(&now), None).await.0.is_success(), "{path}");
     }
 }
+
+/// What an invoice lacks is said to who issues it, before it waits for anybody: without an IBAN a transfer cannot be asked
+/// for. With one it is sent for approval, though the customer is on credit hold, which is the approver's to look at.
+#[tokio::test]
+async fn an_invoice_that_cannot_be_issued_is_not_sent_for_approval() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "ready").await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(json!({ "invoices": { "enabled": true } }))).await;
+    let mut profile = ceo.ok("GET", &base, None).await["profile"].clone();
+    let bank = profile["bank"].take();
+    ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    let customer = json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC", "trn": "100999888777003",
+                           "credit_hold": true, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;
+    let invoice = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": fiscenvo::invoices::today().to_string(),
+        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let id = omar.ok("POST", &format!("{base}/invoices"), Some(invoice)).await["id"].as_str().unwrap().to_string();
+    let issue = format!("{base}/invoices/{id}/issue");
+    let (status, err) = omar.call("POST", &issue, None).await;
+    assert_eq!(
+        (status, err["fields"]["payment_means"].as_str()),
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("requires_iban")),
+        "{err}"
+    );
+    assert_eq!(ceo.ok("GET", &format!("{base}/approvals"), None).await["requests"], json!([]), "nobody is asked");
+    profile["bank"] = bank;
+    ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    let (status, out) = omar.call("POST", &issue, None).await;
+    assert_eq!((status, &out["number"]), (StatusCode::ACCEPTED, &Value::Null), "{out}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{id}"), None).await["status"], "draft", "nothing is issued");
+}
+
+/// Two suppliers of one name: saying which of them an approved order is for leaves it approved, and it goes out.
+#[tokio::test]
+async fn an_approved_order_stays_approved_when_its_supplier_is_chosen() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "pick").await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    ceo.ok("PUT", &format!("{base}/approvals/settings"), Some(json!({ "purchase_orders": { "enabled": true } }))).await;
+    let mut ids = Vec::new();
+    for trn in ["100222333444003", "100222333555003"] {
+        let s = ceo.ok("POST", &format!("{base}/suppliers"), Some(json!({ "name": "Al Noor", "trn": trn }))).await;
+        ids.push(s["id"].clone());
+    }
+    let po = json!({ "supplier": { "name": "Al Noor", "country": "AE" }, "issue_date": "2026-11-01", "currency": "AED",
+                     "lines": [{ "description": "Paper", "quantity": "1", "unit_code": "C62", "unit_price": "10", "tax_category": "S" }] });
+    let po = omar.ok("POST", &format!("{base}/purchase-orders"), Some(po)).await;
+    let path = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    omar.ok("POST", &format!("{path}/mark-sent"), None).await;
+    ceo.ok("POST", &format!("{path}/approve"), Some(json!({}))).await;
+    omar.ok("PUT", &format!("{path}/supplier"), Some(json!({ "supplier_id": ids[1] }))).await;
+    let sent = omar.ok("POST", &format!("{path}/mark-sent"), None).await;
+    assert_eq!((sent["status"].as_str(), &sent["supplier_id"]), (Some("sent"), &ids[1]), "{sent}");
+}

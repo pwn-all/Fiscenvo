@@ -266,7 +266,8 @@ export const en = {
 	'rl.delete': 'Delete the rule',
 	'rl.delete_confirm': 'Delete the rule “{name}” and its run log?',
 	'rl.bell': 'From automation rules',
-	'rl.dismiss': 'Dismiss'
+	'rl.dismiss': 'Dismiss',
+	'rl.err.partly_sent': 'some recipients did not get the email',
 };
 
 export const ar: typeof en = {
@@ -533,5 +534,6 @@ export const ar: typeof en = {
 	'rl.delete': 'حذف القاعدة',
 	'rl.delete_confirm': 'هل يتم حذف القاعدة «{name}» وسجل تشغيلها؟',
 	'rl.bell': 'من قواعد الأتمتة',
-	'rl.dismiss': 'إخفاء'
+	'rl.dismiss': 'إخفاء',
+	'rl.err.partly_sent': 'لم يصل البريد الإلكتروني إلى بعض المستلمين',
 };

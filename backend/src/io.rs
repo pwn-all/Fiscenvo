@@ -1219,7 +1219,7 @@ async fn import_expenses(
         let parsed = match expense_row(row, &filed, false) {
             Ok((mut d, date)) => match import_fields(&st, &ctx, &defs, "purchase", &mut d.custom_fields).await {
                 // The accounts it names are checked against the chart, as for a purchase entered by hand.
-                Ok(()) => match crate::ledger::check_accounts(&st, &ctx, &mut d).await {
+                Ok(()) => match crate::ledger::check_accounts(&st, &ctx, &mut d, None).await {
                     Ok(()) => typed_payments(&st, &ctx, &codes, &mut d).await.map(|_| (d, date)),
                     Err(e) => Err(e),
                 },
@@ -1707,7 +1707,7 @@ async fn import_backup(
             }
             Ok(p) => p,
         };
-        if let Err(e) = crate::ledger::check_accounts(&st, &ctx, &mut d).await {
+        if let Err(e) = crate::ledger::check_accounts(&st, &ctx, &mut d, None).await {
             report.error("expenses", i, e);
             continue;
         }

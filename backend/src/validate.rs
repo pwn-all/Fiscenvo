@@ -7,6 +7,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use time::Date;
 use time::macros::format_description;
+use uuid::Uuid;
 
 use crate::error::{AppError, AppResult};
 
@@ -84,6 +85,13 @@ pub fn is_https_url(s: &str) -> bool {
 /// schedules (`ledger::spread`, depreciation, budgets) step past the last representable date (9999-12-31).
 pub fn parse_date(s: &str) -> Option<Date> {
     Date::parse(s, format_description!("[year]-[month]-[day]")).ok().filter(|d| (1900..2200).contains(&d.year()))
+}
+
+/// The references in `now` that the stored record (`old`) does not hold yet: only these are checked. One it held already
+/// stays through its other changes, also once the member has left or the record it names is in the trash.
+pub fn new_refs(now: impl IntoIterator<Item = Uuid>, old: impl IntoIterator<Item = Uuid>) -> Vec<Uuid> {
+    let held: Vec<Uuid> = old.into_iter().collect();
+    now.into_iter().filter(|id| !held.contains(id)).collect()
 }
 
 /// The `updated_at` (as the API returned it) of the version an edit started from: the write succeeds only
@@ -407,6 +415,15 @@ impl<S: Send + Sync, T: DeserializeOwned + Default> FromRequest<S> for InputOr<T
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_new_references_are_checked() {
+        let id = Uuid::from_u128;
+        assert_eq!(new_refs(Some(id(1)), None), [id(1)], "a new record");
+        assert!(new_refs(Some(id(1)), Some(id(1))).is_empty(), "kept");
+        assert!(new_refs(None, Some(id(1))).is_empty(), "taken away");
+        assert_eq!(new_refs([id(1), id(2), id(3)], [id(3), id(1)]), [id(2)]);
+    }
 
     #[test]
     fn xml_attribute_cap_skips_comments_cdata_and_instructions() {

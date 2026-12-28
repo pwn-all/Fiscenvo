@@ -3001,7 +3001,7 @@ async fn create_employee(
     (data.legacy_service, data.pay_from, data.pay_before) = (None, None, Vec::new());
     data.normalize();
     data.check()?;
-    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, None, "dims").await?;
     crate::custom_fields::check(&st, &ctx, "employee", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -3027,7 +3027,14 @@ async fn update_employee(
     ctx.require(Role::Admin)?;
     data.normalize();
     data.check()?;
-    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
+    crate::dimensions::check_default(
+        &st,
+        &ctx,
+        &data.dims,
+        Some(&load_employee(&st, &ctx, id).await?.data.dims),
+        "dims",
+    )
+    .await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
     ensure_one_person(&lock_people(&mut tx, &ctx).await?, Some(id), &data)?;

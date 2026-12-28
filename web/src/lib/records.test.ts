@@ -7,7 +7,7 @@ import { browser, failed, server } from '../../scripts/test-browser.mjs';
 import { weekdays } from './attendance.ts';
 import { actions, type Cheque } from './cheques.ts';
 import { countryName } from './countries.ts';
-import { dataUrl, neighbour, totals, type Deal, type Stage } from './crm.ts';
+import { dataUrl, neighbour, people, totals, type Deal, type Stage } from './crm.ts';
 import * as custom from './custom.ts';
 import { dimensionsOf, namedIn, sharesLabel, withShares, type Dimension } from './dimensions.ts';
 import { atBank, type DdCollection } from './directdebits.ts';
@@ -66,6 +66,13 @@ test('An approval is decided where its record lives', () => {
 	assert.deepEqual(['invoice', 'credit_note', 'purchase_order', 'journal', 'dd_collection', 'bill'].map(url), [
 		'invoices/r/approve', 'invoices/r/approve', 'purchase-orders/r/approve', 'ledger/journals/r/approve', 'direct-debits/collections/r/approve', 'purchase-orders/p/bills/r/approve'
 	]);
+});
+
+test('A deal or task keeps showing the member who has left; nobody is offered twice', () => {
+	const members = [{ user_id: 'u1', name: 'Omar' }];
+	assert.deepEqual(people(members, 'u2', 'Sam'), [{ value: 'u2', label: 'Sam' }, { value: 'u1', label: 'Omar' }]);
+	assert.deepEqual(people(members, 'u1', 'Omar'), [{ value: 'u1', label: 'Omar' }]);
+	assert.deepEqual(people(members, null, null), [{ value: 'u1', label: 'Omar' }]);
 });
 
 // --- Custom fields ------------------------------------------------------------------------------------------------

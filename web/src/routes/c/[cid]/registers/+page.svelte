@@ -26,6 +26,7 @@
 	let people = $state<Held[] | null>(null);
 	let owners = $state<Owner[] | null>(null);
 	let warn = $state(false);
+	let unexplained = $state<{ name: string; percent: string }[]>([]);
 	let rows = $state<Person[]>([blank()]);
 	let effective = $state(today());
 	let asOf = $state('');
@@ -46,11 +47,12 @@
 			const [list, cfg, bos] = await last(Promise.all([
 				get<{ people: Held[] }>(`${base}/shareholders${q}`),
 				get<{ jurisdiction: string; dissolved_on?: string | null }>(`${base}/settings`),
-				get<{ beneficial: Owner[]; warn: boolean }>(`${base}/beneficial${q}`)
+				get<{ beneficial: Owner[]; warn: boolean; unexplained: { name: string; percent: string }[] }>(`${base}/beneficial${q}`)
 			]));
 			people = list.people;
 			owners = bos.beneficial;
 			warn = bos.warn;
+			unexplained = bos.unexplained;
 			jurisdiction = cfg.jurisdiction || 'mainland';
 			endError = '';
 			dissolvedOn = savedEnd = cfg.dissolved_on ?? '';
@@ -135,7 +137,7 @@
 </script>
 
 {#snippet particulars(person: Person, prefix: string, path: string, withId = false)}
-	<details class="stack tight" open={!!errors[`${path}.id_country`]}>
+	<details class="stack tight" open={!!(errors[`${path}.id_country`] || (withId && errors[`${path}.id_number`]))}>
 		<summary>{t('reg.details')}</summary>
 		<div class="grid c2">
 			<Field id="{prefix}-nationality" label={t('reg.nationality')} bind:value={person.nationality} maxlength={100} />
@@ -143,7 +145,7 @@
 			<Field id="{prefix}-birth_place" label={t('reg.birth_place')} bind:value={person.birth_place} maxlength={200} />
 			<Field id="{prefix}-address" label={t('reg.address')} bind:value={person.address} maxlength={500} />
 			<!-- Shareholders and owners have the ID beside their name; only the represented person enters it here. -->
-			{#if withId}<Field id="{prefix}-id_number" label={t('reg.id_number')} bind:value={person.id_number} maxlength={50} dir="ltr" />{/if}
+			{#if withId}<Field id="{prefix}-id_number" label={t('reg.id_number')} bind:value={person.id_number} maxlength={50} dir="ltr" error={errors[`${path}.id_number`]} />{/if}
 			<Field id="{prefix}-id_country" label={t('reg.id_country')} bind:value={person.id_country} maxlength={100} error={errors[`${path}.id_country`]} />
 			<Field id="{prefix}-id_issued" label={t('reg.id_issued')} bind:value={person.id_issued} type="date" />
 			<Field id="{prefix}-id_expiry" label={t('reg.id_expiry')} bind:value={person.id_expiry} type="date" />
@@ -189,6 +191,7 @@
 	<section class="card stack">
 		<h2>{t('reg.owners')}</h2>
 		{#if owners?.some((owner) => !owner.complete)}<p class="alert warn" dir="auto">{t('reg.incomplete')}</p>{/if}
+		{#each unexplained as u (u.name)}<p class="alert warn" dir="auto">{t('reg.unexplained', { name: u.name, percent: u.percent })}</p>{/each}
 		<p class="muted small" dir="auto">{t('reg.summary')}</p>
 		{#if !owners}
 			<div class="skeleton" style="height: 48px"></div>
@@ -228,7 +231,7 @@
 			<fieldset class="stack tight person">
 				<div class="grid c2">
 					<Field id="reg-name-{i}" label={t('reg.name')} bind:value={row.name} error={errors[`people.${i}.name`]} />
-					<Field id="reg-id-{i}" label={t('reg.id_number')} bind:value={row.id_number} maxlength={50} dir="ltr" />
+					<Field id="reg-id-{i}" label={t('reg.id_number')} bind:value={row.id_number} maxlength={50} dir="ltr" error={errors[`people.${i}.id_number`]} />
 					<Field id="reg-kind-{i}" label={t('reg.kind')} bind:value={row.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 					<Field id="reg-pct-{i}" label={t('reg.percent')} bind:value={row.percent} dir="ltr" inputmode="decimal" />
 				</div>
@@ -245,7 +248,7 @@
 						{#each row.owners ?? [] as o, j (j)}
 							<div class="grid c2">
 								<Field id="reg-o-name-{i}-{j}" label={t('reg.name')} bind:value={o.name} error={errors[`people.${i}.owners.${j}.name`]} />
-								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} maxlength={50} dir="ltr" />
+								<Field id="reg-o-id-{i}-{j}" label={t('reg.id_number')} bind:value={o.id_number} maxlength={50} dir="ltr" error={errors[`people.${i}.owners.${j}.id_number`]} />
 								<Field id="reg-o-kind-{i}-{j}" label={t('reg.kind')} bind:value={o.kind} options={[{ value: 'natural', label: t('reg.kind.natural') }, { value: 'legal', label: t('reg.kind.legal') }]} />
 								<Field id="reg-o-pct-{i}-{j}" label={t('reg.percent')} bind:value={o.percent} dir="ltr" inputmode="decimal" />
 								{#if o.kind === 'legal'}<Field id="reg-o-{i}-{j}-id_country" label={t('reg.id_country')} bind:value={o.id_country} maxlength={100} error={errors[`people.${i}.owners.${j}.id_country`]} optional />{/if}

@@ -1,7 +1,7 @@
 //! Opt-in AML thresholds for designated non-financial businesses (DPMS and real-estate brokers).
 //!
-//! A cash, cheque or (for an entity) wire movement of AED 55,000 or more, and linked movements from the
-//! same customer inside the window (30 days unless the company sets another), open one case. A card
+//! A cash, cheque or (for an entity) wire movement of AED 55,000 or more, and linked movements of the
+//! same customer or supplier inside the window (30 days unless the company sets another), open one case. A card
 //! payment never does. Circular 08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3 and
 //! Decree-Law 10/2025. The profile is the gate, and only movements on or after `enabled_on` count, so
 //! history already in the books does not become a case. The server does not submit to goAML.
@@ -41,7 +41,7 @@ pub struct Event {
     pub source_kind: String,
     pub source_id: Uuid,
     pub on: Date,
-    /// business or government, as opposed to an individual.
+    /// business or government, as opposed to an individual; a customer's or supplier's own record comes first.
     pub entity: bool,
     pub foreign: bool,
 }
@@ -130,6 +130,22 @@ async fn customer(
     Ok(Some((c.kind != "individual", has_cdd(&c))))
 }
 
+/// Whether the contact is a supplier who is an individual.
+async fn individual(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, id: Option<Uuid>) -> AppResult<bool> {
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM suppliers WHERE id = $1 AND company_id = $2")
+        .bind(id)
+        .bind(ctx.id)
+        .fetch_optional(db)
+        .await?;
+    let supplier = |s: Vec<u8>| open_doc::<crate::suppliers::SupplierData>(&ctx.dek, "suppliers", id?, &s).ok();
+    Ok(sealed.and_then(supplier).is_some_and(|s| s.individual()))
+}
+
+/// Whether transfers to a company count: the supplier page then asks what a supplier is.
+pub(crate) async fn counts_wires(st: &AppState, ctx: &CompanyCtx) -> AppResult<bool> {
+    Ok(counts(&settings(&st.db, ctx).await?.profile, true, "wire"))
+}
+
 /// A purchase (a bill or its payment): recorded and linked, never refused here, since the seller's identification
 /// is not kept in the app.
 fn purchase(ev: &Event) -> bool {
@@ -177,6 +193,9 @@ struct Amount {
 struct CaseData {
     evidence: Vec<String>,
     sources: Vec<String>,
+    /// Why it is not reported (`not_reportable`), as the member typed it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
     /// End of a relationship or completion of an occasional transaction.
     ended_on: Option<String>,
     /// Latest account closure, completed inspection or investigation, or final judgment.
@@ -200,8 +219,10 @@ async fn lock_group(tx: &mut sqlx::PgConnection, company: Uuid, contact: Uuid, r
 /// movement itself, so neither stands without the other.
 pub async fn after_save(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
     let s = settings(&mut *tx, ctx).await?;
-    let found = customer(&mut *tx, ctx, ev.contact_id).await?;
-    let entity = found.map_or(ev.entity, |(entity, _)| entity);
+    let entity = match customer(&mut *tx, ctx, ev.contact_id).await? {
+        Some((entity, _)) => entity,
+        None => ev.entity && !individual(&mut *tx, ctx, ev.contact_id).await?,
+    };
     if ev.amount <= Decimal::ZERO || s.enabled_on.is_some_and(|d| ev.on < d) || !counts(&s.profile, entity, &ev.method)
     {
         sqlx::query(
@@ -460,7 +481,7 @@ async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
                     "report_kind": r.get::<String, _>("report_kind"), "status": r.get::<String, _>("status"),
                     "due_on": r.get::<Date, _>("due_on").to_string(), "goaml_ref": r.get::<Option<String>, _>("goaml_ref"),
                     "created_at": rfc3339(r.get("created_at")),
-                    "ended_on":data.ended_on, "last_action_on":data.last_action_on, "on_hold":data.on_hold,
+                    "ended_on":data.ended_on, "last_action_on":data.last_action_on, "on_hold":data.on_hold, "reason": data.reason,
                 }))
             })
             .collect::<AppResult<Vec<_>>>()?,
@@ -473,9 +494,16 @@ struct CaseIn {
     status: Option<String>,
     goaml_ref: Option<String>,
     evidence: Option<String>,
+    /// Required with `status: not_reportable`.
+    reason: Option<String>,
     ended_on: Option<String>,
     last_action_on: Option<String>,
     on_hold: Option<bool>,
+}
+
+/// A case that is decided: reported, or not reportable.
+fn closed(status: &str) -> bool {
+    matches!(status, "filed" | "not_reportable")
 }
 
 async fn update_case(
@@ -505,8 +533,21 @@ async fn update_case(
         data.evidence.push(ev.to_string());
     }
     if let Some(s) = req.status.as_deref() {
-        if !matches!(s, "open" | "filed" | "cannot_complete") {
+        if !matches!(s, "open" | "filed" | "cannot_complete" | "not_reportable") {
             return Err(AppError::field("status", "invalid"));
+        }
+        let reason = req.reason.as_deref().map(str::trim).unwrap_or_default();
+        if s == "not_reportable" {
+            let mut e = Errors::default();
+            e.text("reason", reason, 3, 2000);
+            e.finish()?;
+        }
+        // Why it was once not reported stays among the notes when it is opened again.
+        if s != status {
+            data.evidence.extend(data.reason.take());
+        }
+        if s == "not_reportable" {
+            data.reason = Some(reason.to_string());
         }
         if s == "filed" && data.evidence.is_empty() {
             return Err(AppError::conflict("evidence_required", "A filed report needs its evidence"));
@@ -525,7 +566,7 @@ async fn update_case(
         }
         status = s.to_string();
     }
-    if status != "filed" && req.ended_on.is_some() {
+    if !closed(&status) && req.ended_on.is_some() {
         return Err(AppError::field("ended_on", "invalid"));
     }
     let mut retention_changed = false;
@@ -551,7 +592,7 @@ async fn update_case(
         retention_changed = true;
     }
     // Re-opening a report never reuses a previous end of relationship.
-    if status != "filed" {
+    if !closed(&status) {
         data.ended_on = None;
     }
     sqlx::query(
@@ -607,10 +648,7 @@ async fn remove_case(
         };
         crate::sales::add_months(end.max(last).max(created).max(latest.unwrap_or(end)), 60)
     });
-    if row.get::<&str, _>("status") != "filed"
-        || data.on_hold
-        || until.is_none_or(|last| crate::invoices::today() <= last)
-    {
+    if !closed(row.get("status")) || data.on_hold || until.is_none_or(|last| crate::invoices::today() <= last) {
         return Err(AppError::conflict(
             "aml_retained",
             "This case is active, on hold or within the five-year retention period",

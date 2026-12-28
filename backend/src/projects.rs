@@ -785,12 +785,13 @@ async fn current_members(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value
     Ok(rows.iter().map(|r| json!({ "id": r.get::<Uuid, _>("id"), "name": r.get::<String, _>("name") })).collect())
 }
 
-/// Validates links that need the database: the customer and the members.
-async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData) -> AppResult<()> {
-    if let Some(c) = p.customer_id {
+/// Validates links that need the database: the customer and the members. `old`: the project an edit changes.
+async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData, old: Option<&ProjectData>) -> AppResult<()> {
+    for c in v::new_refs(p.customer_id, old.and_then(|o| o.customer_id)) {
         customers::of_document(&st.db, ctx, c).await?;
     }
-    let ids: Vec<Uuid> = p.members.iter().map(|m| m.user_id).collect();
+    let held = old.iter().flat_map(|o| o.members.iter().map(|m| m.user_id));
+    let ids = v::new_refs(p.members.iter().map(|m| m.user_id), held);
     let known: Vec<Uuid> = sqlx::query_scalar(
         "SELECT user_id FROM memberships WHERE company_id = $1 AND user_id = ANY($2) \
          AND role NOT IN ('employee', 'cashier')",
@@ -799,7 +800,7 @@ async fn check_links(st: &AppState, ctx: &CompanyCtx, p: &ProjectData) -> AppRes
     .bind(&ids)
     .fetch_all(&st.db)
     .await?;
-    match ids.iter().position(|id| !known.contains(id)) {
+    match p.members.iter().position(|m| ids.contains(&m.user_id) && !known.contains(&m.user_id)) {
         Some(i) => Err(AppError::field(format!("members.{i}.user_id"), "invalid")),
         None => Ok(()),
     }
@@ -809,7 +810,7 @@ pub async fn insert_project(st: &AppState, ctx: &CompanyCtx, mut data: ProjectDa
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
-    check_links(st, ctx, &data).await?;
+    check_links(st, ctx, &data, None).await?;
     crate::custom_fields::check(st, ctx, "project", None, &mut data.custom_fields).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -1867,7 +1868,7 @@ async fn update(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
-    check_links(&st, &ctx, &data).await?;
+    check_links(&st, &ctx, &data, Some(&load_project(&st, &ctx, id).await?.data)).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "project", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let stored: Vec<u8> = sqlx::query_scalar("SELECT data FROM projects WHERE id=$1 AND company_id=$2 FOR UPDATE")

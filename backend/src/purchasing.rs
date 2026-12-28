@@ -808,8 +808,11 @@ async fn pick_supplier(
         return Err(AppError::field("supplier_id", "invalid"));
     }
     let before = po.doc.input.supplier_id.replace(req.supplier_id);
+    let version = po.updated_at;
     let mut tx = ctx.begin(&st.db).await?;
     save_in(&mut tx, &ctx, &mut po).await?;
+    // What was approved names this supplier by the same name or TRN: it stays approved.
+    crate::approvals::carry(&mut tx, &ctx, "purchase_order", id, version, po.updated_at).await?;
     // Read under the order's lock, which an answer takes too: accepted by one supplier is not accepted by another.
     let answered: Option<Uuid> = sqlx::query_scalar(
         "SELECT p.supplier_id FROM supplier_portal_answers a JOIN supplier_portals p ON p.id = a.portal_id \

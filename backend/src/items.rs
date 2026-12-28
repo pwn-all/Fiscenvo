@@ -472,7 +472,7 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
         return Err(AppError::Validation(errors));
     }
     check_rule_locations(st, ctx, &list).await?;
-    check_ledger_fields(st, ctx, &list).await?;
+    check_ledger_fields(st, ctx, &list, None).await?;
     crate::assembly::check_components(st, ctx, &list, &[]).await?;
     let mut tx = ctx.begin(&st.db).await?;
     let mut out = Vec::new();
@@ -496,14 +496,19 @@ pub async fn insert_items(st: &AppState, ctx: &CompanyCtx, list: Vec<ItemData>) 
 }
 
 /// An item's sales account is an income account of the chart, its purchase account an expense account, its dimensions
-/// active values of the company's (B115, B116).
-async fn check_ledger_fields(st: &AppState, ctx: &CompanyCtx, list: &[ItemData]) -> AppResult<()> {
+/// active values of the company's (B115, B116). `old`: the item an edit changes.
+async fn check_ledger_fields(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    list: &[ItemData],
+    old: Option<&ItemData>,
+) -> AppResult<()> {
     let accounts = list.iter().any(|d| d.sales_account.is_some() || d.purchase_account.is_some());
     if !accounts && list.iter().all(|d| d.dims.is_empty()) {
         return Ok(());
     }
     let chart = ledger::Chart::load(st, ctx).await?;
-    let all = crate::dimensions::load(st, ctx).await?;
+    let all = crate::dimensions::keeping(&crate::dimensions::load(st, ctx).await?, old.map(|o| &o.dims));
     let prefix = |i: usize, f: &str| if list.len() > 1 { format!("items.{i}.{f}") } else { f.to_string() };
     let mut e = Errors::default();
     for (i, d) in list.iter().enumerate() {
@@ -3151,7 +3156,8 @@ async fn update(
     let changed = crate::custom_fields::check(&st, &ctx, "item", Some(id), &mut data.custom_fields).await?;
     let version = v::version(&body.updated_at)?;
     check_rule_locations(&st, &ctx, std::slice::from_ref(&data)).await?;
-    check_ledger_fields(&st, &ctx, std::slice::from_ref(&data)).await?;
+    let old = load_item(&st, &ctx, id).await?.data;
+    check_ledger_fields(&st, &ctx, std::slice::from_ref(&data), Some(&old)).await?;
     crate::assembly::check_components(&st, &ctx, std::slice::from_ref(&data), &[Some(id)]).await?;
     // An EX203D approval holds the company exclusively while checking these items.
     let mut tx = ctx.begin(&st.db).await?;

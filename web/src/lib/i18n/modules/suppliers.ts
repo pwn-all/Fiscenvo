@@ -255,6 +255,11 @@ export const en = {
 	'sup.same_trn': '{name} has this TRN',
 	'sup.same_trn_body': 'Members of a VAT group share one TRN. Is the new supplier another company, with bank details of its own? Cancel opens the profile that is already there.',
 	'sup.same_trn_new': 'Another company',
+	'sup.kind': 'Company or individual',
+	'sup.kind_unsaid': 'Not said yet',
+	'sup.kind.business': 'Company',
+	'sup.kind.individual': 'Individual',
+	'sup.kind_hint': 'For your AML cases: bank transfers to a company count, to an individual only cash and cheques do. Until you choose, this supplier is taken for a company.',
 } as const;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -511,4 +516,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'sup.same_trn': 'لدى {name} رقم التسجيل الضريبي هذا',
 	'sup.same_trn_body': 'يتشارك أعضاء المجموعة الضريبية رقم تسجيل ضريبي واحدًا. هل المورد الجديد شركة أخرى لها بيانات مصرفية خاصة بها؟ يؤدي الإلغاء إلى فتح الملف الموجود بالفعل.',
 	'sup.same_trn_new': 'شركة أخرى',
+	'sup.kind': 'شركة أو فرد',
+	'sup.kind_unsaid': 'لم يُحدَّد بعد',
+	'sup.kind.business': 'شركة',
+	'sup.kind.individual': 'فرد',
+	'sup.kind_hint': 'لحالات مكافحة غسل الأموال لديك: تُحتسب التحويلات المصرفية إلى الشركات، أما إلى الأفراد فيُحتسب النقد والشيكات فقط. وإلى أن تختار، يُعامَل هذا المورّد كشركة.',
 };

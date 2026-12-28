@@ -240,15 +240,20 @@ scope (they email customers and call webhooks).
 - **No recursion**: an event remembers the rules whose actions caused it (`chain`). A rule never runs on
   an event it is in the chain of (`skipped: loop`), and chains stop after 3 rules.
 - **Once**: each change queues its event once (a status reached, an answer applied, a request's first
-  file); time-based events run once per record (overdue, invoice due) or at most weekly per record.
+  file); time-based events run once per record (overdue, invoice due) or at most weekly per record. A run that failed
+  counts only for the actions it did: the next day the rule goes on with the rest (the letter the mail server refused),
+  and what was done is not done again.
 - **Floods**: a company runs at most 100 rules an hour (`skipped: rate_limited`), sends at most 200
   rule emails an hour, keeps at most 1,000 waiting events, and has at most 50 rules.
-- A failed action stops the rule's remaining actions (`failed` with the code); the other rules go on.
+- A failed action stops the rule's remaining actions (`failed` with the code); the other rules go on. An email that
+  reached some of its recipients counts as done and is logged `failed: partly_sent`.
+- A member or webhook a rule names is checked when chosen: a rule that names a member who left can still be edited, and
+  they receive nothing.
 
 ### Run log and test
 
 Every run is logged (`automation_runs`: rule, record id, event, `ok | failed | skipped`, an error code,
-the actions done), kept 90 days: **Settings → Customize** shows each rule's last 50 runs. A run whose
+the actions done, those of the failed runs it goes on from included), kept 90 days: **Settings → Customize** shows each rule's last 50 runs. A run whose
 conditions do not hold is not a run and is not logged. **Test** evaluates a rule on a chosen record
 without acting: each condition with the value found, whether the event applies (overdue long enough,
 below reorder), and each action with its texts filled in and its recipient count. Nothing is sent,

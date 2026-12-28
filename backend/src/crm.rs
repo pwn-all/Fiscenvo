@@ -346,13 +346,9 @@ async fn tasks_where(
         .collect()
 }
 
-/// Member id → name, for owners, assignees and authors.
-async fn members(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, String>> {
-    let rows =
-        sqlx::query("SELECT u.id, u.name FROM memberships m JOIN users u ON u.id = m.user_id WHERE m.company_id = $1")
-            .bind(ctx.id)
-            .fetch_all(&st.db)
-            .await?;
+/// User id → name of the owners, assignees and authors in `ids`, those who left the company too.
+async fn names_of(st: &AppState, ids: Vec<Uuid>) -> AppResult<HashMap<Uuid, String>> {
+    let rows = sqlx::query("SELECT id, name FROM users WHERE id = ANY($1)").bind(ids).fetch_all(&st.db).await?;
     Ok(rows.iter().map(|r| (r.get("id"), r.get("name"))).collect())
 }
 
@@ -426,6 +422,30 @@ pub struct DealIn {
     pub property_virtual_asset: Option<Decimal>,
 }
 
+fn first_open(s: &Settings) -> String {
+    s.stages.iter().find(|x| x.kind == "open").map(|x| x.id.clone()).unwrap_or_default()
+}
+
+fn enter_stage(ctx: &CompanyCtx, s: &Settings, d: &mut DealData, stage: String) {
+    d.history.push(StageChange {
+        stage: stage.clone(),
+        at: rfc3339(OffsetDateTime::now_utc()),
+        by: Some(ctx.auth.user_id),
+    });
+    let kind = s.stages.iter().find(|x| x.id == stage).map(|x| x.kind.as_str()).unwrap_or("open");
+    d.closed_at = (kind != "open").then(|| invoices::today().to_string());
+    d.stage = stage;
+}
+
+/// A deal back from the trash whose stage was removed meanwhile enters the first open one; whether it did.
+pub(crate) fn back_on_board(ctx: &CompanyCtx, s: &Settings, d: &mut DealData) -> bool {
+    let gone = !s.stages.iter().any(|x| x.id == d.stage);
+    if gone {
+        enter_stage(ctx, s, d, first_open(s));
+    }
+    gone
+}
+
 /// Applies and validates an edit (or a new deal when `d` is the default).
 async fn apply_deal(st: &AppState, ctx: &CompanyCtx, s: &Settings, d: &mut DealData, req: DealIn) -> AppResult<()> {
     let mut e = Errors::default();
@@ -470,43 +490,76 @@ async fn apply_deal(st: &AppState, ctx: &CompanyCtx, s: &Settings, d: &mut DealD
         }
     }
     let stage = req.stage.unwrap_or_else(|| d.stage.clone());
-    let stage = if stage.is_empty() {
-        s.stages.iter().find(|x| x.kind == "open").map(|x| x.id.clone()).unwrap_or_default()
-    } else {
-        stage
-    };
+    let stage = if stage.is_empty() { first_open(s) } else { stage };
     if !s.stages.iter().any(|x| x.id == stage) {
         e.add("stage", "invalid");
     }
     if stage != d.stage {
-        d.history.push(StageChange {
-            stage: stage.clone(),
-            at: rfc3339(OffsetDateTime::now_utc()),
-            by: Some(ctx.auth.user_id),
-        });
-        let kind = s.stages.iter().find(|x| x.id == stage).map(|x| x.kind.as_str()).unwrap_or("open");
-        d.closed_at = (kind != "open").then(|| invoices::today().to_string());
-        d.stage = stage;
+        enter_stage(ctx, s, d, stage);
+    }
+    for c in v::new_refs(req.customer_id, d.customer_id) {
+        if customers::load(&st.db, ctx, c).await.is_err() {
+            e.add("customer_id", "invalid");
+        }
     }
     d.customer_id = req.customer_id;
-    if let Some(c) = d.customer_id
-        && customers::load(&st.db, ctx, c).await.is_err()
-    {
-        e.add("customer_id", "invalid");
-    }
     if let Some(values) = req.custom_fields {
         d.custom_fields = values;
     }
-    d.owner_id = req.owner_id.or(d.owner_id).or(Some(ctx.auth.user_id));
-    if let Some(o) = d.owner_id
-        && !is_member(st, ctx, o).await?
-    {
-        e.add("owner_id", "invalid");
+    let owner = req.owner_id.or(d.owner_id).unwrap_or(ctx.auth.user_id);
+    for o in v::new_refs(Some(owner), d.owner_id) {
+        if !is_member(st, ctx, o).await? {
+            e.add("owner_id", "invalid");
+        }
     }
+    d.owner_id = Some(owner);
     e.finish()
 }
 
-fn deal_json(d: &Deal, s: &Settings, names: &HashMap<Uuid, String>, customers: &HashMap<Uuid, String>) -> Value {
+/// What a deal shows of the records around it.
+struct Around {
+    settings: Settings,
+    names: HashMap<Uuid, String>,
+    customers: HashMap<Uuid, String>,
+    /// What the deals' quotes became (`made_from_quotes`).
+    made: Vec<Made>,
+}
+
+struct Made {
+    quote: Uuid,
+    id: Uuid,
+    order: bool,
+}
+
+/// The invoices and sales orders made from converted quotes, but for the deleted and cancelled ones.
+async fn made_from_quotes(st: &AppState, ctx: &CompanyCtx, quotes: &[Uuid]) -> AppResult<Vec<Made>> {
+    let rows = sqlx::query(
+        "SELECT q.id AS quote, i.id, false AS made_order FROM quotes q JOIN invoices i ON i.id = q.invoice_id \
+         WHERE q.company_id = $1 AND q.id = ANY($2) AND i.company_id = $1 AND i.deleted_at IS NULL \
+         UNION ALL SELECT quote_id, id, true FROM sales_orders \
+         WHERE company_id = $1 AND quote_id = ANY($2) AND status <> 'cancelled'",
+    )
+    .bind(ctx.id)
+    .bind(quotes)
+    .fetch_all(&st.db)
+    .await?;
+    Ok(rows.iter().map(|r| Made { quote: r.get("quote"), id: r.get("id"), order: r.get("made_order") }).collect())
+}
+
+async fn around(st: &AppState, ctx: &CompanyCtx, deals: &[Deal]) -> AppResult<Around> {
+    let people =
+        |d: &Deal| d.data.owner_id.into_iter().chain(d.data.history.iter().filter_map(|h| h.by)).collect::<Vec<_>>();
+    let quotes: Vec<Uuid> = deals.iter().flat_map(|d| d.data.quote_ids.iter().copied()).collect();
+    Ok(Around {
+        settings: settings(st, ctx).await?,
+        names: names_of(st, deals.iter().flat_map(people).collect()).await?,
+        customers: customer_names(st, ctx).await?,
+        made: made_from_quotes(st, ctx, &quotes).await?,
+    })
+}
+
+fn deal_json(d: &Deal, around: &Around) -> Value {
+    let Around { settings: s, names, customers, made } = around;
     let stage = s.stages.iter().find(|x| x.id == d.data.stage);
     let probability = d.data.probability.or(stage.map(|x| x.probability)).unwrap_or(0);
     let mut out = serde_json::to_value(&d.data).expect("deal serialises");
@@ -523,6 +576,15 @@ fn deal_json(d: &Deal, s: &Settings, names: &HashMap<Uuid, String>, customers: &
     );
     o.insert("customer_name".into(), json!(d.data.customer_id.and_then(|c| customers.get(&c).cloned())));
     o.insert("owner_name".into(), json!(d.data.owner_id.and_then(|u| names.get(&u).cloned())));
+    for (h, x) in o["history"].as_array_mut().into_iter().flatten().zip(&d.data.history) {
+        h["by_name"] = json!(x.by.and_then(|u| names.get(&u)));
+    }
+    let of_quotes = |order: bool| {
+        made.iter().filter(move |m| m.order == order && d.data.quote_ids.contains(&m.quote)).map(|m| m.id)
+    };
+    let invoices: Vec<Uuid> = d.data.invoice_ids.iter().copied().chain(of_quotes(false)).collect();
+    o.insert("invoice_ids".into(), json!(invoices));
+    o.insert("order_ids".into(), json!(of_quotes(true).collect::<Vec<_>>()));
     o.insert("created_at".into(), json!(rfc3339(d.created_at)));
     o.insert("updated_at".into(), json!(rfc3339(d.updated_at)));
     out
@@ -621,13 +683,10 @@ pub async fn deals_json(
     customer: Option<Uuid>,
     stage: Option<&str>,
 ) -> AppResult<Vec<Value>> {
-    let (s, names, cust) = (settings(st, ctx).await?, members(st, ctx).await?, customer_names(st, ctx).await?);
-    Ok(load_deals(st, ctx)
-        .await?
-        .iter()
-        .filter(|d| customer.is_none_or(|c| d.data.customer_id == Some(c)) && stage.is_none_or(|x| d.data.stage == x))
-        .map(|d| deal_json(d, &s, &names, &cust))
-        .collect())
+    let mut deals = load_deals(st, ctx).await?;
+    deals.retain(|d| customer.is_none_or(|c| d.data.customer_id == Some(c)) && stage.is_none_or(|x| d.data.stage == x));
+    let around = around(st, ctx, &deals).await?;
+    Ok(deals.iter().map(|d| deal_json(d, &around)).collect())
 }
 
 async fn list_deals(
@@ -661,8 +720,8 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
 }
 
 async fn one_deal(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
-    let (s, names, cust) = (settings(st, ctx).await?, members(st, ctx).await?, customer_names(st, ctx).await?);
-    Ok(deal_json(&load_deal(st, ctx, id).await?, &s, &names, &cust))
+    let deal = [load_deal(st, ctx, id).await?];
+    Ok(deal_json(&deal[0], &around(st, ctx, &deal).await?))
 }
 
 async fn create_deal(
@@ -788,6 +847,8 @@ struct DocumentIn {
     /// The currency the rate is for, as the form showed the deal.
     currency: Option<String>,
     exchange_rate: Option<Decimal>,
+    /// The user confirmed a further invoice for a sale that has one already.
+    another: bool,
 }
 
 /// Draft preparation may wait for a rate or a quote number. Merge just the link under
@@ -853,6 +914,21 @@ async fn deal_document(
         return Err(AppError::field("exchange_rate", "invalid"));
     }
     let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
+    if req.kind == "invoice" && !req.another {
+        let own: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM invoices WHERE company_id = $1 AND id = ANY($2) AND deleted_at IS NULL)",
+        )
+        .bind(ctx.id)
+        .bind(&d.invoice_ids)
+        .fetch_one(&st.db)
+        .await?;
+        if own || !made_from_quotes(&st, &ctx, &d.quote_ids).await?.is_empty() {
+            return Err(AppError::conflict(
+                "deal_invoiced",
+                "This sale already has an invoice or a sales order. Confirm to make another invoice",
+            ));
+        }
+    }
     // A person not registered for VAT charges none (Decree-Law Art. 65; Executive Regulation Art. 59).
     let vat = ctx.profile(&st.db).await?.vat_registered;
     let today = invoices::today();
@@ -922,14 +998,14 @@ pub async fn insert_note(st: &AppState, ctx: &CompanyCtx, req: NoteIn) -> AppRes
         e.add("customer_id", "required");
     }
     e.finish()?;
+    if let Some(c) = req.customer_id {
+        customers::of_document(&st.db, ctx, c).await?;
+    }
     // A note on a deal also shows on its customer's timeline.
     let mut customer_id = req.customer_id;
     if let Some(deal) = req.deal_id {
         let d = load_deal(st, ctx, deal).await.map_err(|_| AppError::field("deal_id", "invalid"))?;
         customer_id = customer_id.or(d.data.customer_id);
-    }
-    if let Some(c) = customer_id {
-        customers::of_document(&st.db, ctx, c).await?;
     }
     let data = NoteData {
         customer_id,
@@ -1045,7 +1121,13 @@ fn parse_due_at(s: &str) -> Option<OffsetDateTime> {
 
 type Due = (Option<Date>, Option<OffsetDateTime>);
 
-async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<(TaskData, Due, Uuid)> {
+/// `old`: the task an edit changes.
+async fn check_task(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    req: &TaskIn,
+    old: Option<&Task>,
+) -> AppResult<(TaskData, Due, Uuid)> {
     let mut e = Errors::default();
     let title = req.title.trim().to_string();
     e.text("title", &title, 1, 300);
@@ -1070,18 +1152,20 @@ async fn check_task(st: &AppState, ctx: &CompanyCtx, req: &TaskIn) -> AppResult<
         (None, None) => (None, None),
     };
     let assignee = req.assignee_id.unwrap_or(ctx.auth.user_id);
-    if !is_member(st, ctx, assignee).await? {
-        e.add("assignee_id", "invalid");
+    for a in v::new_refs(Some(assignee), old.and_then(|t| t.assignee_id)) {
+        if !is_member(st, ctx, a).await? {
+            e.add("assignee_id", "invalid");
+        }
     }
-    if let Some(c) = req.customer_id
-        && customers::load(&st.db, ctx, c).await.is_err()
-    {
-        e.add("customer_id", "invalid");
+    for c in v::new_refs(req.customer_id, old.and_then(|t| t.data.customer_id)) {
+        if customers::load(&st.db, ctx, c).await.is_err() {
+            e.add("customer_id", "invalid");
+        }
     }
-    if let Some(d) = req.deal_id
-        && load_deal(st, ctx, d).await.is_err()
-    {
-        e.add("deal_id", "invalid");
+    for d in v::new_refs(req.deal_id, old.and_then(|t| t.data.deal_id)) {
+        if load_deal(st, ctx, d).await.is_err() {
+            e.add("deal_id", "invalid");
+        }
     }
     e.finish()?;
     Ok((TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id, source: None }, due, assignee))
@@ -1098,7 +1182,7 @@ async fn insert_task_with_creation(
     creation: Option<&str>,
 ) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
-    let (data, (due_date, due_at), assignee) = check_task(st, ctx, &req).await?;
+    let (data, (due_date, due_at), assignee) = check_task(st, ctx, &req, None).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query(
@@ -1193,8 +1277,8 @@ pub(crate) async fn deal_movements(
 }
 
 async fn task_out(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Value> {
-    let names = members(st, ctx).await?;
     let t = load_tasks(st, ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
+    let names = names_of(st, t.assignee_id.into_iter().collect()).await?;
     Ok(task_json(&t, &names, OffsetDateTime::now_utc()))
 }
 
@@ -1209,13 +1293,10 @@ struct TaskQuery {
 }
 
 pub async fn tasks_json(st: &AppState, ctx: &CompanyCtx, mine: bool, include_done: bool) -> AppResult<Vec<Value>> {
-    let (names, now) = (members(st, ctx).await?, OffsetDateTime::now_utc());
-    Ok(tasks_where(st, ctx, mine.then_some(ctx.auth.user_id), None)
-        .await?
-        .iter()
-        .filter(|t| include_done || !t.done)
-        .map(|t| task_json(t, &names, now))
-        .collect())
+    let tasks = tasks_where(st, ctx, mine.then_some(ctx.auth.user_id), None).await?;
+    let names = names_of(st, tasks.iter().filter_map(|t| t.assignee_id).collect()).await?;
+    let now = OffsetDateTime::now_utc();
+    Ok(tasks.iter().filter(|t| include_done || !t.done).map(|t| task_json(t, &names, now)).collect())
 }
 
 async fn list_tasks(
@@ -1247,7 +1328,7 @@ async fn update_task(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let old = load_tasks(&st, &ctx).await?.into_iter().find(|t| t.id == id).ok_or_else(AppError::not_found)?;
-    let (mut data, (due_date, due_at), assignee) = check_task(&st, &ctx, &req).await?;
+    let (mut data, (due_date, due_at), assignee) = check_task(&st, &ctx, &req, Some(&old)).await?;
     data.source = old.data.source; // an edit keeps where an imported task came from
     let done = req.done.unwrap_or(old.done);
     let mut tx = ctx.begin(&st.db).await?;

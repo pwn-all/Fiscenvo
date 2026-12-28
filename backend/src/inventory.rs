@@ -273,7 +273,7 @@ async fn create_location(
     ctx.require(Role::Admin)?;
     d.normalize();
     d.validate(false)?;
-    crate::dimensions::check_default(&st, &ctx, &d.dims, "dims").await?;
+    crate::dimensions::check_default(&st, &ctx, &d.dims, None, "dims").await?;
     load_locations(&st, &ctx).await?; // the main location comes first
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -300,7 +300,7 @@ async fn update_location(
     let main = old.main;
     d.normalize();
     d.validate(main)?;
-    crate::dimensions::check_default(&st, &ctx, &d.dims, "dims").await?;
+    crate::dimensions::check_default(&st, &ctx, &d.dims, Some(&old.data.dims), "dims").await?;
     // Duty status (and whether a zone clears customs: EX200 box 3 or 4) is read from the flags for the whole
     // history: they cannot flip once excise returns are filed.
     if (old.data.designated_zone.is_some(), old.data.zone_customs) != (d.designated_zone.is_some(), d.zone_customs)
@@ -344,11 +344,13 @@ async fn put_settings(
         .fetch_all(&st.db)
         .await?;
     let active = |id: &Uuid| list.iter().any(|l| l.id == *id && !l.data.archived);
+    let held = settings(&st, &ctx).await?;
     let mut e = Errors::default();
-    if s.default_location_id.is_some_and(|id| !active(&id)) {
+    if v::new_refs(s.default_location_id, held.default_location_id).iter().any(|id| !active(id)) {
         e.add("default_location_id", "invalid");
     }
-    for (user, loc) in &s.member_locations {
+    // One set before stays, also once its member has left or its location is archived (`resolve` passes over it).
+    for (user, loc) in s.member_locations.iter().filter(|(user, loc)| held.member_locations.get(user) != Some(loc)) {
         if !members.contains(user) || !active(loc) {
             e.add(format!("member_locations.{user}"), "invalid");
         }

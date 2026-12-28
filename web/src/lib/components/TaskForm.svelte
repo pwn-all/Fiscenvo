@@ -4,7 +4,7 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
-	import type { Deal, Member, Task } from '#lib/crm.ts';
+	import { people, type Deal, type Member, type Task } from '#lib/crm.ts';
 	import { dueFields, localParts, quickDue } from '#lib/notify.ts';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
@@ -123,7 +123,7 @@
 				label={t('crm.task_assignee')}
 				bind:value={d.assignee_id}
 				error={errors.assignee_id}
-				options={members.map((m) => ({ value: m.user_id, label: m.name }))}
+				options={people(members, task?.assignee_id, task?.assignee_name)}
 			/>
 			<Field
 				id="task-customer"

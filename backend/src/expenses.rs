@@ -2561,7 +2561,7 @@ pub async fn insert_tx(
     allow_duplicate: bool,
 ) -> AppResult<(StoredExpense, crate::db::Tx)> {
     ensure_enterable(st, ctx, &data, None).await?;
-    crate::ledger::check_accounts(st, ctx, &mut data).await?;
+    crate::ledger::check_accounts(st, ctx, &mut data, None).await?;
     (data.corrects, data.corrects_version) = (None, None); // only `reverse` enters a corrected copy
     if !filings::purchase_registration(st, ctx).await?(date) {
         data.recover_nothing();
@@ -2709,7 +2709,7 @@ pub(crate) async fn validate_entry(st: &AppState, ctx: &CompanyCtx, data: &mut E
     data.vat_rate(st, ctx).await?;
     let date = data.validate()?;
     crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
-    crate::ledger::purchase_dims(st, ctx, data, true).await?;
+    crate::ledger::purchase_dims(st, ctx, data, true, None).await?;
     Ok(date)
 }
 
@@ -2866,7 +2866,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     let sent: Vec<crate::dimensions::Dims> =
         std::iter::once(data.dims.clone()).chain(data.lines.iter().map(|l| l.dims.clone())).collect();
     if !frozen {
-        crate::ledger::purchase_dims(&st, &ctx, &mut data, true).await?;
+        crate::ledger::purchase_dims(&st, &ctx, &mut data, true, Some(&e.data)).await?;
     }
     let paid: Decimal = e.data.paid().iter().map(|p| p.amount).sum();
     // With payments or credit applied (an advance: what was applied of it) it keeps what they count on: a bill stays
@@ -2888,7 +2888,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
         }
     }
     let date = data.validate()?;
-    crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
+    crate::ledger::check_accounts(&st, &ctx, &mut data, Some(&e.data)).await?;
     data.capitalize_residual = data.capitalize && (!e.data.capitalize || e.data.capitalize_residual);
     let fields_changed = crate::custom_fields::check(&st, &ctx, "expense", Some(id), &mut data.custom_fields).await?;
     (data.reversal, data.corrects, data.corrects_version) = (None, e.data.corrects, e.data.corrects_version.clone());
@@ -3151,7 +3151,7 @@ async fn confirm(
         data.recover_nothing();
     }
     ensure_enterable(&st, &ctx, &data, None).await?;
-    crate::ledger::check_accounts(&st, &ctx, &mut data).await?;
+    crate::ledger::check_accounts(&st, &ctx, &mut data, Some(&e.data)).await?;
     let approval = purchasing::approval_needed(&st, &ctx, &data).await?.then(|| "pending".to_string());
     let mut tx = ctx.begin(&st.db).await?;
     crate::ledger::hold_lease(&mut tx, &ctx, &data).await?;
@@ -3637,7 +3637,7 @@ fn moved(id: Uuid, d: &ExpenseData) -> Vec<crate::aml::Event> {
             source_kind: kind.into(),
             source_id,
             on: day?,
-            entity: false,
+            entity: true, // unless its profile says the supplier is an individual
             foreign: false,
         })
     };
@@ -3672,6 +3672,19 @@ pub(crate) async fn movements(
     }
     for ev in new.iter().filter(|n| !old.contains(n)) {
         crate::aml::after_save(&mut *tx, ctx, ev).await?;
+    }
+    Ok(())
+}
+
+/// Counts the money paid to `supplier` again, when its profile says something else about who it is.
+pub(crate) async fn recount(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    supplier: Uuid,
+) -> AppResult<()> {
+    for e in load_range_all(st, ctx, None, None).await?.iter().filter(|e| e.data.supplier_id == Some(supplier)) {
+        movements(&mut *tx, ctx, e.id, None, Some(&e.data)).await?;
     }
     Ok(())
 }
@@ -4633,7 +4646,7 @@ async fn corrected(
     if !filings::purchase_registration(st, ctx).await?(date) {
         data.recover_nothing();
     }
-    crate::custom_fields::check(st, ctx, "expense", None, &mut data.custom_fields).await?;
+    crate::custom_fields::check(st, ctx, "expense", Some(e.id), &mut data.custom_fields).await?;
     data.paid_account = e.data.paid_account.clone().filter(|_| data.paid_at == e.data.paid_at);
     let same_supplier =
         data.supplier_trn == e.data.supplier_trn && v::fold(&data.supplier_name) == v::fold(&e.data.supplier_name);
@@ -4641,7 +4654,7 @@ async fn corrected(
     (data.reversal, data.corrects, data.corrects_version) = (None, Some(e.id), Some(rfc3339(e.updated_at)));
     data.payments = Some(Vec::new());
     plan_bill(st, ctx, &mut data, body.pay_later).await?;
-    crate::ledger::check_accounts(st, ctx, &mut data).await?;
+    crate::ledger::check_accounts(st, ctx, &mut data, Some(&e.data)).await?;
     data.supply_check = e.data.supply_check.clone().filter(|_| same_supplier && same_supply(&e.data, &data));
     ensure_enterable(st, ctx, &data, None).await?;
     let approval = purchasing::approval_needed(st, ctx, &data).await?.then(|| "pending".to_string());

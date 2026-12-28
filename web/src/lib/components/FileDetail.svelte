@@ -215,9 +215,20 @@
 		const problem = uploadProblem(f.name, f.size);
 		if (problem) return toast(tc('v', problem), 'err');
 		if (busy) return;
+		// Who was asked to sign still sees the text this version replaces.
+		const asked = file.public_links.filter((l) => l.kind === 'signature' && linkState(l) === 'open');
+		const answer = asked.length
+			? await ask({
+					title: t('fl.end_sign_title'),
+					body: t('fl.end_sign_body', { names: asked.map((l) => l.recipient ?? '—').join(', ') }),
+					confirm: t('fl.end_sign'),
+					other: t('fl.keep_sign')
+				})
+			: 'other';
+		if (!answer || !file) return;
 		busy = true;
 		try {
-			const saved = await post<FileDetail>(`${base}/versions`, { filename: f.name, file: await readDataUrl(f) });
+			const saved = await post<FileDetail>(`${base}/versions`, { filename: f.name, file: await readDataUrl(f), end_signatures: answer === true });
 			set({ ...file, ...saved });
 			onchange(saved);
 			toast(t('fl.version_added'));
@@ -462,7 +473,9 @@
 								{#if v.signature}
 									{@const by = signedBy(v.signature)}
 									{@const hash = v.signature.sha256.slice(0, 16) + '…'}
+									{@const of = f.history.find((x) => x.id === v.signature?.version_id)}
 									<span class="small"><span class="badge accent"><Icon name="pen" size={12} />{t('fl.signed_by', { name: by.name, date: dateTime(by.at) })}</span></span>
+									{#if of}<span class="small">{t('fl.signs_version', { name: of.filename, date: dateTime(of.created_at) })}</span>{/if}
 									<span class="small muted mono">{#if v.signature.method === 'uaepass'}{t(v.signature.environment === 'production' ? 'fl.evidence_uaepass' : 'fl.evidence_uaepass_test', { hash })}{:else}{t('fl.evidence', { typed: v.signature.typed_name, ip: v.signature.ip ?? '—', hash })}{/if}</span>
 								{/if}
 							</span>

@@ -166,6 +166,12 @@ export const en = {
 	'uae.env.production': 'Production (id.uaepass.ae)',
 	'uae.env.staging': 'Staging, for trying it out (stg-id.uaepass.ae)',
 	'uae.env_hint': 'Use the environment your UAE PASS client was issued for.',
+	'reg.unexplained': '{percent}% of the company ends in {name} without a person behind it. Enter its owners: whoever holds 25% or more through it is a beneficial owner.',
+	'aml.not_reportable': 'Close as not reportable',
+	'aml.not_reportable_title': 'Close this case without a report?',
+	'aml.not_reportable_body': 'Whether it has to be reported is your decision; ask the Ministry\'s supervisor when in doubt, for example about a bank transfer inside the UAE. The case and your reason stay on record.',
+	'aml.reason': 'Why it is not reportable',
+	'aml.status.not_reportable': 'Closed, not reportable',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -335,4 +341,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'uae.env.production': 'الإنتاج (id.uaepass.ae)',
 	'uae.env.staging': 'بيئة الاختبار، لتجربة البرنامج (stg-id.uaepass.ae)',
 	'uae.env_hint': 'استخدم البيئة التي أُصدر لها عميل UAE PASS الخاص بك.',
+	'reg.unexplained': 'تنتهي نسبة {percent}% من الشركة عند {name} دون شخص طبيعي وراءه. أدخل مالكيه: كل من يملك 25% أو أكثر من خلاله هو مالك فعلي.',
+	'aml.not_reportable': 'إغلاق لعدم وجوب الإبلاغ',
+	'aml.not_reportable_title': 'هل تريد إغلاق هذه الحالة دون إبلاغ؟',
+	'aml.not_reportable_body': 'قرار الإبلاغ يعود إليك؛ عند الشك اسأل الجهة الرقابية في الوزارة، مثلًا بشأن تحويل مصرفي داخل الدولة. تبقى الحالة وسببك محفوظين في السجل.',
+	'aml.reason': 'سبب عدم وجوب الإبلاغ',
+	'aml.status.not_reportable': 'مغلقة، لا تستوجب الإبلاغ',
 };

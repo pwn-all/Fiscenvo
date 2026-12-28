@@ -42,6 +42,10 @@ pub struct SupplierData {
     pub trn: Option<String>,
     pub email: Option<String>,
     pub country: String,
+    /// `business` or `individual`: asked where transfers to companies count (docs/COMPLIANCE.md "AML") and no TRN, licence
+    /// or legal form tells (`says_company`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
     /// Where supplier payments go (ISO 13616, MOD 97 checked).
     pub iban: Option<String>,
     /// The supplier bank's BIC, when the bank file needs it.
@@ -143,6 +147,12 @@ pub struct Representative {
 pub const ID_TYPES: [&str; 2] = ["emirates_id", "passport"];
 const MAX_OFFICES: usize = 20;
 
+/// Legal forms as a company's name carries them ("L.L.C", "FZ-LLC", "ذ.م.م"), as `bank::norm` writes a word.
+const LEGAL_FORMS: [&str; 21] = [
+    "LLC", "FZLLC", "FZE", "FZCO", "DMCC", "LTD", "LIMITED", "PJSC", "PRJSC", "PSC", "LLP", "PLC", "WLL", "INC",
+    "CORP", "GMBH", "PVT", "SPC", "ذمم", "شمع", "شمخ",
+];
+
 /// BIC (ISO 9362): 4 letters (bank), 2 letters (country), 2 letters or digits (location), optionally 3 more
 /// (branch).
 pub fn is_bic(s: &str) -> bool {
@@ -195,6 +205,7 @@ impl SupplierData {
         if !v::is_country(&self.country) {
             e.add("country", "invalid");
         }
+        e.opt("kind", &self.kind, |k| ["business", "individual"].contains(&k), "invalid");
         e.opt("iban", &self.iban, v::is_iban, "invalid_iban");
         e.opt("bic", &self.bic, is_bic, "invalid");
         if let Some(t) = &self.payment_terms {
@@ -240,6 +251,18 @@ impl SupplierData {
         e.opt("einvoicing_since", &self.einvoicing_since, |d| v::parse_date(d).is_some(), "invalid_date");
         crate::customers::RcDeclaration::validate(&self.rc_declarations_given, &mut e, "rc_declarations_given.", true);
         e.finish()
+    }
+
+    /// A TRN, a trade licence or a legal form in its name.
+    fn says_company(&self) -> bool {
+        let form = |word: &str| LEGAL_FORMS.contains(&crate::bank::norm(word).as_str());
+        self.trn.is_some() || self.licence.is_some() || self.name.split_whitespace().any(form)
+    }
+
+    /// The seller is a person: what is transferred to one does not count for a dealer. Without a word on it a supplier is
+    /// taken for a company.
+    pub fn individual(&self) -> bool {
+        self.kind.as_deref() == Some("individual") && !self.says_company()
     }
 
     fn has_bank(&self) -> bool {
@@ -593,7 +616,8 @@ async fn read(
         .filter(|b| b.e.data.supplier_id == Some(id))
         .map(|b| b.to_json())
         .collect();
-    Ok(Json(json!({ "supplier": p.to_json(), "orders": orders, "bills": bills })))
+    let ask_kind = !d.says_company() && crate::aml::counts_wires(&st, &ctx).await?;
+    Ok(Json(json!({ "supplier": p.to_json(), "orders": orders, "bills": bills, "ask_kind": ask_kind })))
 }
 
 /// Creates the profile, or returns the one this supplier already has (same TRN, else name) unchanged; `allow_duplicate`:
@@ -606,7 +630,7 @@ async fn create(
     ctx.require(Role::Accountant)?;
     data.normalize();
     data.validate()?;
-    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, None, "dims").await?;
     crate::custom_fields::check(&st, &ctx, "supplier", None, &mut data.custom_fields).await?;
     // One profile per supplier: two creations at once would both pass the lookup below.
     let lease = locked(&st, &ctx).await?;
@@ -657,7 +681,8 @@ async fn update(
     let version = v::version(&updated_at)?;
     data.normalize();
     data.validate()?;
-    crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
+    crate::dimensions::check_default(&st, &ctx, &data.dims, Some(&load(&st, &ctx, id).await?.data.dims), "dims")
+        .await?;
     let lease = locked(&st, &ctx).await?;
     let done = async {
         let old = load(&st, &ctx, id).await?;
@@ -701,6 +726,9 @@ async fn update(
         .await?
         .ok_or_else(AppError::not_found)?;
         crate::sanctions::screen_supplier(&mut tx, &ctx, id, &data.name).await?;
+        if old.data.individual() != data.individual() {
+            crate::expenses::recount(&st, &mut tx, &ctx, id).await?;
+        }
         tx.commit().await?;
         ctx.audit(&st.db, "supplier.updated", json!({ "supplier_id": id, "bank_details_changed": bank_changed })).await;
         if bank_changed {
@@ -805,6 +833,20 @@ async fn relink(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_supplier_is_an_individual_only_when_nothing_says_company() {
+        let person =
+            |name: &str| SupplierData { name: name.into(), kind: Some("individual".into()), ..Default::default() };
+        assert!(person("Huda Saleh").individual());
+        assert!(!SupplierData { kind: None, ..person("Huda Saleh") }.individual(), "not said");
+        assert!(!SupplierData { trn: Some("100123456700003".into()), ..person("Huda Saleh") }.individual());
+        assert!(!SupplierData { licence: Some(Licence::default()), ..person("Huda Saleh") }.individual());
+        for name in ["Deira Bullion L.L.C.", "Karama Gold FZ-LLC", "Mumbai Refiners Ltd", "ديرة للسبائك ذ.م.م"]
+        {
+            assert!(!person(name).individual(), "{name}");
+        }
+    }
 
     #[test]
     fn bic_and_supplier_identity() {

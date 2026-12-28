@@ -38,12 +38,15 @@
 	let supplier = $state<Supplier | null>(null);
 	let orders = $state<(PoSummary & { supplier_ack?: string | null })[]>([]);
 	let bills = $state<Bill[]>([]);
+	/** Transfers to companies count for the money laundering register, and nothing on the profile says what this one is. */
+	let askKind = $state(false);
 	const blankAddress = (country: string): Address => ({ street: '', city: '', country });
 	const blankLicence = (): Licence => ({ number: '', authority: '', activities: '', expiry: '' });
 	const blankRep = (): Representative => ({ name: '', id_type: 'emirates_id', id_number: '', id_expiry: '' });
 	let form = $state({
 		name: '',
 		trn: '',
+		kind: '',
 		email: '',
 		country: 'AE',
 		iban: '',
@@ -72,15 +75,17 @@
 
 	async function load(path: string) {
 		try {
-			const r = await get<{ supplier: Supplier; orders: PoSummary[]; bills: Bill[] }>(path);
+			const r = await get<{ supplier: Supplier; orders: PoSummary[]; bills: Bill[]; ask_kind: boolean }>(path);
 			supplier = r.supplier;
 			orders = r.orders;
 			bills = r.bills;
+			askKind = r.ask_kind;
 			edits.edited = false;
 			const s = r.supplier;
 			form = {
 				name: s.name,
 				trn: s.trn ?? '',
+				kind: s.kind ?? '',
 				email: s.email ?? '',
 				country: s.country,
 				iban: s.iban ?? '',
@@ -118,6 +123,7 @@
 			supplier = await put<Supplier>(`/api/companies/${cid}/suppliers/${id}`, {
 				name: form.name,
 				trn: blank(form.trn),
+				kind: form.kind || null,
 				email: blank(form.email),
 				country: form.country,
 				iban: blank(form.iban),
@@ -187,6 +193,17 @@
 					<Field id="sup-trn" label={t('sup.trn')} bind:value={form.trn} optional dir="ltr" inputmode="numeric" error={errors.trn} readonly={!write} />
 					<CountrySelect id="sup-country" label={t('sup.country')} bind:value={form.country} error={errors.country} disabled={!write} />
 				</div>
+				{#if askKind}
+					<Field
+						id="sup-kind"
+						label={t('sup.kind')}
+						bind:value={form.kind}
+						options={[{ value: '', label: t('sup.kind_unsaid') }, { value: 'business', label: t('sup.kind.business') }, { value: 'individual', label: t('sup.kind.individual') }]}
+						hint={t('sup.kind_hint')}
+						error={errors.kind}
+						disabled={!write}
+					/>
+				{/if}
 				<Field id="sup-email" label={t('sup.email')} bind:value={form.email} optional dir="ltr" inputmode="email" error={errors.email} readonly={!write} />
 				<div class="grid two-tight">
 					<Field id="sup-iban" label={t('sup.iban')} bind:value={form.iban} optional dir="ltr" hint={t('sup.iban_hint')} error={errors.iban} readonly={!write} />

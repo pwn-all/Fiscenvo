@@ -99,7 +99,7 @@ pub async fn consider_in(
     Ok(())
 }
 
-/// What a review looked at: a document's amounts, tax, party and dates, on the document or one of its lines.
+/// What a review looked at: a document's amounts, tax, party, accounts and dates, on the document or one of its lines.
 const MATERIAL: &[&str] = &[
     // amounts
     "amount",
@@ -133,6 +133,12 @@ const MATERIAL: &[&str] = &[
     "kind",
     "transaction_flags",
     "emirate",
+    // where it is booked, and what of it is deducted
+    "category",
+    "account",
+    "capitalize",
+    "lease_id",
+    "connected_person",
     // party
     "supplier_name",
     "supplier_trn",
@@ -170,8 +176,8 @@ fn material(before: &Value, after: &Value) -> bool {
     })
 }
 
-/// A reviewed document whose amounts, tax, party or dates change needs review again, whoever or whatever changed it; its
-/// notes stay. `kind`: the kind of its history, in whose write this is called (`revisions::record`).
+/// A reviewed document whose amounts, tax, party, accounts or dates change needs review again, whoever or whatever changed
+/// it; its notes stay. `kind`: the kind of its history, in whose write this is called (`revisions::record`).
 pub(crate) async fn changed(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -226,6 +232,16 @@ fn sees(ctx: &CompanyCtx, kind: &str, write: bool) -> bool {
     area_of(kind).is_some_and(|a| access::Scope::In(a, &[]).allows_member(ctx.role, &ctx.limits, write))
 }
 
+/// A record in the trash is not to be reviewed (its entry is back when it is restored), nor is a deleted one.
+macro_rules! live {
+    () => {
+        " AND (r.kind <> 'expense' OR EXISTS (SELECT 1 FROM expenses x WHERE x.id = r.record_id AND x.deleted_at IS NULL)) \
+          AND (r.kind <> 'invoice' OR EXISTS (SELECT 1 FROM invoices x WHERE x.id = r.record_id AND x.deleted_at IS NULL)) \
+          AND (r.kind <> 'bank_transaction' OR EXISTS (SELECT 1 FROM bank_transactions x WHERE x.id = r.record_id)) \
+          AND (r.kind <> 'payroll_run' OR EXISTS (SELECT 1 FROM payroll_runs x WHERE x.id = r.record_id))"
+    };
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct ListQuery {
@@ -234,10 +250,12 @@ struct ListQuery {
 
 async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ListQuery>) -> AppResult<Json<Vec<Value>>> {
     let open = q.open.unwrap_or(true);
-    let rows = sqlx::query(
-        "SELECT kind, record_id, open, created_at, data FROM review_items \
-         WHERE company_id = $1 AND ($2 = false OR open) ORDER BY created_at",
-    )
+    let rows = sqlx::query(concat!(
+        "SELECT kind, record_id, open, created_at, data FROM review_items r \
+         WHERE company_id = $1 AND ($2 = false OR open)",
+        live!(),
+        " ORDER BY created_at",
+    ))
     .bind(ctx.id)
     .bind(open)
     .fetch_all(&st.db)
@@ -341,10 +359,11 @@ async fn open_count(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
     if ctx.role < Role::Viewer {
         return Ok(0);
     }
-    let kinds: Vec<String> = sqlx::query_scalar("SELECT kind FROM review_items WHERE company_id = $1 AND open")
-        .bind(ctx.id)
-        .fetch_all(&st.db)
-        .await?;
+    let kinds: Vec<String> =
+        sqlx::query_scalar(concat!("SELECT kind FROM review_items r WHERE company_id = $1 AND open", live!()))
+            .bind(ctx.id)
+            .fetch_all(&st.db)
+            .await?;
     Ok(kinds.iter().filter(|k| sees(ctx, k, false)).count())
 }
 
@@ -380,7 +399,8 @@ mod tests {
     #[test]
     fn a_change_of_amounts_tax_party_or_dates_needs_review_again() {
         let doc = json!({ "date": "2026-12-01", "net_amount": "100", "supplier_name": "Gulf Paper", "notes": "a",
-                          "payments": [], "lines": [{ "treatment": "standard", "net_amount": "100", "project_id": null }] });
+                          "category": "office", "capitalize": false, "connected_person": false, "lease_id": null, "payments": [],
+                          "lines": [{ "treatment": "standard", "net_amount": "100", "account": null, "project_id": null }] });
         let with = |path: &str, v: Value| {
             let mut d = doc.clone();
             *d.pointer_mut(path).unwrap() = v;
@@ -392,6 +412,11 @@ mod tests {
             ("/supplier_name", json!("Desert Ink")),
             ("/lines/0/treatment", json!("exempt")),
             ("/lines/0/net_amount", json!("100.01")),
+            ("/category", json!("entertainment")),
+            ("/lines/0/account", json!("6100")),
+            ("/capitalize", json!(true)),
+            ("/connected_person", json!(true)),
+            ("/lease_id", json!("l")),
         ] {
             assert!(material(&doc, &with(path, v)), "{path}");
         }

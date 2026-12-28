@@ -736,7 +736,7 @@ async fn files_workspace() {
     let signed = omar.ok("GET", &at(&format!("files/{offer_id}")), None).await;
     let newest = &signed["history"][0];
     assert_eq!((signed["versions"].as_i64(), newest["mime"].as_str()), (Some(2), Some("application/pdf")));
-    assert_eq!(newest["filename"], "offer (signed).pdf", "named after the version that was signed");
+    assert_eq!(newest["filename"], "offer (signed by Khalid Nasser).pdf", "named after the version and its signer");
     let e = &newest["signature"];
     assert_eq!(
         (
@@ -1582,7 +1582,7 @@ async fn uaepass_signs_a_pdf_through_its_signer_process() {
     let newest = &signed["history"][0];
     assert_eq!(
         (signed["versions"].as_i64(), newest["filename"].as_str()),
-        (Some(2), Some("deed (signed with UAE PASS).pdf"))
+        (Some(2), Some("deed (signed by Khalid Nasser with UAE PASS).pdf"))
     );
     let e = &newest["signature"];
     assert_eq!(
@@ -1972,4 +1972,60 @@ async fn an_assistants_link_keeps_to_the_limit_and_the_folders() {
         assert!(!answer.contains("linked_to"), "{answer}");
         assert_eq!(links(&file).await, 0, "{change}");
     }
+}
+
+/// Ann accepts the agreement she was sent after its price was corrected: her signed copy stays with the version it signs,
+/// under the current file. Two signers of one version get a copy each; ending the open requests closes their links.
+#[tokio::test]
+async fn a_signature_on_a_replaced_version_never_becomes_the_file() {
+    let Some((_db, mut owner, base)) = file_store().await else { return };
+    let (first, mut second) = (tiny_pdf(), tiny_pdf());
+    second.extend(b"% price corrected\n");
+    let pdf = |name: &str, bytes: &[u8]| json!({ "filename": name, "file": data_url("application/pdf", bytes) });
+    let links = format!("{base}/links");
+    let ask = async |b: &mut Browser, file: &Value, name: &str| {
+        let path = format!("{base}/{}", sid(file));
+        let version = b.ok("GET", &path, None).await["version_id"].clone();
+        let body = json!({ "version_id": version, "name": name, "send": false });
+        link_of(b.ok("POST", &format!("{path}/signature"), Some(body)).await["url"].as_str().unwrap())
+    };
+    let accept = async |b: &Browser, l: &Link, name: &str, read: &[u8]| {
+        let answer = json!({ "typed_name": name, "accepted": true, "sha256": crypto::hex(&crypto::sha256(read)) });
+        let body = seal(l, &format!("files-link-answer:{}", l.id), answer.to_string().as_bytes());
+        let path = format!("/api/file-links/{}/accept", l.id);
+        public(&mut Browser::new(&b.app), "POST", &path, &l.proof, None, Some(body)).await.0
+    };
+    let history = |f: &Value| -> Vec<String> {
+        f["history"].as_array().unwrap().iter().map(|v| v["filename"].as_str().unwrap().to_string()).collect()
+    };
+
+    let file = owner.ok("POST", &base, Some(pdf("agreement.pdf", &first))).await;
+    let path = format!("{base}/{}", sid(&file));
+    let ann = ask(&mut owner, &file, "Ann").await;
+    owner.ok("POST", &format!("{path}/versions"), Some(pdf("agreement v2.pdf", &second))).await;
+    assert_eq!(accept(&owner, &ann, "Ann Buyer", &first).await, StatusCode::OK);
+    owner.ok("GET", &links, None).await;
+    let f = owner.ok("GET", &path, None).await;
+    assert_eq!(history(&f), ["agreement v2.pdf", "agreement (signed by Ann).pdf", "agreement.pdf"]);
+    assert_eq!(f["history"][1]["signature"]["version_id"], f["history"][2]["id"], "it names the version it signs");
+    assert_eq!(bytes(&owner, &format!("{path}/content")).await.1, second, "the file is still the corrected one");
+
+    // Bob is asked about the corrected text; a third version ends his request.
+    let bob = ask(&mut owner, &file, "Bob").await;
+    let mut third = pdf("agreement v3.pdf", &first);
+    third["end_signatures"] = json!(true);
+    let f = owner.ok("POST", &format!("{path}/versions"), Some(third)).await;
+    let asked = f["public_links"].as_array().unwrap().iter().find(|l| l["recipient"] == "Bob").unwrap();
+    assert_eq!(asked["revoked"], true);
+    assert_eq!(accept(&owner, &bob, "Bob", &second).await, StatusCode::GONE);
+
+    // Two signers of the version that is still the current one.
+    let nda = owner.ok("POST", &base, Some(pdf("nda.pdf", &first))).await;
+    let (one, two) = (ask(&mut owner, &nda, "One").await, ask(&mut owner, &nda, "Two").await);
+    for (l, name) in [(&one, "One"), (&two, "Two")] {
+        assert_eq!(accept(&owner, l, name, &first).await, StatusCode::OK);
+        owner.ok("GET", &links, None).await;
+    }
+    let f = owner.ok("GET", &format!("{base}/{}", sid(&nda)), None).await;
+    assert_eq!(history(&f), ["nda (signed by Two).pdf", "nda (signed by One).pdf", "nda.pdf"]);
 }

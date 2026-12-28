@@ -252,7 +252,7 @@ fn blank(o: Option<String>) -> Option<String> {
 
 /// Applies the terms on top of `d` and validates the whole.
 async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn) -> AppResult<()> {
-    let linked = d.invoice_ids.clone();
+    let (linked, booked, buyer) = (d.invoice_ids.clone(), d.expense_ids.clone(), d.customer_id);
     if let Some(x) = t.title {
         d.title = x.trim().to_string();
     }
@@ -307,7 +307,9 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
         e.add("party", "invalid");
     }
     match (d.party.as_str(), d.customer_id) {
-        ("customer", Some(c)) if customers::load(&st.db, ctx, c).await.is_err() => e.add("customer_id", "invalid"),
+        ("customer", Some(c)) if buyer != Some(c) && customers::load(&st.db, ctx, c).await.is_err() => {
+            e.add("customer_id", "invalid")
+        }
         ("customer", None) => e.add("customer_id", "required"),
         ("supplier", _) if d.supplier_name.is_none() => e.add("supplier_name", "required"),
         _ => {}
@@ -344,6 +346,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
         match invoices::load(st, ctx, *id).await {
             Ok(s) if d.customers(s.doc.input.customer_id) => kept.push(*id),
             Ok(_) if linked.contains(id) => {}
+            Err(_) if linked.contains(id) => kept.push(*id), // in the trash: the link is back with it
             Ok(_) => {
                 e.add("invoice_ids", "other_customer");
                 break;
@@ -354,12 +357,13 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
             }
         }
     }
-    let all_expenses: Vec<Uuid> = if d.expense_ids.is_empty() {
+    let added = v::new_refs(d.expense_ids.iter().copied(), booked);
+    let all_expenses: Vec<Uuid> = if added.is_empty() {
         vec![]
     } else {
         expenses::load_range_all(st, ctx, None, None).await?.into_iter().map(|x| x.id).collect()
     };
-    if d.expense_ids.iter().any(|id| !all_expenses.contains(id)) {
+    if added.iter().any(|id| !all_expenses.contains(id)) {
         e.add("expense_ids", "invalid");
     }
     e.finish()?;

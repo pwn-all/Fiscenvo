@@ -2177,7 +2177,7 @@ async fn checked_bill(st: &AppState, ctx: &CompanyCtx, mut d: RecurringData) -> 
         return Err(AppError::field("bill.category", "invalid"));
     }
     b.validate().map_err(|e| prefixed(e, "bill."))?;
-    crate::ledger::check_accounts(st, ctx, &mut b).await.map_err(|e| prefixed(e, "bill."))?;
+    crate::ledger::check_accounts(st, ctx, &mut b, None).await.map_err(|e| prefixed(e, "bill."))?;
     crate::custom_fields::check(st, ctx, "expense", None, &mut b.custom_fields).await?;
     if d.name.trim().is_empty() {
         d.name = b.supplier_name.clone();
@@ -3313,7 +3313,7 @@ async fn run_bill(
     if d.book && !crate::filings::purchase_registration(st, ctx).await?(day) {
         b.recover_nothing();
     }
-    crate::ledger::check_accounts(st, ctx, &mut b).await?;
+    crate::ledger::check_accounts(st, ctx, &mut b, None).await?;
     let approval = if d.book && !b.rate_unchecked {
         crate::expenses::ensure_open(st, ctx, &b, None).await?;
         crate::purchasing::approval_needed(st, ctx, &b).await?.then(|| "pending".to_string())

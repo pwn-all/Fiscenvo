@@ -156,7 +156,8 @@ struct Stored {
 }
 
 const FILES_SQL: &str = "SELECT f.id, f.folder_id, f.data, f.created_at, f.updated_at, f.expires_on, v.id AS version_id, v.mime, v.size, \
-     GREATEST(f.created_at, v.created_at) AS evidence_at, \
+     GREATEST(f.created_at, v.created_at, (SELECT max(l.done_at) FROM file_links l \
+     WHERE l.company_id = f.company_id AND l.kind = 'signature' AND l.file_id = f.id AND l.status = 'signed')) AS evidence_at, \
      (SELECT count(*) FROM file_versions c WHERE c.file_id = f.id) AS versions FROM files f \
      JOIN LATERAL (SELECT id, mime, size, created_at FROM file_versions WHERE file_id = f.id ORDER BY created_at DESC, id DESC LIMIT 1) v ON true \
      WHERE f.company_id = $1 AND f.deleted_at IS NULL";
@@ -1148,6 +1149,42 @@ async fn add_version_in(
     Ok(vid)
 }
 
+/// Stores a signed copy of version `of` (its evidence in `data.signature`): the current version while the text it signs is
+/// (that version, or an earlier signed copy of it), else right under the version that replaced that text.
+async fn add_signed_in(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    file: Uuid,
+    of: Uuid,
+    bytes: &[u8],
+    data: &VersionData,
+) -> AppResult<Uuid> {
+    let vid = add_version_in(&mut *tx, ctx, file, bytes, "application/pdf", data).await?;
+    let rows = sqlx::query(
+        "SELECT id, data, created_at FROM file_versions WHERE file_id = $1 AND company_id = $2 AND id <> $3 \
+         ORDER BY created_at, id",
+    )
+    .bind(file)
+    .bind(ctx.id)
+    .bind(vid)
+    .fetch_all(&mut *tx)
+    .await?;
+    let signed = |d: &VersionData| d.signature.as_ref().map(|s| s["sha256"].clone());
+    for r in rows.iter().skip_while(|r| r.get::<Uuid, _>("id") != of).skip(1) {
+        let later: VersionData =
+            open_doc(&ctx.dek, "file_versions", r.get("id"), r.get::<Vec<u8>, _>("data").as_slice())?;
+        if signed(&later) != signed(data) {
+            sqlx::query("UPDATE file_versions SET created_at = $2 WHERE id = $1")
+                .bind(vid)
+                .bind(r.get::<OffsetDateTime, _>("created_at") - time::Duration::microseconds(1))
+                .execute(&mut *tx)
+                .await?;
+            break;
+        }
+    }
+    Ok(vid)
+}
+
 #[derive(Deserialize, Default)]
 #[serde(default)]
 struct UploadIn {
@@ -1216,8 +1253,11 @@ async fn versions_json(st: &AppState, ctx: &CompanyCtx, file: Uuid) -> AppResult
         .map(|r| {
             let id: Uuid = r.get("id");
             let d: VersionData = open_doc(&ctx.dek, "file_versions", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            // A signed copy's day is the signature's: its row's time only says where it stands (`add_signed_in`).
+            let signed = d.signature.as_ref().and_then(|s| s["accepted_at"].as_str().or(s["signed_at"].as_str()));
+            let at = signed.map_or_else(|| rfc3339(r.get("created_at")), str::to_string);
             Ok(json!({ "id": id, "filename": d.filename, "uploaded_by": d.uploaded_by, "signature": d.signature,
-                       "mime": r.get::<String, _>("mime"), "size": r.get::<i32, _>("size"), "created_at": rfc3339(r.get("created_at")) }))
+                       "mime": r.get::<String, _>("mime"), "size": r.get::<i32, _>("size"), "created_at": at }))
         })
         .collect()
 }
@@ -1400,6 +1440,8 @@ async fn content(
 struct VersionIn {
     filename: String,
     file: Option<String>,
+    /// End the file's open signature requests: they show the text this version replaces.
+    end_signatures: bool,
 }
 
 /// Replaces the file with a new version; every earlier version stays in its history.
@@ -1418,11 +1460,16 @@ async fn add_version(
     load_from(&mut *tx, &ctx, &tree, id, true).await?;
     let data = VersionData { filename, uploaded_by: ctx.auth.name.clone(), signature: None };
     let vid = add_version_in(&mut tx, &ctx, id, &bytes, mime, &data).await?;
+    let ended = if req.end_signatures { links::end_signatures(&mut tx, &ctx, id).await? } else { Vec::new() };
     tx.commit().await?;
     ctx.audit(&st.db, "file.version_added", json!({ "file_id": id, "version_id": vid, "mime": mime })).await;
+    for link in ended {
+        ctx.audit(&st.db, "file_link.revoked", json!({ "link_id": link })).await;
+    }
     let f = load(&st, &ctx, &tree, id, false).await?;
     let mut out = file_json(&tree, &ctx, &f);
     out["history"] = json!(versions_json(&st, &ctx, id).await?);
+    out["public_links"] = json!(links::of_target(&st, &ctx, &tree, Some(id), None).await?);
     Ok(Json(out))
 }
 
@@ -1498,14 +1545,15 @@ async fn check_folder(
     if req.retention_years.is_some_and(|y| !(1..=50).contains(&y)) {
         e.add("retention_years", "invalid");
     }
-    if !req.members.is_empty() {
+    let added = v::new_refs(req.members.iter().copied(), old.iter().flat_map(|o| o.members.iter().copied()));
+    if !added.is_empty() {
         let known: i64 =
             sqlx::query_scalar("SELECT count(*) FROM memberships WHERE company_id = $1 AND user_id = ANY($2)")
                 .bind(ctx.id)
-                .bind(&req.members)
+                .bind(&added)
                 .fetch_one(tx)
                 .await?;
-        if known != req.members.len() as i64 {
+        if known != added.len() as i64 {
             e.add("members", "not_found");
         }
     }

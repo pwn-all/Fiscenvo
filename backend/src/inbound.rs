@@ -1375,12 +1375,23 @@ impl Stored {
     }
 }
 
+/// SQL: the purchase booked from document `i` is in the trash. The document can be booked again, until it is restored.
+macro_rules! freed {
+    () => {
+        "(i.status = 'converted' AND EXISTS (SELECT 1 FROM expenses x WHERE x.id = i.expense_id AND x.deleted_at IS NOT NULL))"
+    };
+}
+
 async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
     open_pending(st, ctx).await?;
-    let rows = sqlx::query(
-        "SELECT id, source, status, expense_id, received_at, data FROM inbound_invoices \
+    let rows = sqlx::query(concat!(
+        "SELECT id, source, CASE WHEN ",
+        freed!(),
+        " THEN 'ready' ELSE status END AS status, CASE WHEN ",
+        freed!(),
+        " THEN NULL ELSE expense_id END AS expense_id, received_at, data FROM inbound_invoices i \
          WHERE company_id = $1 AND data IS NOT NULL ORDER BY received_at DESC",
-    )
+    ))
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
@@ -2127,10 +2138,12 @@ async fn convert(
         .await?;
         expense = after;
     }
-    let done = sqlx::query(
-        "UPDATE inbound_invoices SET status = 'converted', expense_id = $3, updated_at = now(), data = coalesce($5, data) \
-         WHERE id = $1 AND company_id = $2 AND status = 'ready' AND received_at = $4",
-    )
+    let done = sqlx::query(concat!(
+        "UPDATE inbound_invoices i SET status = 'converted', expense_id = $3, updated_at = now(), data = coalesce($5, data) \
+         WHERE id = $1 AND company_id = $2 AND received_at = $4 AND (status = 'ready' OR ",
+        freed!(),
+        ")",
+    ))
     .bind(id)
     .bind(ctx.id)
     .bind(expense.id)
@@ -2457,9 +2470,12 @@ async fn dismiss(
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     open_pending(&st, &ctx).await?;
-    let done = sqlx::query(
-        "UPDATE inbound_invoices SET status = 'dismissed', updated_at = now() WHERE id = $1 AND company_id = $2 AND status IN ('ready', 'invalid')",
-    )
+    let done = sqlx::query(concat!(
+        "UPDATE inbound_invoices i SET status = 'dismissed', updated_at = now() WHERE id = $1 AND company_id = $2 \
+         AND (status IN ('ready', 'invalid') OR ",
+        freed!(),
+        ")",
+    ))
     .bind(id)
     .bind(ctx.id)
     .execute(&st.db)

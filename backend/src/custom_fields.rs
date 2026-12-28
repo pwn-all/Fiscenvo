@@ -529,20 +529,22 @@ fn values_of(doc: &Value) -> Values {
 // Values (with the database)
 // ---------------------------------------------------------------------------
 
-/// Links point to live records of this company (or to its members).
+/// Links point to live records of this company (or to its members); one the record already holds (`old`) stays.
 async fn check_links(
     st: &AppState,
     ctx: &CompanyCtx,
     defs: &Defs,
     record: &str,
     values: &Values,
+    old: &Values,
     e: &mut Errors,
 ) -> AppResult<()> {
+    let id = |v: Option<&Value>| v.and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok());
     let links: Vec<(String, String, Uuid)> = values
         .iter()
         .filter_map(|(k, v)| {
             let target = defs.field(record, k)?.link.clone()?;
-            Some((k.clone(), target, v.as_str()?.parse().ok()?))
+            Some((k.clone(), target, crate::validate::new_refs(id(Some(v)), id(old.get(k))).pop()?))
         })
         .collect();
     for (k, target, id) in links {
@@ -582,7 +584,9 @@ pub async fn check_values(
     mode: Mode<'_>,
 ) -> AppResult<()> {
     let mut e = apply(defs, record, values, &mode);
-    check_links(st, ctx, defs, record, values, &mut e).await?;
+    let none = Values::new();
+    let old = if let Mode::Update(old) = mode { old } else { &none };
+    check_links(st, ctx, defs, record, values, old, &mut e).await?;
     e.finish()
 }
 
@@ -794,7 +798,7 @@ pub async fn set_values(
         }
     }
     let mut e = apply(&defs, o.record, &mut values, &Mode::Update(&old));
-    check_links(st, ctx, &defs, o.record, &values, &mut e).await?;
+    check_links(st, ctx, &defs, o.record, &values, &old, &mut e).await?;
     let keys = changed(&old, &values);
     if issued {
         for k in keys.iter().filter(|k| defs.field(o.record, k).is_some_and(|f| f.print)) {

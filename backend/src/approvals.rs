@@ -359,6 +359,7 @@ pub async fn gate_invoice(
     if let Some(r) = reason {
         crate::statements::validate_override(ctx, r)?;
     }
+    Box::pin(invoices::check_ready(st, ctx, id)).await?;
     let doc = Submitted {
         label: customer,
         credit_override_reason: reason.map(str::to_owned),
@@ -422,6 +423,29 @@ pub(crate) async fn latest_of(
     .fetch_optional(db)
     .await?;
     row.map(|r| decode(ctx, &r)).transpose()
+}
+
+/// A change that leaves what was submitted as it is: the latest request of `record`, given or waiting for version `from`,
+/// is for version `to`.
+pub(crate) async fn carry(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    record: Uuid,
+    from: OffsetDateTime,
+    to: OffsetDateTime,
+) -> AppResult<()> {
+    let Some(mut r) = latest_of(&mut *db, ctx, kind, record).await?.filter(|r| r.doc.version == rfc3339(from)) else {
+        return Ok(());
+    };
+    r.doc.version = rfc3339(to);
+    sqlx::query("UPDATE approval_requests SET data = $3 WHERE id = $1 AND company_id = $2")
+        .bind(r.id)
+        .bind(ctx.id)
+        .bind(seal_doc(&ctx.dek, "approval_requests", r.id, &r.doc))
+        .execute(db)
+        .await?;
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------

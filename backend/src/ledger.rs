@@ -567,12 +567,14 @@ pub(crate) async fn full_chart(st: &AppState, ctx: &CompanyCtx, s: &LedgerSettin
 
 /// The tracking dimensions of a purchase (B115): a document naming none takes its supplier's (its lines naming none
 /// take the document's, `ExpenseData::parts`); every value active, and with `member` (a member enters it) each line
-/// of a cost names the dimensions required on purchases (`422 lines.N.dims: required`, or `dims` for one line).
+/// of a cost names the dimensions required on purchases (`422 lines.N.dims: required`, or `dims` for one line). `old`: the
+/// purchase an edit changes, whose values stay.
 pub async fn purchase_dims(
     st: &AppState,
     ctx: &CompanyCtx,
     d: &mut expenses::ExpenseData,
     member: bool,
+    old: Option<&expenses::ExpenseData>,
 ) -> AppResult<()> {
     let all = crate::dimensions::load(st, ctx).await?;
     if all.is_empty() && d.dims.is_empty() && d.lines.iter().all(|l| l.dims.is_empty()) {
@@ -588,6 +590,8 @@ pub async fn purchase_dims(
             crate::dimensions::fill(&all, &mut d.dims, &[&p.data.dims]);
         }
     }
+    let held = old.iter().flat_map(|o| std::iter::once(&o.dims).chain(o.lines.iter().map(|l| &l.dims)));
+    let all = crate::dimensions::keeping(&all, held);
     // An advance is money held, no cost: nothing to require of it.
     let required = (member && d.category != "supplier_advance").then_some("purchases");
     let mut e = Errors::default();
@@ -604,9 +608,15 @@ pub async fn purchase_dims(
 }
 
 /// Checks the accounts a purchase names (each an expense account of the chart). A line of a role category without one
-/// books to the company's account of that role (`with_role_accounts`), which needs a code (`role_code_for`).
-pub async fn check_accounts(st: &AppState, ctx: &CompanyCtx, d: &mut expenses::ExpenseData) -> AppResult<()> {
-    purchase_dims(st, ctx, d, false).await?;
+/// books to the company's account of that role (`with_role_accounts`), which needs a code (`role_code_for`). `old`: the
+/// purchase an edit changes.
+pub async fn check_accounts(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    d: &mut expenses::ExpenseData,
+    old: Option<&expenses::ExpenseData>,
+) -> AppResult<()> {
+    purchase_dims(st, ctx, d, false, old).await?;
     if let Some(id) = d.lease_id {
         leases::check_bill(st, ctx, d, id).await?;
     }
@@ -5978,7 +5988,7 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
     }
     (a.reversal, a.corrects, a.sale) = (None, None, None);
     scheme_calendar(&mut a, None);
-    a.prepare(st, ctx).await?;
+    a.prepare(st, ctx, None).await?;
     validate_asset(&a, &Chart::load(st, ctx).await?, None)?;
     ensure_scrapped(&a, None)?;
     let id = Uuid::now_v7();
@@ -6212,7 +6222,7 @@ async fn update_asset(
         }
         (a.reversal, a.corrects) = (None, s.data.corrects);
         kept_sale(&mut a, Some(&s.data));
-        a.prepare(&st, &ctx).await?;
+        a.prepare(&st, &ctx, Some(&s.data)).await?;
         validate_asset(&a, &chart, None)?;
         ensure_scrapped(&a, Some(&s.data))?;
         (s.id, None, manual_asset(id, &a))
@@ -6313,7 +6323,7 @@ async fn reverse_asset(
             }
             (r.reversal, r.corrects, r.sale) = (None, Some(id), None);
             scheme_calendar(&mut r, None);
-            r.prepare(&st, &ctx).await?;
+            r.prepare(&st, &ctx, Some(&s.data)).await?;
             validate_asset(&r, &Chart::load(&st, &ctx).await?, None)?;
             // As an edit: the asset it replaces may keep its disposal; a new sale for a price is made on an invoice.
             ensure_scrapped(&r, Some(&s.data))?;

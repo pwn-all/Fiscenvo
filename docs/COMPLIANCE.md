@@ -283,7 +283,9 @@ holdings and nominees' principals. The register uses this number and the type of
 check continuity, including after a name change. The number identifies a person only together with the **country that
 issued it** (`person.id_country`, a code or an English name): the same number from two countries is two people. Two names
 under one number need it (`422 people.N.id_country: required`); a number saved without it matches the same name only.
-Entries without an ID still match by type and name alone.
+Entries without an ID match by type and name; when one ID is given for that name, they are the person with that ID, directly
+and through companies. When two IDs stand under the name, the register asks which one an entry without an ID is
+(`422 …id_number: required`).
 Supply IDs for namesakes and check earlier entries when adding or renewing a document. The number remains in
 the sealed register and is omitted from related-party suggestions.
 
@@ -291,7 +293,9 @@ A beneficial owner is a natural person who owns 25% or more through any chain of
 company by other means, or, when nobody is identified, the senior manager (Article 5(1), (5), (6)). Exactly 25% counts;
 24.99% does not. A legal person is not listed: its stake is walked through the people who own it; a nominee's stake
 goes to the person represented (Article 10(2)-(3)). The company's own shareholders add up to 100%; the owners of a
-legal person add up to at most 100% (the rest identifies nobody). The register warns when there is nobody to list.
+legal person add up to at most 100% (the rest identifies nobody). The register warns when there is nobody to list. A share
+of 25% or more that ends in a legal person without owners entered is named as not explained, on the page
+(`unexplained: [{name, percent}]`), in the spreadsheet and in the PDF: a natural person may own it through that company.
 
 A change creates a task due 15 days later (Articles 8(1), 10(1) and 15(2)), except for DIFC, ADGM and other financial
 free zones and companies wholly owned by government (Article 3(2)). Correct mistakes by saving
@@ -352,9 +356,10 @@ import, a backup, a migration, opening items or a marketplace settlement's fees;
 lines are not flagged on import (they post nothing until reconciled, and a provider's feed brings one per
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
-mention gives that member a task. Marking an item reviewed records who and when. When the amounts, tax, party or dates of
-a reviewed document change afterwards, whoever or whatever changes them, it needs review again and keeps its notes; a
-payment, a bank match, a file, a tag or a note does not reopen it. Purging the record removes the flag.
+mention gives that member a task. Marking an item reviewed records who and when. When the amounts, tax, party, dates,
+category, account, lease, capitalisation or connected-person mark of a reviewed document change afterwards, whoever or whatever changes them, it needs review again and keeps its notes; a
+payment, a bank match, a file, a tag or a note does not reopen it. A record in the trash is not in the queue or its count
+and is back when it is restored; purging it removes the flag.
 Concurrent notes are appended in turn. Adding a note preserves a completed review.
 The audit stores the kind and the record id, never the note.
 
@@ -383,7 +388,8 @@ counts as cash. The means of an invoice's payment count by their code (10 cash, 
 and 55 card), and a payment recorded by matching a bank line, a cash float's entry or a cheque of the register counts as
 one entered by hand: at a cash float it is cash, on the float's day, and needs the customer's identification, also when a
 receipt recorded before is moved there. A purchase
-counts on the day it was paid. A dealer counts cash from individuals, and cash or a wire from businesses; a broker counts cash and the
+counts on the day it was paid. A dealer counts cash paid by or to individuals, and cash or a wire paid by or to businesses,
+transfers inside the UAE included; a broker counts cash and the
 virtual-asset part of a property deal (the deal's `property_cash` and `property_virtual_asset`, in AED).
 
 A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more is refused until the
@@ -392,7 +398,9 @@ for a business. The walk-in customer is nobody and is refused. A purchase (a bil
 open a case, but is never refused: the seller's identification is kept outside the app. It is recorded however it is
 entered: by hand, from a scanned document or a received e-invoice, an import, a bank line, a cheque, an approved expense
 claim (what an employee paid out of pocket counts as cash, as the claim does not say how), a recurring bill, or by the
-assistant. Movements of one contact
+assistant. A supplier with a TRN, a trade licence or a legal form in its name (LLC, FZE, Ltd, ذ.م.م and the like) is a business. For any
+other the supplier page asks a dealer whether it is a company or an individual (`kind`), and until that is said a wire to it
+counts; saying *individual* takes its wires out again, but for those already in a case. Movements of one contact
 within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due 14 days after the
 movement that reached it, and the linked movements join it. The order they are recorded in does not matter: a receipt
 recorded late, dated before others already recorded, links with them too, and brings an open case's due date forward when
@@ -404,10 +412,14 @@ it was: it is what the case was opened on.
 
 Simultaneous receipts for the same contact and report type join one open case. Reopening an older case
 while another is open for that contact and type returns `409 case_open`. Adding evidence preserves the
-latest status unless the reviewer explicitly changes it.
+latest status unless the reviewer explicitly changes it. A reason once given stays among the notes when the case is
+opened again.
 
-Filing a case needs an evidence note (`409 evidence_required`). The goAML reference is kept.
-Cases stay out of the 30-day trash. Before a filed case can be deleted, an admin must record when
+Filing a case needs an evidence note (`409 evidence_required`). The goAML reference is kept. A case can also be closed as
+not reportable (`status: "not_reportable"`) with a reason the member types (`reason`, `422 reason: required`); it is kept as a
+filed one is. The app does not decide what has to be reported: whether a bank transfer inside the UAE does is for the
+company to settle with the Ministry's supervisor.
+Cases stay out of the 30-day trash. Before a filed or not reportable case can be deleted, an admin must record when
 the relationship ended or the one-off transaction was completed. Record the latest applicable account closure, inspection
 or investigation completion date, or final judgment too. Keep the case through the fifth calendar anniversary of the
 latest applicable date ([Cabinet Resolution 134 of 2025, Article 25](https://uaelegislation.gov.ae/en/legislations/3857/download#page=28)).
@@ -475,17 +487,17 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | ------ | ---- | ---- | -------- |
 | GET/PUT | `/registers/settings` | `{jurisdiction: "mainland"\|"difc"\|"adgm"\|"financial_free_zone"\|"government", retention_days?: 1825..36500, dissolved_on?: date or null}` | `{jurisdiction, retention_days, dissolved_on}`. Omission preserves the period and date. Use null to clear a date. |
 | GET | `/registers/shareholders?as_of=` | – | `{people: [{id, effective_on, ended_on, created_at, person}]}` (default `as_of` is today in the UAE) |
-| PUT | `/registers/shareholders` | `{effective_on, people: Person[]}` | `201 {effective_on, due_on, beneficial, warn, filing}` (`422 people: percent_total`) |
+| PUT | `/registers/shareholders` | `{effective_on, people: Person[]}` | `201 {effective_on, due_on, beneficial, warn, unexplained, filing}` (`422 people: percent_total`, `…id_country` or `…id_number: required`) |
 | DELETE | `/registers/shareholders/:id` | – | `204` for expired history only. `409 register_retained` for current entries, active companies or unexpired retention. |
-| GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior", complete, …personal fields of Person}], warn, as_of}` |
+| GET | `/registers/beneficial?as_of=` | – | `{beneficial: [{name, percent, basis: "ownership"\|"control"\|"senior", complete, …personal fields of Person}], warn, unexplained: [{name, percent}], as_of}` |
 | GET | `/registers/export?as_of=&format=pdf\|xlsx&lang=en\|ar` | – | the file |
 | GET | `/registers/related-parties` | – | `{suggestions: [{name, percent, related_party, connected_person}]}` |
 | GET | `/review?open=true\|false` | – | `[{kind, record_id, open, flagged_by, reason, notes, reviewed_by, reviewed_at, created_at}]` |
 | GET | `/review/count` | – | `{open}`: the open items this member's areas reach (the nav badge reads this, not the records; an auditor's reads of it are not logged) |
 | PUT | `/review/:kind/:id` | `{reviewed?: true, note?, mention?: user_id}` | the item (`403 area_restricted`) |
 | GET/PUT | `/aml/settings` | `{profile: "none"\|"dpms"\|"broker", window_days?: 1..365, enabled_on?, mlro?}` | `{profile, window_days, enabled_on}` |
-| GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at, ended_on, last_action_on, on_hold}]` |
-| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete", evidence?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
+| GET | `/aml/cases` | – | `[{id, contact_id, name, report_kind: "dpmsr"\|"rear", status, due_on, goaml_ref, created_at, ended_on, last_action_on, on_hold, reason}]` |
+| PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete"\|"not_reportable", evidence?, reason?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
 | GET | `/screening/lists` | – | `{enabled, version, loaded}`: `loaded: false` with `enabled: true` in a company restored without its list |

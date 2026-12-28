@@ -40,6 +40,8 @@ struct Doc {
     size: i32,
     data: DocData,
     created_at: OffsetDateTime,
+    /// The sealed data as read, of a document whose purchase was deleted: it is used again over that version only.
+    freed: Option<Vec<u8>>,
 }
 
 fn out(d: &Doc) -> Value {
@@ -70,7 +72,31 @@ fn decode(ctx: &CompanyCtx, r: &sqlx::postgres::PgRow) -> AppResult<Doc> {
         size: r.get("size"),
         data: open_doc(&ctx.dek, "documents", id, r.get::<Vec<u8>, _>("data").as_slice())?,
         created_at: r.get("created_at"),
+        freed: None,
     })
+}
+
+/// A document whose purchase was deleted can be used again, until that purchase is restored: it is shown as it was
+/// before it was converted.
+async fn free(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, docs: &mut [(Doc, Vec<u8>)]) -> AppResult<()> {
+    let ids: Vec<Uuid> = docs.iter().filter_map(|(d, _)| d.data.expense_id).collect();
+    if ids.is_empty() {
+        return Ok(());
+    }
+    let live: Vec<Uuid> =
+        sqlx::query_scalar("SELECT id FROM expenses WHERE company_id = $1 AND id = ANY($2) AND deleted_at IS NULL")
+            .bind(ctx.id)
+            .bind(&ids)
+            .fetch_all(db)
+            .await?;
+    for (d, sealed) in docs {
+        if d.status == "converted" && d.data.expense_id.is_some_and(|e| !live.contains(&e)) {
+            d.status = if d.data.parsed.is_some() { "parsed" } else { "new" }.into();
+            d.data.expense_id = None;
+            d.freed = Some(std::mem::take(sealed));
+        }
+    }
+    Ok(())
 }
 
 async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Doc> {
@@ -82,7 +108,10 @@ async fn load(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Doc> {
     .fetch_optional(&st.db)
     .await?
     .ok_or_else(AppError::not_found)?;
-    decode(ctx, &r)
+    let mut doc = [(decode(ctx, &r)?, r.get("data"))];
+    free(&st.db, ctx, &mut doc).await?;
+    let [(doc, _)] = doc;
+    Ok(doc)
 }
 
 pub(crate) async fn load_file(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<u8>> {
@@ -108,12 +137,13 @@ async fn save(st: &AppState, ctx: &CompanyCtx, d: &Doc) -> AppResult<()> {
 async fn save_in(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, d: &Doc) -> AppResult<()> {
     let done = sqlx::query(
         "UPDATE documents SET status = $3, data = $4, updated_at = now() \
-         WHERE id = $1 AND company_id = $2 AND status <> 'converted'",
+         WHERE id = $1 AND company_id = $2 AND (status <> 'converted' OR data = $5)",
     )
     .bind(d.id)
     .bind(ctx.id)
     .bind(&d.status)
     .bind(seal_doc(&ctx.dek, "documents", d.id, &d.data))
+    .bind(&d.freed)
     .execute(db)
     .await?;
     if done.rows_affected() == 0 {
@@ -130,7 +160,10 @@ pub(crate) async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResu
     .bind(ctx.id)
     .fetch_all(&st.db)
     .await?;
-    rows.iter().map(|r| decode(&ctx, r).map(|d| out(&d))).collect::<AppResult<Vec<_>>>().map(Json)
+    let mut docs: Vec<(Doc, Vec<u8>)> =
+        rows.iter().map(|r| Ok((decode(&ctx, r)?, r.get("data")))).collect::<AppResult<_>>()?;
+    free(&st.db, &ctx, &mut docs).await?;
+    Ok(Json(docs.iter().map(|(d, _)| out(d)).collect()))
 }
 
 #[derive(Deserialize, Default)]
@@ -246,6 +279,7 @@ async fn insert(st: &AppState, ctx: &CompanyCtx, data: DocData, bytes: &[u8], mi
         size: bytes.len() as i32,
         data,
         created_at: OffsetDateTime::now_utc(),
+        freed: None,
     };
     let mut tx = ctx.begin(&st.db).await?;
     store(&mut tx, ctx, id, &doc.data, bytes, mime).await?;

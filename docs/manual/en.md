@@ -1087,7 +1087,8 @@ The increase goes in that period's VAT return.
 Salesforce, choose it at **Match** and review the count of deals that will use it before importing.
 
 **From a won deal** in CRM, save any changes and open the deal again before creating a quote
-or draft invoice. Check the currency and the AED rate for one unit of that currency.
+or draft invoice. Check the currency and the AED rate for one unit of that currency. The deal lists its quotes and
+invoices, also the invoice its quote became; the app asks before it makes a second invoice for the same sale.
 
 ### 4.6 Payments
 
@@ -1467,9 +1468,13 @@ profile on under **Compliance → AML**. From then on a sale paid in cash (or by
 more is refused until the customer has its identification under **Due diligence** on the customer, and
 cash payments from one customer that add up to AED 55,000 within 30 days (in whatever order you record them) open a
 case due in 14 days, as
-does a wire from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
-Purchases are recorded the same way but never refused. Mark a case filed with an evidence note after you
-filed the report in goAML yourself: the app prepares a data pack and sends nothing.
+does a bank transfer from a business for a dealer, or a property deal's cash or virtual-asset part for a broker.
+Purchases are recorded the same way but never refused: a dealer's bank transfers to a company count too, inside the UAE as
+well. A TRN, a trade licence or a legal form in the name tells the app that a supplier is a company; otherwise the supplier's
+page asks **Company or individual**, and until you answer it is taken for a company. Mark a case filed with an evidence
+note after you filed the report in goAML yourself: the app prepares a data pack and sends nothing. If a case does not have
+to be reported, choose **Close as not reportable** and type why. That is your decision: agree with the Ministry's supervisor
+how to treat bank transfers inside the UAE.
 
 Under **Record retention**, leave the end date blank for an ongoing relationship. For a filed
 case, record when the relationship ended or the one-off transaction was completed. Record the
@@ -1747,6 +1752,9 @@ Approvals are off by default. To switch them on, an admin opens **Purchases → 
 | Accountant | Always |
 | Admin | Only above the threshold you set (AED, VAT included) |
 | Owner | Never |
+
+When sales invoices need approval too, the app first tells whoever issues one what it still lacks, and only then sends it
+for approval.
 
 Admins and the owner decide. Nobody decides on their own expense, except the owner. Rejecting needs a
 reason. Until an expense is approved, it stays out of the VAT return, the books, Corporate Tax and the
@@ -3047,13 +3055,15 @@ return as filed does not lock any period.
 Record an ID or registration number for each holder and use it across dates and ownership chains.
 The register follows the same ID through a name change. Without IDs, namesakes of the same type count as one.
 Give the **country of issue** with the ID: the same number from two countries is two people, and the register asks for
-it when two names share a number.
+it when two names share a number. If you type a person's ID once and leave it out elsewhere, both entries are that person;
+if two IDs stand under one name, the register asks for the missing one.
 
 Owners and admins keep the register of partners or shareholders under **Compliance → Registers**
 (Cabinet Decision No. 109 of 2023). Enter each holder with their percentage; for a company that holds
 shares, add the people who own it. The app works out the **beneficial owners**: natural persons who hold
 25% or more through any chain, or who control the company by other means, or, when there is nobody, the
-senior manager. Each save is a change on a date: the earlier register stays as history, an export
+senior manager. When 25% or more ends in a company whose owners you have not entered, the page and the export name that
+company: add the people behind it. Each save is a change on a date: the earlier register stays as history, an export
 **as of** a date shows the register then (PDF or Excel, in English or Arabic), and a task reminds you to
 file the change with the registrar within 15 days (not for DIFC, ADGM or other financial free zones, or a
 company wholly owned by government). Leave **Dissolution or liquidation date** blank while the
@@ -3670,7 +3680,9 @@ expenses, employees, projects, deals and contracts, which show the file on that 
   members who can change the file or folder see and copy its links. Moving a file or folder to the trash
   revokes its links. A folder link leaves out files linked to an employee or an applicant: share those one by one.
 - **Request a signature**: the other person reads the PDF or image, types their name and accepts. A signed
-  copy with an audit trail (time, IP address, the document's fingerprint) is added as the newest version.
+  copy with an audit trail (time, IP address, the document's fingerprint) is added to the file's versions under the
+  signer's name. If you replaced the document meanwhile, the signed copy is kept under your new version, which stays the
+  current file. Uploading a new version asks whether to end the signature requests that are still open.
   This is a simple electronic signature (Federal Decree-Law No. 46 of 2021). It suits quotes, NDAs,
   engagement letters, acceptances and contracts between companies; it is not a qualified signature, so do
   not use it for real estate, personal status matters, cheques, or documents that need a notary or a
@@ -3678,7 +3690,7 @@ expenses, employees, projects, deals and contracts, which show the file on that 
 - **Sign with UAE PASS** (PDFs only): set up your UAE PASS client first (**Settings → Services → UAE PASS**,
   production or staging), then choose **UAE PASS** under **How to sign**. The signer opens the link, chooses **Sign
   with UAE PASS**, signs in the UAE PASS app and comes back to the link. The next time someone of your company opens
-  the files, the signed PDF is added as the newest version: a qualified electronic signature, equal to a handwritten
+  the files, the signed PDF is added to the file's versions in the same way: a qualified electronic signature, equal to a handwritten
   one. The file's history shows the name on the signer's UAE PASS certificate and the time UAE PASS stamped. A document UAE PASS returns that is not the one you sent is not kept, and the link can be signed again.
   Changing the environment or the client id needs the client secret again: the saved one stays with the client it
   was given for.

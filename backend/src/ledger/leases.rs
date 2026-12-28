@@ -231,7 +231,7 @@ pub(super) async fn create(
     let mut e = Errors::default();
     e.text("name", &l.name, 1, 200);
     e.finish()?;
-    crate::dimensions::check_default(&st, &ctx, &l.dims, "dims").await?;
+    crate::dimensions::check_default(&st, &ctx, &l.dims, None, "dims").await?;
     l.terms.principal_maturity = true;
     let start = l.terms.validate()?;
     match l.exemption.as_deref() {

@@ -277,8 +277,8 @@ struct LoanIn {
     data: LoanData,
 }
 
-/// Checks a loan; `None` for `paid_from`: the payroll payment account.
-async fn checked(st: &AppState, ctx: &CompanyCtx, d: &mut LoanData) -> AppResult<()> {
+/// Checks a loan; `None` for `paid_from`: the payroll payment account. `old`: the loan an edit changes.
+async fn checked(st: &AppState, ctx: &CompanyCtx, d: &mut LoanData, old: Option<&LoanData>) -> AppResult<()> {
     if d.paid_from.is_empty() {
         let s = super::load_settings(st, ctx).await?;
         d.paid_from = s.payment_account.unwrap_or_else(|| crate::ledger::acct::BANK.into());
@@ -306,7 +306,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, d: &mut LoanData) -> AppResult
     if !d.paid_from.starts_with("10") || !chart.iter().any(|a| a.code == d.paid_from) {
         e.add("paid_from", "invalid");
     }
-    if let Some(f) = d.consent_file {
+    for f in v::new_refs(d.consent_file, old.and_then(|o| o.consent_file)) {
         let live: bool = sqlx::query_scalar(
             "SELECT EXISTS (SELECT 1 FROM files WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL)",
         )
@@ -326,7 +326,7 @@ async fn checked(st: &AppState, ctx: &CompanyCtx, d: &mut LoanData) -> AppResult
 async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Input<LoanIn>) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
     let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
-    checked(&st, &ctx, &mut req.data).await?;
+    checked(&st, &ctx, &mut req.data, None).await?;
     crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&req.data.date).expect("checked")).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
@@ -354,8 +354,8 @@ async fn update(
     Input(mut req): Input<LoanIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
-    load_one(&st, &ctx, id).await?;
-    checked(&st, &ctx, &mut req.data).await?;
+    let old = load_one(&st, &ctx, id).await?;
+    checked(&st, &ctx, &mut req.data, Some(&old.data)).await?;
     let mut tx = ctx.begin(&st.db).await?;
     // An approval taking instalments holds the loan (`approve_run`): wait for it, then see them.
     lock(&mut tx, &ctx, id).await?;
