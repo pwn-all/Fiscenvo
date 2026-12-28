@@ -5888,6 +5888,19 @@ fn plain_zeros(v: &mut Value) {
     }
 }
 
+/// The same figures, however many decimals a number is written with ("0", "0.00").
+fn same_figures(a: &Value, b: &Value) -> bool {
+    let number = |s: &str| s.parse::<Decimal>().ok();
+    match (a, b) {
+        (Value::Object(a), Value::Object(b)) => {
+            a.len() == b.len() && a.iter().all(|(k, v)| b.get(k).is_some_and(|w| same_figures(v, w)))
+        }
+        (Value::Array(a), Value::Array(b)) => a.len() == b.len() && a.iter().zip(b).all(|(v, w)| same_figures(v, w)),
+        (Value::String(a), Value::String(b)) => a == b || number(a).is_some_and(|x| number(b) == Some(x)),
+        _ => a == b,
+    }
+}
+
 /// Leaves out of `live` every key, at any depth, that `approved` does not have.
 fn keep_known(live: &mut Value, approved: &Value) {
     match (live, approved) {
@@ -5966,7 +5979,7 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             }
         }
     }
-    approved != live
+    !same_figures(&approved, &live)
 }
 
 fn frozen_figures(f: &Ctx) -> Option<&Value> {
@@ -10155,6 +10168,7 @@ mod tests {
         let approved = json!({ "tax_due": "10.00" });
         assert!(!changed_since("ct", &approved, &json!({ "tax_due": "10.00", "qfzp_schedule": { "fte": "2" } })));
         assert!(changed_since("ct", &approved, &json!({ "tax_due": "11.00" })));
+        assert!(!changed_since("ct", &approved, &json!({ "tax_due": "10" })), "the same number");
         // What the books hold for an R&D project is no part of the return; the credit is.
         let rd = |used: &str, books: &str| json!({ "rd": { "used": used, "projects": [{ "books": { "staff_costs": books } }] } });
         assert!(!changed_since("ct", &rd("5.00", "100.00"), &rd("5.00", "250.00")));

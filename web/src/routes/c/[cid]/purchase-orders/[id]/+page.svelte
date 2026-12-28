@@ -340,7 +340,7 @@
 		{/if}
 
 		{#if choices.length}
-			<section class="card stack">
+			<section class="card stack which">
 				<Field
 					id="po-which"
 					label={t('po.which_supplier')}
@@ -628,6 +628,10 @@
 		gap: var(--s3);
 		grid-template-columns: minmax(0, 1fr);
 		align-items: start;
+	}
+	.layout,
+	.which {
+		margin-block-end: var(--s3);
 	}
 	@media (min-width: 1100px) {
 		.layout {
