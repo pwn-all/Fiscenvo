@@ -3483,6 +3483,10 @@ pub(crate) fn ct_result(figures: &Value) -> Option<corporate_tax::Result> {
     if figures["ct_result"].get("continuity_failed").is_none() {
         r.continuity_failed = r.taxable_person && figures["inputs"]["loss_continuity"] == json!(false);
     }
+    // One kept before results had the turnover takes it from the return's answer.
+    if r.turnover.is_none() && figures["entity"] == "natural_person" {
+        r.turnover = figures["inputs"]["turnover"].as_str().and_then(|x| x.parse().ok());
+    }
     Some(r)
 }
 
@@ -3627,7 +3631,7 @@ pub(crate) async fn ct_carried_with(
     // Only the first corrected period can vouch for the history preceding it.
     // Later snapshots may still reflect a breach that has since been reversed.
     let limit = Decimal::from(corporate_tax::SMALL_BUSINESS_LIMIT);
-    let mut high = r.revenue > limit
+    let mut high = r.relief_revenue() > limit
         || r.sbr_blockers.iter().any(|b| b == "earlier_period_above_limit")
         || corporate_tax::prior_above_limit(&profile.history, first);
     let mut carried = crate::disclosures::Carried {
@@ -3650,7 +3654,7 @@ pub(crate) async fn ct_carried_with(
         if past.data.ct_errors.iter().any(|x| x.revenue.is_some_and(|v| v > Decimal::ZERO)) {
             return replay().await;
         }
-        high |= r.revenue > limit
+        high |= r.relief_revenue() > limit
             || (!corrected.contains_key(&q.start)
                 && profile.history.iter().any(|h| h.start == q.start && h.revenue > limit));
         carried.prior_high = Some(high);
@@ -4024,6 +4028,28 @@ pub(crate) async fn impairments_into(
     Ok((out, asked))
 }
 
+/// What a company joining a Tax Group on `since` has earned or spent by then and its returns on the cash basis have not
+/// taxed yet: the group's first period with it takes it in, as a change to the accrual basis does (CT Law Art. 20(6)).
+pub(crate) async fn joins_from_cash(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    books: &ledger::Books,
+    profile: &corporate_tax::Profile,
+    since: Date,
+) -> AppResult<Decimal> {
+    let s = require_settings(st, ctx).await?;
+    let Some(last) = earlier_periods(&s, profile, since).last().copied() else { return Ok(Decimal::ZERO) };
+    let past = load(st, ctx, "ct", last).await?;
+    let basis = carried_from(&past).and_then(ct_result).map(|r| r.basis).or(past.data.ct.basis);
+    if basis.unwrap_or(profile.basis) != corporate_tax::Basis::Cash {
+        return Ok(Decimal::ZERO);
+    }
+    let corrected = ct_disclosed(st, ctx, None).await?;
+    let derived = qfzp_postings(profile, books);
+    let replay = Box::pin(ct_replay(st, ctx, (&s, profile, books, &derived), &corrected, &[], since)).await?;
+    Ok(replay.basis.into_accrual())
+}
+
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
 /// however old (Art. 37), and the revenue of each counts for Small Business Relief. An approved or filed one (or one a
 /// submitted disclosure corrected, `corrected`) carries its snapshot's pools forward (`carried_from`: not one whose R&D
@@ -4032,7 +4058,7 @@ pub(crate) async fn impairments_into(
 /// postings by basis), with their errors of earlier periods, their transfer pricing adjustments from their documents and
 /// a Qualifying Free Zone Person's 0%/9% tax. A period a Tax Group's return covers (`tax_group::covering`) is the
 /// group's (CT Law Art. 40(4)): its losses stay with the group, and after each stay the company carries on with what it
-/// takes out of the group (`tax_group::Membership::carry_out`, Art. 42(6)-(7)).
+/// takes out of the group (`tax_group::Membership::carry_out`, Art. 42(6)-(7)). Its revenue and accounting basis count on.
 async fn ct_replay(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -4087,6 +4113,17 @@ async fn ct_replay(
             let past = load(st, ctx, "ct", q).await?;
             gaps.extend(&tp_carried(st, ctx, profile, &past, &groups, corrected, |_| false).await?);
             pass_impairments(books, profile, &[], &past, None, &mut deducted, false, &mut Vec::new());
+            // Its revenue ends the relief like that of any earlier Tax Period (Art. 21(1)(a)); before the group's return
+            // is marked filed, only its own books say it.
+            let revenue = stay.and_then(|(g, _)| g.revenue_in(q.start)).unwrap_or_else(|| {
+                let pl = books.profit_and_loss(q.start, q.end, ledger::Basis::Accrual);
+                round2(pl.income_accrual_basis + pl.disposal_proceeds)
+            });
+            prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue });
+            // A Tax Group is on the accrual basis: the history goes on through it, and on into the company's own periods.
+            // shortcut: gains the group's realisation basis left out are read as taxed there; take them from the group's
+            // return once a member under that election moves to the cash basis.
+            basis.bring_forward(&corporate_tax::Result::default(), books, profile, q.start, q.end);
             continue;
         }
         invalid_losses.extend(bring_losses_forward(s, &mut losses, profile, previous, q.start));
@@ -4218,7 +4255,7 @@ async fn ct_replay(
                 prior.retain(|x| x.start != q.start);
             }
             if !prior.iter().any(|x| x.start == q.start) {
-                prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.revenue });
+                prior.push(corporate_tax::PriorPeriod { start: q.start, end: q.end, revenue: result.relief_revenue() });
             }
         }
     }
@@ -5830,7 +5867,11 @@ pub(crate) async fn group_tp(
     let mut inp = Box::pin(tp_inputs(st, ctx, &s, profile, &profile.related_parties, &f.period)).await?;
     inp.invoices.retain(|x| !removed(x.id));
     inp.expenses.retain(|x| !removed(x.id));
-    let (tp, gaps, ..) = transfer_pricing_of(profile, &inp, &f.data, &earlier, &mut BTreeMap::new());
+    let (tp, mut gaps, ..) = transfer_pricing_of(profile, &inp, &f.data, &earlier, &mut BTreeMap::new());
+    // A group return filed with the whole difference in it is worked out again as it was then.
+    if crate::tax_group::memberships(st, ctx).await?.iter().any(|g| g.taxed_at_once(day)) {
+        gaps = gaps.at_once(&tp);
+    }
     Ok((gaps, tp.across.unwrap_or_default()))
 }
 
@@ -5988,6 +6029,7 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             ("/ct_result", "accrual_unrealised"),
             ("/ct_result", "transfers"),
             ("/ct_result", "basis_change"),
+            ("/ct_result", "turnover"),
             ("/qfzp", "qualifying_income"),
         ] {
             if approved.pointer(path).is_some_and(|s| s.get(key).is_none())

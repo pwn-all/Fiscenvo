@@ -165,6 +165,8 @@ struct GroupIn {
     year_end_month: Option<u8>,
     /// The `revision` the form was read at; left out: whatever is stored now.
     revision: Option<String>,
+    /// Company taken out of a Tax Group → its first day outside it (`tax_group::first_days_outside`).
+    left_on: BTreeMap<Uuid, String>,
 }
 
 /// `tax_group` is the group's current Tax Group (set through its own endpoint): it must stay valid
@@ -422,17 +424,19 @@ async fn update(
     State(st): State<AppState>,
     auth: Auth,
     Path(id): Path<Uuid>,
-    Input(req): Input<GroupIn>,
+    Input(mut req): Input<GroupIn>,
 ) -> AppResult<Json<Value>> {
     session_only(&auth)?;
     let old = load_group(&st, &auth, id).await?;
     let read = version(&old);
     unchanged(&auth, &req.revision, &read, None)?;
+    let left_on = std::mem::take(&mut req.left_on);
     let g = validate(&st, &auth, req, old.tax_group.clone()).await?;
     // A registered VAT group keeps its members; a company that joins it later is added here first (`vat_group::put`).
     if old.companies.iter().any(|c| !g.companies.contains(c)) {
         protect_members(&st, &auth, id, &old.companies).await?;
     }
+    let outside = tax_group::first_days_outside(&st, &old, &g.companies, &left_on).await?;
     if g.tax_group.is_some() {
         tax_group::check_no_overlap(&st, &auth, id, &g).await?;
     }
@@ -447,7 +451,7 @@ async fn update(
     let (g, ()) = update_locked(&st, &auth, id, &read, None, |cur| {
         let kept = cur.tax_group.take().map(|mut tg| {
             tax_group::name_lines(&mut tg, &cur.companies);
-            tax_group::keep_left(&mut tg, &cur.companies, &g.companies);
+            tax_group::keep_left(&mut tg, &cur.companies, &g.companies, &outside);
             if let Some(snaps) = &refreshed_snapshots {
                 tg.exit_snapshots = snaps.clone();
                 tg.exit_snapshots.retain(|s, _| tg.filed.iter().any(|f| f.start == *s));

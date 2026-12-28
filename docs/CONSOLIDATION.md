@@ -191,12 +191,20 @@ keeps it, and a change of members must leave it valid (else 422 on `companies.<i
 carries `revision`, the version stored: `PUT` with it is refused (`409 group_changed`) once the group changed since
 (a Tax Group return marked filed in another tab); without it, only one changed while the request ran is
 ([API.md](API.md#revisions)).
+A company taken out of a Tax Group has its first day outside it in `left_on`: the start of a Tax Period, from the day after
+its last group return marked filed (its first day in the group without one) to the end of the current period; else `422` on
+`left_on.<id>` (`invalid_date`, `not_period_start`, `out_of_range`). It is `required` while a period with the company has
+ended and its group return is not marked filed: that return keeps the company up to the day before. Otherwise it may be
+left out, and the company's years in the group end with the last return marked filed.
 Add a later subsidiary through the Tax Group update. Include the company ID in both `joined_on`
 and `ownership`. The date governs Corporate Tax membership. Consolidation reports continue to use
 the current list of companies.
 
 ```ts
-type GroupIn = { name: string; companies: string[]; year_end_month?: number; revision?: string }; // 2–20 companies
+type GroupIn = {
+  name: string; companies: string[]; year_end_month?: number; revision?: string; // 2–20 companies
+  left_on?: Record<string, string>; // PUT: company taken out of a Tax Group -> its first day outside it
+};
 type Group = GroupIn & { id: string; year_end_month: number; tax_group: TaxGroup | null; revision: string };
 type Cells = { amounts: string[]; elimination: string; total: string }; // amounts per member column
 type GroupReport = {

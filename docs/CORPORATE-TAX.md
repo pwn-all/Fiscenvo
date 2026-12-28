@@ -199,7 +199,11 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
        For multinational members enter consolidated revenue for the immediately preceding fiscal year
        (`ct.mne_prior_revenue`). AED 3.15 billion or more, or a missing answer, blocks the election.
        Each Tax Group member supplies its own answer. The profile amount for transfer pricing covers the current period;
-     - revenue is at most AED 3m in this **and every earlier** Tax Period;
+     - revenue is at most AED 3m in this **and every earlier** Tax Period. A natural person's is the higher of these
+       books' revenue and the turnover declared in the return, as the person's other businesses count (test
+       `a_natural_persons_turnover_decides_the_relief`). The years in a Tax Group count too: the group's revenue for the
+       Parent, whose periods they were, its own line's for a Subsidiary; while the group's return is not marked filed, the
+       company's own books' (test `revenue_of_the_groups_years_ends_small_business_relief`);
      - the period starts on or after 1 June 2023 and ends by 31 December 2029.
    - If elected, taxable income is deemed nil. That period's losses are neither used nor created; earlier
      losses are kept, unless the ownership and business continuity of item 7 fails in that period: then
@@ -846,7 +850,7 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   is offered (tests `a_company_admitted_again_declares_its_pre_grouping_losses`,
   `the_pre_grouping_figure_offered_is_the_one_left_on_joining`,
   `pre_grouping_suggestion_excludes_losses_consumed_by_another_group`). Taken out again before a return of its
-  later stay is marked filed, its group years end with the earlier stay, and what it takes out is that stay's, dated
+  later stay is marked filed and with that stay's first day as its first day outside, its group years end with the earlier stay, and what it takes out is that stay's, dated
   before that stay began, so its own returns between the stays use it (test
   `a_member_taken_out_again_before_its_second_stay_is_filed_keeps_its_pre_grouping_losses`). Every change rewrites every record in one
   transaction from the Parent's; key rotation re-seals each with its company, and a password reset of the user who
@@ -862,7 +866,12 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   the true-up warnings: a group period is one of a group return marked filed with the company in it (including any
   standalone transition period that overlaps a filed group return), one of an earlier completed stay kept when it left
   (`stays`), or one of its stay now, from its first day in the group (a later joiner's joining day) to the group's end;
-  once it is taken out, its last stay runs to its last return filed with the group. Corporate Tax calendar changes are
+  once it is taken out, its last stay runs to the day before its first day outside the group. Taking a member out in the
+  consolidation group (`PUT /api/groups/:id`) asks for that day (`left_on`, [CONSOLIDATION.md](CONSOLIDATION.md#api)), the
+  start of a Tax Period: a year that has ended keeps the member, also while its group return is not marked filed, and
+  taking a filed mark back leaves the member in the year (test `a_member_taken_out_stays_in_the_year_not_filed_yet`). Working
+  such a year out needs the member's books, so the Owner role in it: `409 historical_member_unavailable` without,
+  also for taking the mark back. Corporate Tax calendar changes are
   likewise checked against filed group return intervals so a standalone transition period cannot overlap a filed group
   period, without blocking unrelated tax-settings updates or restoring a legacy calendar that matches misaligned filed
   group boundaries; a pre-existing transition period that partially overlaps an
@@ -1018,9 +1027,20 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    Marking a return filed keeps what its members' transfers still leave out (`held_back`), so a company sold later need not
    be opened again. On a return filed before, its books are read while you own it; else the report says so
    (`transfers_unknown`) and you enter the income in the Parent's own return of the period (`other_addbacks`). A group
-   ended with a period already filed lists what is due in that return (`transfers_due`, those kept out by the relief marked) for a disclosure.
+   ended with a period already filed lists what is due in that return (`transfers_due`, those kept out by the relief marked) for a disclosure,
+   from the same two sources; `transfers_unknown` here means that you correct that return itself. The amount stays listed after a
+   disclosure, as the app does not know what the disclosure was for: check whether it holds it (test
+   `a_filed_group_that_ends_says_what_its_transfers_left_out`).
    Not in it: goods sold to a member but not received into its stock or assets by the last day (record the receipt), and services
    charged to a member's stock as a landed cost, whose income the group never leaves out.
+   **A member from the cash basis.** The group is on the accrual basis. What a member earned or spent before it joined and its
+   own returns on the cash basis had not taxed yet joins its contribution in its first period in the group
+   (`members[].basis_change`, line 18 of the tax summary), as a change of basis does for a company alone (Art. 20(6)). The
+   history goes on through the group's years: back on the cash basis afterwards, its return takes out what the group
+   taxed before it was paid. A member in the group in 2025 only invoices 400,000 in December 2024 and 300,000 in December 2025, each
+   paid the next February: both are taxed in 2025, and neither in 2026 (test
+   `open_invoices_of_a_cash_basis_member_are_taxed_once`). Gains the group's realisation basis left out are not taken off
+   that history: check the adjustment of a former member under that election.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
    The interest limitation uses only external interest. EBITDA adds back the depreciation left in the group's costs:
    for an asset transferred between members, the depreciation on the seller's carrying amount, and only what taxable income
@@ -1062,7 +1082,10 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    error was found); the screen works it out again when that day changes before recording; without it, the disclosure
    is recorded as submitted on EmaraTax with its reference and date (owner of every member), final, in order
    (`409 disclosure_order`), and refused when it changes nothing (`409 no_difference`).
-   The report of the filed period keeps showing the return as filed, with its disclosures. Later periods replay from
+   The report of the filed period keeps showing the return as filed, with its disclosures. While you own every member of
+   the period, it is also worked out from their books again: `books_changed: { company, amount }[]` names the members whose
+   contribution would differ from the return as it stands now, by a dirham or more, and the screen offers a disclosure
+   with those rows (test `a_filed_group_return_says_that_its_books_changed`). Later periods replay from
    the last disclosure, through the group returns filed after it, which keep what they used
    (`corporate_tax::losses_through`); one that used more losses or pre-grouping losses than now reach it, or less than
    it had to, is listed in the report (`losses_changed`) for a disclosure of its own, and a later return's own
@@ -1131,6 +1154,9 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    average employees are the members' sum; a group return marked filed keeps its schedule as filed. The tax summary is
    the group's; its add-backs are one sum, line 14 (the group computation holds them so). Audited aggregated statements are required of every Tax Group from 2025 (above
    AED 50 million before); the answer is the Parent's return's (`ct.audited`).
+   The CSV, XLSX and PDF of the report carry the same, after the members' rows: signed columns from the accounting income to
+   the transfers taken in add up to each contribution, the members' total and the interest limitation to the group's taxable
+   income before losses (test `the_group_file_adds_up_and_carries_the_return`).
 
 Worked example (unit test `tax_group::one_band_and_intercompany_removed`): the Parent earns 600k of
 which 100k from the Subsidiary, which books that 100k as a cost and earns 300k. The group is taxed on
@@ -1398,7 +1424,7 @@ predates MD229.
 | PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED }, relief_kept?: <id>[], realisation?: { option, from, accounts, approved_ref? }, revision? }`; without `relief_kept` it stays as it is; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; PUT `422 tax_group.pre_grouping_losses.<id>: required` for a company admitted again without its figure (0 too); DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/groups/:id/tax-group/pre-grouping?company&joined_on?` | owner of the group and of `company`, session | `{ admitted_again, amount, source: own_return \| group_return \| null, period_start, period_end }`: whether a figure is required, and the latest unused Tax Losses the app has of the company before its joining day (default today), from its own last Corporate Tax return marked filed or the group's return of its earlier stay ([above](#tax-groups)); `422 joined_on: invalid_date` |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
-| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[], pre_grouping_filed[], transfers_due[], participation_clawbacks: { company, holding }[], participation_unrealised: { company, holding }[] }` or the file |
+| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[], pre_grouping_filed[], transfers_due[], books_changed: { company, amount }[], participation_clawbacks: { company, holding }[], participation_unrealised: { company, holding }[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference?, revision? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future; 409 `group_changed` when the group changed while it was worked out, or with the report's `revision` once the group or its figures changed since); DELETE `?start=&revision=` → 204 (409 `disclosed`, `group_changed`) |
 | POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference, revision?, tax_assessment? }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[], revision }`; with the preview's `revision` the record is refused (`409 group_changed`) when the group changed or it no longer works out so (route and R&D credit used by later returns included); a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership, owner, held_since }[] }`; PUT `{ from, to, period_start, amount, ownership, owner, held_since, confirmed }` (amount 0 takes it back) → the same |
