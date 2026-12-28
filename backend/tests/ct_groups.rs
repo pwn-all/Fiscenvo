@@ -1196,7 +1196,7 @@ async fn the_last_return_of_a_group_names_what_its_last_members_own() {
     assert_eq!(buy(&mut b, &c, "200000").await, None, "it left before");
     let owned = buy(&mut b, &a, "1000").await.expect("the representative owns it on the last day");
     assert_eq!(owned.as_array().unwrap().len(), 1, "{owned}");
-    assert_eq!((owned[0]["company"].as_str(), owned[0]["assets"].as_str()), (Some(a.as_str()), Some("1000.00")));
+    assert_eq!((owned[0]["company"].as_str(), owned[0]["assets"].as_str()), (Some(a.as_str()), Some("1000")));
 }
 
 #[tokio::test]
@@ -6994,7 +6994,7 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     .await;
     ceo.ok("POST", &format!("{rep3}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
     // S0 leaves before cessation (for 2025).
-    ceo.ok("PUT", &format!("/api/groups/{gid3}"), Some(json!({ "name": "Cedar 3", "companies": [p3, s3, s4] }))).await;
+    take_out(&mut ceo, gid3, json!({ "name": "Cedar 3", "companies": [p3, s3, s4] })).await;
     ceo.ok("POST", &format!("{rep3}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
     ceo.ok(
         "PUT",
@@ -7005,7 +7005,7 @@ async fn ceased_pre_grouping_warns_when_joining_another_group_or_removed_after_c
     )
     .await;
     // Remove S3 from the consolidation group after cessation.
-    ceo.ok("PUT", &format!("/api/groups/{gid3}"), Some(json!({ "name": "Cedar 3", "companies": [p3, s4] }))).await;
+    take_out(&mut ceo, gid3, json!({ "name": "Cedar 3", "companies": [p3, s4] })).await;
 
     let s3_26 = ceo.ok("GET", &own(&s3, "2026"), None).await;
     let w_s3 = check_of(&s3_26).unwrap_or_else(|| panic!("S3 must still be warned after removal: {}", s3_26["checks"]));
@@ -7159,7 +7159,7 @@ async fn stock_sold_to_non_participating_member_is_not_eliminated() {
     .await;
     ceo.ok("POST", &format!("{rep2}/filed"), Some(json!({ "start": "2024-01-01", "filed_on": "2025-06-30" }))).await;
     // S2 leaves after 2024, then rejoins for 2026.
-    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Orchid Gap", "companies": [p2, x2] }))).await;
+    take_out(&mut ceo, gid2, json!({ "name": "Orchid Gap", "companies": [p2, x2] })).await;
     ceo.ok(
         "PUT",
         &path2,

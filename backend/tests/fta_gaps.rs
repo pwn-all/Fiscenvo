@@ -2798,7 +2798,7 @@ async fn goods_owned_when_the_registration_ends_are_named_in_its_last_return() {
     assert_eq!((check["severity"].as_str(), check["count"].as_u64()), (Some("warning"), Some(1)));
     assert_eq!(
         (check["detail"][0]["stock"].as_str(), check["detail"][0]["assets"].as_str()),
-        (Some("50000.00"), Some("200000.00")),
+        (Some("50000.00"), Some("200000")),
         "at cost: {check}"
     );
     // Written down by 30,000, then to nothing: they are still owned, and cost what they cost (Art. 37).
@@ -5360,7 +5360,12 @@ async fn registration_keeps_the_first_reasonable_expectation_date() {
             assert_eq!(r["upcoming"], "0.01");
             assert_eq!(r["status"], "expected");
             assert_eq!(r["since"], start.to_string());
-            assert_eq!(r["apply_by"], (start + time::Duration::days(30)).to_string());
+            // 30 days, and the next working day after a weekend.
+            let mut by = start + time::Duration::days(30);
+            while matches!(by.weekday(), time::Weekday::Saturday | time::Weekday::Sunday) {
+                by += time::Duration::days(1);
+            }
+            assert_eq!(r["apply_by"], by.to_string());
         }
     }
 
@@ -6351,6 +6356,7 @@ async fn a_sale_before_the_registration_waits_until_its_charge_is_issued() {
     let credit = b.ok("POST", &format!("{base}/invoices/{with_setup}/credit-note"), None).await;
     issue(&mut b, credit, json!({ "adjustments": [], "lines": line("Setup", "2000") })).await;
 
+    b.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "credit": { "mode": "block" } }))).await;
     let hold = async |b: &mut Browser, on: bool| {
         let path = format!("{base}/customers/{buyer}");
         let mut c = b.ok("GET", &path, None).await;

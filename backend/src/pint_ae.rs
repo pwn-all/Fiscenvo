@@ -2574,8 +2574,9 @@ pub mod tests {
         assert!(!incomplete(&issued) && to_xml("T-1", &issued).is_ok());
         // A document issued before that was recorded keeps its XML.
         assert!(!incomplete(&goods));
-        // The company's TIN, the buyer's licence, the delivery address of an online sale and the IBAN are the e-invoice's.
-        let licence = CustomerData { legal_id: None, legal_id_type: None, ..buyer().data };
+        // The company's TIN, the licence of a buyer without a TRN, the delivery address of an online sale and the IBAN are
+        // the e-invoice's.
+        let licence = CustomerData { trn: None, legal_id: None, legal_id_type: None, ..buyer().data };
         let mut shop = doc_for(licence, "00000010", vec![l("x", "S", None, "1", "100", None, "S")]);
         shop.input.payment_means = "30".into();
         let us = shop.seller.as_mut().unwrap();

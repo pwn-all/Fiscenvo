@@ -592,6 +592,7 @@ const MUSCAT: &str = r#"{ "street": "Sultan Qaboos Street", "city": "Muscat", "r
 #[tokio::test]
 async fn deemed_supplies_owe_only_their_vat() {
     let Some((_app, mut ceo, base)) = company("deemed").await else { return };
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
     // Gift hampers costing AED 1,000 (a deemed supply valued at cost, Decree-Law Art. 11 and 37) to a customer with
     // a TIN and no TRN.
     let mut body = contact("Oasis Retail", None);
@@ -921,6 +922,7 @@ async fn deliver_to_and_free_zone_beneficiaries() {
 #[tokio::test]
 async fn payment_means_and_code_lists() {
     let Some((_app, mut ceo, base)) = company("codes").await else { return };
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2027-01-01" }))).await;
     let oasis = add_contact(&mut ceo, &base, contact("Oasis Retail", Some("100765432100003"))).await;
     // Only the UAE payment means: payment to bank account and bank card of drafts saved before become a credit
     // transfer and a credit card; codes off the list are refused.

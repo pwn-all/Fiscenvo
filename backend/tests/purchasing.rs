@@ -3290,6 +3290,8 @@ async fn an_invoice_that_cannot_be_issued_is_not_sent_for_approval() {
     let mut profile = ceo.ok("GET", &base, None).await["profile"].clone();
     let bank = profile["bank"].take();
     ceo.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    // An e-invoice asks for the account a transfer goes to.
+    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "voluntary_from": "2026-07-01" }))).await;
     let customer = json!({ "kind": "business", "name": "Oasis Retail LLC", "legal_name": "Oasis Retail LLC", "trn": "100999888777003",
                            "credit_hold": true, "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
     let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await;

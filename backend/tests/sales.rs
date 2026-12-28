@@ -2657,7 +2657,8 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
     named["name"] = json!("Analytics for Oasis");
     let saved = ceo.ok("PUT", &path, Some(named)).await;
     assert_eq!((saved["template"]["currency"].as_str(), &saved["subscription"]["pending"]), (Some("AED"), &pending));
-    // The schedule stands a month further: its first period is due again after the edit, at the new price alone.
+    // The schedule stands a month further: with the edit its first period would be due again, before the day the new price
+    // was announced for.
     sqlx::query("UPDATE recurring SET next_run = $2 WHERE id = $1::text::uuid")
         .bind(&id)
         .bind(month_start(-2))
@@ -2665,9 +2666,8 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
         .await
         .unwrap();
     usd["updated_at"] = saved["updated_at"].clone();
-    let saved = ceo.ok("PUT", &path, Some(usd)).await;
-    assert_eq!(saved["next_run"], json!(start.to_string()), "{saved}");
-    assert_eq!((saved["template"]["currency"].as_str(), saved["subscription"].get("pending")), (Some("USD"), None));
+    let (status, err) = ceo.call("PUT", &path, Some(usd)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
 }
 
 /// What an accountant's schedule makes follows the company's approval rules as the accountant would, whoever opens the

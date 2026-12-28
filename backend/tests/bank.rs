@@ -626,8 +626,13 @@ async fn bank_bill_settlement_allocations() {
     // An earlier version could have put it in the trash. Reset still removes that payment.
     sqlx::query("UPDATE expenses SET deleted_at = now() WHERE id = $1::uuid").bind(&bill).execute(&db).await.unwrap();
     ceo.ok("POST", &act("P1", "reset"), None).await;
-    let (status, _) = ceo.call("POST", &format!("{base}/trash/expense/{bill}/restore"), None).await;
-    assert_eq!(status, StatusCode::NO_CONTENT);
+    let (status, err) = ceo.call("POST", &format!("{base}/trash/expense/{bill}/restore"), None).await;
+    assert_eq!(
+        (status, err["error"].as_str()),
+        (StatusCode::CONFLICT, Some("opening_deleted")),
+        "imported again instead"
+    );
+    sqlx::query("UPDATE expenses SET deleted_at = NULL WHERE id = $1::uuid").bind(&bill).execute(&db).await.unwrap();
     assert_eq!(ceo.ok("GET", &bill_path, None).await["paid_at"], Value::Null, "the old payment does not come back");
 }
 

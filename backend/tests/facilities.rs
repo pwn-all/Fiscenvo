@@ -1373,7 +1373,8 @@ async fn a_variable_rate_that_fell_leaves_no_interest_accrued() {
     );
     assert_eq!(books(&mut ceo, "2026-02-01").await, (dec("0"), dec("100")));
     let (status, t) = repay(&mut ceo, &base, &lines["P0"], &loan, Some("0"), false).await;
-    assert_eq!((status, splits(&t)), (StatusCode::OK, [("2610".into(), dec("5000"))].into()), "{t}");
+    // All of it is principal: the line goes to the loan's account whole.
+    assert_eq!((status, t["account"].as_str(), splits(&t).is_empty()), (StatusCode::OK, Some("2610"), true), "{t}");
     let (status, t) = repay(&mut ceo, &base, &lines["P1"], &loan, Some("40"), false).await;
     assert_eq!(status, StatusCode::OK, "{t}");
     assert_eq!(splits(&t), [("2610".into(), dec("5000")), ("2620".into(), dec("40"))].into());

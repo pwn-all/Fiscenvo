@@ -938,7 +938,7 @@ async fn the_pint_ae_release_follows_the_setting_and_stays_with_the_document() {
     let first_xml = xml(&mut ceo, &base, &first_id).await;
     assert!(first_xml.contains(stated) && !first_xml.contains("schemeID=\"SAC\""));
 
-    ceo.ok("PUT", &profile, Some(json!({ "phase": "auto", "pint_rules": "legacy" }))).await;
+    ceo.ok("PUT", &profile, Some(json!({ "phase": "auto", "pint_rules": "legacy", "voluntary_from": today }))).await;
     let audited: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'einvoicing.profile_updated' \
          AND details->>'pint_rules' = 'legacy'",

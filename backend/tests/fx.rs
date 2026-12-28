@@ -320,8 +320,8 @@ async fn exchange_rates() {
     let sale = owner.ok("GET", &path, None).await;
     assert_eq!(sale["exchange_rate"], "0.0266");
     assert_eq!(sale["fx_source"]["date"], today.to_string());
-    // Cancellation reverses the old rate. The invoice that replaces it bills the same supply: its day and its rate
-    // (VAT Law Art. 69).
+    // Cancellation reverses the old rate. The invoice that replaces it bills the same supply at its rate (VAT Law Art. 69);
+    // that day belongs to an earlier VAT return, so the draft only says which it was.
     let mut previous = invoice(Some("0.03"));
     previous["currency"] = json!("ISK");
     let old = owner.ok("POST", &format!("{base}/invoices"), Some(previous)).await;
@@ -330,7 +330,8 @@ async fn exchange_rates() {
     let replacement = owner.ok("POST", &format!("{path}/reissue"), Some(json!({}))).await;
     assert_eq!(replacement["credit_note"]["exchange_rate"], "0.03");
     let supplied = old["supply_date"].as_str().or(old["issue_date"].as_str());
-    assert_eq!(replacement["draft"]["supply_date"].as_str(), supplied);
+    let draft = &replacement["draft"];
+    assert_eq!((draft["supply_date"].as_str(), draft["supply_dropped"].as_str()), (None, supplied), "{draft}");
     assert_eq!(replacement["draft"]["exchange_rate"], "0.03");
     let mut ahead = invoice(Some("0.0266"));
     ahead["currency"] = json!("ISK");

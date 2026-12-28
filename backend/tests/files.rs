@@ -2060,10 +2060,9 @@ async fn a_signature_on_a_replaced_version_never_becomes_the_file() {
     let copy = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
     let copy = format!("/api/companies/{}", sid(&copy["company"]));
     common::backup_into(&mut owner, base.trim_end_matches("/files"), &copy, PW).await;
-    let restored = owner.ok("GET", &format!("{copy}/files"), None).await;
+    let restored = owner.ok("GET", &format!("{copy}/files?q=lease"), None).await;
     let list = restored.as_array().or(restored["files"].as_array()).unwrap();
-    let lease = list.iter().find(|f| f["name"] == "lease.pdf").unwrap();
-    assert_eq!(lease["keep_until"], until, "{lease}");
+    assert_eq!((list.len(), &list[0]["keep_until"]), (1, &until), "{restored}");
 }
 
 /// The file is replaced while a signature request on it is being made: the text somebody read is asked for no more.

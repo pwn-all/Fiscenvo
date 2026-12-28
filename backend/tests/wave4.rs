@@ -2591,7 +2591,7 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
     assert!(listed(&mut owner).await.is_empty(), "30,000 of 55,000");
     let bought = owner.ok("POST", &expenses, Some(buy(&deira, "D-3", "56000", "bank_transfer"))).await;
     let list = listed(&mut owner).await;
-    assert_eq!(list.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["56000", "30000"]);
+    assert_eq!(list.iter().map(|x| x.1.as_str()).collect::<Vec<_>>(), ["56000.00", "30000.00"]);
     assert!(cases(&mut owner).await.is_empty(), "inside the UAE");
     let counted = |id: &str| format!("{base}/aml/transfers/{id}/count");
     let case = owner.ok("POST", &counted(&list[0].0), None).await["case_id"].clone();
