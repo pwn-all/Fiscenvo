@@ -1626,15 +1626,23 @@ fn moved_in_books(postings: &[Posting], a: &AccountData, to: Date) -> Decimal {
     sum
 }
 
-/// Whether `p` is the journal that brought the account's opening balance into the books (`x` on its code): dated the opening
-/// day it stands for the balance the day began with, not for money of that day. Against equity it may also be dated in the
-/// week after: the bank's closing balance of 31 December is entered in books that begin on 1 January.
+/// Whether `p` is the journal that brought the account's opening balance into the books (`x` on its code): called the opening
+/// balances, or dated the opening day, when it stands for the balance the day began with, or before it. In the week after
+/// (the bank's closing balance of 31 December is entered in books that begin on 1 January) one that opens several accounts
+/// of the balance sheet against equity: the bank alone against equity is money the owner put in.
 fn opens(a: &AccountData, p: &Posting, x: Decimal, since: Option<Date>) -> bool {
-    let equity = || p.lines.iter().any(|l| ledger::kind_by_code(&l.account) == ledger::AccountType::Equity);
+    let sheet = || {
+        use ledger::AccountType::{Asset, Equity, Liability};
+        let kinds: Vec<_> = p.lines.iter().map(|l| (ledger::kind_by_code(&l.account), &l.account)).collect();
+        let opened: HashSet<_> = kinds.iter().filter(|(k, _)| matches!(k, Asset | Liability)).map(|x| x.1).collect();
+        opened.len() > 1
+            && kinds.iter().any(|(k, _)| *k == Equity)
+            && kinds.iter().all(|(k, _)| matches!(k, Asset | Liability | Equity))
+    };
     p.source == "journal"
         && !x.is_zero()
         && x == a.opening_balance
-        && since.is_none_or(|s| p.date <= s || (p.date - s).whole_days() <= 7 && equity())
+        && since.is_none_or(|s| p.date <= s || p.opening_by_name() || (p.date - s).whole_days() <= 7 && sheet())
 }
 
 /// Compare only the same account, currency and Dubai day. An absent observation
@@ -7932,8 +7940,9 @@ mod tests {
         assert_eq!(rules[0].0, Uuid::from_u128(3), "higher priority");
     }
 
-    /// The bank's closing balance of 31 December and the opening journal of 1 January are one balance of 100,000. Money of
-    /// the same amount is money: from a customer the next day, from an owner weeks later, or a second time.
+    /// The bank's closing balance of 31 December and the opening journal of 1 January are one balance of 100,000: one called
+    /// so, or one that opens the rent deposit too. Money of the same amount is money: from a customer the next day, from the
+    /// owner days or weeks later, or a second time.
     #[test]
     fn an_opening_journal_of_the_next_days_is_no_money_received() {
         let day = |s: &str| v::parse_date(s).unwrap();
@@ -7953,13 +7962,38 @@ mod tests {
             lines: vec![PostLine::debit("1010", hundred), PostLine::credit(other, hundred)],
         };
         let moved = |entries: &[Posting]| moved_in_books(entries, &a, day("2026-12-31"));
-        for date in ["2025-12-31", "2026-01-01", "2026-01-07"] {
-            assert_eq!(moved(&[journal(date, "3000")]), Decimal::ZERO, "{date}");
+        let named = |date: &str, memo: &str| Posting { memo: memo.into(), ..journal(date, "3000") };
+        let several = |date: &str| {
+            let mut p = journal(date, "3000");
+            p.lines = vec![
+                PostLine::debit("1010", hundred),
+                PostLine::debit("1400", Decimal::from(5_000)),
+                PostLine::credit("3000", Decimal::from(105_000)),
+            ];
+            p
+        };
+        for p in [
+            journal("2025-12-30", "3000"),
+            journal("2025-12-31", "3000"),
+            named("2026-01-01", "Opening balances"),
+            named("2026-01-20", " opening balance at 1 January"),
+            named("2026-01-01", "الأرصدة الافتتاحية"),
+            several("2026-01-01"),
+            several("2026-01-07"),
+        ] {
+            assert_eq!(moved(std::slice::from_ref(&p)), Decimal::ZERO, "{} {}", p.date, p.memo);
         }
-        for (date, other) in [("2026-01-01", "4000"), ("2026-02-01", "3000")] {
-            assert_eq!(moved(&[journal(date, other)]), hundred, "{date} {other}");
+        for p in [
+            journal("2026-01-01", "4000"),
+            journal("2026-01-01", "3000"),
+            journal("2026-01-03", "3000"),
+            journal("2026-02-01", "3000"),
+            named("2026-01-03", "Capital paid in"),
+            several("2026-01-08"),
+        ] {
+            assert_eq!(moved(std::slice::from_ref(&p)), hundred, "{} {}", p.date, p.memo);
         }
-        assert_eq!(moved(&[journal("2026-01-01", "3000"), journal("2026-01-02", "3000")]), hundred);
+        assert_eq!(moved(&[named("2026-01-01", "Opening balances"), journal("2026-01-03", "3000")]), hundred);
     }
 
     /// B077: a split line posts one balanced entry, each account its share (the last taking the rounding); a match's

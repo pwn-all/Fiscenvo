@@ -528,7 +528,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    out on each run: the employee's share is deducted, the employer's booked, the government's shown. For GPSSA the pay of
    January counts all year. A share above half the pay is paid by the company and taken back in the next runs. HR details
    stay in **People**. One labour card number or Emirates ID is one current employee: a second record with it is refused, so
-   nobody is paid twice; someone hired again after leaving is entered anew. After an approved final settlement the person's dates
+   nobody is paid twice; someone hired again after leaving is entered anew, and a month they left and came back in owes the GPSSA
+   one contribution, on the record that has pay for it. After an approved final settlement the person's dates
    stay: if they stay or come back, add them as a new employee. When you change the pay, **This pay applies from** asks its first
    day (the month being prepared unless you change it): a month the change falls in is paid by the days of each pay, and a change
    still to come shows in the list. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
@@ -1185,7 +1186,9 @@ A **supplier payment batch** can pay by cheque: one cheque per supplier, issued 
 
 Each run creates an invoice dated on its run date. Runs happen when a member opens the company (or a
 program calls the automation); missed dates are caught up then, and no date is ever billed twice. If the server stopped
-before an automatic invoice was issued, the next run issues it, unless you changed the draft or paused the schedule.
+before an automatic invoice was issued, the next run issues it and emails it to the recipients the schedule had then, unless you
+changed the draft, paused the schedule or switched off its automatic steps: then the schedule asks you to check the draft. If it
+stopped after issuing, the schedule asks you to check whether the customer got the invoice.
 When you save a schedule, or resume a paused one, that would make several documents for past dates at once, the app
 first says how many, for which dates, and whether they are issued and emailed. Make them all, start with the next date,
 or cancel (on a paused schedule: resume or cancel; to leave past dates out, move its first date).

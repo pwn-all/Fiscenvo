@@ -81,7 +81,7 @@ removed.
 
 - The exchange result of settling a balance between members (IAS 21.45): the realised differences (7300) of their payments
   and refunds, since money left one member and reached the other at different rates. When a document in a foreign
-  currency is recorded by both for the same amount and settled, what their two booking rates still leave between the sale
+  currency is recorded by both for the same net and VAT and settled, what their two booking rates still leave between the sale
   and the cost is an exchange difference of the day it was settled too, so nothing is left to reconcile. Example (test
   `settling_between_members_leaves_its_exchange_result`): USD 10,000 plus VAT booked at 3.6725 and 3.68, received at
   3.66 and paid at 3.69: the group's bank falls by 315.00, 3.75 of it VAT, and its profit by 311.25. Until then the

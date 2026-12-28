@@ -6,7 +6,7 @@
 //!   from then (11% insured, 15% employer, of which the government bears 2.5% while the contribution salary is
 //!   below AED 20,000, Art. 4; salary AED 3,000–70,000 in the private sector).
 //!   The contribution salary is January's for the whole calendar year (`bases`). A person hired again within the month they
-//!   left owes the month once (`rehired`).
+//!   left owes the month once, on a record that has pay for it (`rehired`, `Left`).
 //! - ADPF (Abu Dhabi Pension Fund, Law No. 2 of 2000 as amended by Law No. 18 of 2023): members first registered from
 //!   1 December 2023 11% and 15% (salary AED 6,000–100,000), earlier members 5% and 15% (AED 6,000–150,000).
 //! - GCC nationals (the GCC insurance protection extension, paid through GPSSA): their home country's rates, which
@@ -14,7 +14,7 @@
 //!
 //! Every rate can be overridden on the employee: the Cabinet may change them, and the GCC cap could not be checked
 //! against the law's text.
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -241,7 +241,8 @@ impl Pension {
     }
 
     /// Allocate the month's contribution by cumulative insured days. A regular line and a settlement
-    /// splitting the same month then add to exactly the one contribution, including rounding.
+    /// splitting the same month then add to exactly the one contribution, including rounding. The pay is that of the insured
+    /// days among `start`..=`end`.
     pub(super) fn for_salary(
         &self,
         data: &super::EmployeeData,
@@ -257,6 +258,7 @@ impl Pension {
         if start > end {
             return None;
         }
+        let data = &data.over(start, end);
         let days = |a: Date, b: Date| ((b - a).whole_days() + 1) as u32;
         let denominator = if self.scheme == "gpssa" {
             // Private sector: Decree-Law 57/2023 Art. 11(3) counts a partial month in full.
@@ -342,14 +344,15 @@ pub(super) async fn bases(
             out.insert(e.id, c.salary);
             continue;
         }
-        // The month's own draft keeps the pay it was made with; one being made has the pay as it is now.
+        // A draft of the month itself keeps the pay it was made with; one being made has the pay as it is now.
         let drafted = || {
             let month = runs.iter().filter(|r| first == this && r.kind == "regular" && r.month == first);
             month.flat_map(|r| &r.data.lines).find(|l| l.employee_id == e.id)
         };
         // A register's line holds what it paid, not the pay in the contract.
         let line = approved.or_else(drafted).filter(|l| l.paid_fixed.is_none());
-        if first == this && line.is_none() {
+        // In the month itself a line's contribution follows the pay of its own insured days (`for_salary`).
+        if first == this && line.is_none_or(|l| l.allowances.is_some()) {
             continue;
         }
         if let Some(l) = line.filter(|l| l.allowances.is_some()) {
@@ -366,31 +369,60 @@ pub(super) async fn bases(
     Ok(out)
 }
 
-/// The employees hired again within the month an earlier record of theirs left, insured with the GPSSA under Decree-Law
-/// 57/2023: Art. 11(3) counts a partial month in full, so the first record's line owes the month's contribution and the new
-/// one's would owe it a second time for one insured person and one month. (Law 7/1999 Art. 10(b) leaves the partial final
-/// month out and counts the joining one; the other funds count days.)
-pub(super) fn rehired(employees: &[Employee]) -> HashSet<Uuid> {
-    let insured = |e: &Employee| {
-        let rates = e.data.pension.as_ref().and_then(Pension::rates);
-        rates.is_some_and(|r| r.scheme == "gpssa_2023")
-    };
-    let day = |d: Option<&str>| d.and_then(v::parse_date);
-    let mut out = HashSet::new();
-    for e in employees.iter().filter(|e| insured(e)) {
-        let Some(joined) = day(Some(&e.data.joining_date)) else { continue };
-        let earlier = |o: &&Employee| {
-            o.id != e.id
-                && insured(o)
-                && e.data.one_person(&o.data).is_some()
-                && day(o.data.end_date.as_deref())
-                    .is_some_and(|end| end < joined && month_bounds(end) == month_bounds(joined))
-        };
-        if employees.iter().any(|o| earlier(&o)) {
-            out.insert(e.id);
+/// The records of people insured with the GPSSA under Decree-Law 57/2023 who have more than one, hired again after leaving,
+/// in the order they were hired. Art. 11(3) counts a partial month in full, so a month both are employed in owes one
+/// contribution, not one each. (Law 7/1999 Art. 10(b) leaves the partial final month out and counts the joining one; the
+/// other funds count days.)
+pub(super) fn rehired(employees: &[Employee]) -> Vec<Employee> {
+    let insured: Vec<&Employee> = employees
+        .iter()
+        .filter(|e| e.data.pension.as_ref().and_then(Pension::rates).is_some_and(|r| r.scheme == "gpssa_2023"))
+        .collect();
+    let again = |e: &&&Employee| insured.iter().any(|o| o.id != e.id && e.data.one_person(&o.data).is_some());
+    let mut out: Vec<Employee> = insured.iter().filter(again).map(|e| (*e).clone()).collect();
+    out.sort_by_key(|e| v::parse_date(&e.data.joining_date));
+    out
+}
+
+/// One person's contribution for a month: the parts of the insured's, the employer's and the government's share no record
+/// of theirs has yet, 1 being all of it.
+pub(super) struct Left([Decimal; 3]);
+
+impl Left {
+    /// What the approved runs of `month` leave: a record whose line there has the contribution keeps it.
+    pub(super) fn new(records: &[&Employee], runs: &[Run], month: Date) -> Self {
+        let mut left = Self([Decimal::ONE; 3]);
+        for l in runs.iter().filter(|r| r.status != "draft" && r.month == month).flat_map(|r| &r.data.lines) {
+            if let (Some(e), Some(c)) = (records.iter().find(|e| e.id == l.employee_id), &l.pension) {
+                left.less(e, c);
+            }
+        }
+        left
+    }
+
+    /// The whole month's shares on the contribution salary of `c`.
+    fn whole(e: &Employee, c: &Contribution) -> [Decimal; 3] {
+        let p = e.data.pension.clone().map(|p| p.counting(Some(c)));
+        let whole = p.and_then(|p| p.contribution(&e.data, 1, 1)).unwrap_or_default();
+        [whole.employee, whole.employer, whole.government]
+    }
+
+    fn less(&mut self, e: &Employee, c: &Contribution) {
+        for ((left, whole), x) in self.0.iter_mut().zip(Self::whole(e, c)).zip([c.employee, c.employer, c.government]) {
+            *left -= x.checked_div(whole).unwrap_or_default();
         }
     }
-    out
+
+    /// The contribution `c` of a line of `e`, up to what is left, which it takes.
+    pub(super) fn take(&mut self, e: &Employee, c: Option<Contribution>) -> Option<Contribution> {
+        let mut c = c?;
+        let whole = Self::whole(e, &c);
+        for (i, x) in [&mut c.employee, &mut c.employer, &mut c.government].into_iter().enumerate() {
+            *x = (*x).min(round2(whole[i] * self.0[i].max(Decimal::ZERO)));
+        }
+        self.less(e, &c);
+        (![c.employee, c.employer, c.government].iter().all(Decimal::is_zero)).then_some(c)
+    }
 }
 
 /// The version of an employee whose pay was in force in the month ending on `last`: the one saved at its end, or first
@@ -445,7 +477,8 @@ mod tests {
     }
 
     /// Left on 10 November, hired again on the 20th: one insured person and one month, counted in full on the first record
-    /// (Decree-Law 57/2023 Art. 11(3)). Under the 1999 law the first record's last month is left out, and the new one counts.
+    /// that has pay for it (Decree-Law 57/2023 Art. 11(3)); what an approved run holds stays there, and a half its settlement
+    /// booked leaves half. Under the 1999 law the first record's last month is left out, and the new one counts.
     #[test]
     fn someone_hired_again_in_the_month_owes_it_once() {
         let record = |joined: &str, end: Option<&str>, since: &str| Employee {
@@ -460,20 +493,62 @@ mod tests {
         };
         let (left, back) = (Some("2026-11-10"), "2026-11-20");
         let staff = [record("2024-03-01", left, "2024-03-01"), record(back, None, "2024-03-01")];
-        let again = rehired(&staff);
-        assert_eq!(again, HashSet::from([staff[1].id]));
-        let terms = crate::payroll::provisions::Terms { rehired: again, ..Default::default() };
-        let share = |e: &Employee, from: Date| {
-            let (from, to) = e.data.active_in(from, month_bounds(from).1).unwrap();
-            crate::payroll::new_line(e, from, to, &terms).pension.map(|c| (c.employee, c.employer))
+        let of =
+            |staff: &[Employee]| crate::payroll::provisions::Terms { rehired: rehired(staff), ..Default::default() };
+        let terms = of(&staff);
+        let november = date!(2026 - 11 - 01);
+        let lines = |staff: &[Employee], month: Date, unpaid: [u32; 2], runs: &[Run]| -> Vec<RunLine> {
+            let made = staff.iter().zip(unpaid).filter_map(|(e, leave_days)| {
+                let (from, to) = e.data.active_in(month, month_bounds(month).1)?;
+                Some(RunLine { leave_days, ..crate::payroll::new_line(e, from, to, &terms) })
+            });
+            let mut lines: Vec<RunLine> = made.collect();
+            for l in &mut lines {
+                let e = staff.iter().find(|e| e.id == l.employee_id).unwrap();
+                crate::payroll::set_pension(l, e, &terms);
+            }
+            crate::payroll::once(&mut lines, runs, month, &of(staff));
+            lines
         };
-        assert_eq!(share(&staff[0], date!(2026 - 11 - 01)), Some((d("1100.00"), d("1250.00"))));
-        assert_eq!(share(&staff[1], date!(2026 - 11 - 01)), None);
-        assert_eq!(share(&staff[1], date!(2026 - 12 - 01)), Some((d("1100.00"), d("1250.00"))));
+        let paid = |lines: &[RunLine]| -> Vec<_> {
+            lines.iter().map(|l| l.pension.as_ref().map(|c| (c.employee, c.employer))).collect()
+        };
+        let whole = Some((d("1100.00"), d("1250.00")));
+        for (unpaid, right) in [
+            ([0, 0], [whole, None]),
+            ([9, 0], [whole, None]),
+            ([10, 0], [None, whole]),
+            ([0, 11], [whole, None]),
+            ([10, 11], [None, None]),
+        ] {
+            assert_eq!(paid(&lines(&staff, november, unpaid, &[])), right, "{unpaid:?}");
+        }
+        assert_eq!(paid(&lines(&staff, date!(2026 - 12 - 01), [0, 0], &[])), [whole]);
+        let approved = |lines: Vec<RunLine>| Run {
+            id: Uuid::now_v7(),
+            month: november,
+            status: "approved".into(),
+            kind: "settlement".into(),
+            data: crate::payroll::RunData { lines, ..Default::default() },
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        };
+        // The new record's line is approved with the whole of it: nothing for the first one, whose days turn out paid.
+        let mut second = lines(&staff, november, [10, 0], &[]);
+        second.remove(0);
+        let mut first = lines(&staff, november, [0, 0], &[approved(second)]);
+        first.truncate(1);
+        assert_eq!(paid(&first), [None]);
+        // Settled for 6 to 10 November, 5 of its 10 days; the run has five unpaid ones before and leaves half to the new one.
+        let settled = crate::payroll::new_line(&staff[0], date!(2026 - 11 - 06), date!(2026 - 11 - 10), &terms);
+        assert_eq!(paid(std::slice::from_ref(&settled)), [Some((d("550.00"), d("625.00")))]);
+        let mut run = lines(&staff, november, [0, 0], &[]);
+        (run[0].end, run[0].leave_days) = ("2026-11-05".into(), 5);
+        crate::payroll::once(&mut run, &[approved(vec![settled])], november, &terms);
+        assert_eq!(paid(&run), [None, Some((d("550.00"), d("625.00")))]);
         // A month later, or under the 1999 law, both records count for themselves.
-        assert!(
-            rehired(&[record("2024-03-01", left, "2024-03-01"), record("2026-12-01", None, "2024-03-01")]).is_empty()
-        );
+        let later = [record("2024-03-01", left, "2024-03-01"), record("2026-12-01", None, "2024-03-01")];
+        assert_eq!(paid(&lines(&later, november, [0, 0], &[])), [whole]);
+        assert_eq!(paid(&lines(&later, date!(2026 - 12 - 01), [0, 0], &[])), [whole]);
         assert!(rehired(&[record("2020-03-01", left, "2020-03-01"), record(back, None, "2020-03-01")]).is_empty());
     }
 

@@ -544,7 +544,8 @@ fn cash_share(paid: &mut Decimal, money: Decimal, part: Decimal, total: Decimal)
 ///   difference included, IAS 7.16(a)), and receipts attributable to fixed assets. An advance is operating when paid and
 ///   moves here on the day it is applied to such a purchase, so the period it was paid in stays as reported;
 /// - financing: equity, borrowings and lease liabilities, per account. A dividend declared first (equity to a liability,
-///   without money) is financing on the equity account when it is paid, as one paid at once (IAS 7.17, 7.31).
+///   without money) is financing on the equity account when it is paid, as one paid at once (IAS 7.17, 7.31); of one paid in
+///   part at once, the part paid is, and the rest when it is paid.
 ///
 /// Full IFRS from 2027 (`ifrs18`; IAS 7.18(b) and 7.34A-34D as IFRS 18 amends them): operating activities start from
 /// operating profit; interest received and dividends received are investing, interest paid (finance costs with the
@@ -665,19 +666,38 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
         }
         // Money that later clears such a liability by journal or bank line pays the distribution first, signed as above.
         let mut distributed = vec![Decimal::ZERO; p.lines.len()];
-        if !has_cash && accounts.iter().all(|a| a.kind == AccountType::Equity || owed(a)) {
-            // Retained earnings against an account of the default chart can correct an earlier year's cost: no dividend.
-            let drawn = accounts.iter().any(|a| a.code == acct::OWNER_DRAWINGS);
-            if let Some(equity) = accounts.iter().find(|a| a.kind == AccountType::Equity) {
-                for (l, a) in p.lines.iter().zip(&accounts).filter(|(_, a)| owed(a) && (a.custom || drawn)) {
+        // Retained earnings against an account of the default chart can correct an earlier year's cost: no dividend.
+        let drawn = accounts.iter().any(|a| a.code == acct::OWNER_DRAWINGS);
+        let payable = |a: &Account| owed(a) && (a.custom || drawn);
+        let equity = accounts
+            .iter()
+            .all(|a| cash(a) || a.kind == AccountType::Equity || owed(a))
+            .then(|| accounts.iter().find(|a| a.kind == AccountType::Equity))
+            .flatten();
+        if !has_cash {
+            if let Some(equity) = equity {
+                for (l, a) in p.lines.iter().zip(&accounts).filter(|(_, a)| payable(a)) {
                     let (open, _, from) = declared.entry(a.code.clone()).or_default();
                     *open = (*open + l.credit - l.debit).max(Decimal::ZERO);
                     from.clone_from(&equity.code);
                 }
             }
-        } else if has_cash && ["journal", "bank"].contains(&p.source) {
+        } else if ["journal", "bank"].contains(&p.source) {
+            let drew: Decimal = (p.lines.iter().zip(&accounts))
+                .filter(|(_, a)| a.kind == AccountType::Equity)
+                .map(|(l, _)| l.debit - l.credit)
+                .sum();
             for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
-                if let Some((open, paid, _)) = declared.get_mut(&a.code) {
+                let owing = l.credit - l.debit;
+                // Declared and paid in part by one entry, or that entry taken back: what is owed of it is not paid.
+                if let Some(equity) = equity.filter(|_| payable(a) && owing * drew > Decimal::ZERO)
+                    && owing * money < Decimal::ZERO
+                {
+                    let (open, _, from) = declared.entry(a.code.clone()).or_default();
+                    distributed[i] = (-owing).min(*open);
+                    *open -= distributed[i];
+                    from.clone_from(&equity.code);
+                } else if let Some((open, paid, _)) = declared.get_mut(&a.code) {
                     distributed[i] = (l.debit - l.credit).min(*open).max(-*paid);
                     (*open, *paid) = (*open - distributed[i], *paid + distributed[i]);
                 }
@@ -1866,7 +1886,8 @@ mod tests {
 
     /// 9,000 declared on 10 December (3200 to dividends payable) and paid on the 20th, 4,000 paid at once on the 21st:
     /// financing is -13,000 and operating nil, also when the payment falls in the next year. A correction of retained
-    /// earnings against accrued expenses is no dividend.
+    /// earnings against accrued expenses is no dividend. 9,000 declared by the entry that pays 4,000 of them is financing of
+    /// -4,000 then and -5,000 when the rest is paid; that entry reversed gives 4,000 back.
     #[test]
     fn a_dividend_declared_first_is_financing_when_paid() {
         let own = |code: &str, name: &str, kind| CustomAccount { code: code.into(), name: name.into(), kind };
@@ -1892,6 +1913,17 @@ mod tests {
         // The declaration reversed: what is paid on the account is no dividend.
         later.insert(2, post("2026-12-15", "journal", &[("2700", "9000"), ("3200", "-9000")]));
         assert_eq!(of(&later, "2027-01-01", "2027-01-31"), ["-9500", "-9500", "0", "0"].map(d));
+        let part = ("2026-12-10", [("3200", "9000"), ("1010", "-4000"), ("2700", "-5000")]);
+        let mut parts = vec![
+            postings[0].clone(),
+            post(part.0, "journal", &part.1),
+            post("2027-01-20", "bank", &[("2700", "5000"), ("1010", "-5000")]),
+        ];
+        assert_eq!(of(&parts, "2026-12-01", "2026-12-31"), ["0", "0", "-4000", "-4000"].map(d));
+        assert_eq!(of(&parts, "2027-01-01", "2027-01-31"), ["0", "0", "-5000", "-5000"].map(d));
+        assert_eq!(of(&parts, "2026-12-01", "2027-01-31"), ["0", "0", "-9000", "-9000"].map(d));
+        parts[2] = post("2027-01-20", "journal", &[("1010", "4000"), ("2700", "5000"), ("3200", "-9000")]);
+        assert_eq!(of(&parts, "2027-01-01", "2027-01-31"), ["0", "0", "4000", "4000"].map(d));
         let error = vec![
             post("2026-12-10", "journal", &[("3100", "700"), ("2500", "-700")]),
             post("2026-12-20", "bank", &[("2500", "700"), ("1010", "-700")]),

@@ -584,6 +584,97 @@ async fn control(ceo: &mut Browser, base: &str, code: &str, as_of: &str) -> rust
         .map_or(rust_decimal::Decimal::ZERO, |r| dec(&r["debit"]) - dec(&r["credit"]))
 }
 
+/// A yearly schedule from `body` whose first run stops right after its draft is saved, as with a server that stops: the
+/// company's next invoice number is held until then. Left paused; returns its path and the draft's id.
+async fn cut_off(ceo: &mut Browser, db: &sqlx::PgPool, base: &str, body: Value) -> (String, String) {
+    let cid: uuid::Uuid = base.strip_prefix("/api/companies/").unwrap().parse().unwrap();
+    let made = ceo.ok("POST", &format!("{base}/recurring"), Some(body)).await;
+    let id = made["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/recurring/{id}");
+    let mut number = db.begin().await.unwrap();
+    sqlx::query("SELECT 1 FROM companies WHERE id = $1 FOR SHARE").bind(cid).execute(&mut *number).await.unwrap();
+    let (mut tab, run) = (ceo.clone(), format!("{base}/automation/run"));
+    let visit = tokio::spawn(async move { tab.call("POST", &run, None).await });
+    let found = |sql: &'static str| {
+        let id = id.clone();
+        async move {
+            for _ in 0..1000 {
+                if sqlx::query_scalar::<_, bool>(sql).bind(&id).fetch_one(db).await.unwrap() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            panic!("still waiting for {sql}");
+        }
+    };
+    found("SELECT EXISTS (SELECT 1 FROM recurring_runs WHERE recurring_id = $1::text::uuid AND plan_enc IS NOT NULL)")
+        .await;
+    visit.abort();
+    assert!(visit.await.is_err(), "the visit was cut off");
+    number.rollback().await.unwrap();
+    found("SELECT NOT EXISTS (SELECT 1 FROM job_leases WHERE key = 'recurring:' || $1)").await;
+    ceo.ok("POST", &format!("{path}/pause"), Some(json!({ "paused": true }))).await;
+    let detail = ceo.ok("GET", &path, None).await;
+    assert_eq!(detail["history"][0]["status"], "draft", "{detail}");
+    (path, detail["history"][0]["invoice_id"].as_str().unwrap().to_string())
+}
+
+/// A run for one customer is cut off with its draft made; the schedule then goes to another customer and address. The next
+/// visit issues the draft and sends it to the first one alone. With sending switched off meanwhile, or the draft's own run
+/// issued already, nothing goes out by itself and the schedule says what to check.
+#[tokio::test]
+async fn an_interrupted_run_sends_to_the_customer_it_billed() {
+    let Some((_, db, inbox, mut ceo, base, _)) = company("cutsend").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let first = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let second = customer(&mut ceo, &base, "Harbour", None, "100765432200003").await;
+    let schedule = |buyer: &str, to: &str, message: &str, send: bool| {
+        json!({ "template": { "kind": "invoice", "customer_id": buyer, "issue_date": day(0), "currency": "AED",
+                              "payment_means": "30", "transaction_flags": "00000000",
+                              "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                          "unit_price": "1000", "tax_category": "S" }] },
+                "frequency": "yearly", "start_date": day(0), "auto_issue": true, "auto_send": send, "send_to": [to],
+                "message": message })
+    };
+    let run = format!("{base}/automation/run");
+    let resume = json!({ "paused": false });
+
+    let (path, inv) = cut_off(&mut ceo, &db, &base, schedule(&first, "books@oasis.ae", "For Oasis only", true)).await;
+    ceo.ok("PUT", &path, Some(schedule(&second, "books@harbour.ae", "For Harbour only", true))).await;
+    ceo.ok("POST", &format!("{path}/pause"), Some(resume.clone())).await;
+    let ran = ceo.ok("POST", &run, None).await;
+    let r = &ran["sales"]["recurring"];
+    assert_eq!((&r["issued"], &r["sent"], &r["failed"]), (&json!(1), &json!(1), &json!(0)), "{ran}");
+    wait_mail(&inbox, "For Oasis only").await;
+    let card = ceo.ok("GET", &format!("{base}/invoices/{inv}/sales"), None).await;
+    assert_eq!(card["emails"][0]["to"], json!(["books@oasis.ae"]), "{card}");
+    assert_eq!(count_mail(&inbox, "For Harbour only"), 0);
+    let kept = "SELECT count(*) FROM recurring_runs WHERE recurring_id = $1::text::uuid AND plan_enc IS NOT NULL";
+    let rid = path.rsplit('/').next().unwrap();
+    assert_eq!(
+        sqlx::query_scalar::<_, i64>(kept).bind(rid).fetch_one(&db).await.unwrap(),
+        0,
+        "kept until it was tried"
+    );
+
+    let told = async |ceo: &mut Browser, path: &str, wanted: &str| {
+        ceo.ok("POST", &format!("{path}/pause"), Some(json!({ "paused": false }))).await;
+        let ran = ceo.ok("POST", &run, None).await;
+        let r = &ran["sales"]["recurring"];
+        assert_eq!((&r["issued"], &r["sent"]), (&json!(0), &json!(0)), "{ran}");
+        let detail = ceo.ok("GET", path, None).await;
+        assert!(detail["last_error"].as_str().is_some_and(|e| e.contains(wanted)), "{detail}");
+        detail["history"][0]["status"].as_str().unwrap().to_string()
+    };
+    let (path, _) = cut_off(&mut ceo, &db, &base, schedule(&first, "books@oasis.ae", "Never sent", true)).await;
+    ceo.ok("PUT", &path, Some(schedule(&first, "books@oasis.ae", "Never sent", false))).await;
+    assert_eq!(told(&mut ceo, &path, "Check the draft").await, "draft");
+    let (path, inv) = cut_off(&mut ceo, &db, &base, schedule(&first, "books@oasis.ae", "Never sent", true)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    assert_eq!(told(&mut ceo, &path, "Check whether the customer got it").await, "issued");
+    assert_eq!(count_mail(&inbox, "Never sent"), 0);
+}
+
 /// A visit that stopped between making a run's draft and issuing it: the next one issues it, once. A draft a person
 /// changed since, one with an approval request and one of a paused schedule stay as they are.
 #[tokio::test]
@@ -596,30 +687,14 @@ async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
                 "transaction_flags": "00000000",
                 "lines": [{ "description": "Retainer", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })
     };
-    let schedule = |auto: bool| json!({ "template": template("1000"), "frequency": "yearly", "start_date": day(0), "auto_issue": auto });
+    let schedule =
+        json!({ "template": template("1000"), "frequency": "yearly", "start_date": day(0), "auto_issue": true });
     let run = format!("{base}/automation/run");
-    let mut paths = Vec::new();
+    let (mut paths, mut drafts) = (Vec::new(), Vec::new());
     for _ in 0..4 {
-        let made = ceo.ok("POST", &format!("{base}/recurring"), Some(schedule(false))).await;
-        paths.push(format!("{base}/recurring/{}", made["id"].as_str().unwrap()));
-    }
-    let ran = ceo.ok("POST", &run, None).await;
-    assert_eq!((&ran["sales"]["recurring"]["created"], &ran["sales"]["recurring"]["issued"]), (&json!(4), &json!(0)));
-    // As a server that stopped right after the drafts were saved leaves them.
-    for path in &paths {
-        ceo.ok("PUT", path, Some(schedule(true))).await;
-    }
-    sqlx::query(
-        "UPDATE recurring_runs r SET issuing = i.updated_at FROM invoices i WHERE i.id = r.invoice_id AND i.company_id = $1::text::uuid",
-    )
-    .bind(base.strip_prefix("/api/companies/").unwrap())
-    .execute(&db)
-    .await
-    .unwrap();
-    let mut drafts = Vec::new();
-    for path in &paths {
-        let detail = ceo.ok("GET", path, None).await;
-        drafts.push(detail["history"][0]["invoice_id"].as_str().unwrap().to_string());
+        let (path, draft) = cut_off(&mut ceo, &db, &base, schedule.clone()).await;
+        paths.push(path);
+        drafts.push(draft);
     }
     let [_, edited, waiting, paused] = [0, 1, 2, 3];
     ceo.ok("PUT", &format!("{base}/invoices/{}", drafts[edited]), Some(template("900"))).await;
@@ -631,7 +706,9 @@ async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
     .execute(&db)
     .await
     .unwrap();
-    ceo.ok("POST", &format!("{}/pause", paths[paused]), Some(json!({ "paused": true }))).await;
+    for path in &paths[..paused] {
+        ceo.ok("POST", &format!("{path}/pause"), Some(json!({ "paused": false }))).await;
+    }
     for (step, issued, want) in [
         ("the next visit", 1, ["issued", "draft", "draft", "draft"]),
         ("once", 0, ["issued", "draft", "draft", "draft"]),
@@ -652,6 +729,8 @@ async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
             found.push(ceo.ok("GET", path, None).await["history"][0]["status"].as_str().unwrap().to_string());
         }
         assert_eq!(found, want, "{step}");
+        let told = ceo.ok("GET", &paths[edited], None).await;
+        assert!(told["last_error"].as_str().is_some_and(|e| e.contains("Check the draft")), "{step}: {told}");
     }
 }
 

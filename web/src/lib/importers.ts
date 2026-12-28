@@ -247,7 +247,7 @@ export function normDecimal(input: string): string | null {
 function exactDecimal(input: string): string | null {
 	const trimmed = input.trim();
 	if (!trimmed || trimmed.length > 128) return null;
-	const text = normalizeDigits(trimmed).replace(/\u2212/g, '-');
+	const text = normalizeDigits(trimmed).replace(/[\u2212\uff0d]/g, '-');
 	let s = text.replace(currencyAffix, '').trim();
 	const outerCurrency = s !== text;
 	const brackets = s.startsWith('(') && s.endsWith(')');

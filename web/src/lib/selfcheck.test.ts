@@ -711,6 +711,8 @@ Total Amount Due USD 120.50`,
 
 test('receipt: Arabic digits and labels, OCR-damaged TRN, buyer TRN ignored', () => {
 	assert.equal(normalizeDigits('١٬٠٥٠٫٠٠'), '1,050.00');
+	assert.equal(normDecimal('－１，２３４．５０'), '-1234.50');
+	assert.equal(normDecimal('１２３。４５'), null, 'an unknown mark is never dropped');
 	assert.deepEqual(trnsIn('TRN: 1OO111222333OO3'), ['100111222333003']);
 	const r = parseReceiptText(
 		`مؤسسة النخيل للتجارة

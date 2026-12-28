@@ -255,6 +255,36 @@ async fn settling_between_members_leaves_its_exchange_result() {
     }
 }
 
+/// USD 10,500 between two members, booked, received and paid at 3.6725 by both. The seller has 500 of VAT in it, the buyer
+/// none: 36,725.00 of sales against 38,561.25 of costs is 1,836.25 to reconcile, no exchange loss.
+#[tokio::test]
+async fn a_vat_difference_between_members_is_no_exchange_loss() {
+    let Some((mut u, a, b, g, client)) = trading_pair().await else { return };
+    let draft = json!({ "kind": "invoice", "customer_id": client, "issue_date": "2026-01-05", "currency": "USD",
+        "exchange_rate": "3.6725", "payment_means": "30", "lines": [{ "description": "Freight", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "10000", "tax_category": "S" }] });
+    let invoice = u.ok("POST", &format!("{a}/invoices"), Some(draft)).await;
+    let sale = format!("{a}/invoices/{}", invoice["id"].as_str().unwrap());
+    let issued = u.ok("POST", &format!("{sale}/issue"), None).await;
+    let bill = json!({ "date": "2026-01-05", "supplier_name": "Falcon Trading LLC", "supplier_trn": "100123456700003",
+        "supplier_country": "AE", "document_number": issued["number"], "description": "Freight",
+        "category": "professional_fees", "currency": "USD", "exchange_rate": "3.6725", "net_amount": "10500",
+        "vat_amount": "0", "treatment": "zero", "recoverable_percent": "100", "due_date": "2026-02-28" });
+    let bill = u.ok("POST", &format!("{b}/expenses"), Some(bill)).await;
+    let paid = |method: &str| json!({ "date": "2026-02-10", "amount": "10500", "method": method, "rate": "3.6725" });
+    u.ok("POST", &format!("{sale}/payments"), Some(paid("30"))).await;
+    let bill = format!("{b}/expenses/{}/payments", bill["id"].as_str().unwrap());
+    u.ok("POST", &bill, Some(paid("bank_transfer"))).await;
+    let number = |x: &Value| x.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    let r = u.ok("GET", &format!("{g}/report?kind=pl&basis=accrual&from=2026-01-01&to=2026-02-28"), None).await;
+    let found: Vec<_> = r["mismatches"].as_array().unwrap().iter().map(|m| number(&m["difference"])).collect();
+    assert_eq!(found, ["-1836.25".parse().unwrap()], "{r}");
+    let t = u.ok("GET", &format!("{g}/report?kind=tb&basis=accrual&to=2026-02-28"), None).await;
+    let lines = section(&t, "accounts")["lines"].as_array().unwrap();
+    let exchange = lines.iter().find(|x| x["code"] == "7300").map_or_else(Default::default, |x| number(&x["total"]));
+    assert_eq!(exchange, rust_decimal::Decimal::ZERO, "{t}");
+}
+
 #[tokio::test]
 async fn budgets_and_group_consolidation() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

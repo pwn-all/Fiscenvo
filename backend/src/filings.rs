@@ -7799,7 +7799,7 @@ pub async fn approve(
             ),
         ));
     }
-    if !transfers.is_empty() && !enough_to_give(&f, &live) {
+    if !transfers.is_empty() && !enough_to_give(&f, &live, None) {
         return Err(transfer_changed());
     }
     let unreviewed: Vec<&str> =
@@ -8303,9 +8303,17 @@ fn can_transfer(p: &corporate_tax::Profile) -> bool {
     p.resident && p.entity == corporate_tax::Entity::Juridical && !p.exempt && !p.qualifying_free_zone
 }
 
-fn enough_to_give(f: &Ctx, figures: &Value) -> bool {
-    let asked: Decimal = f.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").map(|t| t.amount).sum();
-    ct_result(figures).is_some_and(|r| r.taxable_person && !r.sbr_applied && r.losses_transferred >= asked)
+/// Whether `figures` of return `f` still give each transfer it makes, or the one `to` this company alone: another
+/// receiver's, reduced by a correction, is no matter of its return.
+fn enough_to_give(f: &Ctx, figures: &Value, to: Option<Uuid>) -> bool {
+    let made: Vec<_> = f.data.ct.loss_transfers.iter().filter(|t| t.direction == "out").collect();
+    let asked: Vec<Decimal> = made.iter().map(|t| t.amount).collect();
+    ct_result(figures).is_some_and(|r| {
+        let given = crate::disclosures::given(&asked, &r);
+        let kept =
+            |(t, x): (&&corporate_tax::LossTransfer, &Decimal)| to.is_some_and(|c| c != t.company) || *x >= t.amount;
+        r.taxable_person && !r.sbr_applied && made.iter().zip(&given).all(kept)
+    })
 }
 
 fn transfer_in_tax_group() -> AppError {
@@ -8374,10 +8382,11 @@ async fn check_transfer_partners(
         }
         let valid = if let Some(a) = &peer.data.approved {
             let corrected = ct_disclosed(st, &other, None).await?;
-            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures))
+            enough_to_give(&peer, corrected.get(&p.start).unwrap_or(&a.figures), Some(ctx.id))
         } else {
             can_transfer(&corporate_tax::load_profile(st, &other).await?)
-                && (t.direction == "out" || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0))
+                && (t.direction == "out"
+                    || enough_to_give(&peer, &Box::pin(figures(st, &other, &peer)).await?.0, Some(ctx.id)))
         };
         if !valid {
             return Err(transfer_changed());
@@ -8434,7 +8443,7 @@ pub(crate) async fn set_loss_transfer(
         }
         // Of the losses of the Tax Periods since the ownership has held (Art. 38(1)(d)).
         let shown = figures(st, from, &a).await?.0;
-        if !enough_to_give(&a, &shown) {
+        if !enough_to_give(&a, &shown, None) {
             // Part of them came out of a Tax Group without the Tax Periods they arose in.
             let undated = !shown["losses"]["undated"].is_null();
             return Err(AppError::field("amount", if undated { "loss_period_unknown" } else { "exceeds_available" }));

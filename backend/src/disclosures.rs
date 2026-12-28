@@ -487,13 +487,9 @@ pub(crate) fn ct_corrected(
     // shortcut: the receiver's returns are another company's (its own key): named, not changed; the receiver enters the
     // reduction itself.
     if let Some(t) = out.get_mut("loss_transfers").and_then(Value::as_object_mut) {
-        let mut given = r.losses_transferred;
         let made = |l: &&mut Value| l["direction"] == "out";
-        // Each transfer has its own losses to come from (`corporate_tax::Given`), unless the return kept only their total.
-        let each = lines.iter_mut().filter(made).count() == r.transfers.len();
-        for (i, l) in lines.iter_mut().filter(made).enumerate() {
-            let amount = if each { r.transfers[i].amount } else { num(&l["amount"]).min(given) };
-            given -= amount;
+        let asked: Vec<Decimal> = lines.iter_mut().filter(made).map(|l| num(&l["amount"])).collect();
+        for (l, amount) in lines.iter_mut().filter(made).zip(given(&asked, &r)) {
             l["amount"] = json!(amount);
         }
         t.insert("lines".into(), json!(lines));
@@ -510,6 +506,21 @@ pub(crate) fn ct_corrected(
     }
     out["ct_result"] = json!(r);
     out
+}
+
+/// What result `r` gives each transfer out of `asked`, in order: each has its own losses to come from
+/// (`corporate_tax::Given`), unless the return kept only their total.
+pub(crate) fn given(asked: &[Decimal], r: &crate::corporate_tax::Result) -> Vec<Decimal> {
+    if asked.len() == r.transfers.len() {
+        return r.transfers.iter().map(|t| t.amount).collect();
+    }
+    let mut left = r.losses_transferred;
+    let mut take = |x: &Decimal| {
+        let amount = (*x).min(left);
+        left -= amount;
+        amount
+    };
+    asked.iter().map(&mut take).collect()
 }
 
 /// The Tax Losses transferred (return schedule 17.3) that a Corporate Tax disclosure (`after`) reduced from `before`:

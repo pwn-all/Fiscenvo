@@ -80,6 +80,13 @@ impl EmployeeData {
         Self { basic, housing, transport, other_allowances, pay_from: None, pay_before: Vec::new(), ..self.clone() }
     }
 
+    /// The same person with the pay of a line, each part from its first day.
+    pub(super) fn paid_as(&self, l: &RunLine) -> Self {
+        let mut parts = l.pay_parts.clone();
+        let last = parts.pop().unwrap_or_else(|| l.pay());
+        Self { pay_from: last.from.clone(), pay_before: parts, ..self.paid(last) }
+    }
+
     /// Every pay of the record, the oldest first; the first one counts for all the days before it too.
     fn pays(&self) -> Vec<Pay> {
         self.pay_before.iter().cloned().chain([self.pay()]).collect()

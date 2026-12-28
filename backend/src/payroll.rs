@@ -1146,6 +1146,7 @@ pub fn gratuity(basic: Decimal, wage: Decimal, joining: Date, as_of: Date, unpai
 // Storage
 // ---------------------------------------------------------------------------
 
+#[derive(Clone)]
 pub(crate) struct Employee {
     pub(crate) id: Uuid,
     pub(crate) data: EmployeeData,
@@ -1965,16 +1966,31 @@ fn new_line(e: &Employee, from: Date, to: Date, terms: &provisions::Terms) -> Ru
 fn set_pension(l: &mut RunLine, e: &Employee, terms: &provisions::Terms) {
     let (start, end) = l.period();
     // Lines from before the allowances were kept on them follow the employee.
-    let data = if l.allowances.is_some() { e.data.paid(l.pay()) } else { e.data.on(end) };
+    let data = if l.allowances.is_some() { e.data.paid_as(l) } else { e.data.on(end) };
     let typed = data.pension.as_ref().is_some_and(|p| p.salary.is_some());
     let counted = l.pension.take().filter(|c| typed && c.typed);
     let sick = l.attendance.as_ref().is_some_and(|a| a.insured_days > 0);
     l.pension = terms
-        .pension(e, start)
+        .pension(e)
         .filter(|_| sick || l.leave_days < l.days())
         .and_then(|p| p.counting(counted.as_ref()).for_salary(&data, start, end, month_bounds(end).1))
         .map(|c| pension::Contribution { typed, ..c });
     l.scheme = provisions::contribution(&data, start, end);
+}
+
+/// The lines of a regular run of `month` for people hired again within it: their records owe its contribution once, in the
+/// order they were hired, each what its pay owes and no more than the approved `runs` and the records before leave.
+fn once(lines: &mut [RunLine], runs: &[Run], month: Date, terms: &provisions::Terms) {
+    for e in &terms.rehired {
+        let Some(records) = terms.records(e, month).filter(|r| r[0].id == e.id) else { continue };
+        let mut left = pension::Left::new(&records, runs, month);
+        for r in records {
+            let Some(l) = lines.iter_mut().find(|l| l.employee_id == r.id) else { continue };
+            set_pension(l, r, terms);
+            l.pension = left.take(r, l.pension.take());
+            l.allocate(pension_owed(runs, r.id, month_bounds(month).1), Decimal::ZERO);
+        }
+    }
 }
 
 /// Keeps other approvals, and approvals taken back, waiting until the transaction ends.
@@ -2071,7 +2087,7 @@ async fn approve_run(
         terms.bases = pension::bases(st, ctx, std::slice::from_ref(employee), &runs, run.month).await?;
         let line = &run.data.lines[0];
         let sick = line.attendance.as_ref().map_or(0, |a| a.insured_days);
-        if line.pension != s.pension(employee, &terms, paid_line(&runs, s.employee_id, run.month), sick) {
+        if line.pension != s.pension(employee, &terms, &runs, sick) {
             return Err(AppError::conflict(
                 "pension_changed",
                 "Check pension contributions and recreate the settlement",
@@ -2194,10 +2210,8 @@ async fn provisions_outside(st: &AppState, ctx: &CompanyCtx, roles: &Roles) -> A
         leave: on(p, &roles.leave),
         ticket: on(p, &roles.ticket),
     };
-    // A journal called the opening balances is the opening entry whatever its day: a move's (`migrate`), or a member's.
-    let opening = |p: &Posting| p.source == "journal" && p.memo.trim().to_lowercase().starts_with("opening balance");
     let others = books.iter().filter(|p| p.source != "payroll");
-    Ok(others.filter_map(|p| Some((p.date, opening(p), amounts(p).some()?))).collect())
+    Ok(others.filter_map(|p| Some((p.date, p.opening_by_name(), amounts(p).some()?))).collect())
 }
 
 /// Measures a regular run's leave-salary and air-ticket provisions at its month end, kept on each line so the books
@@ -3269,6 +3283,9 @@ async fn update_run(
         }
     }
     e.finish()?;
+    if !register {
+        once(&mut run.data.lines, &runs, run.month, &terms);
+    }
     if req.preview {
         return Ok(Json(run_json(&st, &ctx, &run).await?));
     }
@@ -3416,6 +3433,7 @@ async fn post_attendance(
         changed += 1;
     }
     e.finish()?;
+    once(&mut run.data.lines, &runs, run.month, &terms);
     run.updated_at = save_run_in(&mut tx, &ctx, &run, "draft").await?;
     tx.commit().await?;
     ctx.audit(
@@ -5152,6 +5170,25 @@ mod tests {
         assert_eq!((runs[1].taken_over(), runs[1].data.left_over), (None, None));
         let (held, costs) = provided(&runs, &e, &opening);
         assert_eq!((held[0], costs[0]), (d("40849.31"), d("849.31")));
+    }
+
+    /// 5,000 brought in while the only employee is an insured national, who earns no gratuity: November names all of it.
+    /// Ravi joins on 1 December and costs his own 10,000 / 30 × 21 × 31 / 365 = 594.52; the 5,000 stay beside it.
+    #[test]
+    fn a_provision_no_one_could_take_stays_nobodys() {
+        let mut national = joined_2021(None);
+        national.data.nationality = "AE".into();
+        let mut ravi = joined_2021(None);
+        ravi.data.joining_date = "2026-12-01".into();
+        let opening = [(date!(2026 - 10 - 31), true, gratuity_brought("5000"))];
+        let mut runs = Vec::new();
+        let november = run_of(national.id, date!(2026 - 11 - 01), "10000", |l| l.nationality = "AE".into());
+        approve(&mut runs, november, &national, &opening);
+        assert_eq!((runs[0].taken_over(), runs[0].data.left_over), (None, Some(gratuity_brought("5000"))));
+        approve(&mut runs, run_of(ravi.id, date!(2026 - 12 - 01), "10000", |_| {}), &ravi, &opening);
+        assert_eq!((runs[1].taken_over(), runs[1].data.left_over), (None, None));
+        let (held, costs) = provided(&runs, &ravi, &opening);
+        assert_eq!((held[0], costs[0]), (d("5594.52"), d("594.52")));
     }
 
     /// Leave of 3,333.33 with 3,000 brought in costs 333.33. A ticket of 2,400 a year has earned eleven months, 2,200, on

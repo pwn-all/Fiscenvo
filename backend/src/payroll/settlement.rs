@@ -150,8 +150,23 @@ impl Settlement {
     /// The pension contributions the settlement books. Where the month's approved run (`run`: its line) counted days after
     /// the last one, what the service that ended within the month does not owe of its contributions, below 0. Otherwise those
     /// of its own days: salary days, or `sick` ones past the paid ones, which are contribution time (Decree-Law 57/2023
-    /// Art. 6(1)).
+    /// Art. 6(1)). Of a month the person was hired again in, no more than the approved `runs` left (`pension::Left`).
     pub(super) fn pension(
+        &self,
+        employee: &Employee,
+        terms: &Terms,
+        runs: &[Run],
+        sick: u32,
+    ) -> Option<super::pension::Contribution> {
+        let month = month_bounds(self.last_day()).0;
+        let own = self.own_pension(employee, terms, super::paid_line(runs, employee.id, month), sick);
+        match terms.records(employee, month) {
+            Some(records) => super::pension::Left::new(&records, runs, month).take(employee, own),
+            None => own,
+        }
+    }
+
+    fn own_pension(
         &self,
         employee: &Employee,
         terms: &Terms,
@@ -161,11 +176,11 @@ impl Settlement {
         let last = self.last_day();
         if let Some(l) = run.filter(|l| l.period().1 > last) {
             let from = l.period().0;
-            let insurance = terms.pension(employee, from)?;
+            let insurance = terms.pension(employee)?;
             return l.pension.as_ref()?.not_owed(insurance, &employee.data.over(from, last), from, last);
         }
         let (start, last) = self.insured_period(employee, run).filter(|_| self.salary_days > 0 || sick > 0)?;
-        terms.pension(employee, start)?.for_salary(&employee.data.over(start, last), start, last, last)
+        terms.pension(employee)?.for_salary(&employee.data, start, last, last)
     }
 
     /// The savings scheme's contribution likewise: it is pro rata in the last month, not waived, also when all of it was
@@ -176,12 +191,12 @@ impl Settlement {
         if let Some(l) = run.filter(|l| l.period().1 > last) {
             let (from, booked) = (l.period().0, l.scheme.as_ref()?);
             employee.data.eos.as_ref()?;
-            let due = contribution(&employee.data.over(from, last), from, last).unwrap_or_default();
+            let due = contribution(&employee.data, from, last).unwrap_or_default();
             let (salary, amount) = (due.salary - booked.salary, due.amount - booked.amount);
             return (!amount.is_zero()).then(|| Contribution { salary, amount, ..booked.clone() });
         }
         let (start, last) = self.insured_period(employee, run)?;
-        contribution(&employee.data.over(start, last), start, last)
+        contribution(&employee.data, start, last)
     }
 
     /// Art. 53: within 14 days of the contract's end; for a death ten days from the day the employer knew (Art. 15(1)).
@@ -454,7 +469,7 @@ async fn draft(
         s.salary = round2(sum * Decimal::from(req.salary_days) / (days * month_days));
     }
     s.entered = Some(req.deductions.len());
-    line.pension = s.pension(e, &terms, run, applied.insured_days);
+    line.pension = s.pension(e, &terms, runs, applied.insured_days);
     line.scheme = s.scheme(e, run);
     line.paid_fixed = Some(s.salary);
     line.variable = s.benefits() + s.overtime;
@@ -929,6 +944,29 @@ mod tests {
             ..Default::default()
         };
         Employee { id: Uuid::now_v7(), data }
+    }
+
+    /// Raised from 10,000 to 16,000 and enrolled in a savings scheme on 16 November, gone on the 30th: 16,000 × 15 / 30 ×
+    /// 5.83% = 466.40, by the settlement of the last 15 days before the month's run, whose 15 days then owe nothing, or by
+    /// the run of the whole month before a settlement without salary days.
+    #[test]
+    fn savings_contributions_are_the_same_in_either_order() {
+        let mut e = leaver("IN");
+        (e.data.housing, e.data.transport, e.data.joining_date) = (d("0"), d("0"), "2024-01-01".into());
+        e.data.pay_before = vec![crate::payroll::pay::Pay { basic: d("10000"), ..Default::default() }];
+        (e.data.basic, e.data.pay_from) = (d("16000"), Some("2026-11-16".into()));
+        e.data.end_date = Some("2026-11-30".into());
+        e.data.eos =
+            Some(super::super::provisions::Eos { scheme: "savings".into(), from: "2026-11-16".into(), basic: None });
+        let line = |from, to| new_line(&e, from, to, &Terms::default());
+        let settled = |salary_days, run: Option<&RunLine>| {
+            let s = Settlement { last_day: "2026-11-30".into(), salary_days, ..Default::default() };
+            s.scheme(&e, run).map(|c| c.amount)
+        };
+        let (first, middle, last) = (date!(2026 - 11 - 01), date!(2026 - 11 - 15), date!(2026 - 11 - 30));
+        assert_eq!((settled(15, None), line(first, middle).scheme), (Some(d("466.40")), None));
+        let whole = line(first, last);
+        assert_eq!((settled(0, Some(&whole)), whole.scheme.map(|c| c.amount)), (None, Some(d("466.40"))));
     }
 
     #[test]

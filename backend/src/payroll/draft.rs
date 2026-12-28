@@ -12,8 +12,8 @@ use uuid::Uuid;
 
 use super::{
     Deduction, Employee, Run, RunLine, imported, keep_employees, left_out_settled, load_employees, load_run, load_runs,
-    loans, month_bounds, new_line, pension, pension_owed, provisions, salary_period, save_run_in, set_pension, settled,
-    settled_half_pay, settlement,
+    loans, month_bounds, new_line, once, pension, pension_owed, provisions, salary_period, save_run_in, set_pension,
+    settled, settled_half_pay, settlement,
 };
 use crate::AppState;
 use crate::company::{CompanyCtx, Role};
@@ -84,6 +84,7 @@ pub(super) async fn lines(
         l.deduction_items.extend(settled.and_then(|s| settled_half_pay(s, l)));
         l.allocate(pension_owed(runs, l.employee_id, end), Decimal::ZERO);
     }
+    once(&mut lines, runs, start, &terms);
     Ok((lines, employees, terms))
 }
 
@@ -103,10 +104,23 @@ pub(super) async fn outdated<'a>(
     let mut terms = provisions::Terms::load(st, ctx).await?;
     // With the draft among the runs: in the year's base month its own pay is the base.
     terms.bases = pension::bases(st, ctx, employees, runs, run.month).await?;
-    Ok(employees.iter().filter_map(|e| Some((e, differs(run, runs, e, &terms)?))).collect())
+    let now = insured_now(run, runs, employees, &terms);
+    Ok(employees.iter().filter_map(|e| Some((e, differs(run, runs, e, &now, &terms)?))).collect())
 }
 
-fn differs(run: &Run, runs: &[Run], e: &Employee, terms: &provisions::Terms) -> Option<&'static str> {
+/// The lines of the draft with the contributions they would have now.
+fn insured_now(run: &Run, runs: &[Run], employees: &[Employee], terms: &provisions::Terms) -> Vec<RunLine> {
+    let mut lines = run.data.lines.clone();
+    for l in &mut lines {
+        if let Some(e) = employees.iter().find(|e| e.id == l.employee_id) {
+            set_pension(l, e, terms);
+        }
+    }
+    once(&mut lines, runs, run.month, terms);
+    lines
+}
+
+fn differs(run: &Run, runs: &[Run], e: &Employee, now: &[RunLine], terms: &provisions::Terms) -> Option<&'static str> {
     let (start, end) = month_bounds(run.month);
     let due = salary_period(e, runs, start, end).filter(|_| !e.data.off_payroll);
     let Some(l) = run.data.lines.iter().find(|l| l.employee_id == e.id) else { return due.map(|_| "added") };
@@ -119,10 +133,9 @@ fn differs(run: &Run, runs: &[Run], e: &Employee, terms: &provisions::Terms) -> 
     if !fits {
         return Some("left");
     }
-    let mut now = l.clone();
-    set_pension(&mut now, e, terms);
+    let now = now.iter().find(|l| l.employee_id == e.id)?;
     let share = |l: &RunLine| l.pension.clone().map(|c| pension::Contribution { typed: false, ..c });
-    if share(&now) != share(l) || now.scheme != l.scheme {
+    if share(now) != share(l) || now.scheme != l.scheme {
         return Some("coverage");
     }
     let made = new_line(e, from, to, terms);
@@ -219,6 +232,7 @@ pub(super) async fn redraft(
         }
     }
     e.finish()?;
+    once(&mut run.data.lines, &runs, run.month, &terms);
     let staff: Vec<Uuid> = run.data.lines.iter().map(|l| l.employee_id).collect();
     keep_employees(&mut tx, &ctx, &staff).await?;
     crate::revisions::track(&mut tx, &ctx, "payroll_runs", id, &run.data).await?;
@@ -264,7 +278,8 @@ mod tests {
             data: RunData { lines: vec![new_line(&made, from, to, &terms)], ..Default::default() },
             updated_at: OffsetDateTime::UNIX_EPOCH,
         };
-        let why = |e: &Employee| differs(&run, &[], e, &terms);
+        let why =
+            |e: &Employee| differs(&run, &[], e, &insured_now(&run, &[], std::slice::from_ref(e), &terms), &terms);
         assert_eq!(why(&made), None);
         assert_eq!(why(&staff(2, "2026-11-16")), Some("added"));
         assert_eq!(why(&staff(2, "2026-12-01")), None, "joins after the month");

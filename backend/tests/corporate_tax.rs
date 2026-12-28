@@ -3084,8 +3084,8 @@ async fn with_a_director(b: &mut Browser) -> (String, String) {
     (base, p["related_parties"][0]["id"].as_str().unwrap().to_string())
 }
 
-/// Omar gets AED `advance` ahead on `on`, bills `bill` on 1 June 2026, and the advance is applied to the bill.
-async fn billed_after_an_advance(b: &mut Browser, base: &str, advance: &str, on: &str, bill: &str) {
+/// Omar gets AED `advance` ahead on `on`, bills `bill` of `category` on 1 June 2026, and the advance is applied to the bill.
+async fn billed_after_an_advance(b: &mut Browser, base: &str, advance: &str, on: &str, bill: &str, category: &str) {
     let mut buy = async |extra: Value| {
         let mut e = json!({ "supplier_name": "Omar", "supplier_country": "AE", "description": "Cost", "currency": "AED",
                             "vat_amount": "0" });
@@ -3095,7 +3095,7 @@ async fn billed_after_an_advance(b: &mut Browser, base: &str, advance: &str, on:
     let ahead = buy(json!({ "date": on, "category": "supplier_advance", "net_amount": advance,
                             "treatment": "out_of_scope", "recoverable_percent": "0" }))
     .await;
-    let billed = buy(json!({ "date": "2026-06-01", "due_date": "2026-06-30", "category": "professional_fees",
+    let billed = buy(json!({ "date": "2026-06-01", "due_date": "2026-06-30", "category": category,
                              "net_amount": bill, "treatment": "zero", "recoverable_percent": "100" }))
     .await;
     let credit = json!({ "credit_note_id": ahead });
@@ -3105,27 +3105,39 @@ async fn billed_after_an_advance(b: &mut Browser, base: &str, advance: &str, on:
 /// An advance to a Connected Person and the bill that takes it up are one payment (CT Law Arts. 36, 55). Of 300,000 ahead
 /// and a bill of 300,000 worth 240,000, he was paid 300,000 and 60,000 are added back on both bases. Of 400,000 ahead for
 /// that bill, he was paid 400,000 worth 320,000: accrual deducts the 300,000 of the bill, cash all 400,000, and a fifth of
-/// each is added back. Neither is above AED 500,000 (16.2).
+/// each is added back. When that bill is for goods worth 240,000 and the 100,000 left are worth 70,000, cash adds back
+/// 60,000 and 30,000. Nobody is above AED 500,000 (16.2).
 #[tokio::test]
 async fn an_advance_to_a_connected_person_counts_once() {
     let Some(mut b) = owner("ct-advance").await else { return };
-    for (advance, worth, rows) in [
+    for (advance, category, worth, rows) in [
         (
             "300000",
-            "240000",
+            "professional_fees",
+            vec![("connected", "240000")],
             [("accrual", "60000.00", "1760000.00", "124650.00"), ("cash", "60000.00", "1760000.00", "124650.00")],
         ),
         (
             "400000",
-            "320000",
+            "professional_fees",
+            vec![("connected", "320000")],
             [("accrual", "60000.00", "1760000.00", "124650.00"), ("cash", "80000.00", "1680000.00", "117450.00")],
+        ),
+        (
+            "400000",
+            "cost_of_sales",
+            vec![("goods:connected", "240000"), ("services:connected", "70000")],
+            [("accrual", "60000.00", "1760000.00", "124650.00"), ("cash", "90000.00", "1690000.00", "118350.00")],
         ),
     ] {
         let (base, omar) = with_a_director(&mut b).await;
-        billed_after_an_advance(&mut b, &base, advance, "2026-03-01", "300000").await;
+        billed_after_an_advance(&mut b, &base, advance, "2026-03-01", "300000", category).await;
         let ct = format!("{base}/filings/ct/2026-01-01");
-        let values = json!({ "tp_values": { format!("{omar}:connected"): { "market_expenditure": worth } } });
-        b.ok("PUT", &format!("{ct}/classification"), Some(values)).await;
+        let values: Value = (worth.iter())
+            .map(|(row, x)| (format!("{omar}:{row}"), json!({ "market_expenditure": x })))
+            .collect::<serde_json::Map<_, _>>()
+            .into();
+        b.ok("PUT", &format!("{ct}/classification"), Some(json!({ "tp_values": values }))).await;
         for (basis, added, taxable, tax) in rows {
             // Both years on the basis, so none changes it.
             for year in ["2025", "2026"] {
@@ -3134,7 +3146,7 @@ async fn an_advance_to_a_connected_person_counts_once() {
             }
             let f = b.ok("GET", &ct, None).await;
             let (c, tp) = (&f["ct"], &f["ct"]["transfer_pricing"]);
-            assert_eq!(tp["connected"].as_array().unwrap().len(), 1, "{tp}");
+            assert_eq!(tp["connected"].as_array().unwrap().len(), worth.len(), "{tp}");
             assert_eq!(tp["connected"][0]["value"], format!("{advance}.00"), "{basis}: {tp}");
             assert_eq!(tp["connected_required"], false, "{basis}");
             let seen = [&c["add_backs"]["transfer_pricing"], &c["taxable_income"], &c["tax_due"]];
@@ -3149,7 +3161,7 @@ async fn an_advance_to_a_connected_person_counts_once() {
 async fn an_advance_billed_in_the_next_year_counts_in_its_own() {
     let Some(mut b) = owner("ct-advance-years").await else { return };
     let (base, omar) = with_a_director(&mut b).await;
-    billed_after_an_advance(&mut b, &base, "1000000", "2025-12-15", "1000000").await;
+    billed_after_an_advance(&mut b, &base, "1000000", "2025-12-15", "1000000", "professional_fees").await;
     let [first, second] = ["2025", "2026"].map(|y| format!("{base}/filings/ct/{y}-01-01"));
     for ct in [&first, &second] {
         let values = json!({ "tp_values": { format!("{omar}:connected"): { "market_expenditure": "600000" } } });

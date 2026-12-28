@@ -914,7 +914,8 @@ change in cash to the fils (`ledger::statements::flows`):
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
   repaid, lease principal). A dividend declared first (a journal from equity to a liability, such as Dr 3200, Cr an account
   of your own "Dividends payable") is shown on the equity account when a journal or bank line pays it, also in a later
-  period, as one paid at once is (IAS 7.17, 7.31); what the account owes beyond it stays operating. Against an account of
+  period, as one paid at once is (IAS 7.17, 7.31). Of one entry that declares 9,000 and pays 4,000 of them, 4,000 are
+  financing on its day and the 5,000 it leaves owed when they are paid; what the account owes beyond it stays operating. Against an account of
   the default chart only a journal from 3200 counts as a dividend: one from retained earnings can correct an earlier year. A linked rent bill moves to cash flows on settlement, proportionately for instalments.
   VAT remains operating. Interest counts when paid against accrued charges, first on the linked lease or oldest
   first for a direct liability payment (IFRS 16.50). Reversing the payment makes the interest it settled unpaid again.
