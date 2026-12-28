@@ -108,7 +108,7 @@
 		{#each stockpile as r, i (i)}
 			<fieldset class="stack stockpile">
 				<div class="grid c2">
-					<Picker id="stock-item-{i}" label={t('ex.col_item')} bind:value={r.item_id} options={goods} error={adjErrors['stockpile.item_id']} />
+					<Picker id="stock-item-{i}" label={t('ex.col_item')} bind:value={r.item_id} options={goods} error={r.item_id && adjErrors['stockpile.item_id'] === 'required' ? undefined : adjErrors['stockpile.item_id']} />
 					<Field id="stock-date-{i}" type="date" label={t('vg.change')} bind:value={r.date} error={adjErrors['stockpile.date']} />
 					<Field id="stock-old-{i}" inputmode="decimal" dir="ltr" label={t('vg.previous')} bind:value={r.previous_duty} error={adjErrors['stockpile.previous_duty']} />
 					<Field id="stock-excluded-{i}" inputmode="decimal" dir="ltr" label={t('vg.excluded')} bind:value={r.excluded} error={adjErrors['stockpile.excluded']} />

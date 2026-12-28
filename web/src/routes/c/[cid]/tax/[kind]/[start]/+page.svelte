@@ -313,8 +313,17 @@
 		if (e instanceof ApiError && e.error === 'filing_changed') get<Filing>(base).then((x) => apply(x, ''), () => {});
 	}
 
+	// One after another, each from the version the one before left: a second answer clicked while the first is being saved
+	// would be refused as another member's change.
+	let last: Promise<unknown> = Promise.resolve();
+	function inTurn<T>(work: () => Promise<T>) {
+		const next = last.then(work);
+		last = next.catch(() => {});
+		return next;
+	}
 	/** Saves the form: `true` when saved. */
-	async function save() {
+	const save = () => inTurn(store);
+	async function store() {
 		if (kind === 'ct') {
 			// Untyped rows go now, so the rows shown are those sent and the server's errors land on them.
 			ctIn.foreign_tax = ctIn.foreign_tax?.filter(typed.foreign);
@@ -323,6 +332,7 @@
 		}
 		adjErrors = {
 			...validateAdj(),
+			...(kind === 'excise' && stockpile.some((r) => !r.item_id) ? { 'stockpile.item_id': 'required' } : {}),
 			...(kind === 'ct'
 				? {
 						...rdErrors(ctIn.rd, (v) => isDecimal(decimalInput(v), 2)),
@@ -783,7 +793,7 @@
 						{editable}
 						errors={adjErrors}
 						ready={() => (unsaved ? save() : Promise.resolve(true))}
-						onchange={() => get<Filing>(base).then(apply, toastError)}
+						onchange={() => inTurn(() => get<Filing>(base).then(apply, toastError))}
 						bind:inputs={ctIn}
 						onanswer={save}
 					/>

@@ -88,7 +88,8 @@
 </script>
 
 <div class="fx stack tight">
-	<Field {id} {label} bind:value inputmode="decimal" dir="ltr" {error} {disabled} hint={loading ? t('fx.fetching') : quote && !differs ? source : problem || undefined} />
+	<!-- Saved while the rate of a new date was on its way: once it is here, nothing is missing. -->
+	<Field {id} {label} bind:value inputmode="decimal" dir="ltr" error={error === 'required' && typed ? null : error} {disabled} hint={loading ? t('fx.fetching') : quote && !differs ? source : problem || undefined} />
 	{#if differs && quote}
 		<p class="small row note">
 			<span class="muted">{source}</span>

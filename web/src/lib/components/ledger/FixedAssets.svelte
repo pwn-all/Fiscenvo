@@ -227,7 +227,7 @@
 						{#each list as a (a.id)}
 							<tr class="link" onclick={() => edit(a)}>
 								<td>
-									<span class="strong">{a.name}</span>{#if a.class}<span class="badge">{a.class.name}</span>{/if}
+									<button type="button" class="linkish strong" onclick={(e) => (e.stopPropagation(), edit(a))}>{a.name}</button>{#if a.class}<span class="badge">{a.class.name}</span>{/if}
 									{#if a.source === 'expense'}<span class="badge info">{t('lg.assets.from_expense')}</span>{/if}
 									{#if a.disposed}<span class="badge">{t('lg.assets.disposed_on', { date: date(a.disposed) })}</span>{/if}
 									{#if a.reversal}<span class="badge">{t('lg.reversed')}</span>{/if}
@@ -398,6 +398,16 @@
 	}
 	.nowrap {
 		white-space: nowrap;
+	}
+	.linkish {
+		border: 0;
+		background: none;
+		padding: 0;
+		font: inherit;
+		font-weight: 600;
+		color: inherit;
+		text-align: start;
+		cursor: pointer;
 	}
 	.schedule {
 		max-height: 260px;

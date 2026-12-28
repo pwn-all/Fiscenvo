@@ -38,7 +38,12 @@
 	let decimalComma = $state(false);
 
 	const currency = $derived(accounts.find((a) => a.id === account)?.currency ?? 'AED');
-	const headers = $derived(preview ? (preview.headers.length ? preview.headers : (preview.sample[Number(headerRow)] ?? [])) : []);
+	const headers = $derived(preview?.sample[Number(headerRow)] ?? preview?.headers ?? []);
+	// The file's first rows by what they say (the server leaves blank ones out); the one it found may come later.
+	const headerRows = $derived([
+		...(preview?.sample ?? []).map((row, i) => ({ value: String(i), label: `${i + 1}. ${row.filter(Boolean).join(' · ')}` })),
+		...(preview && !preview.sample[Number(headerRow)] ? [{ value: headerRow, label: `${Number(headerRow) + 1}. ${preview.headers.join(' · ')}` }] : [])
+	]);
 	const colOptions = $derived([{ value: '', label: '—' }, ...headers.map((h, i) => ({ value: String(i), label: h || `#${i + 1}` }))]);
 
 	function setMapping(m: CsvMapping | null) {
@@ -188,7 +193,7 @@
 				<summary class="strong">{t('bank.mapping')}</summary>
 				<p class="small muted">{t('bank.mapping_hint')}</p>
 				<div class="grid c3">
-					<Field id="bi-hr" label={t('bank.col.header_row')} type="number" min="0" bind:value={headerRow} />
+					<Field id="bi-hr" label={t('bank.col.header_row')} bind:value={headerRow} options={headerRows} />
 					{#each ROLES as r (r)}
 						<Field id="bi-{r}" label={tc('bank.col', r)} bind:value={cols[r]} options={colOptions} />
 					{/each}
