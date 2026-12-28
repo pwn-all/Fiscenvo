@@ -1989,7 +1989,7 @@ mod opening_items {
             let Ok(rows) = serde_json::from_slice::<Vec<crate::opening::Row>>(b) else { return };
             for kind in ["invoices", "bills"] {
                 let mut e = crate::validate::Errors::default();
-                for r in crate::opening::clean(cutover, kind, &rows, &mut e) {
+                for r in crate::opening::clean(cutover, kind, Some("included"), &rows, &mut e) {
                     assert!(r.date <= cutover && r.open > Decimal::ZERO && r.open <= r.total && r.rate > Decimal::ZERO);
                     assert!(r.open.normalize().scale() <= 2 && crate::validate::is_currency(&r.currency), "{r:?}");
                     let _ = r.aed();
