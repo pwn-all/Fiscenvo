@@ -380,12 +380,32 @@ async fn a_tool_changes_what_it_names_and_nothing_else() {
             "not_taken",
         ),
         (json!({ "lines": [{ "description": "Something else" }] }), "lines.0.description", "matches_no_line"),
+        (json!({ "lines": [] }), "lines", "required"),
+        (json!({ "lines": "Flat rent" }), "lines", "invalid"),
     ] {
         let before = ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await;
         let (failed, out) = tool("update_invoice_draft", json!({ "invoice": rent, "changes": changes })).await;
         assert!(failed && out["fields"][field] == code, "{changes}: {out}");
         assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await, before, "nothing saved");
     }
+    // Without lines they stay as they are.
+    let (failed, out) = tool("update_invoice_draft", json!({ "invoice": rent, "changes": { "notes": "PO 42" } })).await;
+    assert!(!failed && out["updated"]["total"] == "5042.00" && out["updated"]["removed_lines"] == json!([]), "{out}");
+    assert_eq!(ceo.ok("GET", &format!("{base}/invoices/{rent}"), None).await["notes"], "PO 42");
+    // An item sold twice, at the retail price and at 50 by contract, given in the other order: three at 50 and one at 100
+    // are 250, with VAT 262.50.
+    let twice = json!({ "customer_id": customer, "lines": [
+        { "item_id": item, "description": "Retail", "unit_price": "100" },
+        { "item_id": item, "description": "Contract", "unit_price": "50" }] });
+    let (_, out) = tool("create_invoice_draft", twice).await;
+    let twice = out["created"]["id"].as_str().unwrap().to_string();
+    let change = json!({ "lines": [{ "item_id": item, "description": "Contract", "quantity": "3" },
+                                   { "item_id": item, "description": "Retail", "quantity": "1" }] });
+    let (failed, out) = tool("update_invoice_draft", json!({ "invoice": twice, "changes": change })).await;
+    assert!(!failed && out["updated"]["total"] == "262.50", "{out}");
+    let change = json!({ "lines": [{ "item_id": item, "quantity": "3" }, { "item_id": item, "quantity": "1" }] });
+    let (failed, out) = tool("update_invoice_draft", json!({ "invoice": twice, "changes": change })).await;
+    assert!(failed && out["fields"]["lines.0.description"] == "matches_several_lines", "{out}");
     let changes = json!({ "due_date": day(30), "lines": [{ "description": "Flat rent", "unit_price": "6000" }] });
     let (failed, out) = tool("update_invoice_draft", json!({ "invoice": rent, "changes": changes })).await;
     assert!(!failed && out["updated"]["removed_lines"] == json!(["Paper A4"]), "{out}");
@@ -415,6 +435,8 @@ async fn a_tool_changes_what_it_names_and_nothing_else() {
         let (failed, out) = tool("update_expense", json!({ "expense_id": id, "changes": changes })).await;
         assert!(failed && out["fields"][field] == "not_taken", "{changes}: {out}");
     }
+    let (failed, out) = tool("update_expense", json!({ "expense_id": id, "changes": { "lines": [] } })).await;
+    assert!(failed && out["fields"]["lines"] == "required", "the lines and what each recovers stay: {out}");
     assert_eq!(ceo.ok("GET", &format!("{base}/expenses/{id}"), None).await, two, "nothing saved");
     let changes = json!({ "lines": [{ "description": "Paper" }, { "description": "Hall", "category": "entertainment", "net_amount": 400 }] });
     let (failed, out) = tool("update_expense", json!({ "expense_id": id, "changes": changes })).await;

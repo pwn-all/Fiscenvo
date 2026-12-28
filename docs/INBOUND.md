@@ -33,9 +33,9 @@ Transmission](E-INVOICING.md#transmission)).
   provider no longer knows starts over too.
 - **Not brought in yet.** A document the provider lists without its XML is listed by its reference as "Not brought in"
   (`error_code: no_xml`); the others of its page and the pages after it come in. It is asked for again at every fetch, and
-  the document takes the place of the notice once it comes. One without a usable reference (none, or over 1,024 bytes)
-  can only be counted. For Flick and the bridge the feed position stays before the first such document, at most ten
-  pages back: when more follow it, the position moves on and only the notice stays.
+  the document takes the place of the notice once it comes, received when the notice was, or earlier where the provider
+  says so. One without a usable reference (none, or over 1,024 bytes) can only be counted. For Flick and the bridge the feed position stays before the first such document. Once a fetch that
+  started there has read ten pages from it on, the position moves on and only the notice stays.
 - **What the last fetch could not bring in** is kept for the company (`companies.einvoice_inbound_problem`: the error's
   code, or how many documents came incomplete, and when) and shown on Purchases → Incoming e-invoices and in the bell
   until a fetch brings in everything.

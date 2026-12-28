@@ -713,6 +713,76 @@ async fn received_from_the_provider_and_checked_before_booking() {
     }
 }
 
+/// An invoice of 30 March reaches the bridge on 31 March; its XML comes later, without the day. It counts as received on
+/// 31 March, when it was first listed, so its input tax stays in March. Listed on the tenth page of a fetch it is asked for
+/// again by the next one: ten pages are counted from its own, and only then the feed moves on without it.
+#[tokio::test]
+async fn a_late_xml_keeps_the_day_it_was_received_and_its_ten_pages() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = providers(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("late-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let steel = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Steel", "1000", "S")]).await;
+    let small = |n: usize| (format!("small-{n}"), format!("<Invoice>{n}</Invoice>"));
+    {
+        let mut f = fake.lock().unwrap();
+        f.bridge = (0..9).map(small).chain([("steel".into(), steel), small(10)]).collect();
+        f.bridge_limit = Some(1);
+        f.pending = vec!["steel".into()];
+        f.receipt = Some("2026-03-31T12:00:00Z".into());
+    }
+    let bridge =
+        json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(bridge)).await;
+    let fetch = format!("{buyer}/inbound/fetch");
+    // What a fetch brings, and the positions it asks for.
+    let fetched = async |b: &mut Browser| {
+        fake.lock().unwrap().asked.clear();
+        let got = b.ok("POST", &fetch, None).await;
+        (got["fetched"].as_u64().unwrap(), got["incomplete"].as_u64().unwrap(), fake.lock().unwrap().asked.clone())
+    };
+    let (new, missing, asked) = fetched(&mut ceo).await;
+    assert_eq!((new, missing, asked.len()), (9, 1, 10), "{asked:?}");
+    {
+        let mut f = fake.lock().unwrap();
+        (f.pending, f.receipt) = (Vec::new(), None);
+    }
+    let (new, missing, asked) = fetched(&mut ceo).await;
+    assert_eq!((new, missing, asked[0].as_str()), (2, 0, "bridge:b9"), "{asked:?}");
+    let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+    let doc = rows.as_array().unwrap().iter().find(|r| r["status"] == "ready").unwrap().clone();
+    assert!(doc["received_at"].as_str().unwrap().starts_with("2026-03-31T12:00:00"), "{doc}");
+    let convert = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
+    let booked = ceo.ok("POST", &convert, Some(json!({}))).await["expense"].clone();
+    assert_eq!((booked["date"].as_str(), booked["received_on"].as_str()), (Some("2026-03-30"), Some("2026-03-31")));
+
+    // One that never comes: read ten pages from its own on, then the feed goes on after them.
+    {
+        let mut f = fake.lock().unwrap();
+        f.bridge.extend((11..22).map(small));
+        f.pending = vec!["small-11".into()];
+    }
+    let (new, missing, asked) = fetched(&mut ceo).await;
+    assert_eq!((new, missing, asked[0].as_str(), asked.len()), (9, 1, "bridge:b11", 10), "{asked:?}");
+    let (new, missing, asked) = fetched(&mut ceo).await;
+    assert_eq!((new, missing, asked[0].as_str()), (1, 0, "bridge:b21"), "{asked:?}");
+}
+
 #[tokio::test]
 async fn received_invoices_convert_line_by_line_on_their_received_date() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {

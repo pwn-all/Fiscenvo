@@ -1061,7 +1061,8 @@ the previous value, the corrected value, the difference and the VAT on that diff
 When you credit an invoice in parts, the last credit note takes exactly the VAT that is left, so its VAT can differ
 from 5% by a fils or two and the invoice ends at zero. The note prints it as *VAT rounding difference*. The note that takes
 back the last units also takes the net that is left, a fils more or less than their price when the lines were rounded: it
-prints the difference as *Rounding of the earlier credit notes*. A note for more than is left is refused, and the message
+prints the difference as *Rounding of the earlier credit notes*. An allowance you enter on the note yourself stays as it
+is, and as much of the invoice is left to credit. A note for more than is left is refused, and the message
 says what is left.
 
 When issued, the credit note is applied at once to what is still due on the original invoice. Credit

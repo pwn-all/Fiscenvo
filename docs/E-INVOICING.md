@@ -692,9 +692,9 @@ difference stays within the 0.02 PINT AE accepts (aligned-ibrp-s-09). The lines 
 prints the difference as *VAT rounding difference* (`totals.vat_rounding`) between the category's VAT and the total.
 
 The net of each line is rounded too: 3 × 10.25 less 5% is 29.21, one alone 9.74. The note that takes back the last units
-of a VAT category takes the net that is left, 9.73, when only the roundings of the lines are between them (half a fils for
-each line and each discount): it carries the difference as an allowance or charge, *Rounding of the earlier credit notes*,
-and its lines stay as sold. Anything else beyond what is left is refused, and the refusal says what is left. Margin-scheme
+of a VAT category takes the net that is left, 9.73: it carries what the roundings of the lines and percentages add up to as
+an allowance or charge, *Rounding of the earlier credit notes*, and its lines stay as sold. An allowance entered on the
+note itself is no rounding: it stays, and as much is left to credit. Anything else beyond what is left is refused, and the refusal says what is left. Margin-scheme
 notes and notes of advances are not adjusted.
 
 In another currency each note's VAT in AED (IBT-111) is its own VAT at the invoice's rate (Decree-Law Art. 69), and the VAT
@@ -1032,7 +1032,7 @@ answers `{ "documents": [{ "id": "asp-reference", "xml": "<Invoice…>", "receiv
 brought in); an empty list means up to date. Fiscenvo
 sends the last `next` it stored, so the bridge may forget what it gave before it. A document with absent or blank
 XML, or an invalid or missing `id` (including one over 1,024 bytes), is not brought in and stops no other: the pages after
-it are read on, and later fetches ask again from the page it is on until it comes or ten more pages follow it. A `next` over 1,024 bytes is ignored.
+it are read on, and later fetches ask again from the page it is on until it comes, or until one of them has read ten pages from that one on. A `next` over 1,024 bytes is ignored.
 
 Submit and status return JSON:
 

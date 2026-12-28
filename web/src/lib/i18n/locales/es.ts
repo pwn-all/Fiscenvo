@@ -13189,4 +13189,5 @@ export const es: Record<string, string> = {
   "mkt.fee_recorded": "Esta factura de comisiones ya está registrada ({date}) y no puede pagarse con este informe: tiene {open} pendiente. Está pagada, espera aprobación o queda pendiente menos de lo que retuvo el marketplace.",
   "mkt.fee_other_document": "Es otro documento con el mismo número: contabilizarlo también",
   "v.not_posted": "No es posible antes de aprobar la compra",
+  "wf.rec.several_lines": "Esta factura tiene {n} líneas. Sus categorías, IVA e importes se mantienen como están.",
 };

@@ -1615,7 +1615,16 @@ async fn update_held(
     let old = load(&st, &ctx, id).await?;
     let mut data = req.data;
     data.events = old.data.events.clone();
+    // The record it secures already is not looked up again: it may be gone, or closed to this member.
+    let secures = |l: &Option<crate::files::RecordLink>| l.as_ref().map(|l| (l.kind.clone(), l.id));
+    let same = secures(&data.link) == secures(&old.data.link);
+    if same {
+        data.link = None;
+    }
     validate(&st, &ctx, &old.kind, &mut data, Some(id)).await?;
+    if same {
+        data.link = old.data.link.clone();
+    }
     let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
     let terms =
         |d: &FacilityData| (d.amount, d.start.clone(), d.expiry.clone(), d.loan.clone(), d.currency.clone(), d.rate);

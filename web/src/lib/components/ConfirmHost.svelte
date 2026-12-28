@@ -1,4 +1,5 @@
 <script lang="ts">
+	import { tick, untrack } from 'svelte';
 	import { dialog } from '#lib/dialog.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import Modal from './Modal.svelte';
@@ -14,7 +15,12 @@
 			answer = null;
 			password = '';
 			day = cur.date?.value ?? '';
-			open = true;
+			if (untrack(() => open)) {
+				// Another question is still open, maybe under a later window (the sign-in over the page): opened anew, this
+				// one is on top.
+				open = false;
+				void tick().then(() => (open = true));
+			} else open = true;
 		}
 	});
 

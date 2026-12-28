@@ -201,8 +201,9 @@ export type DateOrder = {
  * backend/src/bank/statement.rs): dates that contradict each other prove nothing. */
 export function dateOrder(cells: string[]): DateOrder {
 	const dates = cells.map(dayPart).filter((s) => NUMERIC_DATE.test(s));
-	const over = (part: 1 | 2) => dates.find((s) => Number(NUMERIC_DATE.exec(s)![part]) > 12);
-	const [day, month] = [over(1), over(2)];
+	// Only a real day proves an order: 02/31/2026 is none, whichever way it is read.
+	const over = (part: 1 | 2, order: DateFormat) => dates.find((s) => Number(NUMERIC_DATE.exec(s)![part]) > 12 && normDate(s, order));
+	const [day, month] = [over(1, 'DMY'), over(2, 'MDY')];
 	if (day && !month) return { proven: 'DMY', sample: day };
 	if (month && !day) return { proven: 'MDY', sample: month };
 	const twoWays = dates.find((s) => normDate(s, 'DMY') !== normDate(s, 'MDY') && normDate(s, 'DMY') && normDate(s, 'MDY'));
@@ -462,8 +463,9 @@ export async function readXlsx(buf: ArrayBuffer): Promise<Csv> {
 			if (col > 16383) continue; // past Excel's last column (XFD)
 			const type = /\bt="(\w+)"/.exec(attrs)?.[1];
 			const v = elements(body, 'v').next().value?.[1];
-			const value = type === 's' ? (shared[Number(v)] ?? '') : type === 'inlineStr' ? runs(body) : numberCell(xmlText(v ?? ''));
-			cells[col] = value;
+			const text = type === 's' ? (shared[Number(v)] ?? '') : type === 'inlineStr' ? runs(body) : xmlText(v ?? '');
+			// The text a formula made (`t="str"`) is text: only a number is stored with a point.
+			cells[col] = !type || type === 'n' ? numberCell(text) : text;
 		}
 		if ((budget -= cells.length) < 0) throw new Error('sheet too large');
 		const filled = Array.from(cells, (x) => x ?? '');

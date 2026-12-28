@@ -566,13 +566,12 @@ async fn letters_of_credit_and_trust_receipts() {
         .await;
     assert_eq!(t["links"][0]["kind"], "expense", "{t}");
     let charge = format!("{base}/bank/transactions/{}", lines["M2"]);
-    let answer = |a: &str| Some(json!({ "created_document": a }));
     // Taken back with its line, a charge can be booked again; kept, the next match finds it.
-    ceo.ok("POST", &format!("{charge}/reset"), answer("remove")).await;
+    ceo.undo(&format!("{charge}/reset"), "remove").await;
     let first = t["links"][0]["id"].clone();
     let t = ceo.ok("POST", &format!("{charge}/match"), Some(json!({ "links": links }))).await;
     assert_ne!(t["links"][0]["id"], first);
-    ceo.ok("POST", &format!("{charge}/reset"), answer("keep")).await;
+    ceo.undo(&format!("{charge}/reset"), "keep").await;
     let expense = format!("{base}/expenses/{}", t["links"][0]["id"].as_str().unwrap());
     let mut bill = ceo.ok("GET", &expense, None).await;
     assert_eq!(dec(bill["recoverable_percent"].as_str().unwrap()), dec("0"));
@@ -2061,6 +2060,11 @@ async fn facility_terms_are_checked_one_by_one() {
         (secured["link"]["id"].clone(), secured["link"]["label"].as_str()),
         (ours["id"].clone(), Some("Gulf Steel"))
     );
+    // Saved again, as the page sends back what it does not show, it still secures it, also once the record is gone.
+    let path = format!("{facilities}/{}", secured["id"].as_str().unwrap());
+    ceo.ok("DELETE", &format!("{base}/suppliers/{}", ours["id"].as_str().unwrap()), None).await;
+    let renamed = ceo.ok("PUT", &path, Some(with(&secured, "name", json!("LC renamed")))).await;
+    assert_eq!((renamed["name"].as_str(), &renamed["link"]), (Some("LC renamed"), &secured["link"]));
 }
 
 /// Interest by actual days over 365 (act/365): AED 36,500 at 10% accrues 310.00 in January's 31 days and 256.67 on

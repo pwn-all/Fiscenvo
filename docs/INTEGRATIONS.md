@@ -195,7 +195,10 @@ Checked against official documentation on 10 December 2026 unless marked otherwi
   the fields to change. The `lines` of a draft, of a credit note and of a purchase are each laid over the line they mean (the
   same `item_id`, else the same description, else, on a draft or purchase, the same place among as many lines) and keep
   what they do not name: the stock item, project, order line, service dates, GTIN. `new: true` adds a line; a line that
-  could be any is refused with `matches_no_line`. `removed_lines` in the answer names the lines that are gone.
+  could be any is refused with `matches_no_line`. Lines of the same item are told apart by their description; when several
+  still fit and differ in something the change does not name, it is refused with `matches_several_lines`. Without `lines`
+  they stay as they are, and an empty list is refused (`lines: required`). `removed_lines` in the answer names the lines
+  that are gone.
 - **VAT and recovery left out** are worked out as the purchase form does ([API.md](API.md#expenses-purchases-input-vat)), by
   `create_expense`, `create_recurring_bill` and `update_expense`. When only the amount changes and the recorded VAT is not
   the usual 5%, the VAT is asked for (`vat_amount: required`).

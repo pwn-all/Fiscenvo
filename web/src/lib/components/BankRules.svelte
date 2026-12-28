@@ -103,7 +103,9 @@
 					dims: s.dims
 				}))
 			};
-		return { ...base, supplier: f.supplier, category: f.category, treatment: f.treatment };
+		// Linked to a supplier's record (made by a tool, say), it stays so while the supplier is the same.
+		const was = rules.find((r) => r.id === editing);
+		return { ...base, supplier: f.supplier, supplier_id: f.supplier === was?.supplier ? was.supplier_id : undefined, category: f.category, treatment: f.treatment };
 	}
 
 	async function test() {

@@ -1907,8 +1907,7 @@ async fn bank_zero_rated_income_after_golive_needs_an_einvoice() {
     assert_eq!(inv["payments"][0]["date"], "2026-12-11");
     // Reset removes the receipt; the invoice stays when asked to. A retry resumes the issued sale even when its match is
     // missing.
-    let keep = json!({ "created_document": "keep" });
-    ceo.ok("POST", &format!("{bank}/transactions/{}/reset", id("Z2")), Some(keep)).await;
+    ceo.undo(&format!("{bank}/transactions/{}/reset", id("Z2")), "keep").await;
     let changed = json!({ "customer_id": customer["id"], "description": "Different service" });
     let (status, err) = ceo.call("POST", &path, Some(changed)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("invoice_changed")));
@@ -1956,12 +1955,12 @@ async fn undoing_a_line_asks_about_the_purchase_it_created() {
     assert_eq!((status.as_u16(), err["fields"]["created_document"].as_str()), (422, Some("invalid")));
     assert_eq!(books(&mut b).await, booked);
     // Kept: the purchase stays in the books, paid from the bank. Matched again, the line still knows it made it.
-    assert_eq!(b.ok("POST", &format!("{}/reset", path("R1")), answer("keep")).await["status"], "unmatched");
+    assert_eq!(b.undo(&format!("{}/reset", path("R1")), "keep").await["status"], "unmatched");
     assert_eq!(books(&mut b).await, booked);
     let again = json!({ "links": [{ "kind": "expense", "id": made["id"] }] });
     b.ok("POST", &format!("{}/match", path("R1")), Some(again.clone())).await;
     // Removed: the books are as before, and the line takes the account it belongs to.
-    assert_eq!(b.ok("POST", &format!("{}/reset", path("R1")), answer("remove")).await["status"], "unmatched");
+    assert_eq!(b.undo(&format!("{}/reset", path("R1")), "remove").await["status"], "unmatched");
     assert_eq!(books(&mut b).await, is(["0", "0", "0", "0"]));
     let purchase = format!("{base}/expenses/{}", made["id"].as_str().unwrap());
     assert_eq!(b.call("GET", &purchase, None).await.0, StatusCode::NOT_FOUND);
@@ -1987,14 +1986,14 @@ async fn undoing_a_line_asks_about_the_purchase_it_created() {
     .await
     .unwrap();
     assert_eq!(said, 1);
-    b.ok("POST", &format!("{}/reset", path("R2")), answer("remove")).await;
+    b.undo(&format!("{}/reset", path("R2")), "remove").await;
 
     // Corrections by adjusting entries only: reversed, not deleted.
     b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "adjusting_entries_only": true }))).await;
     let made = b.ok("POST", &format!("{}/expense", path("R3")), Some(rent("2026-11-12"))).await["expense"].clone();
     let (_, err) = b.call("POST", &format!("{}/reset", path("R3")), None).await;
     assert_eq!(err["document"]["action"], "reverse", "{err}");
-    b.ok("POST", &format!("{}/reset", path("R3")), answer("remove")).await;
+    b.undo(&format!("{}/reset", path("R3")), "remove").await;
     let kept = b.ok("GET", &format!("{base}/expenses/{}", made["id"].as_str().unwrap()), None).await;
     assert!(kept["reversal"].is_object(), "{kept}");
     assert_eq!(books(&mut b).await, is(["-5000", "0", "0", "5000"]));
@@ -2010,6 +2009,51 @@ async fn undoing_a_line_asks_about_the_purchase_it_created() {
     assert!(kept["reversal"].is_null());
 }
 
+/// Two accountants at one line: the first is asked about the purchase of AED 5,000 it created; the second takes that one
+/// back and creates another from the line. The first one's answer is about a document that is not there any more, so the
+/// question comes again, about the new purchase, and that one stays until the answer names it, as it is now.
+#[tokio::test]
+async fn an_answer_is_about_the_document_it_was_asked_about() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("stale-undo").await else { return };
+    let lines = statement(&mut b, &base, &acc, "10/11/2026;TRF OWNER;R1;5000.00;\n").await;
+    let path = format!("{base}/bank/transactions/{}", lines["R1"]["id"].as_str().unwrap());
+    let reset = format!("{path}/reset");
+    let rent = |supplier: &str| {
+        json!({ "date": "2026-11-10", "supplier_name": supplier, "description": "Rent", "category": "rent",
+                "currency": "AED", "net_amount": "4761.90", "vat_amount": "238.10", "treatment": "standard" })
+    };
+    let answer = |a: &str, d: &Value| {
+        Some(json!({ "created_document": a, "document": { "id": d["id"], "updated_at": d["updated_at"] } }))
+    };
+    b.ok("POST", &format!("{path}/expense"), Some(rent("Landlord"))).await;
+    let first = b.call("POST", &reset, None).await.1["document"].clone();
+
+    b.ok("POST", &reset, answer("remove", &first)).await;
+    // The line is free: the old answer undoes nothing that is there now.
+    let (status, err) = b.call("POST", &reset, answer("remove", &first)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("already_reconciled")), "{err}");
+    let second = b.ok("POST", &format!("{path}/expense"), Some(rent("Cleaner"))).await["expense"].clone();
+    let there = format!("{base}/expenses/{}", second["id"].as_str().unwrap());
+    let unnamed = Some(json!({ "created_document": "remove" }));
+    for body in [answer("remove", &first), answer("keep", &first), unnamed] {
+        let (status, err) = b.call("POST", &reset, body).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("created_document")), "{err}");
+        assert_eq!((&err["document"]["id"], err["document"]["label"].as_str()), (&second["id"], Some("Cleaner")));
+    }
+    assert_eq!(balance(&mut b, &base, "2026-12-31", "6100").await, dec("4761.90"), "the second one stays");
+
+    // Changed since it was asked about: asked again.
+    let asked = b.call("POST", &reset, None).await.1["document"].clone();
+    let mut changed = b.ok("GET", &there, None).await;
+    changed["notes"] = json!("Contract 7");
+    b.ok("PUT", &there, Some(changed)).await;
+    let (status, err) = b.call("POST", &reset, answer("remove", &asked)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("created_document")), "{err}");
+    assert_eq!(b.ok("POST", &reset, answer("remove", &err["document"])).await["status"], "unmatched");
+    assert_eq!(b.call("GET", &there, None).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(balance(&mut b, &base, "2026-12-31", "6100").await, dec("0"));
+}
+
 /// An invoice a line created cannot be deleted once issued: undone with it, the line is free and a credit note of all of
 /// it cancels the sale (900 of 900), in one transaction.
 #[tokio::test]
@@ -2023,7 +2067,7 @@ async fn undoing_a_line_credits_the_invoice_it_created() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("created_document")));
     let doc = &err["document"];
     assert_eq!((&doc["kind"], &doc["id"], &doc["action"]), (&json!("invoice"), &made["invoice_id"], &json!("credit")));
-    let undone = b.ok("POST", &format!("{path}/reset"), Some(json!({ "created_document": "remove" }))).await;
+    let undone = b.undo(&format!("{path}/reset"), "remove").await;
     assert_eq!(undone["status"], "unmatched");
     let day = &fiscenvo::invoices::today().to_string();
     for code in ["1010", "1100", "4000"] {

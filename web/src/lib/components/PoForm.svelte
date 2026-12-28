@@ -87,7 +87,7 @@
 			expected_date: blank(f.expected_date),
 			exchange_rate: f.currency === 'AED' ? null : blank(f.exchange_rate),
 			notes: blank(f.notes),
-			location_id: tracked ? blank(f.location_id) : null,
+			location_id: tracked ? blank(f.location_id) : (order?.location_id ?? null), // not shown without a tracked item
 			lines: f.lines.map((l) => ({ ...l, item_id: l.item_id || null }))
 		};
 		try {

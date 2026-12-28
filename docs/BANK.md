@@ -343,11 +343,13 @@ nothing and returns
 
 ```ts
 409 { error: "created_document", document: {
-  kind: "expense" | "invoice", id, label, date, amount, currency,
+  kind: "expense" | "invoice", id, updated_at, label, date, amount, currency,
   action: "delete" | "reverse" | "credit" } } // what `remove` does to it
 ```
 
-Send `{ created_document: "remove" }` or `"keep"` (`422 created_document: invalid`). `remove` undoes the match and takes the
+Send `{ created_document: "remove", document: { id, updated_at } }` (or `"keep"`; else `422 created_document: invalid`) with
+the document as the question named it. An answer that names no document, another one or an earlier version changes nothing
+and gets the question again; one about a document the line has no more to do with is `409 already_reconciled`. `remove` undoes the match and takes the
 document out of the books in one transaction: a purchase goes to the trash, or is reversed under corrections by adjusting
 entries only ([LEDGER.md](LEDGER.md#corrections-by-adjusting-entries)); an issued invoice gets a credit note of all of it
 (`409 approval_required` where the member's credit notes need approval). It is refused whole when the document cannot go: its
@@ -682,7 +684,7 @@ All under `/api/companies/:cid/bank`.
 | GET | `/reconciliations?account_id`, `/reconciliations/:id?format` | – | statements / one (or its PDF, XLSX, CSV) |
 | POST | `/reconciliations/:id/reopen` | – | owner; `409 not_locked` |
 | POST | `/transactions/:id/ignore` | `{ ignored }` | line |
-| POST | `/transactions/:id/reset` | `{ created_document?: "remove" \| "keep" }` ([What a line created](#what-a-line-created)) | line (undoes payments); `409 created_document` \| `already_reconciled` \| `period_locked` \| `reconciliation_locked` \| `dispute_order` \| `in_batch` |
+| POST | `/transactions/:id/reset` | `{ created_document?: "remove" \| "keep", document?: { id, updated_at } }` ([What a line created](#what-a-line-created)) | line (undoes payments); `409 created_document` \| `already_reconciled` \| `period_locked` \| `reconciliation_locked` \| `dispute_order` \| `in_batch` |
 | POST | `/transactions/:id/ai` | – | `{ kind, account, expense?, confidence, notes }` |
 | POST | `/accept-suggestions` | `{ account_id? }` | `{ matched }` |
 | GET / POST / PUT / DELETE | `/rules[/:id]` | `{ contains, direction, conditions?: [{ field, op, value, to? }], any?, account_ids?, priority?, account?, vat?, dims? \| splits?: [{ account, percent? \| amount?, vat?, dims? }] \| supplier, supplier_id?, category, treatment, auto }` (`422 dims: invalid \| archived`, `splits.N.dims`) | rules (highest priority first) |

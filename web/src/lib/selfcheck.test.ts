@@ -506,6 +506,11 @@ test('the order of a file’s dates is the one a date proves, for every row; wit
 	const mixed = read(['25/11/2026', '11/25/2026', '05/11/2026']);
 	assert.deepEqual([mixed.proven, mixed.sample], [null, '05/11/2026'], 'dates that contradict each other prove nothing');
 	assert.deepEqual(dateOrder(['25/11/2026', '11/25/2026']), { proven: null, sample: '25/11/2026' });
+	// A mistyped 31 February is no day either way: it proves nothing, and the other date is asked about.
+	assert.deepEqual(dateOrder(['04/03/2026', '02/31/2026']), { proven: null, sample: '04/03/2026' });
+	assert.deepEqual(dateOrder(['04/03/2026', '31/02/2026', '02/31/2026']), { proven: null, sample: '04/03/2026' });
+	assert.deepEqual(dateOrder(['04/03/2026', '02/31/2026', '28/02/2026']), { proven: 'DMY', sample: '28/02/2026' });
+	assert.deepEqual(dateOrder(['02/31/2026']), { proven: null, sample: '' }, 'refused on its own row');
 	assert.deepEqual(dateOrder(['2026-11-05', '05/05/2026', '46000', '', 'total']), { proven: null, sample: '' }, 'no doubt');
 });
 
@@ -1028,6 +1033,17 @@ test('XLSX: first worksheet with shared, inline and number cells', async () => {
 		]
 	);
 	assert.equal(sheet.rows[1]!.line, 3);
+	// The text a formula made is text like any other: 15.000 is asked about where a point groups thousands, a number never.
+	const cells = '<c r="A2" t="str"><f>TEXT(A9,"#.##0")</f><v>15.000</v></c><c r="B2" t="inlineStr"><is><t>15.000</t></is></c><c r="C2"><v>10.125</v></c><c r="D2" t="n"><v>10.125</v></c>';
+	const amounts = storedZip({ 'xl/worksheets/sheet1.xml': `<worksheet><sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Open</t></is></c></row><row r="2">${cells}</row></sheetData></worksheet>` });
+	try {
+		i18n.locale = 'es';
+		const [row] = (await readXlsx(amounts)).rows;
+		assert.deepEqual(row!.cells.map(normDecimal), [null, null, '10.13', '10.13']);
+		assert.equal(mapOpening(row!.cells, { open: 0 }, 'DMY').open, '#VALUE!', 'refused, not 15.00');
+	} finally {
+		i18n.locale = 'en';
+	}
 	await assert.rejects(readXlsx(new TextEncoder().encode('not a zip').buffer as ArrayBuffer));
 });
 

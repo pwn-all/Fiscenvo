@@ -384,14 +384,15 @@ pub async fn incoming(
 /// The bridge protocol's `GET /inbox?after=<cursor>`: `{ "documents": [{ "id", "xml", "received_at"? }], "next" }`,
 /// oldest first; an empty list means up to date. A page with a document that lacks its XML or a usable reference gives
 /// the others, and the ones after it are read on; the position stays before it, so it is asked for again. Once
-/// `INBOX_PAGES` pages follow it the position moves on: it can hold up nothing.
+/// `INBOX_PAGES` pages from its own on are read the position moves on: it can hold up nothing.
 async fn bridge_incoming(
     st: &AppState,
     s: &AspSettings,
     cursor: Option<&str>,
     known: &HashSet<String>,
 ) -> AppResult<(Vec<Incoming>, Option<String>)> {
-    let (mut out, mut cursor) = (Vec::<Incoming>::new(), cursor.map(str::to_string));
+    let start = cursor;
+    let (mut out, mut cursor) = (Vec::<Incoming>::new(), start.map(str::to_string));
     let mut again: Option<Option<String>> = None;
     for _ in 0..INBOX_PAGES {
         let mut url = endpoint(st, s, "/inbox")?;
@@ -441,7 +442,13 @@ async fn bridge_incoming(
         }
         cursor = next;
     }
-    Ok((out, cursor))
+    Ok((out, resume(start, again, cursor)))
+}
+
+/// Where the next fetch starts once this one read all its pages, up to `at`: before the first incomplete document
+/// (`again`), whose pages are counted from there, or past them when this fetch started there.
+fn resume(start: Option<&str>, again: Option<Option<String>>, at: Option<String>) -> Option<String> {
+    again.filter(|a| a.as_deref() != start).unwrap_or(at)
 }
 
 fn time(v: &Value) -> Option<OffsetDateTime> {
@@ -1145,7 +1152,7 @@ mod flick {
                 return Ok((out, again.unwrap_or(at)));
             }
         }
-        Ok((out, at))
+        Ok((out, super::resume(cursor, again, at)))
     }
 
     /// `GET /v1/peppol/lookup/{scheme:value}`: `data.is_registered`, false being an answer, not an error.
