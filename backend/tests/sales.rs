@@ -2701,7 +2701,7 @@ async fn a_schedule_taken_up_again_keeps_the_waiting_difference() {
     let ended = ceo.ok("PUT", &path, Some(ended)).await;
     assert_eq!(ended["next_run"], Value::Null, "{ended}");
     let mut other = ended.clone();
-    (other["end_date"], other["frequency"]) = (Value::Null, json!("yearly"));
+    (other["end_date"], other["frequency"]) = (Value::Null, json!("weekly"));
     let (status, err) = ceo.call("PUT", &path, Some(other)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
     let mut again = ended;

@@ -981,11 +981,12 @@ async fn a_document_is_over_only_when_the_provider_or_a_member_says_so() {
         assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 1), "{provider}");
         // Uploaded again, and then the provider gives its own: that is the document, and the upload one of its day.
         let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(wrong)).await;
-        if by_itself {
-            give(vec![(uuid::Uuid::new_v4().to_string(), other.clone())]);
+        let itself = by_itself.then(|| (uuid::Uuid::new_v4().to_string(), other.clone()));
+        if let Some(listed) = &itself {
+            give(vec![listed.clone()]);
             assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 0), "it is here");
         }
-        give(vec![(a.clone(), xml.clone())]);
+        give(itself.into_iter().chain([(a.clone(), xml.clone())]).collect());
         assert_eq!(ceo.ok("POST", &fetch, None).await, count(1, 0), "{provider}");
         let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
         let ready: Vec<&Value> = rows.as_array().unwrap().iter().filter(|r| r["status"] == "ready").collect();
