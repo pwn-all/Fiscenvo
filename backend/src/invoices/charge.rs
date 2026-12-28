@@ -20,33 +20,89 @@ pub struct ChargeIn {
     price: Option<String>,
 }
 
-/// A sale billed without VAT because the company was not registered yet: its out-of-scope lines, but for those billed as
-/// made outside the State, may have been taxable (`filings`: `unregistered_sales`).
+/// A sale, or a debit note of one, billed without VAT because the company was not registered yet: what it billed out of
+/// scope, but for lines made outside the State, may have been taxable (`filings`: `unregistered_sales`).
 pub(crate) fn before_registration(s: &Stored) -> bool {
     s.issued()
         && s.kind == "invoice"
-        && s.doc.input.debit_note.is_none()
         && s.imported.is_none()
         && crate::filings::in_returns(s)
         && !s.doc.deemed
         && s.doc.seller.as_ref().is_some_and(|p| !p.vat_registered)
-        && !out_of_scope(s).is_zero()
+        && billed(&s.doc.totals(), "O") > aside(s)
 }
 
-/// The net of the lines a sale of an unregistered company may owe VAT on, in its currency.
-fn out_of_scope(s: &Stored) -> Decimal {
-    let t = s.doc.totals();
-    let lines = s.doc.input.lines.iter().zip(&t.lines);
-    lines.filter(|(l, _)| l.tax_category == "O" && !l.would_be_taxable).map(|(_, x)| x.net).sum()
+/// What a document bills in one VAT category with its own discounts and charges, in its currency.
+fn billed(t: &calc::Totals, category: &str) -> Decimal {
+    t.breakdown.iter().filter(|b| b.category == category).map(|b| b.taxable).sum()
 }
 
-/// `s` was taken back by credit notes of its own.
-pub(crate) fn taken_back<'a>(s: &Stored, all: impl Iterator<Item = &'a Stored>) -> bool {
-    let credited: Decimal = all
-        .filter(|n| n.issued() && n.kind == "credit_note" && credits::references(n) == [s.id])
-        .map(out_of_scope)
-        .sum();
-    credited >= out_of_scope(s)
+/// Of what a document billed out of scope, what bears no VAT whatever the registration: charges collected for others, and
+/// the lines made outside the State with their share of its discounts and charges.
+fn aside(s: &Stored) -> Decimal {
+    let (t, input) = (s.doc.totals(), &s.doc.input);
+    let adjustments = input.adjustments.iter().zip(&t.adjustments);
+    let for_others: Decimal =
+        adjustments.filter(|(a, _)| a.tax_category == "O" && a.charge && a.on_behalf).map(|(_, x)| x.amount).sum();
+    let net = |of: &dyn Fn(&Line) -> bool| -> Decimal {
+        let lines = input.lines.iter().zip(&t.lines);
+        lines.filter(|(l, _)| l.tax_category == "O" && of(l)).map(|(_, x)| x.net).sum()
+    };
+    let (abroad, whole) = (net(&|l| l.would_be_taxable), net(&|_| true));
+    let own = billed(&t, "O") - for_others;
+    for_others + if whole.is_zero() { Decimal::ZERO } else { round2(own * abroad / whole) }
+}
+
+/// The sales of `all` that `within` takes, made without VAT before the registration and still to be answered: some of it
+/// was not credited, or the document that charges it again is a draft (given with it).
+pub(crate) fn unanswered(all: &[Stored], within: impl Fn(&Stored) -> bool) -> HashMap<Uuid, Option<Uuid>> {
+    let sales: Vec<&Stored> = all.iter().filter(|s| within(s) && before_registration(s)).collect();
+    let mut out = HashMap::new();
+    if sales.is_empty() {
+        return out;
+    }
+    let drafts: HashMap<Uuid, Uuid> =
+        all.iter().filter(|d| !d.issued()).filter_map(|d| Some((d.doc.replaces?, d.id))).collect();
+    // By customer with credit notes, what they left; by sale, what they took back of what bears no VAT.
+    let mut left: HashMap<Option<Uuid>, HashMap<Uuid, (Decimal, Decimal)>> = HashMap::new();
+    let mut taken_aside: HashMap<Uuid, Decimal> = HashMap::new();
+    for n in all.iter().filter(|n| n.issued() && n.kind == "credit_note") {
+        let customer = n.doc.input.customer_id;
+        left.entry(customer).or_insert_with(|| credits::left(all, customer, "O"));
+        for id in credits::references(n) {
+            *taken_aside.entry(id).or_default() += aside(n);
+        }
+    }
+    for s in sales {
+        let draft = drafts.get(&s.id).copied();
+        let open = left.get(&s.doc.input.customer_id).and_then(|l| l.get(&s.id)).is_none_or(|l| {
+            let taken = taken_aside.get(&s.id).copied().unwrap_or_default();
+            l.0 > (aside(s) - taken).max(Decimal::ZERO)
+        });
+        if draft.is_some() || open {
+            out.insert(s.id, draft);
+        }
+    }
+    out
+}
+
+/// The document that charges sale `id` again, not issued yet.
+fn draft_charge(all: &[Stored], id: Uuid) -> Option<&Stored> {
+    all.iter().find(|d| !d.issued() && d.doc.replaces == Some(id))
+}
+
+/// `409 charge_not_issued` for a draft charge (`charge`) whose sale a credit note took back already: deleted, the sale
+/// would never be taxed.
+pub(crate) async fn ensure_not_charge(st: &AppState, ctx: &CompanyCtx, draft: &Stored) -> AppResult<()> {
+    let sale = draft.doc.input.debit_note.as_ref().and_then(|n| n.original_invoice_id);
+    let Some(sale) = sale.filter(|_| draft.doc.replaces == sale) else { return Ok(()) };
+    if load_all(st, ctx).await?.iter().any(|n| n.issued() && credits::references(n).contains(&sale)) {
+        return Err(AppError::conflict(
+            "charge_not_issued",
+            "A credit note took this sale back to charge it again with this debit note: issue it, and credit it afterwards if nothing is owed",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) async fn charge_vat(
@@ -62,12 +118,21 @@ pub(super) async fn charge_vat(
     };
     let out = charge(&st, &ctx, id, req).await;
     lease.release().await;
-    let (credit, invoice) = out?;
-    let out = json!({ "credit_note": credit.to_json(None), "invoice": invoice.to_json(None) });
+    let (credit, invoice, refused) = out?;
+    let mut out = json!({ "credit_note": credit.to_json(None), "invoice": invoice.to_json(None) });
+    // Why the charge is still a draft.
+    if let Some(AppError::Api { code, message, .. }) = refused {
+        out["refused"] = json!({ "error": code, "message": message });
+    }
     Ok((StatusCode::CREATED, Json(out)))
 }
 
-async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> AppResult<(Stored, Stored)> {
+async fn charge(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: ChargeIn,
+) -> AppResult<(Stored, Stored, Option<AppError>)> {
     let orig = load(st, ctx, id).await?;
     let all = load_all(st, ctx).await?;
     let export = export_overdue(&orig, today(), crate::vat_records::charged_exports(all.iter(), today()).contains(&id));
@@ -80,6 +145,12 @@ async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> App
         return Err(AppError::conflict(
             "nothing_to_charge",
             "Only an export without evidence past its deadline, or a sale billed before the company was registered for VAT, is charged this way",
+        ));
+    }
+    if draft_charge(&all, id).is_some() {
+        return Err(AppError::conflict(
+            "charge_draft",
+            "A document that charges this sale again is still a draft: open it, solve what stops it and issue it",
         ));
     }
     let treatment = req.treatment.as_deref().unwrap_or("S");
@@ -102,6 +173,8 @@ async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> App
     let from = if export { "Z" } else { "O" };
     let taken = |l: &Line| l.tax_category == from && if export { l.item_type != "S" } else { !l.would_be_taxable };
     let input = &orig.doc.input;
+    let t = orig.doc.totals();
+    let left = credits::left(&all, input.customer_id, from);
     let blocked = |l: &Line| l.asset_id.is_some() || l.deposit_id.is_some() || l.retention || l.retention_of.is_some();
     let corrected = all.iter().filter(|n| n.issued()).any(|n| {
         credits::references(n).contains(&id)
@@ -110,6 +183,7 @@ async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> App
             })
     });
     if corrected
+        || left.get(&id).is_none_or(|l| l.0 != billed(&t, from))
         || input.lines.iter().any(blocked)
         || input.deposit
         || input.margin()
@@ -122,7 +196,6 @@ async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> App
         ));
     }
 
-    let t = orig.doc.totals();
     let of = |f: &dyn Fn(&Line) -> bool| -> Decimal {
         input.lines.iter().zip(&t.lines).filter(|(l, _)| f(l)).map(|(_, x)| x.net).sum()
     };
@@ -210,7 +283,7 @@ async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> App
         Ok(d) => d,
         Err(e) => {
             tracing::info!("charge {} of invoice {id} left as a draft: {e:?}", debit.id);
-            return Ok((credit, load(st, ctx, debit.id).await?));
+            return Ok((credit, load(st, ctx, debit.id).await?, Some(e)));
         }
     };
     // What the customer paid already settles the charge, but for the tax.
@@ -220,7 +293,7 @@ async fn charge(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ChargeIn) -> App
             tracing::info!("credit note {} left open: {e:?}", credit.id);
         }
     }
-    Ok((load(st, ctx, credit.id).await?, load(st, ctx, debit.id).await?))
+    Ok((load(st, ctx, credit.id).await?, load(st, ctx, debit.id).await?, None))
 }
 
 /// `lines` and `adjustments` billed at `treatment`; `included`: their amounts hold the 5%, so the net and its VAT come to
@@ -293,5 +366,77 @@ mod tests {
         assert_eq!(total(&one, &[], false), (d("105000.00"), d("5250.00")));
         let off = [calc::Adjustment { amount: Some(d("1")), tax_category: "O".into(), ..Default::default() }];
         assert_eq!(total(&[line("3", "10")], &off, true), (d("27.62"), d("1.38")));
+    }
+
+    /// Work of 10,000 with a setup charge of 2,000: credited for the work alone, 2,000 of it may still owe VAT. Of 1,000
+    /// here and 5,000 abroad only the 1,000 may, whatever credit takes the 5,000 back; a charge collected for others never.
+    #[test]
+    fn a_sale_before_the_registration_is_open_until_nothing_of_it_is_left() {
+        let line = |price: &str, abroad: bool| Line {
+            quantity: Decimal::ONE,
+            unit_price: d(price),
+            tax_category: "O".into(),
+            item_type: "S".into(),
+            would_be_taxable: abroad,
+            ..Default::default()
+        };
+        let charge = |amount: &str, on_behalf| calc::Adjustment {
+            charge: true,
+            amount: Some(d(amount)),
+            tax_category: "O".into(),
+            on_behalf,
+            ..Default::default()
+        };
+        let doc = |id: u128, kind: &str, of: Option<u128>, lines: &[Line], adjustments: &[calc::Adjustment]| {
+            let mut doc = InvoiceDoc { seller: Some(Default::default()), ..Default::default() };
+            let of = of.map(|x| CreditNoteRef { original_invoice_id: Some(Uuid::from_u128(x)), ..Default::default() });
+            let input = &mut doc.input;
+            (input.kind, input.lines, input.adjustments) = (kind.into(), lines.to_vec(), adjustments.to_vec());
+            if kind == "credit_note" {
+                input.credit_note = of
+            } else {
+                input.debit_note = of
+            }
+            Stored {
+                id: Uuid::from_u128(id),
+                kind: kind.into(),
+                status: "issued".into(),
+                number: None,
+                doc,
+                imported: None,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+            }
+        };
+        let open = |docs: &[Stored]| {
+            let mut ids: Vec<u128> = unanswered(docs, |_| true).into_keys().map(|id| id.as_u128()).collect();
+            ids.sort();
+            ids
+        };
+        let work = || doc(1, "invoice", None, &[line("10000", false)], &[charge("2000", false)]);
+        let more = || doc(2, "invoice", Some(1), &[line("500", false)], &[]);
+        let back = |id, price: &str, abroad| doc(id, "credit_note", Some(1), &[line(price, abroad)], &[]);
+        assert_eq!(open(&[work(), more()]), [1, 2], "its debit note is a supply too");
+        assert_eq!(open(&[work(), back(3, "10000", false)]), [1], "2,000 left");
+        assert_eq!(open(&[work(), more(), back(3, "10000", false), back(4, "2000", false)]), [2]);
+        assert_eq!(
+            open(&[work(), more(), back(3, "12500", false)]),
+            [0u128; 0],
+            "the credit goes on to its debit note"
+        );
+        let mixed = || doc(1, "invoice", None, &[line("1000", false), line("5000", true)], &[]);
+        assert_eq!(open(&[mixed(), back(3, "5000", true)]), [1]);
+        assert_eq!(open(&[mixed(), back(3, "1000", false)]), [0u128; 0]);
+        let fee = doc(1, "invoice", None, &[line("1000", false)], &[charge("500", true)]);
+        assert_eq!(open(&[fee, back(3, "1000", false)]), [0u128; 0]);
+        // Credited whole to be charged again: open while that is a draft.
+        let mut again = doc(5, "invoice", Some(1), &[line("12000", false)], &[]);
+        again.doc.replaces = Some(Uuid::from_u128(1));
+        again.doc.seller = Some(Box::new(CompanyProfile { vat_registered: true, ..Default::default() }));
+        again.status = "draft".into();
+        let mut docs = [work(), back(3, "12000", false), again];
+        assert_eq!(unanswered(&docs, |_| true), HashMap::from([(Uuid::from_u128(1), Some(Uuid::from_u128(5)))]));
+        docs[2].status = "issued".into();
+        assert_eq!(open(&docs), [0u128; 0]);
     }
 }

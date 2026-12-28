@@ -2009,6 +2009,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             deferral: None,
+            rules_from: None,
         }
     }
 

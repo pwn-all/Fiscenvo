@@ -5947,3 +5947,189 @@ async fn sales_made_before_a_backdated_registration_are_declared() {
     assert_eq!(again, (StatusCode::CONFLICT, Some("charge_by_hand".into())));
     b.ok("POST", &format!("{ret}/approve"), None).await;
 }
+
+/// Work of 10,000, 2,000 more on a debit note, 10,000 with a setup charge of 2,000, and 105,000, all billed in August
+/// before a registration from the 1st of that month: each is asked for until its VAT is charged. A credit of the 10,000
+/// leaves the charge of 2,000 open. A charge that cannot be issued (the customer is on hold) keeps its sale open, in the
+/// return of August, until it is.
+#[tokio::test]
+async fn a_sale_before_the_registration_waits_until_its_charge_is_issued() {
+    let Some((_, mut b, base, _)) = setup(false).await else { return };
+    let buyer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                        "address": { "street": "Khalifa St", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = id(&b.ok("POST", &format!("{base}/customers"), Some(buyer)).await);
+    let line = |name: &str, price: &str| {
+        json!([{ "description": name, "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price,
+                 "tax_category": "O" }])
+    };
+    let issue = async |b: &mut Browser, mut draft: Value, changes: Value| {
+        for (k, v) in changes.as_object().unwrap() {
+            draft[k] = v.clone();
+        }
+        let path = format!("{base}/invoices/{}", id(&draft));
+        b.ok("PUT", &path, Some(draft)).await;
+        id(&b.ok("POST", &format!("{path}/issue"), None).await)
+    };
+    let mut sales = Vec::new();
+    for (date, price, setup) in
+        [("2026-08-10", "10000", false), ("2026-08-12", "10000", true), ("2026-08-20", "105000", false)]
+    {
+        let charge = json!([{ "charge": true, "reason": "Setup", "amount": "2000", "tax_category": "O" }]);
+        let body = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": date, "currency": "AED",
+            "payment_means": "30", "transaction_flags": "00000000", "lines": line("Work", price),
+            "adjustments": if setup { charge } else { json!([]) } });
+        let draft = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+        sales.push(issue(&mut b, draft, json!({})).await);
+    }
+    let [work, with_setup, big] = &sales[..] else { panic!() };
+    let note = b.ok("POST", &format!("{base}/invoices/{work}/debit-note"), None).await;
+    let more = issue(&mut b, note, json!({ "issue_date": "2026-08-15", "lines": line("More work", "2000") })).await;
+    let credit = b.ok("POST", &format!("{base}/invoices/{with_setup}/credit-note"), None).await;
+    issue(&mut b, credit, json!({ "issue_date": "2026-08-16", "adjustments": [] })).await;
+
+    let mut profile = b.ok("GET", &base, None).await["profile"].clone();
+    (profile["vat_registered"], profile["trn"]) = (json!(true), json!("100123456700003"));
+    b.ok("PUT", &base, Some(json!({ "profile": profile }))).await;
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-08-01",
+                           "vat_first_period_end": "2026-10-31", "ct_year_end_month": 12 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let ret = format!("{base}/filings/vat/2026-08-01");
+    let open = |r: &Value| {
+        let rows = has_check(r, "sales_before_registration").map_or(json!([]), |c| c["refs"].clone());
+        let mut ids: Vec<String> = serde_json::from_value(rows).unwrap();
+        ids.sort();
+        ids
+    };
+    let sorted = |ids: &[&String]| {
+        let mut ids: Vec<String> = ids.iter().map(|x| x.to_string()).collect();
+        ids.sort();
+        ids
+    };
+    let r = b.ok("GET", &ret, None).await;
+    assert_eq!(open(&r), sorted(&[work, &more, with_setup, big]), "{}", r["checks"]);
+
+    // 5% on top of the 10,000 and of the 2,000 more.
+    let charge = |sale: &str| format!("{base}/invoices/{sale}/charge-vat");
+    let on_top = json!({ "price": "on_top" });
+    for sale in [work, &more] {
+        b.ok("POST", &charge(sale), Some(on_top.clone())).await;
+    }
+    let r = b.ok("GET", &ret, None).await;
+    assert_eq!(vat_box(&r, "1b"), ("12000.00".into(), "600.00".into()));
+    assert_eq!(open(&r), sorted(&[with_setup, big]));
+    // Credited in part, the setup charge is billed again by hand.
+    let (status, err) = code(b.call("POST", &charge(with_setup), Some(on_top)).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("charge_by_hand")));
+    let credit = b.ok("POST", &format!("{base}/invoices/{with_setup}/credit-note"), None).await;
+    issue(&mut b, credit, json!({ "adjustments": [], "lines": line("Setup", "2000") })).await;
+
+    let hold = async |b: &mut Browser, on: bool| {
+        let path = format!("{base}/customers/{buyer}");
+        let mut c = b.ok("GET", &path, None).await;
+        c["credit_hold"] = json!(on);
+        b.ok("PUT", &path, Some(c)).await;
+    };
+    hold(&mut b, true).await;
+    let included = json!({ "price": "included" });
+    let done = b.ok("POST", &charge(big), Some(included.clone())).await;
+    assert_eq!(
+        (&done["credit_note"]["status"], &done["invoice"]["status"], &done["refused"]["error"]),
+        (&json!("issued"), &json!("draft"), &json!("credit_hold")),
+        "{done}"
+    );
+    let draft = id(&done["invoice"]);
+    let waits = async |b: &mut Browser, r: Value| {
+        assert_eq!(open(&r), sorted(&[big]), "{}", r["checks"]);
+        let row = has_check(&r, "sales_before_registration").unwrap()["detail"][0].clone();
+        assert_eq!(row["charge"], json!(draft));
+        let (status, err) = code(b.call("POST", &format!("{ret}/approve"), None).await);
+        assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("unregistered_sales")));
+    };
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{ret}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let r = b.ok("GET", &ret, None).await;
+    waits(&mut b, r).await;
+    let outside = json!({ "adjustments": {}, "out_of_scope_sales": [big] });
+    let r = b.ok("PUT", &ret, Some(outside)).await;
+    waits(&mut b, r).await;
+    let (status, err) = code(b.call("POST", &charge(big), Some(included)).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("charge_draft")));
+    let path = format!("{base}/invoices/{draft}");
+    let (status, err) = code(b.call("DELETE", &path, None).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("charge_not_issued")));
+    hold(&mut b, false).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let r = b.ok("GET", &ret, None).await;
+    assert_eq!(open(&r), Vec::<String>::new(), "{}", r["checks"]);
+    // 12,000 and 600 with 100,000 and 5,000.
+    assert_eq!(vat_box(&r, "1b"), ("112000.00".into(), "5600.00".into()));
+    b.ok("POST", &format!("{ret}/approve"), None).await;
+}
+
+/// Two returns approved with corrections of the first one, 1,000 and 9,500: each fits the AED 10,000 alone, together they
+/// do not. Whichever is filed first, the other is refused until its correction is taken out (or was filed as approved),
+/// for VAT and Excise. The 9,500 go in a disclosure, which keeps its route once submitted.
+#[tokio::test]
+async fn corrections_of_two_approved_returns_are_added_up_as_they_are_filed() {
+    for (kind, later, first) in [("vat", ["2026-04-01", "2026-07-01"], 0), ("vat", ["2026-04-01", "2026-07-01"], 1)]
+        .into_iter()
+        .chain([("excise", ["2026-02-01", "2026-03-01"], 0), ("excise", ["2026-02-01", "2026-03-01"], 1)])
+    {
+        let Some((_, mut b, base, _)) = setup(true).await else { return };
+        let checklist: Vec<&str> = match kind {
+            "vat" => fiscenvo::filings::VAT_CHECKLIST.to_vec(),
+            _ => fiscenvo::excise::CHECKLIST.to_vec(),
+        };
+        if kind == "vat" {
+            sell(&mut b, &base, "2026-02-10", None, "1000000").await;
+            file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+        } else {
+            let excise = json!({ "registered": true, "trn": "100234567800003", "registered_from": "2026-01-01",
+                                 "activities": ["importer"], "export_evidence": true });
+            b.ok("PUT", &format!("{base}/excise/settings"), Some(excise)).await;
+        }
+        let path = |n: usize| format!("{base}/filings/{kind}/{}", later[n]);
+        let approve = async |b: &mut Browser, n: usize, rows: Value| {
+            b.ok("PUT", &path(n), Some(json!({ "adjustments": {}, "corrections": rows }))).await;
+            for item in &checklist {
+                b.ok("POST", &format!("{}/confirm", path(n)), Some(json!({ "item": item }))).await;
+            }
+            b.ok("POST", &format!("{}/approve", path(n)), None).await;
+        };
+        for (n, amount, vat) in [(0, "20000", "1000"), (1, "190000", "9500")] {
+            let box_ = if kind == "vat" { "1b" } else { "1" };
+            let rows =
+                json!([{ "period": "2026-01-01", "box": box_, "amount": amount, "vat": vat, "note": "Left out" }]);
+            approve(&mut b, n, rows).await;
+        }
+        let mark = json!({ "reference": "FTA-2", "filed_at": "2026-10-20" });
+        b.ok("POST", &format!("{}/mark-filed", path(first)), Some(mark.clone())).await;
+        let second = path(1 - first);
+        let (status, err) = code(b.call("POST", &format!("{second}/mark-filed"), Some(mark.clone())).await);
+        assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("correction_limit")), "{kind} {first}");
+        if first == 1 {
+            // It went to the FTA like that before anybody noticed.
+            let mut mark = mark.clone();
+            mark["accept_changes"] = json!(true);
+            assert_eq!(b.ok("POST", &format!("{second}/mark-filed"), Some(mark)).await["status"], "filed");
+            continue;
+        }
+        b.ok("POST", &format!("{second}/reopen"), None).await;
+        approve(&mut b, 1, json!([])).await;
+        b.ok("POST", &format!("{second}/mark-filed"), Some(mark)).await;
+        if kind != "vat" {
+            continue;
+        }
+        let body = json!({ "rows": [{ "box": "1b", "amount": "190000", "vat": "9500", "note": "Left out" }],
+                           "reason": "An invoice was left out", "aware_on": "2026-10-21" });
+        let vd = b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await;
+        assert_eq!((&vd["difference"], &vd["route"]), (&json!("9500.00"), &json!("required")), "10,500 together");
+        let path = format!("{base}/disclosures/{}", id(&vd));
+        b.ok("POST", &format!("{path}/approve"), None).await;
+        let submit = json!({ "reference": "VD-1", "submitted_on": "2026-10-25" });
+        b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+        let vd = b.ok("GET", &path, None).await;
+        assert_eq!((&vd["status"], &vd["route"]), (&json!("submitted"), &json!("required")));
+    }
+}

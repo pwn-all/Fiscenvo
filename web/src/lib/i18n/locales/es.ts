@@ -13262,4 +13262,10 @@ export const es: Record<string, string> = {
   "inb.bill_unsure": "Varios proveedores encajan con esta factura (un mismo registro de IVA o un mismo nombre). Marque esta casilla solo si la factura prevista es del mismo proveedor.",
   "err.pending_start": "Un cambio de plan aún espera la próxima factura. Cambie la fecha de inicio cuando se haya creado esa factura.",
   "err.order_answered": "El proveedor ya respondió a este pedido, así que el pedido sigue siendo suyo. Cree un pedido nuevo para el otro proveedor.",
+  "urs.draft": "Una nota de crédito la retiró y la nota de débito que la factura de nuevo sigue en borrador. Emítala: hasta entonces esta venta no entra en la declaración.",
+  "urs.open_charge": "Abrir la nota de débito",
+  "err.charge_draft": "Un documento que factura de nuevo esta venta sigue en borrador. Ábralo, resuelva lo que lo impide y emítalo.",
+  "err.charge_not_issued": "Una nota de crédito retiró la venta para facturarla de nuevo con esta nota de débito. Emítala; si no se debe nada, abónela después.",
+  "err.correction_limit": "Otra declaración presentada desde entonces corrige la misma declaración anterior, y juntas las correcciones superan los 10.000 AED. Vuelva a abrir esta declaración, quite las correcciones y haga una divulgación voluntaria. Si la FTA ya la tiene como se aprobó, confírmelo al marcarla como presentada.",
+  "fw.accept_limit": "Ya se presentó en EmaraTax con estas correcciones",
 };

@@ -1860,6 +1860,7 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
             deferral: None,
+            rules_from: None,
         };
         let b = bill(false, "1000", vec![("2026-10-15", "200", true), ("2026-11-20", "300", false)]);
         let cn = bill(true, "200", vec![("2026-10-15", "200", true)]);

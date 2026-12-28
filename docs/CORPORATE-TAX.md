@@ -1163,7 +1163,7 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
   - The booked amount includes whole-document discounts and charges (Art. 34). Each is shared over the positive
     supplies of its VAT category in proportion to their net prices. A delivery charge in a VAT category no line has
     is a service of its own, here and in the revenue of a [Free Zone company](#qualifying-free-zone-persons)
-    (`transfer_pricing::standalone_charges`).
+    (`transfer_pricing::standalone_charges`), also on an invoice of fixed assets alone.
     Amounts collected for others and releases of retention stay out. Credit notes reverse the adjusted amount.
   - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
     liabilities, other. Dividends are kept apart: neither disclosed nor counted, for Related Parties

@@ -1323,6 +1323,7 @@ mod tests {
             created_at: time::OffsetDateTime::UNIX_EPOCH,
             updated_at: time::OffsetDateTime::UNIX_EPOCH,
             deferral: None,
+            rules_from: None,
         };
         assert!(p.is_purchase(&bill("Other name", Some("100123456700003"))));
         assert!(p.is_purchase(&bill(" p ", None)), "no TRN on the bill: the exact name decides");

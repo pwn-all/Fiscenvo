@@ -89,7 +89,9 @@ later changes the VAT of an open period:
   after the cut-over count. What the old app had taken back by then is never taken back again, and is recovered here as the
   bill is paid, once: all of it when the six months ended by the cut-over, else nothing, unless the opening item says how
   much (`vat_taken_back`). Taken back less than was due, the rest goes back on the first day here. The recovery books Dr
-  1300, Cr 1310: put what the old app held as input VAT taken back on 1310 in the opening journal;
+  1300, Cr 1310: put what the old app held as input VAT taken back on 1310 in the opening journal. Days closed or filed
+  when the company was upgraded to this rule (`companies.ledger_rules2_from`) keep their figures: there a bill whose six
+  months had ended by the cut-over recovered nothing;
 - a **bill without a due date** in the source gets one, as its six months run from it: from its own credit period (Tally),
   else its supplier's payment terms, else your company's. The check lists the last ones (`bill_due_by_terms` with `count`,
   `days` and up to 20 `numbers`; `due_by_terms` for a spreadsheet): correct the terms, or the due date on the purchase later;
@@ -306,7 +308,10 @@ by period and run the move once per file, which brings nothing twice).
   [splits into several references](https://help.tallysolutions.com/credit-purchases/), the importer
   nets each reference separately for that party and adds the remainders. Entries against a reference count with their
   sign, so a receipt that bounced and was reversed settles nothing. The due date is the earliest of the references still
-  open, by their credit period (`BILLCREDITPERIOD`: days, weeks, months or a date), else by the party's own. Without them every document
+  open, by their credit period (`BILLCREDITPERIOD`: days, weeks, months or a date), else by the party's own. A bill has one
+  due date, so the input tax of one with several outstanding parts follows the earliest: 1,050 with 525 due in January and
+  525 in April gives its whole 50 back six months after January. When that matters, bring it over as several rows of the
+  spreadsheet (`B-1/1`, `B-1/2`), each with its part, VAT and due date. Without bill-wise details every document
   goes to the archive and the report warns that receivables come over as one balance.
 
 ## Limits

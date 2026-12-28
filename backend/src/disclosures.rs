@@ -105,6 +105,9 @@ pub struct Data {
     pub reference: Option<String>,
     /// The figures as submitted: what a later disclosure starts from and the ledger books.
     pub figures: Option<Value>,
+    /// The way it went when it was submitted, as approved (`route`); without it, worked out from its own figures.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub route: Option<String>,
 }
 
 pub struct Stored {
@@ -848,17 +851,18 @@ async fn with_returns(
     Ok(out)
 }
 
-/// What `kind` returns filed for periods ending before `until` changed the payable tax of the return starting `start` by,
-/// but for those a submitted disclosure of it holds: that one restated the return.
+/// What the other `kind` returns filed (`own`: the last day of the one asking), whatever was filed first, changed the
+/// payable tax of the return starting `start` by, but for those a submitted disclosure of it holds: that one restated the
+/// return.
 pub(crate) async fn corrected_in_returns(
     st: &AppState,
     ctx: &CompanyCtx,
     kind: &str,
     start: Date,
-    until: Date,
+    own: Date,
 ) -> AppResult<Decimal> {
     let mut rows = filings::filed_corrections(st, ctx, kind, start).await?;
-    rows.retain(|(to, _)| *to < until);
+    rows.retain(|(to, _)| *to != own);
     if rows.is_empty() {
         return Ok(Decimal::ZERO);
     }
@@ -921,7 +925,11 @@ async fn view(st: &AppState, ctx: &CompanyCtx, d: &Stored, on: Option<Date>) -> 
     } else {
         difference
     };
-    let legal = route(&d.kind, together, &d.data.rows, !no_return_left(st, ctx, d).await?);
+    let kept = d.data.route.as_deref().filter(|_| d.status == "submitted");
+    let legal = match kept {
+        Some(route) => route,
+        None => route(&d.kind, together, &d.data.rows, !no_return_left(st, ctx, d).await?),
+    };
     let route = if deadline.is_none() && d.submitted_on.is_none() { "time_barred" } else { legal };
     let refunds: Vec<_> = account
         .refunds_for(&d.kind, d.period_start, end)
@@ -1544,6 +1552,7 @@ async fn submit(
         };
         return Err(AppError::conflict("disclosure_order", message));
     }
+    d.data.route = shown[3].as_str().map(str::to_string); // `reviewed`
     let (before, filings::Period { end, .. }) = base(&st, &ctx, &d).await?;
     check_rows(&d.kind, &before, &d.data.rows)?;
     // A disclosure submitted since may have left less of a transfer received than this one takes off.

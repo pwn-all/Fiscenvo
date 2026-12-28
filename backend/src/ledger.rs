@@ -2246,6 +2246,7 @@ fn purchase_postings(e: &StoredExpense, basis: Basis, rules_from: Option<Date>, 
             created_at: e.created_at,
             updated_at: e.updated_at,
             deferral: None,
+            rules_from: None,
         };
         return purchase_postings(&purchase, basis, rules_from, credits).into_iter().map(flipped).collect();
     }
@@ -6995,6 +6996,7 @@ mod tests {
             created_at: time::OffsetDateTime::now_utc(),
             updated_at: time::OffsetDateTime::now_utc(),
             deferral: None,
+            rules_from: None,
         }
     }
 

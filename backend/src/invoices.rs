@@ -3192,9 +3192,11 @@ pub(crate) async fn remove_shown(
     shown: Option<String>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    if load_any(st, ctx, id, true).await?.issued() {
+    let draft = load_any(st, ctx, id, true).await?;
+    if draft.issued() {
         return Err(AppError::conflict("conflict", "Only drafts can be deleted"));
     }
+    charge::ensure_not_charge(st, ctx, &draft).await?;
     crate::trash::move_shown(st, ctx, "invoice", id, shown).await?;
     Ok(StatusCode::NO_CONTENT)
 }

@@ -519,7 +519,8 @@ pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, b
 }
 
 /// Only VAT on the exported goods satisfies Art. 30(9). A delivery charge or a partial
-/// reclassification leaves the evidence warning open. Several debit notes may cover one supply.
+/// reclassification leaves the evidence warning open. Several debit notes may cover one supply. The note that charges the
+/// sale again (`InvoiceDoc::replaces`) bills its own charges (packing) with the goods.
 pub(crate) fn charged_exports<'a>(
     all: impl Iterator<Item = &'a Stored> + Clone,
     on: Date,
@@ -536,6 +537,10 @@ pub(crate) fn charged_exports<'a>(
         .filter_map(|sale| {
             let debits = notes.get(&sale.id)?;
             let mut remaining = BTreeMap::new();
+            let t = sale.doc.totals();
+            let lines = sale.doc.input.lines.iter().zip(&t.lines).filter(|(l, _)| l.tax_category == "Z");
+            let billed: Decimal = t.breakdown.iter().filter(|b| b.category == "Z").map(|b| b.taxable).sum();
+            let own = (billed - lines.map(|(_, x)| x.net).sum::<Decimal>()).max(Decimal::ZERO);
             let mut count = |s: &Stored, category: &str, sign: Decimal| {
                 let t = s.doc.totals();
                 let input = &s.doc.input;
@@ -546,7 +551,8 @@ pub(crate) fn charged_exports<'a>(
                 };
                 // Give goods their share of document discounts. Extra charges on a debit
                 // note cannot make up a shortfall in the taxable value of the goods.
-                let base = if sign < Decimal::ZERO { b.taxable.min(net) } else { b.taxable };
+                let copied = if s.doc.replaces == Some(sale.id) { own } else { Decimal::ZERO };
+                let base = if sign < Decimal::ZERO { b.taxable.min(net + copied) } else { b.taxable };
                 for (line, lt) in pairs.filter(|(l, _)| l.item_type != "S") {
                     let manual = line.item_id.is_none().then(|| (line.hs_code.clone(), v::fold(&line.description)));
                     let key = (line.item_id, manual, line.unit_code.clone());
@@ -1334,6 +1340,34 @@ mod tests {
         };
         assert!(!half.complete(), "a customs declaration alone proves no exit");
         assert!(!crate::invoices::goods_export(&sale("1000", "Z", "S")), "services: Art. 31");
+    }
+
+    /// Goods of 10,000 with a packing charge of 1,000 exported and charged again: 11,000 at 5% clears the export when the
+    /// note replaces the sale; a delivery charge on another debit note does not make up for goods billed at 10,000.
+    #[test]
+    fn an_exports_own_charges_are_charged_with_it() {
+        let with = |mut s: Stored, amount: &str| {
+            s.doc.input.adjustments = vec![crate::calc::Adjustment {
+                charge: true,
+                amount: Some(d(amount)),
+                tax_category: s.doc.input.lines[0].tax_category.clone(),
+                ..Default::default()
+            }];
+            s
+        };
+        let mut export = with(sale("10000", "Z", "G"), "1000");
+        export.doc.input.transaction_flags = "00000001".into();
+        let mut note = with(sale("10000", "S", "G"), "1000");
+        note.id = Uuid::from_u128(1);
+        note.doc.input.debit_note =
+            Some(crate::invoices::CreditNoteRef { original_invoice_id: Some(export.id), ..Default::default() });
+        let day = date!(2027 - 04 - 11);
+        let cleared = |note: &Stored| super::charged_exports([&export, note].into_iter(), day).len() == 1;
+        assert!(!cleared(&note));
+        note.doc.replaces = Some(export.id);
+        assert!(cleared(&note));
+        note.doc.input.lines[0].unit_price = d("9000");
+        assert!(!cleared(&with(note, "2000")), "1,000 of the goods is missing, whatever else is charged");
     }
 
     /// Cabinet Decision 41/2018: a tag covers standard-rated goods, an excluded catalogue item left out.

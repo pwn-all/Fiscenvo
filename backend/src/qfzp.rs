@@ -229,11 +229,14 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<Share> {
     // The books spread a charge that belongs to no line over the revenue of all (`ledger::apportion`): the class follows the
     // lines, the type is its own.
     let alone = crate::transfer_pricing::standalone_charges(s, &totals);
+    // Assets sold alone take all the invoice bills, such a charge with it (`InvoiceDoc::asset_net_aed`).
+    let assets = s.doc.asset_only_net && s.doc.input.lines.iter().all(|l| l.asset_id.is_some());
+    let shares = |l: &crate::invoices::Line| l.asset_id.is_none() || assets;
     let sold: Decimal = (s.doc.input.lines.iter().zip(&values))
-        .filter(|(l, _)| l.is_supply() && l.asset_id.is_none())
+        .filter(|(l, _)| l.is_supply() && shares(l))
         .map(|(_, value)| *value)
         .sum();
-    let charged = |l: &crate::invoices::Line| match l.asset_id.is_some() || (sold + alone).is_zero() {
+    let charged = |l: &crate::invoices::Line| match !shares(l) || (sold + alone).is_zero() {
         true => Decimal::ZERO,
         false => alone / (sold + alone),
     };
@@ -698,7 +701,7 @@ mod tests {
 
     /// Zero-rated goods of 30,000 with a standard-rated delivery charge of 10,000, sold to a Related Party beside qualifying
     /// sales of 960,000. Goods and delivery are worth 30,000 each: the delivery is a service in the schedule and here, so the
-    /// other revenue is 60,000, above 5% of 1,020,000.
+    /// other revenue is 60,000, above 5% of 1,020,000. The same with a fixed asset alone on the invoice.
     #[test]
     fn a_charge_of_no_line_is_a_service_in_both_calculations() {
         use crate::customers::{Customer, CustomerData};
@@ -717,7 +720,7 @@ mod tests {
             Rule { by: "item".into(), key: a.to_string(), class: "qualifying".into() },
             Rule { by: "item".into(), key: b.to_string(), class: "non_qualifying".into() },
         ];
-        for allocate_adjustments in [true, false] {
+        for (allocate_adjustments, asset) in [(true, false), (false, false), (true, true)] {
             let sale = |item: Uuid, price: &str, customer: Option<Customer>, adjustments| Stored {
                 id: Uuid::now_v7(),
                 kind: "invoice".into(),
@@ -732,11 +735,13 @@ mod tests {
                             unit_price: d(price),
                             tax_category: "Z".into(),
                             item_id: Some(item),
+                            asset_id: (asset && customer.is_some()).then(Uuid::now_v7),
                             ..Default::default()
                         }],
                         adjustments,
                         ..Default::default()
                     },
+                    asset_only_net: asset,
                     customer,
                     allocate_adjustments,
                     ..Default::default()
@@ -768,7 +773,11 @@ mod tests {
             let mut lines = classify(&postings, &invoices, |a| a.starts_with('4'), day, day, &rules, &BTreeMap::new());
             market_revenue(&mut lines, date!(2026 - 01 - 01), &gaps);
             let r = revenue(&lines, &[]);
-            assert_eq!((r.qualifying, r.de_minimis_revenue), (d("960000"), d("60000")), "{allocate_adjustments}");
+            assert_eq!(
+                (r.qualifying, r.de_minimis_revenue),
+                (d("960000"), d("60000")),
+                "{allocate_adjustments} {asset}"
+            );
             assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("51000"), false));
         }
     }

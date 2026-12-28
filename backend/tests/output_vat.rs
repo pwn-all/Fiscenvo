@@ -2104,6 +2104,16 @@ async fn opening_bills_give_their_input_tax_back_when_unpaid() {
         assert_eq!(nine(&mut b, "2026-10-01").await, row(box9));
     }
     assert_eq!(nine(&mut b, "2026-07-01").await, row("-100.00"));
+    // Books closed when the company was upgraded to this rule keep what they had: the supplier's notice took the 50 of B-2
+    // back in July, and its two payments recovered it.
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    sqlx::query("UPDATE companies SET ledger_rules2_from = '2027-01-01' WHERE id = $1::text::uuid")
+        .bind(base.rsplit('/').next().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(nine(&mut b, "2026-07-01").await, row("-150.00"));
+    assert_eq!(nine(&mut b, "2026-10-01").await, row("100.00"));
 }
 
 /// Moved on 15 February: an open invoice of 10 January is in the first quarter's return, filed here with the old app's 50
@@ -2232,21 +2242,26 @@ async fn charging_an_overdue_export_adds_the_vat_only() {
     let paid = id(&issued(&mut b, &base, export("2026-06-02")).await);
     let pay = json!({ "date": "2026-06-05", "amount": "10000", "method": "30" });
     b.ok("POST", &format!("{base}/invoices/{paid}/payments"), Some(pay)).await;
+    // With 1,000 for packing.
+    let mut packed = export("2026-06-03");
+    packed["adjustments"] = json!([{ "charge": true, "reason": "Packing", "amount": "1000", "tax_category": "Z" }]);
+    let packed = id(&issued(&mut b, &base, packed).await);
     let today = fiscenvo::filings::today();
     let fresh = id(&issued(&mut b, &base, export(&today.to_string())).await);
     let res = b.call("POST", &format!("{base}/invoices/{fresh}/charge-vat"), None).await;
     assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("nothing_to_charge")), "still in time");
 
-    for (sale, due) in [(&owed, "10500.00"), (&paid, "500.00")] {
+    for (sale, net, vat, due) in [
+        (&owed, "10000.00", "500.00", "10500.00"),
+        (&paid, "10000.00", "500.00", "500.00"),
+        (&packed, "11000.00", "550.00", "11550.00"),
+    ] {
         let done = b.ok("POST", &format!("{base}/invoices/{sale}/charge-vat"), None).await;
         let (credit, charge) = (&done["credit_note"], &done["invoice"]);
         assert_eq!((credit["status"].as_str(), charge["status"].as_str()), (Some("issued"), Some("issued")), "{done}");
-        assert_eq!(
-            (&credit["totals"]["tax_exclusive"], &credit["totals"]["due"]),
-            (&json!("10000.00"), &json!("0.00"))
-        );
+        assert_eq!((&credit["totals"]["tax_exclusive"], &credit["totals"]["due"]), (&json!(net), &json!("0.00")));
         assert_eq!(charge["debit_note"]["original_invoice_id"], json!(sale));
-        assert_eq!((&charge["totals"]["tax_total"], &charge["totals"]["due"]), (&json!("500.00"), &json!(due)));
+        assert_eq!((&charge["totals"]["tax_total"], &charge["totals"]["due"]), (&json!(vat), &json!(due)));
     }
     let quarter = today
         .replace_day(1)
@@ -2254,16 +2269,16 @@ async fn charging_an_overdue_export_adds_the_vat_only() {
         .replace_month(time::Month::try_from((today.month() as u8 - 1) / 3 * 3 + 1).unwrap());
     let now = b.ok("GET", &format!("{base}/filings/vat/{}", quarter.unwrap()), None).await;
     // The export of today is 10,000 of box 4.
-    assert_eq!(vat_box(&now, "4").0, "-10000.00");
-    assert_eq!((vat_box(&now, "1b").0, vat_box(&now, "1b").1), ("20000.00".into(), "1000.00".into()));
+    assert_eq!(vat_box(&now, "4").0, "-21000.00");
+    assert_eq!((vat_box(&now, "1b").0, vat_box(&now, "1b").1), ("31000.00".into(), "1550.00".into()));
     assert!(check(&now, "export_evidence_missing").is_none());
     let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
-    assert_eq!(vat_box(&q2, "4").0, "20000.00", "as it was");
+    assert_eq!(vat_box(&q2, "4").0, "31000.00", "as it was");
     let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={today}"), None).await;
     let row = |code: &str| {
         let r = tb["rows"].as_array().unwrap().iter().find(|r| r["code"] == code).unwrap();
         let n = |k: &str| r[k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
         (n("debit") - n("credit")).normalize().to_string()
     };
-    assert_eq!((row("1100"), row("4000"), row("2100")), ("21000".into(), "-30000".into(), "-1000".into()));
+    assert_eq!((row("1100"), row("4000"), row("2100")), ("32550".into(), "-41000".into(), "-1550".into()));
 }

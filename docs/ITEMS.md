@@ -206,7 +206,9 @@ formula; the Inventory account always equals the valuation):
 - A cancelled sale or returned goods come back **at the cost they left at**, with what corrected it since (the
   supplier's price, freight, the receipt that covered units sold short): a sale credited in full leaves no cost of sales, a
   part its proportion. They bring the write-down they left with, so it can be reversed and a dearer bill raises the loss
-  first: ten at 10 written down to 4, sold, returned and then billed at 12 are worth 40, with a loss of 80. One bought at 100 and sold, another bought at 300: the first comes back at 100, not at 300. Goods an
+  first: ten at 10 written down to 4, sold, returned and then billed at 12 are worth 40, with a loss of 80. Units sold short
+  were never written down: of twenty sold with those ten there, the ten short come back first, without a loss, and the ten
+  that were there bring all 60. One bought at 100 and sold, another bought at 300: the first comes back at 100, not at 300. Goods an
   order delivered come back at the cost of the delivery notes the credited invoice billed; a credit note for several
   invoices takes from them in proportion to the units on each. Units without their sale (an invoice from another app, more
   units than it sold) come back at the average.
@@ -535,7 +537,8 @@ rounding when stock history is replayed.
   made, and count there. Later sales, returns, transfers and counts never split it again: goods sold when it was dated and
   returned later bring their share of it back into stock with their cost.
 - Which units are still in stock: first in, first out per location. A location gives out (sells, writes off,
-  sends) the units of the batches and serials named, as the receipt that brought them, else its oldest units; a transfer carries the units it takes; units given out before any were there (a
+  sends) the units of the batches and serials named, else its oldest units (a batch that came in twice: as many of each
+  receipt as it brought, the oldest first); a transfer carries the units it takes; units given out before any were there (a
   backorder) are the units of the receipt that later covers them, wherever they went. A customer return brings
   back from its own sale the batches and serials it names, else the units sold first (without its sale, those sold last),
   after the day's sales: with serials X and Y sold together and X returned, freight that comes later for X's receipt is stock;

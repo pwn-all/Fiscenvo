@@ -122,6 +122,12 @@ export const en = {
 	'urs.confirm_title': 'Issue the corrected documents?',
 	'urs.confirm_body': 'A credit note and a debit note are issued today for {n} sales. They cannot be deleted afterwards.',
 	'urs.done': 'The return has them now',
+	'urs.draft': 'A credit note took it back, and the debit note that charges it again is still a draft. Issue it: until then this sale is not in the return.',
+	'urs.open_charge': 'Open the debit note',
+	'err.charge_draft': 'A document that charges this sale again is still a draft. Open it, clear what stops it and issue it.',
+	'err.charge_not_issued': 'A credit note took the sale back to charge it again with this debit note. Issue it; if nothing is owed, credit it afterwards.',
+	'err.correction_limit': 'Another return filed since corrects the same earlier return, and together the corrections are above AED 10,000. Reopen this return, take the corrections out and make a voluntary disclosure. If the FTA already has it as approved, confirm that when you mark it as filed.',
+	'fw.accept_limit': 'It was already filed on EmaraTax with these corrections',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -247,4 +253,10 @@ export const ar: Record<keyof typeof en, string> = {
 	'urs.confirm_title': 'إصدار المستندات المصححة؟',
 	'urs.confirm_body': 'يصدر اليوم إشعار دائن وإشعار مدين لعدد {n} من المبيعات، ولا يمكن حذفهما بعد ذلك.',
 	'urs.done': 'أصبحت مدرجة في الإقرار',
+	'urs.draft': 'استرده إشعار دائن، ولا يزال الإشعار المدين الذي يفوتره من جديد مسودة. أصدره: فلن يدخل هذا البيع في الإقرار قبل ذلك.',
+	'urs.open_charge': 'افتح الإشعار المدين',
+	'err.charge_draft': 'لا يزال المستند الذي يفوتر هذا البيع من جديد مسودة. افتحه وأزل ما يمنع إصداره ثم أصدره.',
+	'err.charge_not_issued': 'استرد إشعار دائن هذا البيع لتفوتره هذه المسودة من جديد. أصدرها، وإن لم يكن هناك مبلغ مستحق فأصدر بعدها إشعارًا دائنًا بها.',
+	'err.correction_limit': 'قُدِّم منذ الاعتماد إقرار آخر يصحح الإقرار السابق نفسه، وتتجاوز التصحيحات معًا 10,000 درهم. أعد فتح هذا الإقرار وأزل التصحيحات منه وقدّم تصريحًا طوعيًا. وإذا كان لدى الهيئة بالفعل كما اعتُمد، فأكّد ذلك عند تسجيله كمقدَّم.',
+	'fw.accept_limit': 'قُدِّم بالفعل على EmaraTax بهذه التصحيحات',
 };

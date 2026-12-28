@@ -1039,6 +1039,9 @@ struct Inputs {
     ecommerce: Vec<recovery::Ecommerce>,
     invoices: Vec<Stored>,
     drafts: Vec<Stored>,
+    /// Sales billed before the registration still to be answered, with the draft that charges each again
+    /// (`invoices::charge::unanswered`).
+    unanswered: std::collections::HashMap<Uuid, Option<Uuid>>,
     expenses: Vec<StoredExpense>,
     /// A transfer pricing schedule's: those the books recognise before the period they are billed in (`tp_inputs`).
     across: Vec<Uuid>,
@@ -1178,6 +1181,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
     let (mut bad_debts, mut bad_debt_candidates) = (Vec::new(), Vec::new());
     let retention_held = crate::retention::untaxed(&all, p.end);
+    let unanswered = invoices::charge::unanswered(&all, in_period);
     for s in all {
         // A document brought over at a cut-over is written off here too: its relief is this company's.
         if s.issued() && !s.doc.input.agent() {
@@ -1214,18 +1218,16 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(&st.db, ctx, p.start, p.end).await?;
-    let none = Inputs::empty(*p);
-    Ok(Inputs { invoices, drafts, expenses, pending, others, bad_debts, bad_debt_candidates, retention_held, ..none })
+    let documents = Inputs { invoices, drafts, others, unanswered, ..Inputs::empty(*p) };
+    Ok(Inputs { expenses, pending, bad_debts, bad_debt_candidates, retention_held, ..documents })
 }
 
 impl Inputs {
     /// The return's sales billed out of scope because the company was not registered then, although its registration took
     /// effect by their date of supply: it owes the tax on those that were taxable (Executive Regulation Art. 7(4), (7)).
-    /// One taken back by a credit note, as charging its VAT does (`invoices::charge`), is answered.
+    /// One credited in full, or charged its VAT (`invoices::charge`), is answered.
     fn unregistered_sales(&self) -> Vec<&Stored> {
-        let notes = || self.invoices.iter().chain(&self.others);
-        let open = |s: &&Stored| invoices::charge::before_registration(s) && !invoices::charge::taken_back(s, notes());
-        self.invoices.iter().filter(open).collect()
+        self.invoices.iter().filter(|s| self.unanswered.contains_key(&s.id)).collect()
     }
 
     fn empty(period: Period) -> Self {
@@ -1234,6 +1236,7 @@ impl Inputs {
             ecommerce: Vec::new(),
             invoices: Vec::new(),
             drafts: Vec::new(),
+            unanswered: Default::default(),
             expenses: Vec::new(),
             across: Vec::new(),
             liabilities: Vec::new(),
@@ -2519,14 +2522,17 @@ fn vat_figures(
     if let Some(c) = checks.iter_mut().find(|c| c.code == PREVIOUS_MISSING) {
         c.detail = Some(cut_over_rows(unreported.into_iter()));
     }
-    let sales = inp.unregistered_sales().into_iter().filter(|s| !inp.out_of_scope_sales.contains(&s.id));
+    // One whose charge is a draft waits for it, whatever was said of it.
+    let charge = |s: &Stored| inp.unanswered.get(&s.id).copied().flatten();
+    let sales = inp.unregistered_sales().into_iter();
+    let sales = sales.filter(|s| charge(s).is_some() || !inp.out_of_scope_sales.contains(&s.id));
     let sales: Vec<&Stored> = sales.collect();
     check(&mut checks, UNREGISTERED_SALES, "error", sales.iter().map(|s| s.id.to_string()).collect());
     if let Some(c) = checks.iter_mut().find(|c| c.code == UNREGISTERED_SALES) {
         let row = |s: &&Stored| {
             let customer = s.doc.customer.as_ref().map(|c| c.data.name.clone());
             json!({ "id": s.id, "number": s.number, "date": tax_date(s).map(|d| d.to_string()), "customer": customer,
-                    "currency": s.doc.input.currency, "amount": s.doc.totals().tax_inclusive })
+                    "currency": s.doc.input.currency, "amount": s.doc.totals().tax_inclusive, "charge": charge(s) })
         };
         c.detail = Some(sales.iter().map(row).collect());
     }
@@ -2971,6 +2977,21 @@ const UNREGISTERED_SALES: &str = "sales_before_registration";
 
 fn cut_over_rows<'a>(rows: impl Iterator<Item = &'a CutOver>) -> Value {
     rows.map(|c| json!({ "company": c.company, "from": c.from.to_string(), "to": c.on.to_string() })).collect()
+}
+
+/// The corrections of an earlier return that this return can no longer take once another one was filed with corrections of
+/// it, although it could when it was approved: together above AED 10,000 (`over_limit`). `409 correction_limit` as it is
+/// submitted, or marked filed unless the user confirms that the FTA has it so (`accept_changes`).
+fn corrections_still_fit(checks: &[Check]) -> AppResult<()> {
+    let over = ["correction_needs_voluntary_disclosure", "excise_correction_needs_voluntary_disclosure"];
+    let Some(c) = checks.iter().find(|c| over.contains(&c.code.as_str())) else { return Ok(()) };
+    Err(AppError::conflict(
+        "correction_limit",
+        format!(
+            "With what another return filed since corrected, the corrections of the returns from {} are above AED 10,000: reopen this return, remove them and make a voluntary disclosure, or confirm that it was filed as approved",
+            c.refs.join(", ")
+        ),
+    ))
 }
 
 /// Checks of a VAT return that stop its approval: what they flag goes to the FTA as a voluntary disclosure instead.
@@ -5451,6 +5472,7 @@ async fn group_inputs(
         all.pending.extend(x.pending);
         all.ahead.extend(x.ahead);
         all.drafts.extend(x.drafts);
+        all.unanswered.extend(x.unanswered);
         all.income.extend(x.income);
         all.income_journals.extend(x.income_journals);
         all.cutovers.extend(x.cutovers);
@@ -7561,6 +7583,8 @@ struct UpdateIn {
     /// VAT: amount and VAT by box from the previous app for the days before the cut-over, by company, all of them (left
     /// out: unchanged); a company without boxes had none (`PreviousApp`).
     previous_app: Option<BTreeMap<Uuid, BTreeMap<String, Prefilled>>>,
+    /// The days those figures are for, by company; left out: the days as they are now.
+    previous_app_days: Option<Vec<PreviousDays>>,
     /// VAT: of the sales billed before the registration, those outside the scope of VAT, all of them (left out: unchanged).
     out_of_scope_sales: Option<std::collections::BTreeSet<Uuid>>,
     notes: Option<String>,
@@ -7571,6 +7595,14 @@ struct UpdateIn {
     ct_errors: Option<Vec<CtError>>,
     /// The `revision` the form was read at (`render`); left out: whatever is stored now.
     revision: Option<String>,
+}
+
+/// The days a company's `previous_app` figures are for, as the return showed them (`previous_app_days`).
+#[derive(Deserialize)]
+struct PreviousDays {
+    company: Uuid,
+    from: String,
+    to: String,
 }
 
 #[derive(Deserialize, Default)]
@@ -7720,6 +7752,15 @@ async fn update(
                 e.add(format!("previous_app.{company}"), "invalid");
                 continue;
             };
+            // Figures of another cut-over (one reversed and entered again since) say nothing of these days.
+            let these =
+                |d: &PreviousDays| (d.company, &d.from, &d.to) == (*company, &c.from.to_string(), &c.on.to_string());
+            if req.previous_app_days.as_ref().is_some_and(|d| !d.iter().any(these)) {
+                return Err(AppError::conflict(
+                    "filing_changed",
+                    "The day the books were brought over changed: reload the return and enter the previous app's figures for the days up to it",
+                ));
+            }
             for (k, x) in boxes {
                 let field = |name: &str| format!("previous_app.{company}.{k}.{name}");
                 let id = k.strip_suffix("_online").filter(|b| emirate_row(b)).unwrap_or(k);
@@ -8108,7 +8149,7 @@ pub async fn approve(
     if checks.iter().any(|c| c.code == UNREGISTERED_SALES) {
         return Err(AppError::conflict(
             "unregistered_sales",
-            "Sales billed before the company was registered fall in this period: say for each what it was, or charge its VAT",
+            "Sales billed before the company was registered fall in this period: say for each what it was, or charge its VAT, and issue the charges that are still drafts",
         ));
     }
     if kind == "ct" {
@@ -8257,8 +8298,8 @@ struct FiledIn {
     reference: String,
     filed_at: String,
     paid_at: Option<String>,
-    /// The approved figures were filed although the books changed since approval; the difference is corrected in a
-    /// later return.
+    /// The approved figures were filed although the books changed since approval (the difference is corrected in a later
+    /// return), or another return's corrections since took theirs over the limit (`corrections_still_fit`).
     accept_changes: bool,
     /// The `revision` shown: the approval it showed is the one filed.
     revision: Option<String>,
@@ -8917,13 +8958,14 @@ async fn mark_filed(
     // `figures` must only read here (a write would wait for this lock): rows its loaders create on first use (the main
     // stock location) were created when the return was approved.
     if kind != "ct" && !req.accept_changes {
-        let (live, _, _) = figures(&st, &ctx, &f).await?;
+        let (live, checks, _) = figures(&st, &ctx, &f).await?;
         if f.data.approved.as_ref().is_some_and(|a| changed_since(&kind, &a.figures, &live)) {
             return Err(AppError::conflict(
                 "changed_since_approval",
                 "The books changed after the return was approved: reopen it and approve it again, or confirm that the approved figures were filed",
             ));
         }
+        corrections_still_fit(&checks)?;
     }
     save_in(&mut tx, &ctx, &mut f).await?;
     assess_filed(&mut tx, &ctx, &f, filed_on).await?;
@@ -9313,6 +9355,8 @@ async fn submission_payload(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResu
             "Reopen the return and approve the current figures before submitting",
         ));
     }
+    let checks = serde_json::from_value::<Vec<Check>>(rendered["checks"].clone());
+    corrections_still_fit(&checks.map_err(|e| AppError::internal(format!("checks: {e}")))?)?;
     let payload = export_rendered(st, ctx, f, &rendered).await?;
     tx.commit().await?;
     Ok(payload)
@@ -10036,6 +10080,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             deferral: None,
+            rules_from: None,
         };
         let period = Period { start: date!(2026 - 01 - 01), end: date!(2026 - 12 - 31), due: date!(2027 - 09 - 30) };
         let inp = Inputs { expenses: vec![rent.clone()], ..Inputs::empty(period) };
@@ -10410,6 +10455,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             deferral: None,
+            rules_from: None,
         };
         let s = EinvoiceSources {
             golive: date!(2027 - 01 - 01),
@@ -10460,6 +10506,7 @@ mod tests {
             created_at: now,
             updated_at: now,
             deferral: None,
+            rules_from: None,
         };
         let q3 = vat_period(&cal, date!(2026 - 07 - 01));
         let (taxable, residual, exempt) = (buy("taxable"), buy("residual"), buy("exempt"));
@@ -10976,6 +11023,7 @@ mod tests {
                 created_at: now,
                 updated_at: now,
                 deferral: None,
+                rules_from: None,
             }
         };
         let month = month_index(date!(2026 - 05 - 10));
