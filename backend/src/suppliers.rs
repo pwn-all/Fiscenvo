@@ -303,6 +303,26 @@ pub fn find<'a>(all: &'a [Profile], trn: Option<&str>, name: &str) -> Option<&'a
     all.iter().find(|p| p.data.is(trn, name))
 }
 
+/// The profiles an order's supplier can be: the one with its TRN, else those of its name (`is`).
+pub fn order_profiles<'a>(all: &'a [Profile], s: &purchasing::Supplier) -> Vec<&'a Profile> {
+    let by_trn = s.trn.as_ref().and_then(|t| all.iter().find(|p| p.data.trn.as_ref() == Some(t)));
+    match by_trn {
+        Some(p) => vec![p],
+        None => all.iter().filter(|p| p.data.is(s.trn.as_deref(), &s.name)).collect(),
+    }
+}
+
+/// The one profile an order belongs to: the one it is linked to, else its only possible one. `None` when several fit
+/// (somebody chooses: `purchasing::pick_supplier`): an order shows its prices to one supplier. One whose profile was
+/// deleted goes to a profile with its TRN only, never to a namesake.
+pub fn of_order<'a>(all: &'a [Profile], o: &purchasing::PoInput) -> Option<&'a Profile> {
+    let linked = o.supplier_id.and_then(|id| all.iter().find(|p| p.id == id));
+    linked.or_else(|| match order_profiles(all, &o.supplier)[..] {
+        [one] if o.supplier_id.is_none() || (one.data.trn.is_some() && one.data.trn == o.supplier.trn) => Some(one),
+        _ => None,
+    })
+}
+
 /// A bill's due date by its supplier's payment terms (the profile it is linked to, else the one that fits it); with
 /// none, its date (due on receipt).
 pub async fn due_date(st: &AppState, ctx: &CompanyCtx, d: &crate::expenses::ExpenseData) -> AppResult<String> {
@@ -499,10 +519,15 @@ async fn read(
 ) -> AppResult<Json<Value>> {
     let p = load(&st, &ctx, id).await?;
     let d = &p.data;
+    let all = load_all(&st, &ctx).await?;
     let orders: Vec<Value> = purchasing::load_all(&st, &ctx)
         .await?
         .iter()
-        .filter(|o| d.is(o.doc.input.supplier.trn.as_deref(), &o.doc.input.supplier.name))
+        .filter(|o| {
+            let i = &o.doc.input;
+            // One that fits several suppliers shows with each of them here (not in a portal) until somebody chooses.
+            of_order(&all, i).map_or_else(|| d.is(i.supplier.trn.as_deref(), &i.supplier.name), |p| p.id == id)
+        })
         .map(|o| o.summary())
         .collect();
     let bills: Vec<Value> = crate::supplier_payments::linked_bills(&st, &ctx)

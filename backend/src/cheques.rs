@@ -408,7 +408,7 @@ async fn on_document(
                 }
                 let id = Uuid::now_v7();
                 receipt = (amount > Decimal::ZERO).then_some(id);
-                s.doc.payments.push(Payment {
+                let payment = Payment {
                     id,
                     date: date.to_string(),
                     amount,
@@ -418,7 +418,14 @@ async fn on_document(
                     cheque: Some(c.id),
                     reverse_settlement: amount < Decimal::ZERO,
                     ..Default::default()
-                });
+                };
+                // As a cheque entered on the invoice itself (docs/COMPLIANCE.md "AML"): a returned one was received too.
+                if amount > Decimal::ZERO {
+                    let movement = invoices::payment_movement(&s.doc, &payment);
+                    crate::aml::before_save(st, ctx, &movement).await?;
+                    crate::aml::after_save(&mut *tx, ctx, &movement).await?;
+                }
+                s.doc.payments.push(payment);
                 // A payment after a bad debt's write-off recovers it: a cheque dated before it cannot.
                 if !s.doc.bad_debts().consistent {
                     return Err(AppError::field("date", "before_write_off"));
@@ -426,6 +433,9 @@ async fn on_document(
             }
             Op::Withdraw => {
                 s.doc.payments.retain(|p| !ids.contains(&p.id));
+                for id in &ids {
+                    crate::aml::forget(&mut *tx, ctx, *id).await?;
+                }
                 if !s.doc.bad_debts().consistent {
                     return Err(AppError::field("date", "before_write_off"));
                 }
@@ -2082,10 +2092,21 @@ async fn print(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Pr
         c.data.history.push(event(&ctx, "printed", today, reason.clone().filter(|_| printed_before), None));
         update(&mut tx, &ctx, &c).await?;
     }
-    let bytes = tokio::task::spawn_blocking(move || crate::pdf::cheques(&leaves))
-        .await
-        .map_err(|e| AppError::internal(e.to_string()))?
-        .map_err(AppError::internal)?;
+    let print = move || match leaves.iter().find_map(crate::pdf::cheque_overflow) {
+        Some("words") => Err(AppError::conflict(
+            "cheque_words_overflow",
+            "The amount in words does not fit on its two lines: in the cheque book's print layout, make the text smaller or \
+             the words' line wider",
+        )),
+        Some(_) => Err(AppError::conflict(
+            "cheque_payee_overflow",
+            "The payee's name does not fit on its line: in the cheque book's print layout, make the text smaller or the \
+             payee's line wider, or shorten the name on the cheque",
+        )),
+        None => crate::pdf::cheques(&leaves).map_err(AppError::internal),
+    };
+    // Nothing is recorded as printed unless all of it prints.
+    let bytes = tokio::task::spawn_blocking(print).await.map_err(|e| AppError::internal(e.to_string()))??;
     tx.commit().await?;
     ctx.audit(&st.db, "cheque.printed", json!({ "cheques": req.ids.len(), "reprint": reason.is_some() })).await;
     Ok(pdf_response("cheques.pdf", bytes))

@@ -164,9 +164,12 @@ pub async fn record<B: Serialize, A: Serialize>(
     .bind(id)
     .bind(ctx.auth.user_id)
     .bind(seal_doc(&ctx.dek, "revisions", rid, &doc))
-    .execute(db)
+    .execute(&mut *db)
     .await?;
-    Ok(())
+    if before.is_null() {
+        return Ok(());
+    }
+    crate::review::changed(db, ctx, kind, id, &before, &after).await
 }
 
 /// Locks the stored version of `kind:id` and records it with `after` as a revision when they differ. Call

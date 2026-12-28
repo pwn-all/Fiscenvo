@@ -3,7 +3,7 @@
 	import { fmtCents, lineNet, quantityLeft, sumAmounts } from '#lib/calc.ts';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { ApiError, del, downloadBlob, get, getBlob, post, seen } from '#lib/api.ts';
+	import { ApiError, del, downloadBlob, get, getBlob, post, put, seen } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -12,6 +12,7 @@
 	import { decimalInput } from '#lib/calc.ts';
 	import { IMPORT_CUSTOMS } from '#lib/types.ts';
 	import { PO_TONE, supplierCategory, receiptQuantities, type PurchaseOrder } from '#lib/purchasing.ts';
+	import { orderProfiles, type Supplier as Profile } from '#lib/suppliers.ts';
 	import { countryName } from '#lib/countries.ts';
 	import { i18n } from '#lib/i18n/index.svelte.ts';
 	import PoForm from '#lib/components/PoForm.svelte';
@@ -44,6 +45,19 @@
 				error = errorText(e);
 			}
 		});
+	});
+
+	// --- Which supplier: several profiles fit an order sent without a TRN; no portal shows it until one is chosen ---
+	let choices = $state<Profile[]>([]);
+	let chosen = $state('');
+	$effect(() => {
+		const o = po;
+		choices = [];
+		if (!o || o.supplier_id || o.status === 'draft' || !canWrite()) return;
+		get<Profile[]>(`/api/companies/${cid}/suppliers`).then((all) => {
+			const fits = orderProfiles(all, o.supplier);
+			if (po === o && fits.length > 1) choices = fits;
+		}, () => {});
 	});
 
 	async function pdf() {
@@ -323,6 +337,25 @@
 				<strong>{tc('sup.ack', po.supplier_ack.decision)}</strong> · {dateTime(po.supplier_ack.at)}
 				{#if po.supplier_ack.note}<br />{t('sup.ack_note', { note: po.supplier_ack.note })}{/if}
 			</div>
+		{/if}
+
+		{#if choices.length}
+			<section class="card stack">
+				<Field
+					id="po-which"
+					label={t('po.which_supplier')}
+					hint={t('po.which_supplier_hint')}
+					bind:value={chosen}
+					options={[{ value: '', label: '—' }, ...choices.map((p) => ({ value: p.id!, label: p.trn ? `${p.name} · TRN ${p.trn}` : p.name }))]}
+				/>
+				<div class="row end">
+					<button
+						class="btn primary"
+						disabled={!chosen || !!busy}
+						onclick={() => act('supplier', () => put<PurchaseOrder>(`${base}/supplier`, { supplier_id: chosen }), 'po.saved')}>{t('common.save')}</button
+					>
+				</div>
+			</section>
 		{/if}
 
 		{#if po.status === 'draft' && canWrite()}

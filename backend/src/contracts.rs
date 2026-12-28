@@ -582,9 +582,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
              {n} عقد يصل إلى موعد الإشعار أو تاريخ الانتهاء خلال 7 أيام. افتح Fiscenvo ← المبيعات ← إدارة العملاء ← العقود لمراجعتها.{}",
             crate::mail::FOOTER
         );
-        if crate::mail::send_later(st, to, "Contracts to review / عقود للمراجعة".into(), body) {
-            sent += 1;
+        // Without a mail server (or anyone to tell) nothing is spent: it goes out once mail is set up.
+        if to.is_empty() || !crate::mail::send_later(st, to, "Contracts to review / عقود للمراجعة".into(), body)
+        {
+            continue;
         }
+        sent += 1;
         sqlx::query(
             "UPDATE contracts SET reminded_on = $2 WHERE company_id = $1 AND deleted_at IS NULL \
              AND ((notice_date BETWEEN $2 AND $3) OR (end_date BETWEEN $2 AND $3))",

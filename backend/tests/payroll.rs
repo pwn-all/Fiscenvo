@@ -1354,6 +1354,19 @@ async fn payslips_certificates_and_provisions() {
         (StatusCode::CONFLICT, Some("employee_left")),
         "a leaver's is an experience certificate"
     );
+    // Who joins tomorrow is not employed yet: no certificate says so, and no number is used. From the joining day it does.
+    let day = |n: i64| (fiscenvo::invoices::today() + time::Duration::days(n)).to_string();
+    let coming = person("Coming", "404", "IN", &day(1), "5000", "0", None);
+    let mut coming = ceo.ok("POST", &p("employees"), Some(coming)).await;
+    let id = coming["id"].as_str().unwrap().to_string();
+    let path = p(&format!("people/{id}/certificates"));
+    let (status, err) = ceo.call("POST", &path, Some(json!({ "kind": "salary" }))).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("not_joined_yet")));
+    assert_eq!(ceo.ok("GET", &path, None).await, json!([]), "nothing is numbered");
+    coming["joining_date"] = json!(day(0));
+    ceo.ok("PUT", &p(&format!("employees/{id}")), Some(coming)).await;
+    let made = ceo.call("POST", &path, Some(json!({ "kind": "salary" }))).await.0;
+    assert_eq!(made, StatusCode::OK);
 }
 
 // ---------------------------------------------------------------------------------------------------------------------

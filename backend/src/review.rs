@@ -99,6 +99,116 @@ pub async fn consider_in(
     Ok(())
 }
 
+/// What a review looked at: a document's amounts, tax, party and dates, on the document or one of its lines.
+const MATERIAL: &[&str] = &[
+    // amounts
+    "amount",
+    "net_amount",
+    "vat_amount",
+    "import_value",
+    "customs_value_aed",
+    "quantity",
+    "unit_price",
+    "discount_percent",
+    "percent",
+    "advance_recovery",
+    "margin_cost",
+    "currency",
+    "exchange_rate",
+    // tax
+    "treatment",
+    "tax_category",
+    "exemption_code",
+    "rc_goods_type",
+    "customs",
+    "recoverable_percent",
+    "private_percent",
+    "attribution",
+    "deductibility",
+    "credit_note",
+    "debit_note",
+    "kind",
+    "transaction_flags",
+    "emirate",
+    // party
+    "supplier_name",
+    "supplier_trn",
+    "supplier_country",
+    "customer_id",
+    "principal_id",
+    // dates
+    "date",
+    "issue_date",
+    "due_date",
+    "supply_date",
+    "received_on",
+    "vat_date",
+    "service_start",
+    "service_end",
+    "period_start",
+    "period_end",
+    "customs_cleared_on",
+    "rc_declared_on",
+];
+
+/// Whether two versions of a document differ in what a review looked at. Payments, matches, notes, files and tags are
+/// recorded on it without changing it.
+fn material(before: &Value, after: &Value) -> bool {
+    let amount = |v: &Value| v.as_str().and_then(|s| s.parse::<rust_decimal::Decimal>().ok());
+    crate::revisions::diff(before, after).iter().any(|c| {
+        let path = c["field"].as_str().unwrap_or_default();
+        let field = match path.strip_prefix("input.").unwrap_or(path).split('.').collect::<Vec<_>>()[..] {
+            [field] | ["lines" | "adjustments", _, field] => field,
+            _ => return false,
+        };
+        // The same amount written another way ("100", "100.00") is no change.
+        let same = amount(&c["old"]).is_some_and(|a| amount(&c["new"]) == Some(a));
+        MATERIAL.contains(&field) && !same
+    })
+}
+
+/// A reviewed document whose amounts, tax, party or dates change needs review again, whoever or whatever changed it; its
+/// notes stay. `kind`: the kind of its history, in whose write this is called (`revisions::record`).
+pub(crate) async fn changed(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    kind: &str,
+    record: Uuid,
+    before: &Value,
+    after: &Value,
+) -> AppResult<()> {
+    let kind = match kind {
+        "expenses" => "expense",
+        "invoices" => "invoice",
+        "bank_transactions" => "bank_transaction",
+        _ => return Ok(()),
+    };
+    if !material(before, after) {
+        return Ok(());
+    }
+    let sealed: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT data FROM review_items WHERE company_id = $1 AND kind = $2 AND record_id = $3 AND NOT open FOR UPDATE",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(record)
+    .fetch_optional(&mut *db)
+    .await?;
+    let Some(sealed) = sealed else { return Ok(()) };
+    let mut data: Data = open_doc(&ctx.dek, "review_items", record, &sealed)?;
+    (data.reviewed_by, data.reviewed_at) = (None, None);
+    sqlx::query(
+        "UPDATE review_items SET data = $4, open = true WHERE company_id = $1 AND kind = $2 AND record_id = $3",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(record)
+    .bind(seal_doc(&ctx.dek, "review_items", record, &data))
+    .execute(&mut *db)
+    .await?;
+    ctx.audit_tx(db, "review.reopened", json!({ "kind": kind, "record_id": record })).await
+}
+
 /// Drops flags of records that have been purged. The trash holds no company key, so this matches the id only.
 pub async fn forget(db: &sqlx::PgPool, ids: &[Uuid]) -> AppResult<()> {
     if ids.is_empty() {
@@ -258,4 +368,43 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/review", get(list))
         .route("/api/companies/{cid}/review/count", get(count))
         .route("/api/companies/{cid}/review/{kind}/{id}", axum::routing::put(update))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_change_of_amounts_tax_party_or_dates_needs_review_again() {
+        let doc = json!({ "date": "2026-12-01", "net_amount": "100", "supplier_name": "Gulf Paper", "notes": "a",
+                          "payments": [], "lines": [{ "treatment": "standard", "net_amount": "100", "project_id": null }] });
+        let with = |path: &str, v: Value| {
+            let mut d = doc.clone();
+            *d.pointer_mut(path).unwrap() = v;
+            d
+        };
+        for (path, v) in [
+            ("/date", json!("2026-12-02")),
+            ("/net_amount", json!("900")),
+            ("/supplier_name", json!("Desert Ink")),
+            ("/lines/0/treatment", json!("exempt")),
+            ("/lines/0/net_amount", json!("100.01")),
+        ] {
+            assert!(material(&doc, &with(path, v)), "{path}");
+        }
+        for (path, v) in [
+            ("/net_amount", json!("100.00")),
+            ("/notes", json!("b")),
+            ("/payments", json!([{ "date": "2026-12-03", "amount": "100" }])),
+            ("/lines/0/project_id", json!("p")),
+        ] {
+            assert!(!material(&doc, &with(path, v)), "{path}");
+        }
+        // A sales document keeps its fields under `input`.
+        let invoice =
+            |price: &str, status: &str| json!({ "input": { "lines": [{ "unit_price": price }] }, "status": status });
+        assert!(
+            material(&invoice("10", "a"), &invoice("11", "a")) && !material(&invoice("10", "a"), &invoice("10", "b"))
+        );
+    }
 }

@@ -1431,6 +1431,17 @@ async fn price_lists_price_customers_documents_and_the_till() {
     let (status, body) = ceo.call("DELETE", &format!("{base}/price-lists/{trade}"), None).await;
     assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("in_use")));
 
+    // Its customer in the trash still uses it, and comes back with its price: 100 less 10%.
+    let vip =
+        id(&ceo.ok("POST", &format!("{base}/price-lists"), Some(json!({ "name": "VIP", "percent": "-10" }))).await);
+    let c = id(&ceo.ok("POST", &format!("{base}/customers"), Some(customer("Gamma", Some(&vip)))).await);
+    ceo.ok("DELETE", &format!("{base}/customers/{c}"), None).await;
+    let (status, body) = ceo.call("DELETE", &format!("{base}/price-lists/{vip}"), None).await;
+    assert_eq!((status, body["error"].as_str()), (StatusCode::CONFLICT, Some("in_use")));
+    let restore = format!("{base}/trash/customer/{c}/restore");
+    ceo.ok("POST", &restore, Some(json!({ "allow_duplicate": true }))).await;
+    assert_eq!(ceo.ok("GET", &price(&c, "1"), None).await["price"], "90");
+
     // --- The till: the register's list; a customer's own list wins ----------------------------------------
     let shop =
         id(&ceo.ok("POST", &format!("{base}/price-lists"), Some(json!({ "name": "Shop", "percent": "5" }))).await);

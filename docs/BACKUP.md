@@ -16,7 +16,7 @@ snapshots and XML, expenses, received e-invoices, the ledger, fixed assets, budg
 payroll, time and attendance, people (HR profiles, employee documents, positions, applicants;
 [PEOPLE.md](PEOPLE.md#backup-and-key-rotation)), expense claims, CRM (deals, notes, tasks, contracts, outreach,
 calls, do-not-call), projects and time, purchasing, point of sale, excise, marketplaces, reports and packs, custom
-field definitions (their values are inside each record) and automation rules ([CUSTOMIZATION.md](CUSTOMIZATION.md)),
+field definitions (their values are inside each record) and automation rules with their run log, so that a rule does not repeat what it already did for a document ([CUSTOMIZATION.md](CUSTOMIZATION.md)),
 plugins' settings and data, record history, the folders of Files with their access rules and retention, and the
 numbering sequences. Files are entries of their own: the logo, expense attachments, inbox documents, contract files,
 expense claim receipts, employee document scans and CVs, and every version of every file in Files.
@@ -40,7 +40,7 @@ groups.
 | `secrets` | Credentials of connected services: e-invoicing (ASP) and filing provider, AI provider keys, payment providers, the company mail server and mailbox, the calling account, own sign-in apps, the bank bridge and bank feed connections, the exchange-rate provider and its key; API tokens and agent, payment and plugin grants; webhook endpoints (signing secrets); messenger bots and links; the inbound e-invoice address (its secret key); plugins' secret settings | A backup is a portable file: these stay on the server. Enter them again after a restore. |
 | `members` | Members, pending invitations, assistant chats, bell notices from automation rules | Members hold the company key sealed to their own account; invite them again. Chats belong to their author. |
 | `links` | Public share links, customer and supplier portals, the answers given on them and invoices suppliers sent that no member opened yet; the careers page; links of Files (shares, signature and document requests) and their files | Their keys are in links already sent; share again. Applied portal answers are already in the quotes and purchase orders, opened invoices in the purchases inbox; signed copies and received uploads are files. |
-| `logs` | The audit log, the chain of posted documents, the automation rules' run log | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry; restored records join the chain when they are next written. |
+| `logs` | The audit log, the chain of posted documents | It stays on the server that wrote it (never purged there). An audit log brought in from a file could not be trusted. The restore writes its own entry; restored records join the chain when they are next written. |
 | `transient` | The loaded sanctions list (load it again), queued webhook events, automation events and plugin jobs, imports and moves in progress, the mailbox read position, deliveries still sealed to the inbox key, a finished call's voicemail text | Work in progress, not records. |
 | `consent` | Who switched AI, messengers or agents on | A person's consent is given again in the restored company. |
 | `keys` | The company's id, keys, recovery key and creation time | The restored company keeps its own. |

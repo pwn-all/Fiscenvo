@@ -130,6 +130,8 @@ pub const EXPORTED: &[(&str, &str)] = &[
     ("report_pack_deliveries", "reports"),
     ("custom_fields", "customization"),
     ("automation_rules", "customization"),
+    // What a rule already did for a record: resumed, it does not do it a second time (`rules::automate`).
+    ("automation_runs", "customization"),
     ("plugin_installs", "plugins"),
     ("migration_records", "history"),
     ("revisions", "history"),
@@ -204,7 +206,6 @@ pub const EXCLUDED: &[(&str, &str, &str)] = &[
     ("bills_mailbox_seen", "transient", "Which messages of the mailbox for bills were taken already"),
     ("backup_jobs", "transient", "Backups being made or restored"),
     ("automation_events", "transient", "Changes waiting for automation rules"),
-    ("automation_runs", "logs", "The run log of automation rules stays on the server that wrote it"),
     ("automation_notices", "members", "Bell notices from automation rules belong to the members they reached"),
 ];
 

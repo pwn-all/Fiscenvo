@@ -273,17 +273,26 @@ async fn update(
     Ok(Json(one(&st, &ctx, id).await?))
 }
 
-/// Deletes a list no customer or register uses (`409 in_use`; archive it instead).
+/// Deletes a list no customer or register uses (`409 in_use`; archive it instead). A customer in the trash still uses it:
+/// restored, it would come back without its prices.
 async fn remove(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    let used = crate::customers::load_all(&st.db, &ctx).await?.iter().any(|c| c.data.price_list_id == Some(id))
-        || crate::pos::uses_price_list(&st, &ctx, id).await?;
+    let mut used = crate::pos::uses_price_list(&st, &ctx, id).await?;
+    let customers: Vec<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, data FROM customers WHERE company_id = $1").bind(ctx.id).fetch_all(&st.db).await?;
+    for (c, sealed) in customers {
+        let data: crate::customers::CustomerData = open_doc(&ctx.dek, "customers", c, &sealed)?;
+        used |= data.price_list_id == Some(id);
+    }
     if used {
-        return Err(AppError::conflict("in_use", "Customers or registers use this price list: archive it instead"));
+        return Err(AppError::conflict(
+            "in_use",
+            "Customers (also in the trash) or registers use this price list: archive it instead",
+        ));
     }
     let done = sqlx::query("DELETE FROM price_lists WHERE id = $1 AND company_id = $2")
         .bind(id)

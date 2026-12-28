@@ -26,7 +26,7 @@ use crate::{AppState, contracts, customers, rfc3339, sales};
 pub const NOTE_KINDS: [&str; 4] = ["note", "call", "meeting", "email"];
 const STAGE_KINDS: [&str; 3] = ["open", "won", "lost"];
 /// Gulf Standard Time (no daylight saving): the day a task is due, "today" and times without an offset.
-const UAE: UtcOffset = time::macros::offset!(+4);
+pub(crate) const UAE: UtcOffset = time::macros::offset!(+4);
 
 // ---------------------------------------------------------------------------
 // Model
@@ -283,7 +283,7 @@ async fn save_edit(st: &AppState, ctx: &CompanyCtx, loaded: &Deal, data: &mut De
         (data.quote_ids, data.invoice_ids) = (current.quote_ids, current.invoice_ids);
     }
     save_deal_in(&mut tx, ctx, loaded.id, data, version).await?;
-    deal_aml(st, Some(&mut tx), ctx, loaded.id, data).await?;
+    deal_movements(&mut tx, ctx, loaded.id, data).await?;
     tx.commit().await?;
     Ok(())
 }
@@ -645,7 +645,7 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
     apply_deal(st, ctx, &s, &mut d, req).await?;
     crate::custom_fields::check(st, ctx, "deal", None, &mut d.custom_fields).await?;
     let id = Uuid::now_v7();
-    deal_aml(st, None, ctx, id, &d).await?;
+    deal_check(st, ctx, id, &d).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("INSERT INTO crm_deals (id, company_id, data) VALUES ($1, $2, $3)")
         .bind(id)
@@ -653,7 +653,7 @@ pub async fn insert_deal(st: &AppState, ctx: &CompanyCtx, req: DealIn) -> AppRes
         .bind(seal_doc(&ctx.dek, "crm_deals", id, &d))
         .execute(&mut *tx)
         .await?;
-    deal_aml(st, Some(&mut tx), ctx, id, &d).await?;
+    deal_movements(&mut tx, ctx, id, &d).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "deal.created", json!({ "deal_id": id })).await;
     crate::rules::emit(st, ctx.id, "deal", id, "created", &[], &[]).await;
@@ -698,7 +698,7 @@ async fn update_deal(
     let stage = d.stage.clone();
     apply_deal(&st, &ctx, &s, &mut d, req).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "deal", Some(id), &mut d.custom_fields).await?;
-    deal_aml(&st, None, &ctx, id, &d).await?;
+    deal_check(&st, &ctx, id, &d).await?;
     save_edit(&st, &ctx, &deal, &mut d).await?;
     ctx.audit(&st.db, "deal.updated", json!({ "deal_id": id })).await;
     crate::rules::emit(&st, ctx.id, "deal", id, "updated", &changed, &[]).await;
@@ -1155,33 +1155,39 @@ pub async fn ensure_task(
     Ok(id)
 }
 
-/// A broker property deal's cash or virtual-asset portion: checked before the save (`None`), recorded in its `tx`.
-async fn deal_aml(
-    st: &AppState,
-    mut tx: Option<&mut sqlx::PgConnection>,
+/// A broker property deal's cash and virtual-asset portions, zero where there is none.
+fn deal_events(id: Uuid, d: &DealData) -> [crate::aml::Event; 2] {
+    [("deal_cash", "cash", d.property_cash), ("deal_va", "virtual_asset", d.property_virtual_asset)].map(
+        |(kind, method, amount)| crate::aml::Event {
+            contact_id: d.customer_id,
+            amount: amount.unwrap_or_default(),
+            method: method.into(),
+            source_kind: kind.into(),
+            source_id: id,
+            on: crate::invoices::today(),
+            entity: false,
+            foreign: false,
+        },
+    )
+}
+
+/// Refuses a deal whose money needs the customer's identification first.
+async fn deal_check(st: &AppState, ctx: &CompanyCtx, id: Uuid, d: &DealData) -> AppResult<()> {
+    for ev in deal_events(id, d) {
+        crate::aml::before_save(st, ctx, &ev).await?;
+    }
+    Ok(())
+}
+
+/// Records a deal's money in the transaction that saves it; a portion set to zero or left out is no movement any more.
+pub(crate) async fn deal_movements(
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
     d: &DealData,
 ) -> AppResult<()> {
-    let on = crate::invoices::today();
-    for (kind, method, amount) in
-        [("deal_cash", "cash", d.property_cash), ("deal_va", "virtual_asset", d.property_virtual_asset)]
-    {
-        let Some(amount) = amount.filter(|a| *a > Decimal::ZERO) else { continue };
-        let ev = crate::aml::Event {
-            contact_id: d.customer_id,
-            amount,
-            method: method.into(),
-            source_kind: kind.into(),
-            source_id: id,
-            on,
-            entity: false,
-            foreign: false,
-        };
-        match &mut tx {
-            None => crate::aml::before_save(st, ctx, &ev).await?,
-            Some(tx) => crate::aml::after_save(st, tx, ctx, &ev).await?,
-        }
+    for ev in deal_events(id, d) {
+        crate::aml::after_save(&mut *tx, ctx, &ev).await?;
     }
     Ok(())
 }
@@ -1460,6 +1466,9 @@ async fn timeline(
 /// once a day while overdue (`reminded_on`; a new due date, time or assignee re-arms it). The tasks are
 /// claimed before the email goes, so with several instances each reminder is sent once. Returns emails sent.
 pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
+    if st.mailer.is_none() {
+        return Ok(0); // nothing is claimed: the reminders go out once mail is set up
+    }
     let rows = sqlx::query(
         "WITH due AS (UPDATE crm_tasks t SET reminded_on = $1 FROM memberships m \
            WHERE m.company_id = t.company_id AND m.user_id = t.assignee_id AND NOT t.done AND t.deleted_at IS NULL \

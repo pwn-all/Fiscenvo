@@ -1,6 +1,7 @@
 // Strings for payroll and HR extras: payslips, certificates, leave and ticket provisions, part-time work and savings
 // schemes, unemployment insurance (ILOE) and Emiratisation. `ar` must cover every key of `en`.
 export const en = {
+	'err.not_joined_yet': 'This employee has not joined yet. The certificate says that they work here: issue it from the joining date.',
 	'hx.tab_provisions': 'Gratuity and provisions',
 	'hx.provisions_intro': 'Leave salary: the unused annual leave Attendance counts at the month end of each approved pay run, at a day\'s basic salary (or full salary, a WPS setting). Air ticket: a contractual ticket accrued monthly and paid out of its provision. A savings scheme (DIFC DEWS, or the alternative end-of-service scheme) replaces the gratuity provision from the day it starts; the gratuity earned before that day stays as it was.',
 	'hx.leave_provision': 'Leave salary',
@@ -132,6 +133,7 @@ export const en = {
 } as const satisfies Record<string, string>;
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.not_joined_yet': 'لم يلتحق هذا الموظف بالعمل بعد. تنص الشهادة على أنه يعمل لدى الشركة: أصدرها اعتبارًا من تاريخ الالتحاق.',
 	'hx.tab_provisions': 'مكافأة نهاية الخدمة والمخصصات',
 	'hx.provisions_intro': 'راتب الإجازة: الإجازة السنوية غير المستخدمة تُحسب في نهاية الشهر لكل دورة رواتب معتمدة، بقيمة الراتب الأساسي ليوم واحد (أو الراتب الكامل، حسب إعدادات نظام WPS). تذكرة الطيران: تذكرة تعاقدية تُستحق شهريًا وتُدفع من مخصصها. يحل نظام ادخار (DIFC DEWS، أو نظام نهاية الخدمة البديل) محل مخصص المكافأة من يوم بدء العمل؛ وتبقى المكافأة المكتسبة قبل ذلك اليوم كما هي.',
 	'hx.leave_provision': 'راتب الإجازة',

@@ -34,7 +34,7 @@ const LINKS = ['account', 'account_name', 'contact', 'contact_name', 'deal', 'de
 export const FIELDS: Record<FileKind, string[]> = {
 	accounts: ['id', 'name', 'trn', 'email', 'phone', 'website', 'street', 'city', 'region', 'postal_code', 'country'],
 	contacts: ['id', 'name', 'first_name', 'last_name', 'title', 'email', 'phone', 'account', 'account_name', 'street', 'city', 'region', 'postal_code', 'country', 'record_type'],
-	deals: ['id', 'title', 'account', 'account_name', 'contact', 'contact_name', 'amount', 'currency', 'stage', 'status', 'won', 'closed', 'close_date', 'owner', 'description', 'created'],
+	deals: ['id', 'title', 'account', 'account_name', 'contact', 'contact_name', 'amount', 'currency', 'stage', 'status', 'won', 'closed', 'close_date', 'owner', 'description', 'created', 'closed_date'],
 	notes: ['id', 'kind', 'subject', 'body', 'date', 'owner', ...LINKS],
 	tasks: ['id', 'kind', 'subject', 'body', 'date', 'done', 'owner', ...LINKS],
 	users: ['id', 'email', 'name', 'first_name', 'last_name'],
@@ -91,6 +91,8 @@ const COMMON: Record<FileKind, Record<string, string[]>> = {
 		closed: ['Closed', 'Is Closed', 'IsClosed'],
 		close_date: ['Close Date', 'Closing Date', 'Expected close date', 'Est. close date', 'Closed date', 'Closed at', 'Предполагаемая дата закрытия', 'Дата закрытия'],
 		owner: ['Deal owner', 'Opportunity Owner', 'Owner', 'Sales owner', 'Responsible', 'Responsible person', 'Responsible user', 'Assigned to', 'Ответственный'],
+		// Tried last: a file with one date column has it as `close_date`.
+		closed_date: ['Won time', 'Lost time', 'Actual Close Date', 'Closed date', 'Closed at'],
 		description: ['Description', 'Deal Description', 'Notes', 'Comments', 'Комментарий'],
 		created: ['Create Date', 'Created Date', 'Created Time', 'Created On', 'Created at', 'Created', 'Add time', 'Дата создания']
 	},
@@ -232,7 +234,7 @@ export const PRESETS: Record<CrmSource, Preset> = {
 		columns: {
 			accounts: { id: ['Organization - ID'], name: ['Organization - Name'], street: ['Organization - Address', 'Organization - Full/combined address of Address'], city: ['Organization - City/town/village/locality of Address'], country: ['Organization - Country of Address'], postal_code: ['Organization - ZIP/Postal code of Address'] },
 			contacts: { id: ['Person - ID'], name: ['Person - Name'], first_name: ['Person - First name'], last_name: ['Person - Last name'], email: ['Person - Email', 'Person - Email - Work', 'Person - Email - Other'], phone: ['Person - Phone', 'Person - Phone - Work', 'Person - Phone - Mobile'], title: ['Person - Job title'], account_name: ['Person - Organization', 'Organization - Name'], account: ['Person - Organization ID'] },
-			deals: { id: ['Deal - ID'], title: ['Deal - Title'], amount: ['Deal - Value'], currency: ['Deal - Currency', 'Deal - Currency of Value'], stage: ['Deal - Stage'], status: ['Deal - Status'], owner: ['Deal - Owner'], close_date: ['Deal - Expected close date', 'Deal - Won time', 'Deal - Lost time'], account_name: ['Deal - Organization', 'Organization - Name'], contact_name: ['Deal - Contact person', 'Person - Name'], created: ['Deal - Deal created', 'Deal - Add time'] },
+			deals: { id: ['Deal - ID'], title: ['Deal - Title'], amount: ['Deal - Value'], currency: ['Deal - Currency', 'Deal - Currency of Value'], stage: ['Deal - Stage'], status: ['Deal - Status'], owner: ['Deal - Owner'], close_date: ['Deal - Expected close date', 'Deal - Won time', 'Deal - Lost time'], closed_date: ['Deal - Won time', 'Deal - Lost time'], account_name: ['Deal - Organization', 'Organization - Name'], contact_name: ['Deal - Contact person', 'Person - Name'], created: ['Deal - Deal created', 'Deal - Add time'] },
 			tasks: { id: ['Activity - ID'], subject: ['Activity - Subject'], kind: ['Activity - Type'], date: ['Activity - Due date'], done: ['Activity - Done'], owner: ['Activity - Assigned to user', 'Activity - Owner'], body: ['Activity - Note'], deal_name: ['Activity - Deal', 'Deal - Title'], account_name: ['Activity - Organization', 'Organization - Name'], contact_name: ['Activity - Contact person', 'Activity - Person', 'Person - Name'] },
 			notes: { id: ['Note - ID'], body: ['Note - Content'], date: ['Note - Add time', 'Note - Date'], owner: ['Note - User', 'Note - Author'], deal_name: ['Note - Deal', 'Deal - Title'], account_name: ['Note - Organization', 'Organization - Name'], contact_name: ['Note - Person', 'Note - Contact person', 'Person - Name'] }
 		}
@@ -440,7 +442,7 @@ const first = (s: string) => s.split(/[;,]/)[0]!.trim();
 
 /** The date cells `toBundle` reads, for `dateOrder`: the files of one app write dates one way. */
 export const bundleDates = (files: CrmFile[]): string[] =>
-	files.flatMap((f) => (f.kind === 'skip' ? [] : columnCells(f.csv.rows, ['close_date', 'created', 'date'].flatMap((k) => [f.mapping[k] ?? -1, ...(f.alt[k] ?? [])]))));
+	files.flatMap((f) => (f.kind === 'skip' ? [] : columnCells(f.csv.rows, ['close_date', 'closed_date', 'created', 'date'].flatMap((k) => [f.mapping[k] ?? -1, ...(f.alt[k] ?? [])]))));
 
 /** Every row of the files as the bundle POST /crm/import takes. Columns not mapped are left out. */
 export function toBundle(files: CrmFile[], fmt: DateFormat | ''): Bundle {
@@ -471,7 +473,10 @@ export function toBundle(files: CrmFile[], fmt: DateFormat | ''): Bundle {
 				else delete d.status;
 				if (d.amount) d.amount = normDecimal(d.amount) ?? INVALID_CELL;
 				if (d.currency) d.currency = currencyCode(d.currency);
-				for (const k of ['close_date', 'created'] as const) if (d[k]) d[k] = day(d[k]!, fmt);
+				// Without an expected day, the day it closed: what a row without an id is known by at the next import.
+				d.close_date ??= d.closed_date ?? '';
+				for (const k of ['close_date', 'closed_date', 'created'] as const) if (d[k]) d[k] = day(d[k]!, fmt);
+				if (!d.close_date) delete d.close_date;
 				out.deals.push(d);
 			} else if (kind === 'notes' || kind === 'tasks') {
 				const a: Record<string, string | boolean> = { ...r, kind: r.kind ?? f.activity };

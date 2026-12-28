@@ -4749,7 +4749,7 @@ async fn record_links(
         if l.batch.is_none() {
             expenses::lock_unbatched(&mut *tx, ctx, &[l.id]).await?;
         }
-        let (_, bill) = expenses::change_payments(st, &mut *tx, ctx, l.id, false, |b, list| {
+        expenses::change_payments(st, &mut *tx, ctx, l.id, false, |b, list| {
             expenses::ensure_payable_on(b, t.date)?;
             if payment.amount > b.open_balance() {
                 return Err(AppError::field("links", "bill_amount_mismatch")); // paid meanwhile
@@ -4758,9 +4758,6 @@ async fn record_links(
             Ok(())
         })
         .await?;
-        if l.amount > Decimal::ZERO {
-            expenses::bill_payment_movement(st, &mut *tx, ctx, &bill, pid).await?;
-        }
         l.payment_id = Some(pid);
     }
     for l in t.data.links.iter().filter(|l| l.kind == "expense" && !l.settled && l.before.is_some()) {
@@ -4774,7 +4771,6 @@ async fn record_links(
             method: if a.cash() { Some("cash".into()) } else { b.method },
         };
         expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, false, false).await?;
-        expenses::purchase_movement(st, &mut *tx, ctx, l.id).await?;
     }
     let claims: Vec<Uuid> = t.data.links.iter().filter(|l| l.kind == "claim").map(|l| l.id).collect();
     if !claims.is_empty() {
@@ -4897,20 +4893,12 @@ async fn undo_links(
     // The expenses' payments go back (date, account): no entry of a closed period may change.
     for l in links.iter().filter(|l| l.kind == "expense" && (l.settled || l.before.is_some())) {
         let done = if l.settled {
-            let undone = expenses::change_payments(st, &mut *tx, ctx, l.id, true, |_, list| {
+            expenses::change_payments(st, &mut *tx, ctx, l.id, true, |_, list| {
                 list.retain(|p| !recorded(l, p));
                 Ok(())
             })
-            .await;
-            match undone {
-                Ok((before, _)) => {
-                    for p in before.data.paid().iter().filter(|p| recorded(l, p)) {
-                        crate::aml::forget(&mut *tx, ctx, p.id).await?;
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(e),
-            }
+            .await
+            .map(|_| ())
         } else {
             let paid = l.before.clone().unwrap_or_default();
             match expenses::load_locked(&mut *tx, ctx, l.id, false).await {
@@ -4923,10 +4911,7 @@ async fn undo_links(
                 Err(AppError::Api { code: "not_found", .. }) => {} // in the trash: it posts nothing
                 Err(e) => return Err(e),
             }
-            match expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, true, false).await {
-                Ok(()) => expenses::purchase_movement(st, &mut *tx, ctx, l.id).await,
-                Err(e) => Err(e),
-            }
+            expenses::set_paid_tx(&mut *tx, ctx, l.id, paid, true, false).await
         };
         match done {
             Ok(()) => {
@@ -5836,7 +5821,6 @@ async fn expense_for_line(
     if e.is_bill() || !books_on_bank(&e) || e.data.paid_date() != Some(t.date) {
         return Err(AppError::field("payment_method", "bank_payment_required"));
     }
-    expenses::purchase_movement(st, &mut tx, ctx, e.id).await?;
     crate::review::consider_in(&mut tx, ctx, "expense", e.id, by).await?;
     t.data.links = vec![purchase_link(&e)];
     t.data.created_expense = Some(e.id);

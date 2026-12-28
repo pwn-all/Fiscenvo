@@ -3849,7 +3849,7 @@ pub(crate) async fn settle_interrupted(st: &AppState, ctx: &CompanyCtx) -> AppRe
 }
 
 /// The account a self-billed invoice paid by credit transfer names (ibr-192-ae): the IBAN of the supplier's profile
-/// (matched by TRN, else name), on issue and again when a refused e-invoice is corrected; `None` for anything else.
+/// (by TRN, else the only one of its name), on issue and again when a refused e-invoice is corrected; `None` for anything else.
 pub(crate) async fn supplier_bank(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -3861,7 +3861,7 @@ pub(crate) async fn supplier_bank(
     let profiles = crate::suppliers::load_all(st, ctx).await?;
     let supplier = s.doc.customer.as_ref().map(|c| &c.data);
     Ok(supplier
-        .and_then(|c| crate::suppliers::find(&profiles, c.trn.as_deref(), &c.name))
+        .and_then(|c| crate::suppliers::payee(&profiles, c.trn.as_deref(), &c.name))
         .filter(|p| p.data.iban.is_some())
         .map(|p| crate::company::Bank { iban: p.data.iban.clone(), swift: p.data.bic.clone(), ..Default::default() }))
 }
@@ -4937,18 +4937,7 @@ pub(crate) async fn check_payment(
         }
     }
     let pid = Uuid::now_v7();
-    let movement = crate::aml::Event {
-        contact_id: s.doc.input.customer_id,
-        // The AED threshold, at the rate the money is worth.
-        amount: round2(req.amount * rate.unwrap_or_else(|| s.doc.fx())),
-        method: crate::aml::money_method(&req.method),
-        source_kind: "invoice_payment".into(),
-        source_id: pid,
-        on: v::parse_date(&req.date).unwrap_or_else(crate::invoices::today),
-        entity: false,
-        foreign: false,
-    };
-    s.doc.payments.push(Payment {
+    let payment = Payment {
         id: pid,
         date: req.date,
         amount: round2(req.amount),
@@ -4966,7 +4955,9 @@ pub(crate) async fn check_payment(
         reverse_settlement: false,
         voucher: None,
         voucher_balance: None,
-    });
+    };
+    let movement = payment_movement(&s.doc, &payment);
+    s.doc.payments.push(payment);
     if replaced.is_some() {
         crate::payments::ensure_refunds_covered(&s)?;
     }
@@ -4977,6 +4968,20 @@ pub(crate) async fn check_payment(
     let stale = crate::payments::retire_stale_link(&mut s);
     crate::aml::before_save(st, ctx, &movement).await?;
     Ok(NewPayment { s, id: pid, replaced, was_paid, stale, movement })
+}
+
+/// What payment `p` moved, in AED at the rate the money is worth (docs/COMPLIANCE.md "AML").
+pub(crate) fn payment_movement(doc: &InvoiceDoc, p: &Payment) -> crate::aml::Event {
+    crate::aml::Event {
+        contact_id: doc.input.customer_id,
+        amount: round2(p.amount * p.rate.unwrap_or_else(|| doc.fx())),
+        method: crate::aml::money_method(&p.method),
+        source_kind: "invoice_payment".into(),
+        source_id: p.id,
+        on: v::parse_date(&p.date).unwrap_or_else(crate::invoices::today),
+        entity: false,
+        foreign: false,
+    }
 }
 
 /// Writes a checked payment in the caller's transaction with everything that goes with it: the audit entry, the
@@ -4998,7 +5003,7 @@ pub(crate) async fn write_payment(
         payment_removed(st, &mut *tx, ctx, s, old).await?;
     }
     queue_payments(st, &mut *tx, ctx, s, &[p.id], p.was_paid).await?;
-    crate::aml::after_save(st, tx, ctx, &p.movement).await
+    crate::aml::after_save(tx, ctx, &p.movement).await
 }
 
 /// The trail and the webhook of a payment taken off `s`, in the transaction that saves it.

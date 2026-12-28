@@ -2572,7 +2572,11 @@ pub(crate) async fn insert_row(
     // Every new purchase, whatever made it: in the trail with it; one an accountant typed in stays out of the review
     // queue.
     ctx.audit_tx(&mut *conn, "expense.created", json!({ "expense_id": id, "approval": approval })).await?;
-    crate::review::consider_in(conn, ctx, "expense", id, None).await?;
+    crate::review::consider_in(&mut *conn, ctx, "expense", id, None).await?;
+    // A corrected copy takes over the movement of what it corrects once that is reversed (`reverse_tx`).
+    if data.corrects.is_none() {
+        movements(conn, ctx, id, None, Some(&data)).await?;
+    }
     Ok(StoredExpense {
         id,
         data,
@@ -2672,8 +2676,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
     paid_from_float(&st, &ctx, &mut data, float).await?;
     let date = validate_entry(&st, &ctx, &mut data).await?;
-    let (mut e, mut tx) = insert_tx(&st, &ctx, data, date, None, body.allow_duplicate).await?;
-    purchase_movement(&st, &mut tx, &ctx, e.id).await?;
+    let (mut e, tx) = insert_tx(&st, &ctx, data, date, None, body.allow_duplicate).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let group = crate::vat_group::load(&st, &ctx).await?;
     tx.commit().await?;
@@ -2988,6 +2991,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     .fetch_optional(&mut *tx)
     .await?
     .ok_or_else(changed)?;
+    movements(&mut tx, &ctx, id, Some(&e.data), Some(&data)).await?;
     crate::vat_records::ensure_margin_source_kept(&mut tx, &ctx, id).await?;
     if e.data.capitalize || data.capitalize {
         let kept = data.capitalize && approval.is_none();
@@ -3122,6 +3126,7 @@ async fn confirm(
     .await?;
     e.updated_at = updated
         .ok_or_else(|| AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"))?;
+    movements(&mut tx, &ctx, id, Some(&e.data), Some(&data)).await?;
     ctx.audit_tx(&mut tx, "expense.confirmed", json!({ "expense_id": id, "approval": approval })).await?;
     tx.commit().await?;
     (e.data, e.approval, e.submitted_by) = (data, approval, Some(ctx.auth.user_id));
@@ -3295,8 +3300,9 @@ pub(crate) async fn set_paid_tx(
 ) -> AppResult<()> {
     // Read under the row lock: an edit saved meanwhile is kept, and an edit that read the bill before this
     // write fails its version check (`expense_changed`) instead of dropping the paid date.
-    let sealed: Vec<u8> = sqlx::query_scalar(
-        "SELECT data FROM expenses WHERE id = $1 AND company_id = $2 AND (deleted_at IS NULL OR $3) FOR UPDATE",
+    let (sealed, trashed): (Vec<u8>, bool) = sqlx::query_as(
+        "SELECT data, deleted_at IS NOT NULL FROM expenses WHERE id = $1 AND company_id = $2 \
+         AND (deleted_at IS NULL OR $3) FOR UPDATE",
     )
     .bind(id)
     .bind(ctx.id)
@@ -3327,6 +3333,9 @@ pub(crate) async fn set_paid_tx(
     .bind(sealed)
     .execute(&mut *tx)
     .await?;
+    if !trashed {
+        movements(tx, ctx, id, Some(&before), Some(&data)).await?;
+    }
     Ok(())
 }
 
@@ -3450,7 +3459,8 @@ pub(crate) async fn change_settlement(
         ));
     }
     filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
-    save_locked(tx, ctx, &mut after).await?;
+    save_locked(&mut *tx, ctx, &mut after).await?;
+    movements(tx, ctx, id, Some(&before.data), Some(&after.data)).await?;
     Ok((before, after))
 }
 
@@ -3556,51 +3566,56 @@ struct PaymentIn {
     allow_duplicate: bool,
 }
 
-/// What payment `pid` of bill `e` moved, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
-pub(crate) async fn bill_payment_movement(
-    st: &AppState,
-    tx: &mut sqlx::PgConnection,
-    ctx: &CompanyCtx,
-    e: &StoredExpense,
-    pid: Uuid,
-) -> AppResult<()> {
-    let Some(p) = e.data.paid().iter().find(|p| p.id == pid) else { return Ok(()) };
-    let Some(on) = v::parse_date(&p.date) else { return Ok(()) };
-    let ev = crate::aml::Event {
-        contact_id: e.data.supplier_id,
-        amount: round2(p.amount * p.rate.unwrap_or_else(|| e.data.fx())),
-        method: crate::aml::money_method(&p.method),
-        source_kind: "expense_payment".into(),
-        source_id: pid,
-        on,
-        entity: false,
-        foreign: false,
+/// What purchase `id` moved, at its AED value (docs/COMPLIANCE.md "AML"): the whole of it when it was paid when bought,
+/// else the payments recorded on it. A reversed one moved nothing.
+fn moved(id: Uuid, d: &ExpenseData) -> Vec<crate::aml::Event> {
+    if d.reversal.is_some() {
+        return Vec::new();
+    }
+    let event = |kind: &str, source_id: Uuid, amount: Decimal, method: &str, day: &str| {
+        Some(crate::aml::Event {
+            contact_id: d.supplier_id,
+            amount: round2(amount),
+            method: crate::aml::money_method(method),
+            source_kind: kind.into(),
+            source_id,
+            on: v::parse_date(day)?,
+            entity: false,
+            foreign: false,
+        })
     };
-    crate::aml::after_save(st, tx, ctx, &ev).await
+    let bought = d
+        .payment_method
+        .as_deref()
+        .filter(|_| d.due_date.is_none())
+        .and_then(|m| event("expense", id, d.gross() * d.fx(), m, &d.date));
+    // Credit applied moves no money, nor does a supplier credit note a bank line or a batch netted from its payment.
+    let paid = d.paid().iter().filter(|p| p.applied_with.is_none() && !(d.credit_note && p.by.is_some()));
+    let paid = paid.filter_map(|p| {
+        event("expense_payment", p.id, p.amount * p.rate.unwrap_or_else(|| d.fx()), &p.method, &p.date)
+    });
+    bought.into_iter().chain(paid).collect()
 }
 
-/// What a purchase paid when bought moved, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused, and
-/// recorded again when a bank line changes how it was paid.
-pub(crate) async fn purchase_movement(
-    st: &AppState,
+/// Keeps the movements the AML thresholds look at in step with purchase `id`, in the transaction that writes it: every
+/// way a purchase or a payment of one is entered, changed or taken away comes through here (`before`, `after`: `None`
+/// while it is not there). Recorded, never refused.
+pub(crate) async fn movements(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     id: Uuid,
+    before: Option<&ExpenseData>,
+    after: Option<&ExpenseData>,
 ) -> AppResult<()> {
-    let e = load_locked(&mut *tx, ctx, id, true).await?;
-    crate::aml::forget(&mut *tx, ctx, id).await?;
-    let (Some(m), Some(on)) = (e.data.payment_method.as_deref(), v::parse_date(&e.data.date)) else { return Ok(()) };
-    let ev = crate::aml::Event {
-        contact_id: e.data.supplier_id,
-        amount: round2(e.data.gross() * e.data.fx()),
-        method: crate::aml::money_method(m),
-        source_kind: "expense".into(),
-        source_id: id,
-        on,
-        entity: false,
-        foreign: false,
-    };
-    crate::aml::after_save(st, tx, ctx, &ev).await
+    let of = |d: Option<&ExpenseData>| d.map(|d| moved(id, d)).unwrap_or_default();
+    let (old, new) = (of(before), of(after));
+    for ev in old.iter().filter(|o| !new.iter().any(|n| n.source_id == o.source_id)) {
+        crate::aml::forget(&mut *tx, ctx, ev.source_id).await?;
+    }
+    for ev in new.iter().filter(|n| !old.contains(n)) {
+        crate::aml::after_save(&mut *tx, ctx, ev).await?;
+    }
+    Ok(())
 }
 
 /// The same payment twice (`invoices::same_payment`).
@@ -3693,7 +3708,6 @@ async fn add_payment(
     })
     .await?;
     ctx.audit_tx(&mut tx, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await?;
-    bill_payment_movement(&st, &mut tx, &ctx, &after, pid).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(shown(&st, &ctx, &mut after, false, frozen).await?)).into_response())
@@ -3864,7 +3878,6 @@ async fn delete_payment(
         })
         .await?;
     }
-    crate::aml::forget(&mut tx, &ctx, pid).await?;
     ctx.audit_tx(&mut tx, "expense.payment_deleted", json!({ "expense_id": id, "payment_id": pid })).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
@@ -4176,6 +4189,7 @@ pub(crate) async fn amend(
     if data.reversal.is_some() {
         return Ok(false); // a reversed purchase is kept as it is
     }
+    let before = data.clone();
     change(&mut data);
     crate::revisions::track(&mut tx, ctx, "expenses", id, &data).await?;
     let sealed = crate::chain::seal(&mut tx, ctx, "expenses", id, &data).await?;
@@ -4188,6 +4202,7 @@ pub(crate) async fn amend(
     .bind(sealed)
     .execute(&mut *tx)
     .await?;
+    movements(&mut tx, ctx, id, Some(&before), Some(&data)).await?;
     ctx.audit_tx(&mut tx, action, details).await?;
     tx.commit().await?;
     Ok(true)
@@ -4529,7 +4544,14 @@ pub(crate) async fn reverse_tx(
     .ok_or_else(changed)?;
     crate::vat_records::ensure_margin_source_kept(tx, ctx, e.id).await?;
     if e.data.capitalize {
-        crate::ledger::ensure_not_sold_id(tx, ctx, e.id).await?;
+        crate::ledger::ensure_not_sold_id(&mut *tx, ctx, e.id).await?;
+    }
+    match copy {
+        Some(c) => {
+            crate::aml::follow(&mut *tx, ctx, e.id, c.id).await?;
+            movements(tx, ctx, c.id, None, Some(&c.data)).await?;
+        }
+        None => movements(tx, ctx, e.id, Some(&e.data), None).await?,
     }
     Ok((reversed, held))
 }

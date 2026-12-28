@@ -2385,6 +2385,28 @@ fn pt(mm: f64) -> f32 {
     (mm * PT_PER_MM) as f32
 }
 
+/// The amount in words of a leaf and its size: smaller until it takes at most two lines, down to 6 points.
+fn words_lines(sh: &Shaper, leaf: &Leaf) -> (Vec<String>, f32) {
+    let max = pt(leaf.layout.words_width);
+    let mut size = leaf.layout.font as f32;
+    let mut lines = sh.wrap(&leaf.words, size, true, max);
+    while lines.len() > 2 && size > 6.0 {
+        size -= 0.5;
+        lines = sh.wrap(&leaf.words, size, true, max);
+    }
+    (lines, size)
+}
+
+/// The field whose text does not fit where the leaf's layout puts it (`words` or `payee`): such a cheque is not printed,
+/// since a bank returns one whose amount in words or payee is cut.
+pub fn cheque_overflow(leaf: &Leaf) -> Option<&'static str> {
+    let sh = Shaper::new();
+    if words_lines(&sh, leaf).0.len() > 2 {
+        return Some("words");
+    }
+    (sh.width(&leaf.payee, leaf.layout.font as f32, true) > pt(leaf.layout.payee_width)).then_some("payee")
+}
+
 /// Where each field of a leaf prints: `(field, x, y, text)` in points from the leaf's top-left, the x where the text
 /// starts (right-aligned fields already moved left by their width).
 fn leaf_fields(sh: &Shaper, leaf: &Leaf) -> Vec<(&'static str, f32, f32, String, f32)> {
@@ -2397,14 +2419,8 @@ fn leaf_fields(sh: &Shaper, leaf: &Leaf) -> Vec<(&'static str, f32, f32, String,
         out.push(("date", centre - sh.width(&text, size, true) / 2.0, pt(lay.date.y), text, size));
     }
     out.push(("payee", pt(lay.payee.x), pt(lay.payee.y), fit(sh, &leaf.payee, size, true, pt(lay.payee_width)), size));
-    // The words on at most two lines: smaller until they fit.
     let max = pt(lay.words_width);
-    let mut wsize = size;
-    let mut lines = sh.wrap(&leaf.words, wsize, true, max);
-    while lines.len() > 2 && wsize > 6.0 {
-        wsize -= 0.5;
-        lines = sh.wrap(&leaf.words, wsize, true, max);
-    }
+    let (lines, wsize) = words_lines(sh, leaf);
     let arabic = lay.language == "ar";
     for (k, line) in lines.into_iter().take(2).enumerate() {
         let y = pt(lay.words.y + lay.words_gap * k as f64);
@@ -2576,6 +2592,33 @@ mod tests {
         let n: Vec<f64> = media.split_whitespace().filter_map(|x| x.parse().ok()).collect();
         assert!(near(n[2] / PT_PER_MM, 203.2) && near(n[3] / PT_PER_MM, 88.9), "{media}");
         assert!(cheque_calibration(&layout).is_ok());
+    }
+
+    /// A cheque never prints without its whole amount in words or payee: AED 777,777.77 takes three lines of 50 mm
+    /// (Arabic: of 35 mm), two of 120 mm.
+    #[test]
+    fn a_cheque_whose_words_do_not_fit_is_named() {
+        let (en, ar) = crate::words::amount_words("777777.77".parse().unwrap(), "AED");
+        let leaf = |language: &str, words_width: f64, payee: &str| Leaf {
+            layout: ChequeLayout { language: language.into(), words_width, ..ChequeLayout::default() },
+            date: time::Date::from_calendar_date(2026, time::Month::December, 31).unwrap(),
+            payee: payee.into(),
+            words: if language == "ar" { ar.clone() } else { en.clone() },
+            figures: "**777,777.77**".into(),
+            payee_only: true,
+        };
+        let sh = Shaper::new();
+        for (language, narrow) in [("en", 50.0), ("ar", 35.0)] {
+            assert_eq!(cheque_overflow(&leaf(language, narrow, "Gulf Supplies LLC")), Some("words"), "{language}");
+            let wide = leaf(language, 120.0, "Gulf Supplies LLC");
+            assert_eq!(cheque_overflow(&wide), None, "{language}");
+            let printed: Vec<String> =
+                leaf_fields(&sh, &wide).into_iter().filter(|f| f.0 == "words").map(|f| f.3).collect();
+            assert_eq!(printed.join(" "), wide.words, "every word prints");
+        }
+        let long =
+            "Gulf Supplies and General Trading Establishment for Building Materials LLC, Sharjah Industrial Area";
+        assert_eq!(cheque_overflow(&leaf("en", 120.0, long)), Some("payee"));
     }
 
     fn leaf_clone(l: &Leaf) -> Leaf {

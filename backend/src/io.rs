@@ -602,9 +602,17 @@ fn too_many(rows: usize) -> AppResult<()> {
     if rows > MAX_ROWS { Err(AppError::field("rows", "too_long")) } else { Ok(()) }
 }
 
+/// Customers by TRN and by name, for the rows of an import: the one with the row's TRN, else the one of its name that
+/// has no other TRN or TIN. Two companies of one name stay two; a row that names neither number goes to neither of them.
 pub(crate) struct CustomerIndex {
     trns: HashMap<String, Uuid>,
-    names: HashMap<String, Uuid>,
+    names: HashMap<String, Vec<Named>>,
+}
+
+struct Named {
+    trn: Option<String>,
+    tin: Option<String>,
+    id: Uuid,
 }
 
 impl CustomerIndex {
@@ -619,10 +627,31 @@ impl CustomerIndex {
         if let Some(t) = &d.trn {
             self.trns.insert(t.clone(), id);
         }
-        self.names.insert(d.name.to_lowercase(), id);
+        let named = Named { trn: d.trn.clone(), tin: d.tin.clone(), id };
+        self.names.entry(d.name.to_lowercase()).or_default().push(named);
     }
-    pub(crate) fn find(&self, d: &CustomerData) -> Option<Uuid> {
-        d.trn.as_ref().and_then(|t| self.trns.get(t)).or_else(|| self.names.get(&d.name.to_lowercase())).copied()
+    /// A customer found by its name takes the row's numbers here, so that a later row with others is another company.
+    pub(crate) fn find(&mut self, d: &CustomerData) -> Option<Uuid> {
+        if let Some(id) = d.trn.as_ref().and_then(|t| self.trns.get(t)) {
+            return Some(*id);
+        }
+        let other = |a: &Option<String>, b: &Option<String>| a.is_some() && b.is_some() && a != b;
+        let mut fit: Vec<&mut Named> = self
+            .names
+            .get_mut(&d.name.to_lowercase())?
+            .iter_mut()
+            .filter(|n| !other(&n.trn, &d.trn) && !other(&n.tin, &d.tin))
+            .collect();
+        if fit.iter().any(|n| n.id != fit[0].id) {
+            fit.retain(|n| n.trn == d.trn && n.tin == d.tin); // several: only one that says as much as the row
+        }
+        let found = fit.pop()?;
+        found.trn = found.trn.take().or_else(|| d.trn.clone());
+        found.tin = found.tin.take().or_else(|| d.tin.clone());
+        if let Some(t) = &d.trn {
+            self.trns.insert(t.clone(), found.id);
+        }
+        Some(found.id)
     }
 }
 
@@ -938,7 +967,7 @@ pub(crate) async fn insert_customers(
     tx: &mut sqlx::PgConnection,
 ) -> AppResult<()> {
     if !rows.is_empty() {
-        let here = CustomerIndex::new(&customers::lock_all(&mut *tx, ctx).await?);
+        let mut here = CustomerIndex::new(&customers::lock_all(&mut *tx, ctx).await?);
         if rows.iter().any(|(_, d)| here.find(d).is_some()) {
             return Err(AppError::conflict("conflict", "Customers were added meanwhile: check the import again"));
         }
@@ -994,6 +1023,7 @@ async fn insert_expenses(
         .execute(&mut *tx)
         .await?;
         crate::review::consider_in(&mut *tx, ctx, "expense", id, Some("import")).await?;
+        crate::expenses::movements(&mut *tx, ctx, id, None, Some(d)).await?;
         ids.push(id);
     }
     Ok(ids)
@@ -1682,6 +1712,9 @@ async fn import_backup(
             .bind(source)
             .execute(&mut *tx)
             .await?;
+            for p in doc.payments.iter().filter(|p| p.applied_with.is_none()) {
+                crate::aml::after_save(&mut tx, &ctx, &invoices::payment_movement(doc, p)).await?;
+            }
         }
         advance_sequences(&mut tx, ctx.id, &profile, new_invoices.iter().filter_map(|(_, _, _, n, ..)| n.as_deref()))
             .await?;

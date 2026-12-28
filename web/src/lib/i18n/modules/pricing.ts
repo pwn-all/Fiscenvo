@@ -1,5 +1,6 @@
 // Strings for price lists: the lists, a customer's list and the till's. `ar` must cover every key of `en`.
 export const en = {
+	'err.in_use': 'Customers (also in the trash) or registers use this price list: archive it instead.',
 	'pl.title': 'Price lists',
 	'pl.intro': 'Trade, wholesale or branch prices: a markup or markdown of the catalogue price and prices of single items with quantity breaks, valid between dates.',
 	'pl.new': 'New price list',
@@ -38,6 +39,7 @@ export const en = {
 };
 
 export const ar: Record<keyof typeof en, string> = {
+	'err.in_use': 'يستخدم عملاء (بمن فيهم من في سلة المهملات) أو صناديق البيع قائمة الأسعار هذه: قم بأرشفتها بدلاً من ذلك.',
 	'pl.title': 'قوائم الأسعار',
 	'pl.intro': 'أسعار التداول أو الجملة أو أسعار الفروع: زيادة أو تخفيض على سعر الكتالوج وأسعار العناصر الفردية مع مستويات الكمية، صالحة خلال فترة زمنية محددة.',
 	'pl.new': 'قائمة الأسعار الجديدة',

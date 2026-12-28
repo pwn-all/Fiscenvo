@@ -282,6 +282,7 @@ or folder resets the read position. Each message and its read position are saved
 | POST | `/api/companies/:cid/purchase-orders` | accountant | Create a draft (`PoInput`) |
 | GET | `/api/companies/:cid/purchase-orders/suppliers` | viewer | Suppliers seen on orders and purchases |
 | GET / PUT / DELETE | `/api/companies/:cid/purchase-orders/:id` | viewer / accountant | Read, edit a draft, delete a draft or cancelled order (`DELETE ?updated_at=`: `409 purchase_order_changed` when it changed since that version) |
+| PUT | `/api/companies/:cid/purchase-orders/:id/supplier` | accountant | `{ supplier_id }`: which supplier profile an order in any status belongs to, when several fit it (`422 supplier_id: invalid` for one that does not); only that supplier's portal shows it. `supplier_id` in `PoInput` says the same on a draft |
 | POST | `/api/companies/:cid/purchase-orders/:id/email` | accountant | `{ to?, cc?, message? }`; draft → sent |
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
 | POST | `/api/companies/:cid/purchase-orders/:id/mark-sent` | accountant | Draft → sent without email |

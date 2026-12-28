@@ -280,7 +280,10 @@ double submit cannot add the register twice). Rows are sealed with the company k
 
 Use the same ID or registration number (`person.id_number`) in every entry for a person, including indirect
 holdings and nominees' principals. The register uses this number and the type of person to add holdings and
-check continuity, including after a name change. Entries without an ID still match by type and name alone.
+check continuity, including after a name change. The number identifies a person only together with the **country that
+issued it** (`person.id_country`, a code or an English name): the same number from two countries is two people. Two names
+under one number need it (`422 people.N.id_country: required`); a number saved without it matches the same name only.
+Entries without an ID still match by type and name alone.
 Supply IDs for namesakes and check earlier entries when adding or renewing a document. The number remains in
 the sealed register and is omitted from related-party suggestions.
 
@@ -310,7 +313,7 @@ Consecutive periods with the same beneficial owner count as continuous, includin
 indirect one. Enter the actual start of ownership when recording history.
 
 Older records can be incomplete. A missing field or conflicting particulars for the same person must be resolved
-before filing. The register combines holdings by ID number, and by name only for entries without one (above), so give
+before filing. The register combines holdings by ID number and country of issue, and by name only for entries without one (above), so give
 namesakes their IDs and check the original records if two people share a name. The owner details sheet flags incomplete data. Use XLSX for the full text because the
 PDF is a summary. Keep the underlying share classes, voting rights, employer details and identity copies required
 for the separate partners or shareholders register (Article 10) with your company records.
@@ -323,7 +326,9 @@ share they held counts. Every holder counts at any size, looked through companie
 counts a change in the direct or the indirect ownership); the part of a company's stake whose owners are not entered
 stays with that company. Exactly 50% keeps the losses; 49.99% forfeits them (warning `losses_forfeited_continuity`).
 Holders are followed by ID number; an entry saved without one is the holder of the same type and name with a number
-(adding a passport number later is no change of persons), unless two numbered holders share that name.
+(adding a passport number later is no change of persons), unless two numbered holders share that name. An entry corrected
+on the day it started never counted. When the answer depends on whether two names under one number, without its country of
+issue, are one person, the register does not decide: the return's own answer does.
 The register decides only when it covers that first day and the return has no answer of its own: the box "the same
 business continues" (Article 39(1)(b), a judgement only the user can make) wins when ticked or unticked (when it says
 the losses continue against a register that shows a change of more than 50%, the data check
@@ -347,7 +352,9 @@ import, a backup, a migration, opening items or a marketplace settlement's fees;
 lines are not flagged on import (they post nothing until reconciled, and a provider's feed brings one per
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
-mention gives that member a task. Marking an item reviewed records who and when. Purging the record removes the flag.
+mention gives that member a task. Marking an item reviewed records who and when. When the amounts, tax, party or dates of
+a reviewed document change afterwards, whoever or whatever changes them, it needs review again and keeps its notes; a
+payment, a bank match, a file, a tag or a note does not reopen it. Purging the record removes the flag.
 Concurrent notes are appended in turn. Adding a note preserves a completed review.
 The audit stores the kind and the record id, never the note.
 
@@ -373,18 +380,24 @@ Optional (`backend/src/aml.rs`): `none` until an owner or admin chooses `dpms` (
 the rate the money was worth (the payment's rate, else the document's). AED 55,000 is the threshold (MoE Circular
 08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3); 54,999 is under it. A card never counts; a cheque
 counts as cash. The means of an invoice's payment count by their code (10 cash, 20 and 21 cheque, 30 credit transfer, 48, 54
-and 55 card), and a payment recorded by matching a bank line or a cash float's entry counts as one entered by hand. A dealer counts cash from individuals, and cash or a wire from businesses; a broker counts cash and the
+and 55 card), and a payment recorded by matching a bank line, a cash float's entry or a cheque of the register counts as one entered by hand. A dealer counts cash from individuals, and cash or a wire from businesses; a broker counts cash and the
 virtual-asset part of a property deal (the deal's `property_cash` and `property_virtual_asset`, in AED).
 
 A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more is refused until the
 customer has identification under due diligence (`409 cdd_required`): an ID number for an individual, a trade licence
 for a business. The walk-in customer is nobody and is refused. A purchase (a bill or its payment) is recorded and can
-open a case, but is never refused: the seller's identification is kept outside the app. Movements of one contact
+open a case, but is never refused: the seller's identification is kept outside the app. It is recorded however it is
+entered: by hand, from a scanned document or a received e-invoice, an import, a bank line, a cheque, an approved expense
+claim (what an employee paid out of pocket counts as cash, as the claim does not say how), a recurring bill, or by the
+assistant. Movements of one contact
 within 30 days (or the window set) are linked: when they reach the threshold, one case opens, due 14 days after the
 movement that reached it, and the linked movements join it. The order they are recorded in does not matter: a receipt
-recorded late, dated before others already recorded, links with them too. A movement without a contact is never
-linked to another. A payment removed or replaced before it joined a case leaves the window; a deal edited before it
-joined a case takes its new amount.
+recorded late, dated before others already recorded, links with them too, and brings an open case's due date forward when
+it shows that the threshold was reached earlier (a case already filed keeps its date). A movement without a contact is
+never linked to another. Until it joins a case, a movement follows the record it comes from: a payment removed or
+replaced, a purchase or a deal deleted, and a deal's cash or virtual assets set to zero leave the window; an edited one
+counts with its new amount and contact; a purchase entered again as its corrected copy counts once. One in a case stays as
+it was: it is what the case was opened on.
 
 Simultaneous receipts for the same contact and report type join one open case. Reopening an older case
 while another is open for that contact and type returns `409 case_open`. Adding evidence preserves the

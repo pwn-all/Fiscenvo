@@ -773,6 +773,20 @@ async fn guarantees_issued_and_received() {
             .await
             .unwrap();
     assert_eq!((due.map(|d| d.to_string()), reminded), (Some("2027-03-31".to_string()), None));
+    // Close to its expiry without a mail server: nothing is sent, and the reminder is not spent.
+    let near = "UPDATE bank_facilities SET expires_on = $2 WHERE id = $1";
+    let fid = uuid::Uuid::parse_str(&id).unwrap();
+    let in_ten = fiscenvo::invoices::today() + time::Duration::days(10);
+    sqlx::query(near).bind(fid).bind(in_ten).execute(&db).await.unwrap();
+    let unmailed = AppState::new(db.clone(), test_config(std::env::var("DATABASE_URL_TEST").unwrap()));
+    assert_eq!(fiscenvo::facilities::send_reminders(&unmailed).await.unwrap(), 0);
+    let spent: Option<time::Date> = sqlx::query_scalar("SELECT reminded_on FROM bank_facilities WHERE id = $1")
+        .bind(fid)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(spent, None);
+    sqlx::query(near).bind(fid).bind(due).execute(&db).await.unwrap();
     // 20,000 released: 30,000 still secured.
     let f = ceo.ok("POST", &events, Some(json!({ "kind": "released", "date": "2026-12-11", "amount": "20000" }))).await;
     assert_eq!(f["open_amount"], "30000");
