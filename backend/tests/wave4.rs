@@ -2443,6 +2443,11 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
         (closed["status"].as_str(), closed["reason"].as_str()),
         (Some("not_reportable"), Some("Transfer inside one group"))
     );
+    owner.ok("POST", &expenses, Some(buy(&deira, "D-4", "100", "cash"))).await;
+    assert_eq!(cases(&mut owner).await.len(), 3, "100 beside what was not to be reported");
     let (status, e) = owner.call("DELETE", &case, None).await;
     assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("aml_retained")), "kept like a filed one");
+    owner.ok("PUT", &case, Some(json!({ "status": "open" }))).await;
+    let (status, e) = owner.call("PUT", &case, Some(json!({ "status": "filed" }))).await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("evidence_required")), "a reason is no evidence");
 }

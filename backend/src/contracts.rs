@@ -373,7 +373,8 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
         e.add("invoice_ids", "too_many");
     }
     // A contract and its invoices are one customer's: a link made now is refused otherwise, one from before the contract
-    // became another customer's goes. So does one to a document deleted for good; one in the trash is back with its link.
+    // became another customer's goes. So does one to a document deleted for good; one in the trash is back with its link,
+    // unless the contract became another customer's meanwhile.
     let gone: Vec<Uuid> = sqlx::query_scalar(
         "SELECT x FROM unnest($2::uuid[]) x WHERE NOT EXISTS (SELECT 1 FROM invoices WHERE id = x AND company_id = $1) \
          AND NOT EXISTS (SELECT 1 FROM expenses WHERE id = x AND company_id = $1)",
@@ -388,7 +389,7 @@ async fn apply(st: &AppState, ctx: &CompanyCtx, d: &mut ContractData, t: TermsIn
             Ok(s) if d.customers(s.doc.input.customer_id) => kept.push(*id),
             Ok(_) if linked.contains(id) => {}
             Err(AppError::Api { code: "not_found", .. }) if linked.contains(id) => {
-                kept.extend((!gone.contains(id)).then_some(*id))
+                kept.extend((!gone.contains(id) && buyer == d.customer_id).then_some(*id))
             }
             Ok(_) => {
                 e.add("invoice_ids", "other_customer");

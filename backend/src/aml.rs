@@ -218,9 +218,9 @@ struct Amount {
 struct CaseData {
     evidence: Vec<String>,
     sources: Vec<String>,
-    /// Why it is not reported (`not_reportable`), as the member typed it.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    reason: Option<String>,
+    /// Why it is not reported, as a member typed it each time the case was closed so (`not_reportable`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    reasons: Vec<String>,
     /// End of a relationship or completion of an occasional transaction.
     ended_on: Option<String>,
     /// Latest account closure, completed inspection or investigation, or final judgment.
@@ -347,7 +347,8 @@ async fn link(
         Some(contact) => {
             let rows = sqlx::query(
                 "SELECT id, occurred_on, data FROM aml_events WHERE company_id = $1 AND contact_id = $2 \
-                 AND occurred_on >= $3 AND occurred_on <= $4 AND method NOT IN ('wire_local', 'cheque')",
+                 AND occurred_on >= $3 AND occurred_on <= $4 AND method NOT IN ('wire_local', 'cheque') \
+                 AND NOT EXISTS (SELECT 1 FROM aml_cases c WHERE c.id = case_id AND c.status = 'not_reportable')",
             )
             .bind(ctx.id)
             .bind(contact)
@@ -609,7 +610,8 @@ async fn list_cases(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Js
                     "report_kind": r.get::<String, _>("report_kind"), "status": r.get::<String, _>("status"),
                     "due_on": r.get::<Date, _>("due_on").to_string(), "goaml_ref": r.get::<Option<String>, _>("goaml_ref"),
                     "created_at": rfc3339(r.get("created_at")),
-                    "ended_on":data.ended_on, "last_action_on":data.last_action_on, "on_hold":data.on_hold, "reason": data.reason,
+                    "ended_on":data.ended_on, "last_action_on":data.last_action_on, "on_hold":data.on_hold,
+                    "reason": data.reasons.last().filter(|_| r.get::<&str, _>("status") == "not_reportable"),
                 }))
             })
             .collect::<AppResult<Vec<_>>>()?,
@@ -670,12 +672,8 @@ async fn update_case(
             e.text("reason", reason, 3, 2000);
             e.finish()?;
         }
-        // Why it was once not reported stays among the notes when it is opened again.
-        if s != status {
-            data.evidence.extend(data.reason.take());
-        }
         if s == "not_reportable" {
-            data.reason = Some(reason.to_string());
+            data.reasons.push(reason.to_string());
         }
         if s == "filed" && data.evidence.is_empty() {
             return Err(AppError::conflict("evidence_required", "A filed report needs its evidence"));

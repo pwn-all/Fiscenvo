@@ -425,8 +425,8 @@ it was: it is what the case was opened on.
 
 Simultaneous receipts for the same contact and report type join one open case. Reopening an older case
 while another is open for that contact and type returns `409 case_open`. Adding evidence preserves the
-latest status unless the reviewer explicitly changes it. A reason once given stays among the notes when the case is
-opened again.
+latest status unless the reviewer explicitly changes it. A reason once given stays with the case when it is
+opened again. The movements of a case closed as not reportable count towards no other one.
 
 Filing a case needs an evidence note (`409 evidence_required`). The goAML reference is kept. A case can also be closed as
 not reportable (`status: "not_reportable"`) with a reason the member types (`reason`, `422 reason: required`); it is kept as a

@@ -298,6 +298,13 @@ async fn contracts_files_terms_and_reminders() {
         assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "a link made now: {err}");
     }
 
+    // The contract becomes Palm's while a draft for its former customer is in the trash: restored, that is not Palm's.
+    let draft = ceo.ok("POST", &format!("{base}/invoices"), Some(bill(&json!(customer)))).await["id"].clone();
+    ceo.ok("PUT", &path, Some(json!({ "invoice_ids": [draft] }))).await;
+    ceo.ok("DELETE", &format!("{base}/invoices/{}", draft.as_str().unwrap()), None).await;
+    assert_eq!(ceo.ok("PUT", &path, Some(json!({ "customer_id": palm }))).await["invoice_ids"], json!([]));
+    ceo.ok("PUT", &path, Some(json!({ "customer_id": customer, "invoice_ids": [invoice_id] }))).await;
+
     // --- One that renews by itself runs on by its own length, its reminders too -------------------------
     let year = time::OffsetDateTime::now_utc().to_offset(time::macros::offset!(+4)).year();
     let auto = json!({ "file": data_url, "filename": "care.pdf", "customer_id": customer, "title": "Maintenance",
