@@ -1978,7 +1978,7 @@ async fn an_assistants_link_keeps_to_the_limit_and_the_folders() {
 /// under the current file. Two signers of one version get a copy each; ending the open requests closes their links.
 #[tokio::test]
 async fn a_signature_on_a_replaced_version_never_becomes_the_file() {
-    let Some((_db, mut owner, base)) = file_store().await else { return };
+    let Some((db, mut owner, base)) = file_store().await else { return };
     let (first, mut second) = (tiny_pdf(), tiny_pdf());
     second.extend(b"% price corrected\n");
     let pdf = |name: &str, bytes: &[u8]| json!({ "filename": name, "file": data_url("application/pdf", bytes) });
@@ -2028,4 +2028,74 @@ async fn a_signature_on_a_replaced_version_never_becomes_the_file() {
     }
     let f = owner.ok("GET", &format!("{base}/{}", sid(&nda)), None).await;
     assert_eq!(history(&f), ["nda (signed by Two).pdf", "nda (signed by One).pdf", "nda.pdf"]);
+
+    // Both versions of a lease are six years old and kept for five; the first is signed today: kept five more years, also
+    // in a company restored from its backup, where the signature link is not.
+    let years = json!({ "name": "Leases", "retention_years": 5 });
+    let folder = sid(&owner.ok("POST", &format!("{base}/folders"), Some(years)).await);
+    let mut lease = pdf("lease.pdf", &first);
+    lease["folder_id"] = json!(folder);
+    let lease = owner.ok("POST", &base, Some(lease)).await;
+    let path = format!("{base}/{}", sid(&lease));
+    let ann = ask(&mut owner, &lease, "Ann").await;
+    owner.ok("POST", &format!("{path}/versions"), Some(pdf("lease v2.pdf", &second))).await;
+    for old in [
+        "UPDATE files SET created_at = created_at - interval '6 years' WHERE id = $1::uuid",
+        "UPDATE file_versions SET created_at = created_at - interval '6 years' WHERE file_id = $1::uuid",
+    ] {
+        sqlx::query(old).bind(sid(&lease)).execute(&db).await.unwrap();
+    }
+    assert_eq!(accept(&owner, &ann, "Ann", &first).await, StatusCode::OK);
+    owner.ok("GET", &links, None).await;
+    let until = json!(format!("{}-12-31", fiscenvo::invoices::today().year() + 5));
+    let f = owner.ok("GET", &path, None).await;
+    assert_eq!((history(&f)[0].as_str(), &f["keep_until"]), ("lease v2.pdf", &until));
+    let profile = json!({ "legal_name": "Falcon Copy LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "2",
+        "legal_id_authority": "DET", "vat_registered": false,
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let copy = owner.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let copy = format!("/api/companies/{}", sid(&copy["company"]));
+    common::backup_into(&mut owner, base.trim_end_matches("/files"), &copy, PW).await;
+    let restored = owner.ok("GET", &format!("{copy}/files"), None).await;
+    let list = restored.as_array().or(restored["files"].as_array()).unwrap();
+    let lease = list.iter().find(|f| f["name"] == "lease.pdf").unwrap();
+    assert_eq!(lease["keep_until"], until, "{lease}");
+}
+
+/// The file is replaced while a signature request on it is being made: the text somebody read is asked for no more.
+#[tokio::test]
+async fn a_request_overtaken_by_a_new_version_is_refused() {
+    let Some((db, mut owner, base)) = file_store().await else { return };
+    let deed = json!({ "filename": "deed.pdf", "file": data_url("application/pdf", &tiny_pdf()) });
+    let deed = owner.ok("POST", &base, Some(deed)).await;
+    let path = format!("{base}/{}", sid(&deed));
+    let ask = json!({ "version_id": deed["version_id"], "name": "Ann", "send": false });
+    let mut hold = db.begin().await.unwrap();
+    sqlx::query("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))")
+        .bind(format!("tax-archive:{}", base.split('/').nth(3).unwrap()))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    let request = format!("{path}/signature");
+    let ((status, e), ()) = tokio::join!(owner.call("POST", &request, Some(ask)), async {
+        common::wait_behind(&db, holder, 1).await;
+        sqlx::query(
+            "INSERT INTO file_versions (id, file_id, company_id, mime, size, file_enc, data, created_at) \
+             SELECT gen_random_uuid(), file_id, company_id, mime, size, file_enc, data, now() + interval '1 second' \
+             FROM file_versions WHERE file_id = $1::uuid",
+        )
+        .bind(sid(&deed))
+        .execute(&mut *hold)
+        .await
+        .unwrap();
+        hold.commit().await.unwrap();
+    });
+    assert_eq!((status, e["error"].as_str()), (StatusCode::CONFLICT, Some("version_changed")), "{e}");
+    let open: i64 = sqlx::query_scalar("SELECT count(*) FROM file_links WHERE file_id = $1::uuid")
+        .bind(sid(&deed))
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(open, 0);
 }

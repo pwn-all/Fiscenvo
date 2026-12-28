@@ -1534,7 +1534,8 @@ async fn a_misbehaving_feed_loses_and_doubles_nothing() {
     assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 0);
 }
 
-/// The purchase booked from a received e-invoice was deleted: the invoice can be booked again, once.
+/// The purchase booked from a received e-invoice was deleted: the invoice can be booked again, once, also after the deleted
+/// one left the trash for good; and a deleted one comes back only while no other has the invoice.
 #[tokio::test]
 async fn a_received_invoice_whose_purchase_was_deleted_is_booked_again() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -1542,7 +1543,8 @@ async fn a_received_invoice_whose_purchase_was_deleted_is_booked_again() {
         return;
     };
     fiscenvo::db::migrate(&url).await.unwrap();
-    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("again-{run}@inbound.ae"), "correct horse battery staple").await;
@@ -1559,4 +1561,19 @@ async fn a_received_invoice_whose_purchase_was_deleted_is_booked_again() {
     let second = ceo.ok("POST", &format!("{path}/convert"), Some(json!({}))).await["expense"]["id"].clone();
     assert_ne!(first, second);
     assert_eq!(ceo.call("POST", &format!("{path}/convert"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+    let restore = |id: &Value| format!("{buyer}/trash/expense/{}/restore", id.as_str().unwrap());
+    let sure = json!({ "allow_duplicate": true });
+    let (code, e) = ceo.call("POST", &restore(&first), Some(sure.clone())).await;
+    assert_eq!((code, e["error"].as_str()), (StatusCode::CONFLICT, Some("document_used")), "{e}");
+
+    // The second one is purged, as one that never reached the books is after 30 days.
+    ceo.ok("DELETE", &format!("{buyer}/expenses/{}", second.as_str().unwrap()), None).await;
+    sqlx::query("DELETE FROM expenses WHERE id = $1::uuid").bind(second.as_str().unwrap()).execute(&db).await.unwrap();
+    assert_eq!(status(&mut ceo).await, "ready");
+    let third = ceo.ok("POST", &format!("{path}/convert"), Some(json!({}))).await["expense"]["id"].clone();
+    ceo.ok("DELETE", &format!("{buyer}/expenses/{}", third.as_str().unwrap()), None).await;
+    ceo.ok("POST", &restore(&first), Some(sure.clone())).await;
+    assert_eq!(ceo.ok("GET", &path, None).await["expense_id"], first, "it is the first one's again");
+    let (code, e) = ceo.call("POST", &restore(&third), Some(sure)).await;
+    assert_eq!((code, e["error"].as_str()), (StatusCode::CONFLICT, Some("document_used")), "{e}");
 }

@@ -209,7 +209,10 @@ Texts take placeholders: `{number}`, `{name}`, `{title}`, `{status}`, `{totals.d
 `{cf.<key>}`, `{company}` (any path of the record); `{{` and `}}` are braces. Members receiving an email
 or a notice must be able to see the record's area and the areas it shows (a delivery note: inventory too; a
 payment batch: the bank), checked when saved and again at each run, and the record itself (a file: its
-folder). A notice stays in the bell only while its member still sees its record.
+folder). So must the member a task is given to: its title can quote the record, an employee's pay for example. A notice
+stays in the bell, and a task in the lists, the bell, the trash and the assistant's answers, only for members who still see
+the record; a task cannot be handed to anybody else. When nobody named can receive a notice, an email or a task, the action
+fails (`no_recipients`) and is tried again like any other.
 
 ### When rules run
 
@@ -242,13 +245,16 @@ scope (they email customers and call webhooks).
 - **Once**: each change queues its event once (a status reached, an answer applied, a request's first
   file); time-based events run once per record (overdue, invoice due) or at most weekly per record. A run that failed
   counts only for the actions it did: the next day the rule goes on with the rest (the letter the mail server refused),
-  and what was done is not done again.
+  and what was done is not done again. A run that has begun finishes although its own actions changed a field its
+  conditions name; every other condition, and all of them for a run that did nothing yet, is asked again. A daily or
+  weekly rule starts from its first action on a record that meets all conditions.
 - **Floods**: a company runs at most 100 rules an hour (`skipped: rate_limited`), sends at most 200
   rule emails an hour, keeps at most 1,000 waiting events, and has at most 50 rules.
 - A failed action stops the rule's remaining actions (`failed` with the code); the other rules go on. An email that
   reached some of its recipients counts as done and is logged `failed: partly_sent`.
 - A member or webhook a rule names is checked when chosen: a rule that names a member who left can still be edited, and
-  they receive nothing.
+  they receive nothing. The name is kept for the same kind of action only: to give them a task instead of a notice is a new
+  choice.
 
 ### Run log and test
 

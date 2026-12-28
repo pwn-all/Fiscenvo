@@ -302,7 +302,7 @@ fn event_areas(event: &str) -> &'static [Area] {
 /// access whose role and access reach it (its area, the areas it shows and those `event` reads) and, given
 /// `record` and the context of this run, that record (a file's folder: `custom_fields::visible`). Returns
 /// (user id, email).
-async fn audience(
+pub(crate) async fn audience(
     st: &AppState,
     company: Uuid,
     o: &Object,
@@ -379,9 +379,11 @@ async fn is_member(st: &AppState, company: Uuid, user: Uuid) -> AppResult<bool> 
 
 /// Checks a definition, and that the member saving it reaches what it reads and changes. `old`: the rule an edit changes.
 pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef, old: Option<&RuleDef>) -> AppResult<()> {
-    let had = || old.iter().flat_map(|o| o.actions.iter());
-    let held: Vec<Uuid> = had().flat_map(|a| a.members.iter().copied().chain(a.member).chain(a.endpoint)).collect();
-    let new_refs = |id: Option<Uuid>| crate::validate::new_refs(id, held.iter().copied());
+    // Kept for the same purpose only: who was told by a notice is chosen anew to be given a task.
+    let held = |kind: &str| -> Vec<Uuid> {
+        let had = old.iter().flat_map(|o| o.actions.iter()).filter(|a| a.kind == kind);
+        had.flat_map(|a| a.members.iter().copied().chain(a.member).chain(a.endpoint)).collect()
+    };
     let mut e = Errors::default();
     d.name = d.name.trim().to_string();
     e.text("name", &d.name, 1, 100);
@@ -453,6 +455,8 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef, old: Option
         };
         a.members.sort();
         a.members.dedup();
+        let held = held(&a.kind);
+        let new_refs = |id: Option<Uuid>| crate::validate::new_refs(id, held.iter().copied());
         let members_needed = match a.kind.as_str() {
             "email" => {
                 match a.to.as_deref() {
@@ -480,7 +484,7 @@ pub async fn check(st: &AppState, ctx: &CompanyCtx, d: &mut RuleDef, old: Option
                     e.add(format!("{p}days"), "out_of_range");
                 }
                 for m in new_refs(a.member) {
-                    if !is_member(st, ctx.id, m).await? {
+                    if audience(st, ctx.id, o, &d.event, &[m], None).await?.is_empty() {
                         e.add(format!("{p}member"), "invalid");
                     }
                 }
@@ -742,6 +746,23 @@ impl Last {
     }
 }
 
+/// The conditions a run that goes on at action `start` still has to meet: not those on a field its own actions set before.
+fn asked(def: &RuleDef, start: usize) -> Vec<Cond> {
+    let own = |field: &str| {
+        def.actions[..start].iter().any(|a| match (a.kind.as_str(), a.field.as_deref()) {
+            ("set_field", Some("stage")) if def.object == "deal" => {
+                ["stage", "closed_at"].contains(&field) || field.starts_with("history")
+            }
+            ("assign_owner", None) => field == "owner_id",
+            ("set_field" | "add_tag" | "assign_owner", Some(key)) => {
+                [format!("cf.{key}"), format!("custom_fields.{key}")].iter().any(|own| own == field)
+            }
+            _ => false,
+        })
+    };
+    def.conditions.iter().filter(|c| !own(&c.field)).cloned().collect()
+}
+
 /// Runs one rule on one record (its id, from a scheduled scan its JSON already loaded, and the first action to do):
 /// guards, the saver's authority, conditions, then each action in order (the first failure stops the rest). Logged
 /// unless the conditions did not hold.
@@ -788,7 +809,7 @@ async fn run(
             Err(_) => return Ok(()), // deleted meanwhile, or out of the saver's sight
         },
     };
-    if !matches(&rec, &rule.def.conditions) {
+    if !matches(&rec, &asked(&rule.def, start)) {
         return Ok(());
     }
     if st.guard.hit(&format!("automation-runs:{}", visitor.id), MAX_RUNS, 3600).await.is_err() {
@@ -931,6 +952,9 @@ async fn act(
             let to = audience(st, actor.id, o, &rule.def.event, &a.members, Some((actor, id)))
                 .await
                 .map_err(|_| "failed")?;
+            if to.is_empty() {
+                return Err("no_recipients");
+            }
             let mut tx = actor.begin(&st.db).await.map_err(|_| "failed")?;
             for (user, _) in to {
                 let nid = Uuid::now_v7();
@@ -955,12 +979,19 @@ async fn act(
             actor.need(Area::Crm, true).map_err(|_| "access")?;
             let name = company().await?.display_name().to_string();
             let due = crate::invoices::today() + Duration::days(i64::from(a.days.unwrap_or(0)));
+            // As a notice: only somebody who may read the record it speaks of.
+            let assignee = a.member.or(rule.created_by).ok_or("no_recipients")?;
+            let reach = audience(st, actor.id, o, &rule.def.event, &[assignee], Some((actor, id))).await;
+            if reach.map_err(|_| "failed")?.is_empty() {
+                return Err("no_recipients");
+            }
             let req = crate::crm::TaskIn {
                 title: render(text, rec, &name).chars().take(300).collect(),
                 due_date: Some(due.to_string()),
-                assignee_id: a.member.or(rule.created_by),
+                assignee_id: Some(assignee),
                 customer_id: customer_of(o, rec),
                 deal_id: (o.key == "deal").then_some(id),
+                about: Some(crate::crm::About { object: o.key.into(), record: id }),
                 ..Default::default()
             };
             crate::crm::insert_task(st, actor, req).await.map(|_| ()).map_err(|_| "task_failed")
@@ -1083,27 +1114,35 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let last: HashMap<Uuid, Last> =
             last.into_iter().map(|(id, created_at, ok, actions)| (id, Last { created_at, ok, actions })).collect();
         // Overdue, invoice due: once per record; the other conditions at most weekly per record. A run that failed is
-        // none of these: what it left undone is tried again the next day.
+        // none of these: what it left undone is tried again the next day, a daily or weekly rule's on its next one.
         let week_ago = time::OffsetDateTime::now_utc() - Duration::days(7);
         let once = ONCE.contains(&rule.def.event.as_str());
         let each_day = ["daily", "weekly"].contains(&rule.def.event.as_str());
-        let latest = |id: Uuid| last.get(&id).filter(|l| !each_day && (once || l.created_at > week_ago));
+        let latest = |id: Uuid| last.get(&id).filter(|l| each_day || once || l.created_at > week_ago);
         let resume = |id: Uuid| latest(id).and_then(|l| l.resume(rule.def.actions.len()));
         let done = |id: Uuid| latest(id).is_some() && resume(id).is_none();
-        let mut candidates: Vec<&Value> = cache[o.key]
+        // The action to begin with, for a record that meets the conditions: a daily rule's day starts from the first one.
+        let start = |r: &Value| {
+            let n = resume(record_id(r)).unwrap_or(0);
+            if each_day && matches(r, &rule.def.conditions) {
+                return Some(0);
+            }
+            matches(r, &asked(&rule.def, n)).then_some(n)
+        };
+        let mut candidates: Vec<(&Value, usize)> = cache[o.key]
             .iter()
             .filter(|r| match rule.def.event.as_str() {
                 "daily" | "weekly" => true,
                 event => applies(&rule.def, event, r, &due) && !done(record_id(r)),
             })
-            .filter(|r| matches(r, &rule.def.conditions))
+            .filter_map(|r| start(r).map(|n| (r, n)))
             .collect();
         // Records acted on least recently first (never first): beyond `MAX_SCHEDULED` the rest get their turn.
-        candidates.sort_by_key(|r| last.get(&record_id(r)).map(|l| l.created_at));
+        candidates.sort_by_key(|(r, _)| last.get(&record_id(r)).map(|l| l.created_at));
         // Files in folders the rule's saver sees, whoever's visit runs it (`run` checks again).
         let actor = authority(st, ctx, rule).await?.ok();
         let mut picked = Vec::new();
-        for r in candidates {
+        for (r, start) in candidates {
             if picked.len() == MAX_SCHEDULED {
                 break;
             }
@@ -1112,10 +1151,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             {
                 continue;
             }
-            picked.push(r);
+            picked.push((r, start));
         }
-        for r in picked {
-            let start = resume(record_id(r)).unwrap_or(0);
+        for (r, start) in picked {
             run(st, ctx, rule, (record_id(r), Some(r), start), &rule.def.event, &[], &mut tally).await?;
         }
     }
@@ -1443,6 +1481,23 @@ mod tests {
         assert_eq!(last(false, 1).resume(2), Some(1), "the letter went, the task did not: the task only");
         assert_eq!(last(false, 2).resume(2), None, "every action done, one of them for some of its addresses only");
         assert_eq!(last(true, 2).resume(2), None);
+    }
+
+    #[test]
+    fn a_run_that_began_is_not_stopped_by_what_it_set_itself() {
+        let chase = Cond { field: "cf.chase".into(), op: "empty".into(), value: None };
+        let def = RuleDef {
+            conditions: vec![chase, c("status", "eq", json!("issued"))],
+            actions: vec![
+                Action { kind: "set_field".into(), field: Some("chase".into()), ..Default::default() },
+                Action { kind: "email".into(), ..Default::default() },
+            ],
+            ..Default::default()
+        };
+        let rec = |status: &str| json!({ "status": status, "custom_fields": { "chase": "started" } });
+        assert!(!matches(&rec("issued"), &asked(&def, 0)), "not begun: every condition is asked");
+        assert!(matches(&rec("issued"), &asked(&def, 1)), "its own first action filled the field");
+        assert!(!matches(&rec("cancelled"), &asked(&def, 1)), "what somebody else changed still counts");
     }
 
     #[test]

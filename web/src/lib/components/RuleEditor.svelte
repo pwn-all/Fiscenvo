@@ -269,7 +269,7 @@
 					{:else if a.kind === 'task'}
 						<Field id="rl-a{i}-text" label={t('rl.task_title')} bind:value={a.text} maxlength={300} dir="auto" hint={t('rl.placeholders')} error={err(`${p}text`)} />
 						<div class="grid c2">
-							<Field id="rl-a{i}-member" label={t('rl.assignee')} bind:value={a.member} options={[{ value: '', label: t('rl.assignee_default') }, ...memberOpts]} error={err(`${p}member`)} />
+							<Field id="rl-a{i}-member" label={t('rl.assignee')} bind:value={a.member} options={[{ value: '', label: t('rl.assignee_default') }, ...memberOpts]} hint={t('rl.members_hint')} error={err(`${p}member`)} />
 							<Field id="rl-a{i}-days" label={t('rl.due_in')} type="number" min="0" max="365" bind:value={a.days} error={err(`${p}days`)} />
 						</div>
 					{:else if a.kind === 'set_field'}

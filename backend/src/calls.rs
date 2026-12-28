@@ -1342,7 +1342,7 @@ async fn call_tool(
                 assignee_id: None,
                 customer_id: Some(live.customer),
                 deal_id: None,
-                done: None,
+                ..Default::default()
             };
             crm::insert_task(st, ctx, task).await?;
             if live.outcome.is_none() {
@@ -1373,7 +1373,7 @@ async fn call_tool(
                 assignee_id: None,
                 customer_id: Some(live.customer),
                 deal_id: None,
-                done: None,
+                ..Default::default()
             };
             crm::insert_task(st, ctx, task).await?;
             live.outcome = Some("promise_to_pay".into());

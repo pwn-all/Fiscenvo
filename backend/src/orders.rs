@@ -4012,7 +4012,12 @@ pub const TOOLS: &[Tool] = &[
         description: "Turn an open quote into a draft sales order (by quote id or number, e.g. QUO-00003).",
         access: Access::Write,
         min_role: Role::Accountant,
-        schema: || obj(json!({ "quote": { "type": "string" } }), &["quote"]),
+        schema: || {
+            obj(
+                json!({ "quote": { "type": "string" }, "another": { "type": "boolean", "description": "true only after the user confirmed a further document for a sale that has an invoice or a sales order already" } }),
+                &["quote"],
+            )
+        },
     },
     Tool {
         name: "deliver_sales_order",
@@ -4140,7 +4145,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                     .find(|r| r.get::<Uuid, _>("id").to_string() == key || r.get::<String, _>("number").eq_ignore_ascii_case(&key))
                     .map(|r| r.get::<Uuid, _>("id"))
                     .ok_or_else(AppError::not_found)?;
-                let (_, id) = crate::sales::convert_to_order(st, ctx, q).await?;
+                let (_, id) = crate::sales::convert_to_order(st, ctx, q, input["another"] == json!(true)).await?;
                 let o = load_order(st, ctx, id).await?;
                 Ok((json!({ "sales_order": { "id": id, "number": o.number } }), card(format!("Sales order {} from the quote", o.number), format!("{base}/orders/{id}"))))
             }

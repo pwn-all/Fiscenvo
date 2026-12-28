@@ -500,8 +500,8 @@ async fn set_quote_status(
 
 /// Marks an open quote converted and makes its invoice draft or (`order`) its sales order in the same write
 /// over the version read: two clicks never make two documents, and nothing is left half done. Returns the
-/// quote and the new document's id.
-async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> AppResult<(Quote, Uuid)> {
+/// quote and the new document's id. `another`: the user confirmed a further document for its deal (`crm::hold_deal_of`).
+async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool, another: bool) -> AppResult<(Quote, Uuid)> {
     ctx.require(Role::Accountant)?;
     let mut q = load_quote(st, ctx, id).await?;
     if !["draft", "sent", "accepted"].contains(&q.status.as_str()) {
@@ -518,6 +518,7 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> A
     } else {
         invoices::insert_generated(st, ctx, &mut tx, input, Some(&q.doc.input.issue_date)).await?
     };
+    crate::crm::hold_deal_of(&mut tx, ctx, id, another).await?;
     q.status = "converted".into();
     q.invoice_id = (!order).then_some(made);
     q.doc.converted_at = Some(now());
@@ -549,26 +550,34 @@ async fn take_quote(st: &AppState, ctx: &CompanyCtx, id: Uuid, order: bool) -> A
 }
 
 /// Turns a quote into an invoice draft (issue date today) and links the two.
-pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Stored)> {
-    let (q, inv) = take_quote(st, ctx, id, false).await?;
+pub async fn convert(st: &AppState, ctx: &CompanyCtx, id: Uuid, another: bool) -> AppResult<(Value, Stored)> {
+    let (q, inv) = take_quote(st, ctx, id, false, another).await?;
     let inv = invoices::load(st, ctx, inv).await?;
     ctx.audit(&st.db, "invoice.draft_created", json!({ "invoice_id": inv.id, "kind": inv.kind })).await;
     Ok((quote_json(st, ctx, &q).await?, inv))
 }
 
 /// Turns a quote into a draft sales order (docs/SALES-ORDERS.md); returns the quote and the order's id.
-pub async fn convert_to_order(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<(Value, Uuid)> {
-    let (q, order) = take_quote(st, ctx, id, true).await?;
+pub async fn convert_to_order(st: &AppState, ctx: &CompanyCtx, id: Uuid, another: bool) -> AppResult<(Value, Uuid)> {
+    let (q, order) = take_quote(st, ctx, id, true, another).await?;
     crate::orders::created(st, ctx, order).await;
     Ok((quote_json(st, ctx, &q).await?, order))
+}
+
+#[derive(Deserialize, Default)]
+#[serde(default)]
+struct ConvertIn {
+    /// The user confirmed a further document for a deal that has an invoice or a sales order already.
+    another: bool,
 }
 
 async fn convert_quote_to_order(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(req): v::InputOr<ConvertIn>,
 ) -> AppResult<Json<Value>> {
-    let (quote, order) = convert_to_order(&st, &ctx, id).await?;
+    let (quote, order) = convert_to_order(&st, &ctx, id, req.another).await?;
     Ok(Json(json!({ "quote": quote, "order_id": order })))
 }
 
@@ -576,8 +585,9 @@ async fn convert_quote(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(req): v::InputOr<ConvertIn>,
 ) -> AppResult<Json<Value>> {
-    let (quote, inv) = convert(&st, &ctx, id).await?;
+    let (quote, inv) = convert(&st, &ctx, id, req.another).await?;
     Ok(Json(json!({ "quote": quote, "invoice_id": inv.id })))
 }
 
@@ -4141,7 +4151,12 @@ pub const TOOLS: &[Tool] = &[
         description: "Turn a quote into an invoice draft dated today (by quote id or number, e.g. QUO-00003).",
         access: Access::Write,
         min_role: Role::Accountant,
-        schema: || obj(json!({ "quote": { "type": "string" } }), &["quote"]),
+        schema: || {
+            obj(
+                json!({ "quote": { "type": "string" }, "another": { "type": "boolean", "description": "true only after the user confirmed a further document for a sale that has an invoice or a sales order already" } }),
+                &["quote"],
+            )
+        },
     },
     Tool {
         name: "send_invoice_email",
@@ -4412,7 +4427,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             }
             "convert_quote_to_invoice" => {
                 let q = find_quote(st, ctx, &text(input, "quote").unwrap_or_default()).await?;
-                let (_, inv) = convert(st, ctx, q.id).await?;
+                let (_, inv) = convert(st, ctx, q.id, input["another"] == json!(true)).await?;
                 Ok((
                     json!({ "invoice_draft": { "id": inv.id, "from_quote": q.number } }),
                     card(format!("Invoice draft from quote {}", q.number), format!("{base}/invoices/{}", inv.id)),

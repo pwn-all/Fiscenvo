@@ -285,7 +285,8 @@ issued it** (`person.id_country`, a code or an English name): the same number fr
 under one number need it (`422 people.N.id_country: required`); a number saved without it matches the same name only.
 Entries without an ID match by type and name; when one ID is given for that name, they are the person with that ID, directly
 and through companies. When two IDs stand under the name, the register asks which one an entry without an ID is
-(`422 …id_number: required`).
+(`422 …id_number: required`). What one entry says of the document and the other leaves out is joined: the number here, its
+country of issue there. Two countries for one document are a conflict to correct.
 Supply IDs for namesakes and check earlier entries when adding or renewing a document. The number remains in
 the sealed register and is omitted from related-party suggestions.
 
@@ -314,7 +315,7 @@ residence or address for notices, travel document or identity card number, count
 basis of ownership and dates acquired and ceased. **Owner details** collects the personal fields. Each new
 beneficial-owner snapshot retains the details from direct holdings, legal-person chains or represented owners.
 Consecutive periods with the same beneficial owner count as continuous, including when a direct owner becomes an
-indirect one. Enter the actual start of ownership when recording history.
+indirect one; the owners of each period are worked out from its shareholders. Enter the actual start of ownership when recording history.
 
 Older records can be incomplete. A missing field or conflicting particulars for the same person must be resolved
 before filing. The register combines holdings by ID number and country of issue, and by name only for entries without one (above), so give
@@ -331,7 +332,8 @@ counts a change in the direct or the indirect ownership); the part of a company'
 stays with that company. Exactly 50% keeps the losses; 49.99% forfeits them (warning `losses_forfeited_continuity`).
 Holders are followed by ID number; an entry saved without one is the holder of the same type and name with a number
 (adding a passport number later is no change of persons), unless two numbered holders share that name. An entry corrected
-on the day it started never counted. When the answer depends on whether two names under one number, without its country of
+on the day it started never counted, nor does one that starts after the period: a later holder of the same name changes no
+earlier year. When the answer depends on whether two names under one number, without its country of
 issue, are one person, the register does not decide: the return's own answer does.
 The register decides only when it covers that first day and the return has no answer of its own: the box "the same
 business continues" (Article 39(1)(b), a judgement only the user can make) wins when ticked or unticked (when it says
@@ -357,7 +359,8 @@ lines are not flagged on import (they post nothing until reconciled, and a provi
 transaction), nor are sales at the till (the register session is counted and closed). The queue shows only the record
 kinds whose area the member's role and restrictions reach (payroll runs: owners and admins). A note is sealed; a
 mention gives that member a task. Marking an item reviewed records who and when. When the amounts, tax, party, dates,
-category, account, lease, capitalisation or connected-person mark of a reviewed document change afterwards, whoever or whatever changes them, it needs review again and keeps its notes; a
+category, account, asset class, lease, capitalisation, way of payment or connected-person mark of a reviewed document, or the
+split of a bank line, its VAT treatment or a match's written-off difference, change afterwards, whoever or whatever changes them, it needs review again and keeps its notes; a
 payment, a bank match, a file, a tag or a note does not reopen it. A record in the trash is not in the queue or its count
 and is back when it is restored; purging it removes the flag.
 Concurrent notes are appended in turn. Adding a note preserves a completed review.

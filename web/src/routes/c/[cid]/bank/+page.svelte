@@ -289,8 +289,9 @@
 	async function applyRules() {
 		busy = true;
 		try {
-			const r = await post<{ rules: number; expenses: number; invoices: number }>(`${api}/rules/apply`);
+			const r = await post<{ rules: number; expenses: number; invoices: number; refused?: unknown[] }>(`${api}/rules/apply`);
 			toast(t('bank.rules_applied', { rules: r.rules ?? 0, expenses: r.expenses ?? 0, invoices: r.invoices ?? 0 }));
+			if (r.refused?.length) toast(t('bank.rules_refused', { n: r.refused.length }), 'err');
 			loadOverview();
 			loadTxs();
 		} catch (err) {

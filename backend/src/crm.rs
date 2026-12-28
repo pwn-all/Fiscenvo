@@ -127,6 +127,26 @@ pub struct TaskData {
     pub deal_id: Option<Uuid>,
     /// Where an imported task came from ("pipedrive:task:activity:42").
     pub source: Option<String>,
+    /// Made by an automation rule: the record its title may quote. Only who may read that record sees the task.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub about: Option<About>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct About {
+    /// A key of `custom_fields::OBJECTS`.
+    pub object: String,
+    pub record: Uuid,
+}
+
+/// This member may read the record the task speaks of (`TaskData::about`), as for a rule's bell notice.
+pub(crate) async fn may_see_task(st: &AppState, ctx: &CompanyCtx, t: &TaskData) -> AppResult<bool> {
+    use crate::custom_fields as cf;
+    let Some(about) = &t.about else { return Ok(true) };
+    match cf::object_of(&about.object).filter(|o| cf::allowed(ctx, o, false).is_ok()) {
+        Some(o) => cf::visible(st, ctx, o, about.record, false).await,
+        None => Ok(false),
+    }
 }
 
 struct Deal {
@@ -311,8 +331,8 @@ async fn load_tasks(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Task>> {
     tasks_where(st, ctx, None, None).await
 }
 
-/// Tasks, the soonest due first (on one day the timed ones, then those due any time that day); only those
-/// assigned to `user`, and only open ones due by `due_by`, when given. Filtered before anything is unsealed.
+/// Tasks this member may see (`may_see_task`), the soonest due first (on one day the timed ones, then those due any time
+/// that day); only those assigned to `user`, and only open ones due by `due_by`, when given.
 async fn tasks_where(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -330,20 +350,24 @@ async fn tasks_where(
     .bind(due_by)
     .fetch_all(&st.db)
     .await?;
-    rows.iter()
-        .map(|r| {
-            let id: Uuid = r.get("id");
-            Ok(Task {
-                id,
-                assignee_id: r.get("assignee_id"),
-                due_date: r.get("due_date"),
-                due_at: r.get("due_at"),
-                done: r.get("done"),
-                data: open_doc(&ctx.dek, "crm_tasks", id, r.get::<Vec<u8>, _>("data").as_slice())?,
-                created_at: r.get("created_at"),
-            })
-        })
-        .collect()
+    let mut out = Vec::with_capacity(rows.len());
+    for r in &rows {
+        let id: Uuid = r.get("id");
+        let data: TaskData = open_doc(&ctx.dek, "crm_tasks", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+        if !may_see_task(st, ctx, &data).await? {
+            continue;
+        }
+        out.push(Task {
+            id,
+            assignee_id: r.get("assignee_id"),
+            due_date: r.get("due_date"),
+            due_at: r.get("due_at"),
+            done: r.get("done"),
+            data,
+            created_at: r.get("created_at"),
+        });
+    }
+    Ok(out)
 }
 
 /// User id → name of the owners, assignees and authors in `ids`, those who left the company too.
@@ -521,6 +545,8 @@ struct Around {
     settings: Settings,
     names: HashMap<Uuid, String>,
     customers: HashMap<Uuid, String>,
+    /// The invoices made from the deals that are not deleted.
+    live: Vec<Uuid>,
     /// What the deals' quotes became (`made_from_quotes`).
     made: Vec<Made>,
 }
@@ -532,7 +558,7 @@ struct Made {
 }
 
 /// The invoices and sales orders made from converted quotes, but for the deleted and cancelled ones.
-async fn made_from_quotes(st: &AppState, ctx: &CompanyCtx, quotes: &[Uuid]) -> AppResult<Vec<Made>> {
+async fn made_from_quotes(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, quotes: &[Uuid]) -> AppResult<Vec<Made>> {
     let rows = sqlx::query(
         "SELECT q.id AS quote, i.id, false AS made_order FROM quotes q JOIN invoices i ON i.id = q.invoice_id \
          WHERE q.company_id = $1 AND q.id = ANY($2) AND i.company_id = $1 AND i.deleted_at IS NULL \
@@ -541,9 +567,70 @@ async fn made_from_quotes(st: &AppState, ctx: &CompanyCtx, quotes: &[Uuid]) -> A
     )
     .bind(ctx.id)
     .bind(quotes)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
     Ok(rows.iter().map(|r| Made { quote: r.get("quote"), id: r.get("id"), order: r.get("made_order") }).collect())
+}
+
+async fn live_invoices(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    ids: impl Iterator<Item = Uuid>,
+) -> AppResult<Vec<Uuid>> {
+    Ok(sqlx::query_scalar("SELECT id FROM invoices WHERE company_id = $1 AND id = ANY($2) AND deleted_at IS NULL")
+        .bind(ctx.id)
+        .bind(ids.collect::<Vec<Uuid>>())
+        .fetch_all(db)
+        .await?)
+}
+
+/// `409 deal_invoiced` when the deal, whose row the caller holds, has a live invoice or sales order already: its own or
+/// one a quote of it but `quote` became.
+async fn ensure_not_invoiced(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    d: &DealData,
+    quote: Option<Uuid>,
+) -> AppResult<()> {
+    let others: Vec<Uuid> = d.quote_ids.iter().copied().filter(|q| Some(*q) != quote).collect();
+    if live_invoices(&mut *tx, ctx, d.invoice_ids.iter().copied()).await?.is_empty()
+        && made_from_quotes(tx, ctx, &others).await?.is_empty()
+    {
+        return Ok(());
+    }
+    Err(AppError::conflict(
+        "deal_invoiced",
+        "This sale already has an invoice or a sales order. Confirm to make another one",
+    ))
+}
+
+/// Before the quote of a deal becomes an invoice or a sales order: takes the deal's row, as `link_document` does, and
+/// refuses a further document unless it is confirmed (`another`). Called with the document made, not yet committed:
+/// both ways take their locks in one order.
+pub(crate) async fn hold_deal_of(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    quote: Uuid,
+    another: bool,
+) -> AppResult<()> {
+    let deals: Vec<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, data FROM crm_deals WHERE company_id = $1 AND deleted_at IS NULL ORDER BY id")
+            .bind(ctx.id)
+            .fetch_all(&mut *tx)
+            .await?;
+    for (id, data) in deals {
+        if !open_doc::<DealData>(&ctx.dek, "crm_deals", id, &data)?.quote_ids.contains(&quote) {
+            continue;
+        }
+        let locked: Option<Vec<u8>> =
+            sqlx::query_scalar("SELECT data FROM crm_deals WHERE id = $1 AND deleted_at IS NULL FOR UPDATE")
+                .bind(id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        let Some(data) = locked.filter(|_| !another) else { continue };
+        ensure_not_invoiced(tx, ctx, &open_doc(&ctx.dek, "crm_deals", id, &data)?, Some(quote)).await?;
+    }
+    Ok(())
 }
 
 async fn around(st: &AppState, ctx: &CompanyCtx, deals: &[Deal]) -> AppResult<Around> {
@@ -554,12 +641,13 @@ async fn around(st: &AppState, ctx: &CompanyCtx, deals: &[Deal]) -> AppResult<Ar
         settings: settings(st, ctx).await?,
         names: names_of(st, deals.iter().flat_map(people).collect()).await?,
         customers: customer_names(st, ctx).await?,
-        made: made_from_quotes(st, ctx, &quotes).await?,
+        live: live_invoices(&st.db, ctx, deals.iter().flat_map(|d| d.data.invoice_ids.iter().copied())).await?,
+        made: made_from_quotes(&st.db, ctx, &quotes).await?,
     })
 }
 
 fn deal_json(d: &Deal, around: &Around) -> Value {
-    let Around { settings: s, names, customers, made } = around;
+    let Around { settings: s, names, customers, live, made } = around;
     let stage = s.stages.iter().find(|x| x.id == d.data.stage);
     let probability = d.data.probability.or(stage.map(|x| x.probability)).unwrap_or(0);
     let mut out = serde_json::to_value(&d.data).expect("deal serialises");
@@ -582,7 +670,8 @@ fn deal_json(d: &Deal, around: &Around) -> Value {
     let of_quotes = |order: bool| {
         made.iter().filter(move |m| m.order == order && d.data.quote_ids.contains(&m.quote)).map(|m| m.id)
     };
-    let invoices: Vec<Uuid> = d.data.invoice_ids.iter().copied().chain(of_quotes(false)).collect();
+    let own = d.data.invoice_ids.iter().copied().filter(|id| live.contains(id));
+    let invoices: Vec<Uuid> = own.chain(of_quotes(false)).collect();
     o.insert("invoice_ids".into(), json!(invoices));
     o.insert("order_ids".into(), json!(of_quotes(true).collect::<Vec<_>>()));
     o.insert("created_at".into(), json!(rfc3339(d.created_at)));
@@ -614,6 +703,7 @@ fn task_json(t: &Task, names: &HashMap<Uuid, String>, now: OffsetDateTime) -> Va
             "assignee_name": t.assignee_id.and_then(|u| names.get(&u).cloned()),
             "due_date": t.due_date.map(|d| d.to_string()), "due_at": t.due_at.map(rfc3339), "done": t.done,
             "overdue": !t.done && overdue(t.due_date, t.due_at, now), "source": t.data.source,
+            "about": t.data.about.as_ref().map(|a| &a.object),
             "created_at": rfc3339(t.created_at) })
 }
 
@@ -859,6 +949,7 @@ async fn link_document(
     deal: &Deal,
     kind: &str,
     document: Uuid,
+    another: bool,
 ) -> AppResult<()> {
     let (data, version): (Vec<u8>, OffsetDateTime) = sqlx::query_as(
         "SELECT data, updated_at FROM crm_deals WHERE id = $1 AND company_id = $2 AND deleted_at IS NULL FOR UPDATE",
@@ -880,6 +971,9 @@ async fn link_document(
     if kind == "quote" {
         current.quote_ids.push(document);
     } else {
+        if !another {
+            ensure_not_invoiced(&mut tx, ctx, &current, None).await?;
+        }
         current.invoice_ids.push(document);
     }
     save_deal_in(&mut tx, ctx, deal.id, &current, version).await?;
@@ -914,21 +1008,6 @@ async fn deal_document(
         return Err(AppError::field("exchange_rate", "invalid"));
     }
     let customer = d.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
-    if req.kind == "invoice" && !req.another {
-        let own: bool = sqlx::query_scalar(
-            "SELECT EXISTS (SELECT 1 FROM invoices WHERE company_id = $1 AND id = ANY($2) AND deleted_at IS NULL)",
-        )
-        .bind(ctx.id)
-        .bind(&d.invoice_ids)
-        .fetch_one(&st.db)
-        .await?;
-        if own || !made_from_quotes(&st, &ctx, &d.quote_ids).await?.is_empty() {
-            return Err(AppError::conflict(
-                "deal_invoiced",
-                "This sale already has an invoice or a sales order. Confirm to make another invoice",
-            ));
-        }
-    }
     // A person not registered for VAT charges none (Decree-Law Art. 65; Executive Regulation Art. 59).
     let vat = ctx.profile(&st.db).await?.vat_registered;
     let today = invoices::today();
@@ -952,13 +1031,13 @@ async fn deal_document(
     let document = match req.kind.as_str() {
         "quote" => {
             let (q, tx) = sales::insert_quote_tx(&st, &ctx, input).await?;
-            link_document(tx, &ctx, &deal, &req.kind, q.id).await?;
+            link_document(tx, &ctx, &deal, &req.kind, q.id, req.another).await?;
             sales::quote_inserted(&st, &ctx, &q).await;
             json!({ "kind": "quote", "id": q.id })
         }
         "invoice" => {
             let (inv, _, tx) = invoices::insert_draft_tx(&st, &ctx, input, false, None).await?;
-            link_document(tx, &ctx, &deal, &req.kind, inv.id).await?;
+            link_document(tx, &ctx, &deal, &req.kind, inv.id, req.another).await?;
             invoices::draft_inserted(&st, &ctx, &inv).await;
             json!({ "kind": "invoice", "id": inv.id })
         }
@@ -1105,6 +1184,9 @@ pub struct TaskIn {
     pub customer_id: Option<Uuid>,
     pub deal_id: Option<Uuid>,
     pub done: Option<bool>,
+    /// Set by automation rules only (`TaskData::about`).
+    #[serde(skip)]
+    pub about: Option<About>,
 }
 
 /// A moment in ISO 8601 ("2026-12-12T16:00:00+04:00", "…Z"), or UAE wall-clock time without an offset
@@ -1152,8 +1234,14 @@ async fn check_task(
         (None, None) => (None, None),
     };
     let assignee = req.assignee_id.unwrap_or(ctx.auth.user_id);
+    let about = old.map_or(&req.about, |t| &t.data.about);
     for a in v::new_refs(Some(assignee), old.and_then(|t| t.assignee_id)) {
-        if !is_member(st, ctx, a).await? {
+        let ok = match about.as_ref().map(|x| (crate::custom_fields::object_of(&x.object), x.record)) {
+            Some((Some(o), id)) => !crate::rules::audience(st, ctx.id, o, "", &[a], Some((ctx, id))).await?.is_empty(),
+            Some((None, _)) => false,
+            None => is_member(st, ctx, a).await?,
+        };
+        if !ok {
             e.add("assignee_id", "invalid");
         }
     }
@@ -1168,7 +1256,9 @@ async fn check_task(
         }
     }
     e.finish()?;
-    Ok((TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id, source: None }, due, assignee))
+    let about = about.clone();
+    let data = TaskData { title, notes, customer_id: req.customer_id, deal_id: req.deal_id, source: None, about };
+    Ok((data, due, assignee))
 }
 
 pub async fn insert_task(st: &AppState, ctx: &CompanyCtx, req: TaskIn) -> AppResult<Value> {
@@ -1455,6 +1545,9 @@ async fn remove_task(
     Path((_, id)): Path<(Uuid, Uuid)>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
+    if !load_tasks(&st, &ctx).await?.iter().any(|t| t.id == id) {
+        return Err(AppError::not_found());
+    }
     crate::trash::move_to_trash(&st, &ctx, "task", id).await?;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -1869,7 +1962,7 @@ pub(crate) async fn call(
                     assignee_id,
                     customer_id,
                     deal_id,
-                    done: None,
+                    ..Default::default()
                 };
                 let t = insert_task_with_creation(st, ctx, req, creation).await?;
                 Ok((

@@ -1583,6 +1583,7 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, scope: &Scope, b: &Bundle, req: &
                 customer_id: customer,
                 deal_id: deal.map(|d| d.0),
                 source: x.source(record, &k),
+                ..Default::default()
             };
             x.remember(record, k, id);
             x.count("tasks");

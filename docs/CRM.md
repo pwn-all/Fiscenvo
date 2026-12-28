@@ -56,7 +56,9 @@ or sent.
 
 A deal lists its documents: the quotes and invoices made from it, and the invoice (`invoice_ids`) or sales order
 (`order_ids`) its quote was converted into. A further invoice for a sale that has one of these already (deleted and
-cancelled ones aside) answers `409 deal_invoiced`; the form asks, and `another: true` makes it.
+cancelled ones aside) answers `409 deal_invoiced`; the form asks, and `another: true` makes it. So does converting its
+quote into an invoice or a sales order ([SALES.md](SALES.md)). Both take the deal's row before they look, so two members at
+once make one document. A deleted invoice is not listed; restored, it is again.
 
 The board supports drag and drop and the keyboard: focus a card and use the arrow keys to move it to
 the next or previous stage (the arrows follow the reading direction, so in Arabic → moves backwards).
@@ -93,7 +95,8 @@ time zone, the same as UAE time for a UAE user.
 
 `GET /crm/tasks?scope=mine` (default) lists the caller's open tasks, the soonest due first (on one day the
 timed ones, then those due any time that day); `scope=all`, `include_done=true`, `customer_id` and
-`deal_id` widen or narrow it. A task is `overdue` from its exact time, or, date-only, from the next UAE day.
+`deal_id` widen or narrow it. A task made by an automation rule names what it is about (`about`: the kind of record) and is
+shown only to members who may read that record ([CUSTOMIZATION.md](CUSTOMIZATION.md)). A task is `overdue` from its exact time, or, date-only, from the next UAE day.
 
 Reminders run every minute: each assignee gets one email when tasks come due (a timed task at its time, a
 date-only task on its day) and then **once a day** while they stay overdue, through the instance mailer.
@@ -225,7 +228,7 @@ its payments, and on payment events of the customer timeline.
 | `crm_settings` | company, updated | stages, private notes setting |
 | `crm_deals` | id, company, timestamps, trash | everything else (title, customer, value, stage, history, links) |
 | `crm_notes` | id, company, timestamps, trash | customer, deal, kind, text, author |
-| `crm_tasks` | id, company, assignee, due date, due time, done, reminded on, timestamps, trash | title, notes, customer, deal |
+| `crm_tasks` | id, company, assignee, due date, due time, done, reminded on, timestamps, trash | title, notes, customer, deal, the record a rule made it about |
 | `contracts` | id, company, mime, size, end date, notice date, reminded on, timestamps, trash | `data`: terms, links, file name, suggestion; `file_enc`: the file (AAD `contracts-file:id`) |
 
 All five encrypted columns are re-encrypted on key rotation (`crm::ROTATED`, `contracts::ROTATED`).

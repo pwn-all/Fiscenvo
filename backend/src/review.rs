@@ -112,6 +112,8 @@ const MATERIAL: &[&str] = &[
     "discount_percent",
     "percent",
     "charge",
+    "keep_split_signs",
+    "rate",
     "on_behalf",
     "retention",
     "advance_recovery",
@@ -119,6 +121,9 @@ const MATERIAL: &[&str] = &[
     "currency",
     "exchange_rate",
     // tax
+    "vat",
+    "customs_release",
+    "employee_benefit",
     "treatment",
     "tax_category",
     "exemption_code",
@@ -137,6 +142,9 @@ const MATERIAL: &[&str] = &[
     "category",
     "account",
     "capitalize",
+    "class_id",
+    "asset_class",
+    "deposit",
     "lease_id",
     "connected_person",
     // party
@@ -167,12 +175,16 @@ fn material(before: &Value, after: &Value) -> bool {
     crate::revisions::diff(before, after).iter().any(|c| {
         let path = c["field"].as_str().unwrap_or_default();
         let field = match path.strip_prefix("input.").unwrap_or(path).split('.').collect::<Vec<_>>()[..] {
-            [field] | ["lines" | "adjustments", _, field] => field,
-            _ => return false,
+            // A bank line's accounts (`splits`) and what a match booked beside its documents (`difference`).
+            ["lines" | "adjustments" | "splits", _, field, ..] | ["difference", field, ..] => field,
+            [field, ..] => field,
+            [] => return false,
         };
         // The same amount written another way ("100", "100.00") is no change.
         let same = amount(&c["old"]).is_some_and(|a| amount(&c["new"]) == Some(a));
-        MATERIAL.contains(&field) && !same
+        // Recording a payment fills these in; another way or account it was paid from moves the money.
+        let repaid = ["payment_method", "paid_account"].contains(&field) && !c["old"].is_null() && !c["new"].is_null();
+        (MATERIAL.contains(&field) || repaid) && !same
     })
 }
 
@@ -237,7 +249,7 @@ macro_rules! live {
     () => {
         " AND (r.kind <> 'expense' OR EXISTS (SELECT 1 FROM expenses x WHERE x.id = r.record_id AND x.deleted_at IS NULL)) \
           AND (r.kind <> 'invoice' OR EXISTS (SELECT 1 FROM invoices x WHERE x.id = r.record_id AND x.deleted_at IS NULL)) \
-          AND (r.kind <> 'bank_transaction' OR EXISTS (SELECT 1 FROM bank_transactions x WHERE x.id = r.record_id)) \
+          AND (r.kind <> 'bank_transaction' OR EXISTS (SELECT 1 FROM bank_transactions x WHERE x.id = r.record_id AND x.voided_at IS NULL)) \
           AND (r.kind <> 'payroll_run' OR EXISTS (SELECT 1 FROM payroll_runs x WHERE x.id = r.record_id))"
     };
 }
@@ -399,7 +411,7 @@ mod tests {
     #[test]
     fn a_change_of_amounts_tax_party_or_dates_needs_review_again() {
         let doc = json!({ "date": "2026-12-01", "net_amount": "100", "supplier_name": "Gulf Paper", "notes": "a",
-                          "category": "office", "capitalize": false, "connected_person": false, "lease_id": null, "payments": [],
+                          "category": "office", "payment_method": "cash", "paid_account": null, "capitalize": false, "connected_person": false, "lease_id": null, "payments": [],
                           "lines": [{ "treatment": "standard", "net_amount": "100", "account": null, "project_id": null }] });
         let with = |path: &str, v: Value| {
             let mut d = doc.clone();
@@ -417,6 +429,7 @@ mod tests {
             ("/capitalize", json!(true)),
             ("/connected_person", json!(true)),
             ("/lease_id", json!("l")),
+            ("/payment_method", json!("employee")),
         ] {
             assert!(material(&doc, &with(path, v)), "{path}");
         }
@@ -425,9 +438,23 @@ mod tests {
             ("/notes", json!("b")),
             ("/payments", json!([{ "date": "2026-12-03", "amount": "100" }])),
             ("/lines/0/project_id", json!("p")),
+            ("/paid_account", json!("1010")),
         ] {
             assert!(!material(&doc, &with(path, v)), "{path}");
         }
+        // A bank line of AED 50: 30 on one account and 20 on another, or income with its VAT treatment.
+        let line = |a: &str, b: &str, account: &str, vat: &str, note: &str| {
+            json!({ "amount": "-50", "account": null, "splits": [{ "account": "6100", "amount": a, "note": note },
+                    { "account": account, "amount": b, "vat": vat, "dims": { "x": "100" } }], "links": [{ "amount": "1" }] })
+        };
+        let was = line("30", "20", "6200", "exempt", "a");
+        assert!(material(&was, &line("20", "30", "6200", "exempt", "a")), "AED 10 moved to the other account");
+        assert!(material(&was, &line("30", "20", "6300", "exempt", "a")));
+        assert!(material(&was, &line("30", "20", "6200", "zero", "a")));
+        assert!(!material(&was, &line("30.00", "20", "6200", "exempt", "b")));
+        let gap = |amount: &str| json!({ "difference": { "account": "7100", "amount": amount } });
+        assert!(material(&gap("1"), &gap("2")));
+        assert!(material(&json!({ "account": "4000", "vat": "exempt" }), &json!({ "account": "4000", "vat": "zero" })));
         // A sales document keeps its fields under `input`.
         let invoice =
             |price: &str, status: &str| json!({ "input": { "lines": [{ "unit_price": price }] }, "status": status });

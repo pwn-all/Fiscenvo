@@ -259,8 +259,9 @@ the page, or the assistant tool) opens them, re-encrypts them with the company k
 
 - **Replacing the address.** It invalidates the old one at once. The key pair is kept, so pending
   deliveries stay readable.
-- **A deleted purchase.** While the purchase booked from a document is in the trash, the document is `ready` again: it can
-  be booked anew, or dismissed. Restoring the purchase makes it `converted` again.
+- **A deleted purchase.** Once the purchase booked from a document is in the trash, or purged from it, the document is
+  `ready` again: it can be booked anew, or dismissed. Restoring the purchase makes it `converted` again; while another
+  purchase booked from it lives, the restore answers `409 document_used` with that one's name.
 - **Turning the inbox off.** Pending deliveries are opened first, then the inbox is deleted.
 
 ## API

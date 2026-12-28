@@ -778,8 +778,9 @@ async fn automation_rule_integrity() {
     assert_eq!(field_err(&r, "custom_fields.po_ref").as_deref(), Some("locked"), "still not printed afterwards");
 }
 
-/// The reminder of an overdue invoice whose letter was refused goes out the next day, once, and the notice sent before it
-/// is not sent again.
+/// The reminder of an overdue invoice whose letter was refused goes out the next day, once, although the rule's own first
+/// step filled the field its condition wants empty; the notice sent before it is not sent again. A notice nobody gets is a
+/// failure, sent once somebody is named; who was only told by it is no assignee once they have left.
 #[tokio::test]
 async fn a_rule_that_failed_does_the_rest_the_next_day() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -795,6 +796,8 @@ async fn a_rule_that_failed_does_the_rest_the_next_day() {
     let app = app(AppState::new(db.clone(), cfg));
     let (mut ceo, base, _, me) = owner(&app, &inbox).await;
     let url = |p: &str| format!("{base}/{p}");
+    let fields = json!([{ "key": "chase", "record": "sales", "label": "Chase", "type": "text" }]);
+    ceo.ok("PUT", &url("custom-fields"), Some(json!({ "fields": fields }))).await;
     let mut oasis = customer("Oasis", json!({}));
     oasis["email"] = json!(refused);
     let oasis = ceo.ok("POST", &url("customers"), Some(oasis)).await["id"].as_str().unwrap().to_string();
@@ -802,30 +805,89 @@ async fn a_rule_that_failed_does_the_rest_the_next_day() {
     (late["issue_date"], late["due_date"]) = (json!("2026-01-01"), json!("2026-01-10"));
     let inv = ceo.ok("POST", &url("invoices"), Some(late)).await["id"].as_str().unwrap().to_string();
     ceo.ok("POST", &url(&format!("invoices/{inv}/issue")), None).await;
-    let rule = json!({ "name": "Overdue", "object": "invoice", "event": "overdue", "days": 1, "actions": [
+    let rule = json!({ "name": "Overdue", "object": "invoice", "event": "overdue", "days": 1,
+        "conditions": [{ "field": "cf.chase", "op": "empty" }], "actions": [
+        { "kind": "set_field", "field": "chase", "value": "started" },
         { "kind": "notify", "members": [me], "text": "{number} is late" },
         { "kind": "email", "to": "customer", "subject": "Please pay {number}", "text": "It is late" }] });
     let rule = ceo.ok("POST", &url("automation-rules"), Some(rule)).await["id"].as_str().unwrap().to_string();
-    let next_day = async |b: &mut Browser| {
+    let next_day = async |b: &mut Browser, rule: &String| {
         sqlx::query("UPDATE automation_rules SET next_run = current_date - 1 WHERE id = $1::uuid")
-            .bind(&rule)
+            .bind(rule)
             .execute(&db)
             .await
             .unwrap();
         automation(b, &base).await;
-        let log = runs(b, &base, &rule).await;
+        let log = runs(b, &base, rule).await;
         (log.len(), log[0]["status"].as_str().unwrap().to_string(), log[0]["actions"].as_i64().unwrap())
     };
     let letters = || inbox.lock().unwrap().iter().filter(|m| m.contains("Please pay")).count();
-    assert_eq!(next_day(&mut ceo).await, (1, "failed".into(), 1));
+    assert_eq!(next_day(&mut ceo, &rule).await, (1, "failed".into(), 2));
     assert_eq!(letters(), 0);
     let mut c = ceo.ok("GET", &url(&format!("customers/{oasis}")), None).await;
     c["email"] = json!("accounts@oasis.ae");
     ceo.ok("PUT", &url(&format!("customers/{oasis}")), Some(c)).await;
-    assert_eq!(next_day(&mut ceo).await, (2, "ok".into(), 2));
-    assert_eq!(next_day(&mut ceo).await, (2, "ok".into(), 2), "done: no third run");
+    assert_eq!(next_day(&mut ceo, &rule).await, (2, "ok".into(), 3));
+    assert_eq!(next_day(&mut ceo, &rule).await, (2, "ok".into(), 3), "done: no third run");
     assert_eq!(letters(), 1);
     let bell = ceo.ok("GET", &url("notifications"), None).await;
     let told = bell["alerts"].as_array().unwrap().iter().filter(|a| a["rule_id"] == rule.as_str()).count();
     assert_eq!(told, 1, "the notice is not repeated");
+
+    let (_mia, left) = member(&app, &mut ceo, &base, &inbox, "accountant").await;
+    let tell = |action: Value| json!({ "name": "Tell", "object": "invoice", "event": "overdue", "days": 1, "actions": [action] });
+    let notify = |who: &str| tell(json!({ "kind": "notify", "members": [who], "text": "{number} is late" }));
+    let rule = ceo.ok("POST", &url("automation-rules"), Some(notify(&left))).await["id"].as_str().unwrap().to_string();
+    ceo.ok("DELETE", &url(&format!("members/{left}")), None).await;
+    assert_eq!(next_day(&mut ceo, &rule).await, (1, "failed".into(), 0));
+    assert_eq!(runs(&mut ceo, &base, &rule).await[0]["error"], "no_recipients");
+    let path = url(&format!("automation-rules/{rule}"));
+    let task = tell(json!({ "kind": "task", "member": left, "text": "Call" }));
+    let refused = ceo.call("PUT", &path, Some(task)).await;
+    assert_eq!(field_err(&refused, "actions.0.member").as_deref(), Some("invalid"), "{}", refused.1);
+    ceo.ok("PUT", &path, Some(notify(&me))).await;
+    assert_eq!(next_day(&mut ceo, &rule).await, (2, "ok".into(), 1), "told the next day");
+}
+
+/// A task made by a rule on employees quotes a salary: it goes to and is shown to nobody who may not read payroll, in the
+/// lists, the bell and the trash alike.
+#[tokio::test]
+async fn a_task_about_payroll_is_for_those_who_read_payroll() {
+    let Some((_db, app, inbox)) = setup().await else { return };
+    let (mut ceo, base, ..) = owner(&app, &inbox).await;
+    let url = |p: &str| format!("{base}/{p}");
+    let (mut omar, omar_id) = member(&app, &mut ceo, &base, &inbox, "admin").await;
+    let closed = json!({ "access": { "payroll": "none" } });
+    ceo.ok("PUT", &url(&format!("members/{omar_id}/access")), Some(closed)).await;
+    let amal = json!({ "name": "Amal", "person_id": "12345678", "nationality": "AE", "designation": "Engineer",
+        "joining_date": "2023-01-01", "routing_code": "803320101", "iban": "AE070331234567890123456",
+        "basic": "18000", "housing": "0", "transport": "0", "other_allowances": "0" });
+    let made = ceo.ok("POST", &url("employees"), Some(amal.clone())).await["id"].as_str().unwrap().to_string();
+    let task = |who: Value| {
+        json!({ "name": "Pay", "object": "employee", "event": "updated",
+                "actions": [{ "kind": "task", "text": "Check {name} basic AED {basic}", "member": who }] })
+    };
+    let refused = ceo.call("POST", &url("automation-rules"), Some(task(json!(omar_id)))).await;
+    assert_eq!(field_err(&refused, "actions.0.member").as_deref(), Some("invalid"), "{}", refused.1);
+    ceo.ok("POST", &url("automation-rules"), Some(task(Value::Null))).await;
+    let mut raise = amal;
+    raise["designation"] = json!("Lead engineer");
+    ceo.ok("PUT", &url(&format!("employees/{made}")), Some(raise)).await;
+    automation(&mut ceo, &base).await;
+
+    let all = url("crm/tasks?scope=all&include_done=true");
+    let mine = ceo.ok("GET", &all, None).await;
+    assert!(mine[0]["title"].as_str().unwrap().starts_with("Check Amal basic AED 18000"), "{mine}");
+    assert_eq!(omar.ok("GET", &all, None).await, json!([]));
+    let path = url(&format!("crm/tasks/{}", mine[0]["id"].as_str().unwrap()));
+    let mut over = mine[0].clone();
+    over["assignee_id"] = json!(omar_id);
+    let refused = ceo.call("PUT", &path, Some(over)).await;
+    assert_eq!(field_err(&refused, "assignee_id").as_deref(), Some("invalid"), "{}", refused.1);
+    assert_eq!(omar.call("DELETE", &path, None).await.0, StatusCode::NOT_FOUND);
+    ceo.ok("DELETE", &path, None).await;
+    assert_eq!(omar.ok("GET", &url("trash"), None).await, json!([]));
+    let restore = url(&format!("trash/task/{}/restore", mine[0]["id"].as_str().unwrap()));
+    assert_eq!(omar.call("POST", &restore, None).await.0, StatusCode::NOT_FOUND);
+    ceo.ok("POST", &restore, None).await;
 }

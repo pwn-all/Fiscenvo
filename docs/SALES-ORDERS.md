@@ -339,7 +339,7 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | POST | `/sales-orders/:id/deposit` | `{ percent? } \| { amount? }` | `201 { invoice_id }` (draft deposit) |
 | GET | `/sales-orders/:id/pdf` · POST `/share` · POST `/email` · GET `/sales` | `SendReq` for email | as for quotes ([SALES.md](SALES.md)); confirmed orders only |
 | GET | `/sales-orders/report?view=open\|backlog\|progress\|uninvoiced&format=csv\|xlsx\|pdf` | – | `{ view, rows, total_aed }` or a download |
-| POST | `/quotes/:id/order` | – | `{ quote, order_id }` |
+| POST | `/quotes/:id/order` | `{ another? }` (optional body) | `{ quote, order_id }`; `409 deal_invoiced` as for `/quotes/:id/convert` ([SALES.md](SALES.md)) |
 | GET / POST | `/delivery-notes?filter=to_invoice` | `NoteIn` (standalone) | `DeliverySummary[]` / `201 Delivery` |
 | GET / PUT | `/delivery-notes/:id` | `NoteIn` (drafts) | `Delivery` |
 | POST | `/delivery-notes/:id/deliver` | `{ date? }` | `Delivery`; `409 period_locked` |

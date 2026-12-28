@@ -12770,4 +12770,6 @@ export const zh: Record<string, string> = {
   "io.paid_yes": "已于其日期支付",
   "io.paid_no": "尚未支付：待付账单",
   "io.paid_full": "全额",
+  "err.document_used": "该采购的收据或电子发票现属于另一笔采购：{left}。请先删除那一笔。",
+  "bank.rules_refused": "符合规则但无法过账的流水：{n} 笔。请打开规则并试运行以查看原因。",
 };

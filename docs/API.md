@@ -2362,7 +2362,7 @@ which applies to a company, so voided records are kept as long as the company's 
 | Method | Path | Response |
 | ------ | ---- | -------- |
 | GET | `/api/companies/:cid/trash` | `TrashItem[]` newest first |
-| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it; `409 folder_in_trash` for a file or folder whose folder is in the trash; `409 duplicate` for a purchase or customer entered again meanwhile, unless the body says `{ allow_duplicate: true }`) |
+| POST | `/api/companies/:cid/trash/:type/:id/restore` | `204` (accountant+; `409 period_locked` for an expense whose date, payment date or spread months lie in a closed period, as for deleting it; `409 folder_in_trash` for a file or folder whose folder is in the trash; `409 duplicate` for a purchase or customer entered again meanwhile, unless the body says `{ allow_duplicate: true }`; `409 document_used`, naming the other purchase, for one whose receipt or received e-invoice has become another living purchase meanwhile: delete that one first) |
 
 Files and folders of Files are listed and restored only where the member may see them (folder access,
 [FILES.md](FILES.md#access)). A file under retention cannot be deleted or moved to shorter retention
@@ -2421,7 +2421,7 @@ type DocumentItem = {
 | GET | `/api/companies/:cid/documents/:id/file` | – | file bytes |
 | POST | `/api/companies/:cid/documents/:id/parse` | – | `DocumentItem` (AI; `409 ai_not_configured`; on AI failure the item has `status: "failed"` and `error`) |
 | PUT | `/api/companies/:cid/documents/:id/parsed` | `{raw, engine: "ocr" \| "gemini-nano"}` | `DocumentItem`: stores a result read **on the user's device**; `raw` has the same shape as the AI output and is re-validated |
-| POST | `/api/companies/:cid/documents/:id/convert` | `{expense: ExpenseInput}` | `{document, expense}`: creates the expense and marks the document converted together. Applies the usual purchase defaults and required dimensions (`422 expense.dims` or `expense.lines.N.dims`). A second conversion gets `409 conflict` and creates nothing, unless the purchase was deleted: then the document can be converted again, or that purchase restored |
+| POST | `/api/companies/:cid/documents/:id/convert` | `{expense: ExpenseInput}` | `{document, expense}`: creates the expense and marks the document converted together. Applies the usual purchase defaults and required dimensions (`422 expense.dims` or `expense.lines.N.dims`). A second conversion gets `409 conflict` and creates nothing, unless the purchase was deleted: then the document can be converted again, or that purchase restored while no other living one was made from it (`409 document_used`) |
 | DELETE | `/api/companies/:cid/documents/:id` | – | `204` (to trash) |
 
 ## Import and export

@@ -2669,7 +2669,7 @@ async fn apply_outcome(
             assignee_id: None,
             customer_id: Some(t.customer),
             deal_id: t.deal,
-            done: None,
+            ..Default::default()
         };
         async move {
             let _ = crm::insert_task(st, ctx, req).await;

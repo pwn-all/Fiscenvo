@@ -719,4 +719,26 @@ async fn a_closed_branch_stays_on_what_names_it() {
             "{path}: {err}"
         );
     }
+
+    // The rule still names the closed branch: tried or run, it books nothing and says why.
+    let mut auto = rule("bank fee");
+    auto["auto"] = json!(true);
+    ceo.ok("PUT", &made[1], Some(auto.clone())).await;
+    let acc = ceo.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Main" }))).await;
+    let entries = format!("{base}/bank/accounts/{}/entries", acc["id"].as_str().unwrap());
+    let fee =
+        json!({ "date": fiscenvo::invoices::today().to_string(), "amount": "-50", "description": "Monthly bank fee" });
+    let fee = ceo.ok("POST", &entries, Some(fee)).await["id"].clone();
+    let tried = ceo.ok("POST", &format!("{base}/bank/rules/test"), Some(auto)).await;
+    assert_eq!(
+        (&tried["lines"][0]["refused"], &tried["lines"][0]["would"]),
+        (&json!("archived"), &Value::Null),
+        "{tried}"
+    );
+    let ran = ceo.ok("POST", &format!("{base}/bank/rules/apply"), None).await;
+    assert_eq!(
+        (&ran["rules"], &ran["refused"][0]["transaction_id"], &ran["refused"][0]["error"]),
+        (&json!(0), &fee, &json!("archived")),
+        "{ran}"
+    );
 }

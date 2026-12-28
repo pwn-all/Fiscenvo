@@ -13342,4 +13342,6 @@ export const es: Record<string, string> = {
   "io.paid_yes": "Ya pagadas, en su fecha",
   "io.paid_no": "Aún sin pagar: facturas por pagar",
   "io.paid_full": "Por completo",
+  "err.document_used": "Su recibo o factura electrónica pertenece ahora a otra compra: {left}. Elimine primero esa otra.",
+  "bank.rules_refused": "Líneas que cumplen una regla que no puede contabilizarlas: {n}. Abra la regla y pruébela para ver el motivo.",
 };
