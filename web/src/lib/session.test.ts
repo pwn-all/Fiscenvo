@@ -311,6 +311,17 @@ test('The next message of a chat goes out, and the same word later is a message 
 	await api.post(CHAT, { message: 'yes' });
 });
 
+test('A file whose answer was lost is sent again after others and gets the first answer, not a second copy', async () => {
+	const DOCS = '/api/companies/c1/documents';
+	const first = await loses(DOCS, { name: 'b.pdf' });
+	const told = state.toasts.length;
+	const sent = knows('done');
+	for (const name of ['c.pdf', 'd.pdf', 'b.pdf', 'b.pdf']) await api.post(DOCS, { name });
+	const asked = `/api/idempotency/${first}`;
+	assert.deepEqual(seen(sent), [asked, { name: 'c.pdf' }, { name: 'd.pdf' }, { name: 'b.pdf' }, { name: 'b.pdf' }]);
+	assert.deepEqual([keys(sent)[3], keys(sent)[4] === first, state.toasts.length], [first, false, told + 1]);
+});
+
 test('Previews, the till’s sales and routes without a session are never asked about', async () => {
 	const lost = async (path: string, body: object, other: object) => {
 		server(failed);

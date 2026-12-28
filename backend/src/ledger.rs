@@ -836,8 +836,8 @@ impl Years {
 
 pub async fn years(st: &AppState, ctx: &CompanyCtx) -> AppResult<Years> {
     let row = sqlx::query(
-        "SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end, ct_transitions, ledger_rules2_from \
-         FROM companies WHERE id = $1",
+        "SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end, ct_transitions FROM companies \
+         WHERE id = $1",
     )
     .bind(ctx.id)
     .fetch_one(&st.db)
@@ -845,7 +845,7 @@ pub async fn years(st: &AppState, ctx: &CompanyCtx) -> AppResult<Years> {
     Ok(Years {
         calendar: crate::filings::ct_calendar(&row)?,
         closed: settings(st, ctx).await?.closed_years,
-        first_from: row.get("ledger_rules2_from"),
+        first_from: rules(st, ctx).await?.credited,
     })
 }
 
@@ -3815,12 +3815,13 @@ pub(crate) struct Rules {
 }
 
 pub(crate) async fn rules(st: &AppState, ctx: &CompanyCtx) -> AppResult<Rules> {
-    let (settled, credited) =
+    let (settled, credited): (Option<Date>, Option<Date>) =
         sqlx::query_as("SELECT ledger_rules_from, ledger_rules2_from FROM companies WHERE id = $1")
             .bind(ctx.id)
             .fetch_one(&st.db)
             .await?;
-    Ok(Rules { settled, credited })
+    // The columns know the company's own returns and closed books; a year its Tax Group filed is in the group's record.
+    Ok(Rules { settled, credited: credited.max(crate::tax_group::filed_before_credited(st, ctx).await?) })
 }
 
 /// The source data the books are derived from, loaded once for any number of bases.

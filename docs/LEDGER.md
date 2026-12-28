@@ -7,6 +7,10 @@ entries, the fixed asset register and the chart of accounts. The books therefore
 the documents, and editing a document corrects the books. Amounts are AED at the document's
 exchange rate. Code: `backend/src/ledger.rs`; UI: **Accounting** (`/c/:cid/accounting`).
 
+Posting rules hold from a day on. `companies.ledger_rules2_from`, named where it matters, is the day after the last day
+closed or in an approved return when the company got the rules that name it; the days before keep the entries they were
+closed or filed with. A year in its Tax Group's return, marked filed before those rules, counts too (`ledger::rules`).
+
 ## Returned foreign cheques
 
 For sales and purchases a new return after exact settlement preserves the final AED rounding on the original
@@ -848,6 +852,10 @@ from the same derived postings (`backend/src/ledger/statements.rs`). They meet w
 IFRS for SMEs (Art. 4). For years beginning from 1 January 2027 the IFRS for SMEs label means
 the third edition. Section 23 uses a five-step revenue model. Prepare the reconciliation of financing liabilities
 in the notes separately. The finance and operating lease model continues.
+
+The statements of a closed period are worked out each time they are shown, with the lines and account sub-types of today.
+Total assets, equity, profit and the change in cash stay as closed; an amount can stand on another line than in a copy made
+earlier (the long-term part of a loan, an asset bought on credit in the cash flows). Keep the copy that was signed.
 
 | Statement | What it shows |
 |---|---|

@@ -3184,6 +3184,9 @@ accounts you added yourself. Bank borrowings are split in two lines of the balan
 year: what its schedule under **Bank → Bank facilities** repays within twelve months is current, the rest non-current. For a loan booked by
 journals only, choose the classification of its account.
 
+A statement of a closed year is worked out again each time you open it. Its totals, profit and cash stay as you closed them,
+but an amount can stand on another line than in a copy you printed earlier. Keep the copy that was signed.
+
 For years beginning on or after 1 January 2027 the SME label means the third edition of IFRS for SMEs.
 Choose whether to apply Section 23 retrospectively or only to contracts starting after initial application
 (Appendix A27). With the second choice keep the policy for contracts in progress. Prepare your own notes

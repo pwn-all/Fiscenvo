@@ -720,6 +720,19 @@ pub(crate) async fn memberships(st: &AppState, ctx: &CompanyCtx) -> AppResult<Ve
     memberships_on(&st.db, ctx, None).await
 }
 
+/// The day after the last year a group return names the company for, of those marked filed before the posting rules of
+/// `ledger::Rules::credited`: returns filed under them carry `GroupFiling::tp_by_document`.
+pub(crate) async fn filed_before_credited(st: &AppState, ctx: &CompanyCtx) -> AppResult<Option<Date>> {
+    let mut last = None;
+    for m in memberships(st, ctx).await? {
+        let of_company = |f: &&GroupFiling| {
+            named(f.latest().2, m.companies.iter().copied()).iter().any(|l| l.company == ctx.id) && !f.tp_by_document
+        };
+        last = last.max(m.tg.filed.iter().filter(of_company).filter_map(|f| v::parse_date(&f.end)).max());
+    }
+    Ok(last.and_then(Date::next_day))
+}
+
 /// Whether two inclusive date intervals overlap (`None` end means open-ended).
 fn stays_overlap((s1, e1): (Date, Option<Date>), (s2, e2): (Date, Option<Date>)) -> bool {
     e1.is_none_or(|e1| s2 <= e1) && e2.is_none_or(|e2| s1 <= e2)

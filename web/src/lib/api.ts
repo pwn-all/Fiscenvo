@@ -84,7 +84,9 @@ async function settleFirst(write: string, at: string) {
 		if (w.at !== at || !w.ask || !w.lost || (other === write && !w.over)) continue;
 		const state = await fate(w, false);
 		if (state === 'running') throw new ApiError(0, 'request_running', 'The server is still working on this');
-		unanswered.delete(other);
+		// The same file sent again from here is that file and gets the first answer; the same message is another one.
+		if (state === 'done' && !w.over && ANOTHER.test(at) && !at.includes('/chats')) w.ask = false;
+		else unanswered.delete(other);
 		if (state === 'unknown') continue;
 		if (state === 'done') reloadBehind(true);
 		if (ANOTHER.test(at)) settledHook?.(state);

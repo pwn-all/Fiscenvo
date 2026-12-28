@@ -12389,6 +12389,66 @@ async fn a_filed_group_that_ends_says_what_its_transfers_left_out() {
     assert_eq!(r25(&mut b).await, (vec![], true, json!([])));
 }
 
+/// A Subsidiary without VAT returns or closed books: 100 pumps bought at 100 are sold, 100 more bought at 300 and the sale
+/// credited. Its stock at the year end is worth 40,000, and 60,000 by the rules before (`ledger::Rules::credited`), which
+/// a year its group's return was marked filed under keeps.
+#[tokio::test]
+async fn a_year_the_group_filed_keeps_the_rules_it_was_filed_under() {
+    let Some((mut b, db)) = owner("ctg-rules").await else { return };
+    let (p, s, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let base = format!("/api/companies/{s}");
+    let cust = customer(&mut b, &s, "Falcon Buyer LLC", "100555666700003").await;
+    let item = json!({ "name": "Pump", "sku": "PUMP", "item_type": "G", "unit_code": "H87", "hs_code": "841370",
+                       "price": "500", "track_stock": true });
+    let item = b.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone();
+    let stock = format!("{base}/items/{}/movements", item.as_str().unwrap());
+    let receipt =
+        |day: &str, cost: &str| json!({ "kind": "receipt", "date": day, "quantity": "100", "unit_cost": cost });
+    b.ok("POST", &stock, Some(receipt("2025-10-01", "100"))).await;
+    let sale = json!({ "kind": "invoice", "customer_id": cust, "issue_date": "2025-10-10", "currency": "AED",
+                       "payment_means": "30", "transaction_flags": "00000000",
+                       "lines": [{ "item_id": item, "description": "Pump", "item_type": "G", "hs_code": "841370",
+                                   "quantity": "100", "unit_code": "H87", "unit_price": "500", "tax_category": "S" }] });
+    let sale = b.ok("POST", &format!("{base}/invoices"), Some(sale)).await["id"].as_str().unwrap().to_string();
+    b.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    b.ok("POST", &stock, Some(receipt("2025-11-01", "300"))).await;
+    let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
+    (note["issue_date"], note["credit_note"]["reason_code"]) = (json!("2025-11-20"), json!("DL8.61.1.D"));
+    let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+    b.ok("PUT", &path, Some(note)).await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    book_member(&mut b, &p, "2025-06-01", "1010", "4000", "900000").await;
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+
+    let read = async |b: &mut Browser| {
+        let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2025-12-31"), None).await;
+        let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+        (tb["rows"].clone(), r["books_changed"].clone())
+    };
+    let stock = |rows: &Value| {
+        let row = rows.as_array().unwrap().iter().find(|x| x["code"] == "1200").unwrap_or_else(|| panic!("{rows:#}"));
+        row["debit"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap()
+    };
+    let (now, changed) = read(&mut b).await;
+    assert_eq!((stock(&now), changed), (40000.into(), json!([])));
+    // As a group keeps a return marked filed before: each company in its own record.
+    for company in [&p, &s] {
+        edit_group(&mut b, &db, company, |d| {
+            d["tax_group"]["filed"][0].as_object_mut().unwrap().remove("tp_by_document").expect("kept");
+        })
+        .await;
+    }
+    let (kept, _) = read(&mut b).await;
+    assert_eq!(stock(&kept), 60000.into());
+    // The same books as a company that closed the year itself.
+    sqlx::query("UPDATE companies SET ledger_rules2_from = '2026-01-01' WHERE id = $1::uuid")
+        .bind(&s)
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(read(&mut b).await.0, kept);
+}
+
 /// A filed group return beside its members' books: 300,000 of income of June 2025 entered in the Subsidiary after filing,
 /// and 360,000 of deductions the Parent's line was filed with too much. The filed figures stay; a disclosure of both
 /// settles it.
