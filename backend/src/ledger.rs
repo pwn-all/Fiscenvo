@@ -4355,7 +4355,8 @@ pub struct TaxSummary {
 
 /// The cost a purchase's entry takes to the profit and loss. A disposal's is the net book value it writes out: the
 /// books hold only the difference to the proceeds (MD 134/2023 Art. 3(1)(a)(2)). A cost booked outside the profit and
-/// loss and not kept as a fixed asset counts with the purchase.
+/// loss and not kept as a fixed asset counts with the purchase; what paying it at another exchange rate made is no part of
+/// its price (IAS 21.28).
 fn deducted(p: &Posting, chart: &Chart, tag: &ExpenseTax, before_tax: impl Fn(&&PostLine) -> bool) -> Decimal {
     let net = |l: &PostLine| l.debit - l.credit;
     if p.source == "disposal" {
@@ -4366,7 +4367,7 @@ fn deducted(p: &Posting, chart: &Chart, tag: &ExpenseTax, before_tax: impl Fn(&&
     let elsewhere = |l: &&PostLine| {
         p.source == "expense" && pl_group(&chart.get(&l.account)).is_none() && tag.booked_to.contains(&l.account)
     };
-    p.lines.iter().filter(|l| before_tax(l) || elsewhere(l)).map(net).sum()
+    p.lines.iter().filter(|l| l.account != acct::FX_DIFFERENCES && (before_tax(l) || elsewhere(l))).map(net).sum()
 }
 
 /// A line of a disposal that takes the asset's cost or depreciation out of the books.
@@ -4497,17 +4498,18 @@ fn tax_summary(
             }
             continue;
         };
-        // Per tag its cost, and the depreciation in it.
-        let mut by_tag: Vec<(&str, Decimal, Decimal)> = Vec::new();
+        // Per tag its cost, the depreciation in it, and the exchange difference in it.
+        let mut by_tag: Vec<(&str, Decimal, Decimal, Decimal)> = Vec::new();
         for l in p.lines.iter().filter(before_tax) {
             let t = l.deductibility.as_deref().unwrap_or_else(|| {
                 tag.by_account.iter().find(|(a, _)| *a == l.account).map_or(tag.deductibility.as_str(), |x| &x.1)
             });
             let cost = l.debit - l.credit;
             let worn = if depreciation.contains(&l.account) { cost } else { Decimal::ZERO };
+            let exchange = if l.account == acct::FX_DIFFERENCES { cost } else { Decimal::ZERO };
             match by_tag.iter_mut().find(|x| x.0 == t) {
-                Some(x) => (x.1, x.2) = (x.1 + cost, x.2 + worn),
-                None => by_tag.push((t, cost, worn)),
+                Some(x) => (x.1, x.2, x.3) = (x.1 + cost, x.2 + worn, x.3 + exchange),
+                None => by_tag.push((t, cost, worn, exchange)),
             }
         }
         let id = p.source_id.unwrap_or_default();
@@ -4524,7 +4526,7 @@ fn tax_summary(
             out.market.down += below;
             (*above, of)
         });
-        for (deductibility, cost, worn) in by_tag.into_iter().filter(|x| !x.1.is_zero()) {
+        for (deductibility, cost, worn, exchange) in by_tag.into_iter().filter(|x| !x.1.is_zero()) {
             if tag.connected_person {
                 out.connected_persons += cost;
             }
@@ -4534,7 +4536,7 @@ fn tax_summary(
                 Some((above, _)) if p.source == "disposal" && cost > Decimal::ZERO => (cost - above).max(Decimal::ZERO),
                 Some((above, _)) if p.source == "disposal" => (cost - above).min(Decimal::ZERO),
                 Some((_, of)) if of.is_zero() => cost,
-                Some((above, of)) => cost - cost * above / of,
+                Some((above, of)) => cost - (cost - exchange) * above / of,
             };
             let worn = worn / cost;
             // What an earlier return taxed is not added back here: this period deducts it.
@@ -8370,6 +8372,37 @@ mod tests {
             let (from, to) = (day("2026-01-01"), day("2026-12-31"));
             let pl = profit_and_loss_with(&src, &chart0(), from, to, basis, None, &gaps);
             assert_eq!(round2(pl.tax.market.up), d("400.00"), "{basis:?}");
+        }
+    }
+
+    /// USD 100,000 of client entertainment billed at 4.00 and worth AED 300,000: 100,000 above market value whatever the rate
+    /// it is paid at. The 20,000 a payment at 4.20 or 3.80 makes more or less is an exchange difference, half of it with the
+    /// tag: 100,000 + (300,000 +/- 20,000) / 2.
+    #[test]
+    fn a_payment_at_another_rate_does_not_change_the_excess() {
+        for (rate, added) in [("3.80", "240000.00"), ("4.00", "250000.00"), ("4.20", "260000.00")] {
+            let e = expense("2026-05-01", "100000", "other", |x| {
+                (x.vat_amount, x.currency, x.exchange_rate) = (Decimal::ZERO, "USD".into(), Some(d("4")));
+                x.deductibility = Some("client_entertainment".into());
+                x.due_date = Some("2026-06-30".into());
+                x.payments = vec![
+                    serde_json::from_value(json!({ "id": Uuid::now_v7(), "date": "2026-06-30",
+                    "amount": "100000", "method": "30", "rate": rate }))
+                    .unwrap(),
+                ];
+            });
+            let gaps = Gaps {
+                cost: HashMap::from([(e.id, Gap { up: d("0.25"), ..Default::default() })]),
+                ..Default::default()
+            };
+            let src = sources_of(vec![], vec![e]);
+            for basis in [Basis::Accrual, Basis::Cash] {
+                let (from, to) = (day("2026-01-01"), day("2026-12-31"));
+                let pl = profit_and_loss_with(&src, &chart0(), from, to, basis, None, &gaps);
+                assert_eq!(round2(pl.tax.market.up), d("100000.00"), "{rate} {basis:?}");
+                let total = crate::corporate_tax::add_backs(&pl.tax, &BTreeMap::new()).total();
+                assert_eq!(total, d(added), "{rate} {basis:?}");
+            }
         }
     }
 

@@ -315,14 +315,20 @@ pub fn classify(
 }
 
 /// Directive 9/2026. A party/type assessment follows the documents whose revenue the period holds and each document's
-/// class mix. What no document carries stays unclassified.
+/// class mix. What no document carries stays unclassified. Each class takes its assessment to the fils, however many
+/// documents share it.
 pub(crate) fn market_revenue(lines: &mut Vec<Line>, start: Date, gaps: &crate::transfer_pricing::Gaps) {
     if start.year() < 2026 {
         return;
     }
+    let mut classes: HashMap<Option<String>, (Decimal, Decimal)> = HashMap::new();
     for line in lines.iter_mut() {
         if let Some(share) = line.id.and_then(|id| gaps.income.get(&id)) {
-            line.amount += round2(line.amount * share.revenue);
+            let (exact, given) = classes.entry(line.class.clone()).or_default();
+            *exact += line.amount * share.revenue;
+            let part = round2(*exact) - *given;
+            *given += part;
+            line.amount += part;
         }
     }
     let unknown = round2(gaps.at_once.revenue);
@@ -636,6 +642,28 @@ mod tests {
             (result.de_minimis_revenue, result.de_minimis_limit, result.de_minimis_met),
             (d("60000"), d("50500"), false)
         );
+    }
+
+    /// AED 50,000.40 of market income on 50,000 of non-qualifying revenue beside 950,000 of qualifying: 5% of 1,000,000.40
+    /// is 50,000.02, so the status is lost, by one invoice as by a hundred of 500 whose shares are 0.004 each.
+    #[test]
+    fn a_small_assessment_is_not_rounded_away_over_many_invoices() {
+        use crate::transfer_pricing::{Gap, Gaps};
+        for invoices in [1, 100] {
+            let amount = d("50000") / Decimal::from(invoices);
+            let one = |_| Line { id: Some(Uuid::now_v7()), amount, ..line(Some("non_qualifying"), "0") };
+            let mut lines: Vec<Line> = (0..invoices).map(one).collect();
+            let share = Gap { up: d("0.000008"), revenue: d("0.000008"), ..Default::default() };
+            let income = lines.iter().filter_map(|l| Some((l.id?, share))).collect();
+            lines.push(line(Some("qualifying"), "950000"));
+            market_revenue(&mut lines, date!(2026 - 01 - 01), &Gaps { income, ..Default::default() });
+            let r = revenue(&lines, &[]);
+            assert_eq!(
+                (r.de_minimis_revenue, r.de_minimis_limit, r.de_minimis_met),
+                (d("50000.40"), d("50000.02"), false),
+                "{invoices}"
+            );
+        }
     }
 
     /// Worked example: AED 100m of revenue, the limit is the lower of 5m (5%) and AED 5m. Exactly
