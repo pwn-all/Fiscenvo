@@ -92,6 +92,10 @@
 		} catch (err) {
 			mailErrs = fieldErrors(err);
 			toastError(err);
+			if (err instanceof ApiError && err.error === 'edited_while_sending') {
+				emailOpen = false;
+				po = await get<PurchaseOrder>(base);
+			}
 		} finally {
 			busy = '';
 		}
@@ -393,12 +397,18 @@
 									{#each po.bills as b (b.expense_id)}
 										<li class="stack tight">
 											<div class="row between">
-												<a href="/c/{cid}/expenses?open={b.expense_id}" class="strong">{b.document_number ?? date(b.date)}</a>
+												{#if b.out}
+													<span class="strong">{b.document_number ?? date(b.date)}</span>
+												{:else}
+													<a href="/c/{cid}/expenses?open={b.expense_id}" class="strong">{b.document_number ?? date(b.date)}</a>
+												{/if}
 												<span class="num">{money(b.lines.reduce((s, x) => s + Number(x.net), 0).toFixed(2), po.currency)}</span>
 											</div>
 											<span class="small muted">{date(b.date)} · {b.by}</span>
 											{#each b.lines as x (x.line)}<span class="small">{num(x.quantity)} × {po.lines[x.line]?.description} @ {money(x.unit_price, po.currency, 4)}</span>{/each}
-											{#if !b.variances.length && !b.hold}
+											{#if b.out}
+												<span><span class="badge">{t('wf.bill_out')}</span></span>
+											{:else if !b.variances.length && !b.hold}
 												<span><span class="badge ok">{t('wf.matched')}</span></span>
 											{:else}
 												{#each b.variances as v, i (i)}

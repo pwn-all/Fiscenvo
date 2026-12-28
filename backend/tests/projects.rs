@@ -656,3 +656,192 @@ async fn work_of_an_invoice_credited_in_full_is_billed_again() {
     assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["projects"], 0);
     assert_eq!(figure(&mut ceo).await[1], "300");
 }
+
+fn dec(v: &Value) -> rust_decimal::Decimal {
+    v.as_str().unwrap_or_else(|| panic!("a decimal, not {v}")).parse().unwrap()
+}
+
+async fn fixed_fee(ceo: &mut Browser, base: &str, customer: &Value, fee: &str, currency: &str) -> (Value, String) {
+    let body = json!({ "name": "Fit-out", "customer_id": customer, "billing": "fixed_fee", "fixed_fee": fee, "currency": currency });
+    let id = ceo.ok("POST", &format!("{base}/projects"), Some(body)).await["id"].clone();
+    let url = format!("{base}/projects/{}", id.as_str().unwrap());
+    (id, url)
+}
+
+/// Costs passed on to the customer leave a fixed fee as it is, on a draft, an issued invoice and a credit note, and with a
+/// discount of the whole document.
+#[tokio::test]
+async fn only_the_fee_uses_up_a_fixed_fee() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let (pid, project) = fixed_fee(&mut ceo, &base, &customer, "10000", "AED").await;
+    let left = async |ceo: &mut Browser| dec(&ceo.ok("GET", &project, None).await["figures"]["fee_remaining"]);
+    let travel = json!({ "date": "2026-03-03", "supplier_name": "Studio", "supplier_country": "AE", "project_id": pid,
+        "description": "Flights", "category": "travel", "currency": "AED", "net_amount": "1500", "vat_amount": "0",
+        "treatment": "zero" });
+    let travel = ceo.ok("POST", &format!("{base}/expenses"), Some(travel)).await;
+    let first = json!({ "expense_ids": [travel["id"]], "fixed_amount": "4000", "issue_date": "2026-03-08" });
+    let first = ceo.ok("POST", &format!("{project}/invoice"), Some(first)).await["invoice_id"].clone();
+    let first = format!("{base}/invoices/{}", first.as_str().unwrap());
+    assert_eq!(left(&mut ceo).await, 6000.into(), "a draft counts, its travel does not");
+    let issued = ceo.ok("POST", &format!("{first}/issue"), None).await;
+    assert_eq!(dec(&issued["totals"]["tax_exclusive"]), 5500.into());
+    assert_eq!(left(&mut ceo).await, 6000.into());
+    // The travel is credited, then the fee.
+    for (travel, remaining) in [(true, 6000), (false, 10000)] {
+        let mut note = ceo.ok("POST", &format!("{first}/credit-note"), None).await;
+        let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+        let lines = note["lines"].as_array().unwrap().clone();
+        note["lines"] = lines.into_iter().filter(|l| (l["project_work"] == true) == travel).collect();
+        assert_eq!(note["lines"].as_array().unwrap().len(), 1);
+        ceo.ok("PUT", &path, Some(note)).await;
+        ceo.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(left(&mut ceo).await, remaining.into(), "{travel}");
+    }
+    // 1,000 of the fee and 500 of a cost (named as documents of earlier versions name it) less 150: the fee's share of the
+    // 1,350 is 900.
+    let line = |what: &str, price: &str| {
+        json!({ "project_id": pid, "description": what, "item_type": "S", "quantity": "1", "unit_code": "C62",
+                "unit_price": price, "tax_category": "S" })
+    };
+    let bill = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-03-09", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [line("Second stage", "1000"), line("Studio — Hotel (expense)", "500")],
+        "adjustments": [{ "reason": "Discount", "amount": "150", "tax_category": "S" }] });
+    ceo.ok("POST", &format!("{base}/invoices"), Some(bill)).await;
+    assert_eq!(left(&mut ceo).await, 9100.into());
+}
+
+/// An advance billed for the project counts with the invoice that deducts it, once: a fee of USD 1,000 with 200 asked in
+/// advance is used up by the final invoice, and open again when that is credited.
+#[tokio::test]
+async fn an_advance_counts_once_towards_the_fee() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let (pid, project) = fixed_fee(&mut ceo, &base, &customer, "1000", "USD").await;
+    let left = async |ceo: &mut Browser| {
+        let f = ceo.ok("GET", &project, None).await["figures"].clone();
+        (dec(&f["fee_remaining"]), dec(&f["revenue"]))
+    };
+    let line = |quantity: &str, price: &str, deposit: Value| {
+        json!({ "project_id": pid, "description": "Design", "item_type": "S", "quantity": quantity, "unit_code": "C62",
+                "unit_price": price, "tax_category": "S", "deposit_id": deposit })
+    };
+    let bill = |deposit: bool, lines: Value| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-03-08", "currency": "USD",
+                "exchange_rate": "3.67", "payment_means": "30", "transaction_flags": "00000000", "deposit": deposit,
+                "lines": lines })
+    };
+    let advance = bill(true, json!([line("1", "200", Value::Null)]));
+    let advance = ceo.ok("POST", &format!("{base}/invoices"), Some(advance)).await["id"].clone();
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", advance.as_str().unwrap()), None).await;
+    assert_eq!(left(&mut ceo).await, (1000.into(), 0.into()));
+    let last = bill(false, json!([line("1", "1000", Value::Null), line("-1", "200", advance)]));
+    let last = ceo.ok("POST", &format!("{base}/invoices"), Some(last)).await["id"].clone();
+    let last = format!("{base}/invoices/{}", last.as_str().unwrap());
+    assert_eq!(left(&mut ceo).await.0, 0.into(), "the draft bills all of it");
+    ceo.ok("POST", &format!("{last}/issue"), None).await;
+    // USD 1,000 at 3.67, the advance included.
+    assert_eq!(left(&mut ceo).await, (0.into(), 3670.into()));
+    let note = ceo.ok("POST", &format!("{last}/credit-note"), None).await["id"].clone();
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", note.as_str().unwrap()), None).await;
+    assert_eq!(left(&mut ceo).await, (1000.into(), 0.into()));
+}
+
+/// Goods from stock cost the project what the valuation takes out for its invoices and deliveries, less what comes back,
+/// and not a second time when their purchase is tagged to it. A member who may not see the inventory sees no such cost.
+#[tokio::test]
+async fn goods_from_stock_cost_the_project() {
+    let Some((app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "Bathroom", "200").await;
+    let project = format!("{base}/projects/{pid}");
+    let figures = async |b: &mut Browser| b.ok("GET", &project, None).await["figures"].clone();
+    let sum = async |b: &mut Browser| {
+        let f = b.ok("GET", &project, None).await["figures"].clone();
+        ["revenue", "expenses", "stock_cost", "margin"].map(|k| dec(&f[k]))
+    };
+    let is = |x: [i64; 4]| x.map(rust_decimal::Decimal::from);
+    let item = async |b: &mut Browser, name: &str| {
+        let item = json!({ "name": name, "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721",
+                           "track_stock": true });
+        b.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone()
+    };
+    let receive = async |b: &mut Browser, item: &Value, quantity: &str, cost: &str, purchase: Value| {
+        let m = json!({ "kind": "receipt", "date": "2026-10-01", "quantity": quantity, "unit_cost": cost,
+                        "expense_id": purchase });
+        b.ok("POST", &format!("{base}/items/{}/movements", item.as_str().unwrap()), Some(m)).await;
+    };
+    let line = |item: &Value, quantity: &str, price: &str| {
+        json!({ "project_id": pid, "item_id": item, "description": "Goods", "item_type": "G", "hs_code": "690721",
+                "quantity": quantity, "unit_code": "H87", "unit_price": price, "tax_category": "S" })
+    };
+    let doc = |lines: Value| {
+        json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-10-10", "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000", "lines": lines })
+    };
+    let sell = async |b: &mut Browser, lines: Value| -> String {
+        let draft = b.ok("POST", &format!("{base}/invoices"), Some(doc(lines))).await["id"].clone();
+        let url = format!("{base}/invoices/{}", draft.as_str().unwrap());
+        b.ok("POST", &format!("{url}/issue"), None).await;
+        url
+    };
+    // 100 tiles at 40 sold at 50.
+    let tiles = item(&mut ceo, "Tiles").await;
+    receive(&mut ceo, &tiles, "100", "40", Value::Null).await;
+    let sold = sell(&mut ceo, json!([line(&tiles, "100", "50")])).await;
+    assert_eq!(sum(&mut ceo).await, is([5000, 0, 4000, 1000]));
+    let f = figures(&mut ceo).await;
+    assert_eq!((dec(&f["margin_percent"]), dec(&f["used_amount"])), (20.into(), 4000.into()));
+    let list = ceo.ok("GET", &format!("{base}/projects"), None).await;
+    assert_eq!(list["projects"][0]["figures"], f, "the list says the same");
+    // Who may not see the inventory sees neither the cost nor what would tell it.
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let email = format!("omar-{run}@falcon.ae");
+    let invite = json!({ "email": email, "role": "accountant" });
+    let invite = ceo.ok("POST", &format!("{base}/invitations"), Some(invite)).await;
+    let mut omar = Browser::new(&app);
+    omar.register("Omar", &email, "correct horse battery staple").await;
+    omar.ok("POST", "/api/invitations/accept", Some(json!({ "token": invite["token"] }))).await;
+    assert_eq!(figures(&mut omar).await, f);
+    let members = ceo.ok("GET", &format!("{base}/members"), None).await;
+    let omar_id =
+        members["members"].as_array().unwrap().iter().find(|m| m["name"] == "Omar").unwrap()["user_id"].clone();
+    let access = json!({ "access": { "inventory": "none" } });
+    ceo.ok("PUT", &format!("{base}/members/{}/access", omar_id.as_str().unwrap()), Some(access)).await;
+    let hidden = figures(&mut omar).await;
+    for key in ["stock_cost", "margin", "margin_percent", "used_amount", "amount_used_percent"] {
+        assert_eq!(hidden[key], Value::Null, "{key}");
+    }
+    assert_eq!(hidden["revenue"], f["revenue"]);
+    // All of them come back.
+    let mut note = ceo.ok("POST", &format!("{sold}/credit-note"), None).await;
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+    ceo.ok("PUT", &path, Some(note)).await;
+    ceo.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(sum(&mut ceo).await, is([0, 0, 0, 0]));
+
+    // Ten bought for the project at 50 (tagged) and ten more in stock at 50: 15 sold at 80 cost it the 500 of its own
+    // purchase and a third of their 750.
+    let grout = item(&mut ceo, "Grout").await;
+    let purchase = json!({ "date": "2026-10-01", "supplier_name": "Mason", "supplier_country": "AE", "project_id": pid,
+        "description": "Grout", "category": "cost_of_sales", "currency": "AED", "net_amount": "500", "vat_amount": "0",
+        "treatment": "zero" });
+    let purchase = ceo.ok("POST", &format!("{base}/expenses"), Some(purchase)).await["id"].clone();
+    receive(&mut ceo, &grout, "10", "50", purchase).await;
+    receive(&mut ceo, &grout, "10", "50", Value::Null).await;
+    sell(&mut ceo, json!([line(&grout, "8", "80")])).await;
+    assert_eq!(sum(&mut ceo).await, is([640, 500, 0, 140]), "its own purchase only");
+    sell(&mut ceo, json!([line(&grout, "7", "80")])).await;
+    assert_eq!(sum(&mut ceo).await, is([1200, 500, 250, 450]));
+
+    // Five tiles of a sales order cost 200 once they are delivered, and no more when they are invoiced.
+    let mut order = doc(json!([line(&tiles, "5", "50")]));
+    order["issue_date"] = json!(fiscenvo::invoices::today().to_string());
+    let order = ceo.ok("POST", &format!("{base}/sales-orders"), Some(order)).await["id"].clone();
+    let order = format!("{base}/sales-orders/{}", order.as_str().unwrap());
+    ceo.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    ceo.ok("POST", &format!("{order}/deliver"), Some(json!({ "deliver": true }))).await;
+    assert_eq!(sum(&mut ceo).await, is([1200, 500, 450, 250]));
+    let bill = ceo.ok("POST", &format!("{order}/invoice"), None).await["invoice_id"].clone();
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", bill.as_str().unwrap()), None).await;
+    assert_eq!(sum(&mut ceo).await, is([1450, 500, 450, 500]));
+}

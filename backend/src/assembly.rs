@@ -528,10 +528,17 @@ pub async fn ensure_cost_kept(
     if !next.booked() && !landed.iter().any(|l| l.status == "posted" && l.doc.expense_id == next.id) {
         return Ok(());
     }
-    let links = stock_links(st, ctx).await?;
-    let short = |e: &StoredExpense| stock_cost(e, &landed, &links).map(|(_, over)| over);
-    let allowed = now.and_then(short).unwrap_or_default();
-    if short(next).is_none_or(|over| over > allowed) {
+    let mut links = stock_links(st, ctx).await?;
+    let short = |e: &StoredExpense, links: &HashMap<Uuid, Vec<items::ReceiptBill>>| {
+        stock_cost(e, &landed, links).map(|(_, over)| over)
+    };
+    let allowed = now.and_then(|now| short(now, &links)).unwrap_or_default();
+    // Each receipt follows its line, as saving moves it (`items::relink_bill`).
+    if let (Some(now), Some(taken)) = (now, links.get_mut(&next.id)) {
+        let lines = crate::purchasing::kept_lines(&now.data.parts(), &next.data.parts());
+        *taken = std::mem::take(taken).into_iter().map(|link| link.moved(&lines)).collect();
+    }
+    if short(next, &links).is_none_or(|over| over > allowed) {
         return Err(AppError::conflict(
             "landed_cost",
             "This purchase must cover the cost already assigned to stock receipts and landed costs",

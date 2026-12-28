@@ -2423,7 +2423,7 @@ export const es: Record<string, string> = {
   "pj.budget_hours": "Presupuesto (horas)",
   "pj.budget_amount": "Presupuesto (AED)",
   "pj.budget_amount_hint":
-    "Se compara con el tiempo a su tarifa de facturación (o de coste) más los gastos.",
+    "Se compara con el tiempo a su tarifa de facturación (o de coste) más los gastos y los artículos de las existencias.",
   "pj.start_date": "Fecha de inicio",
   "pj.end_date": "Fecha de finalización",
   "pj.notes": "Notas",
@@ -13148,4 +13148,11 @@ export const es: Record<string, string> = {
   "stl.known_on": "El empleador lo supo el",
   "stl.known_hint": "Todo lo adeudado debe pagarse en los 10 días siguientes (art. 15). Vacío: el último día.",
   "stl.due_line_death": "Plazo de vencimiento: {date} (art. 15 de la Ley de Trabajo).",
+  "pj.costs": "Costes",
+  "pj.stock_cost": "Artículos de las existencias",
+  "pj.stock_hidden": "Se han usado artículos de las existencias. Su coste lo ven los miembros con acceso al inventario.",
+  "wf.bill_out": "Ya no está en este pedido: anulada, eliminada o rechazada",
+  "err.order_billed": "Otra factura del pedido de compra cubre estas cantidades. Anule o elimine primero esa factura.",
+  "err.has_bills": "Se registraron facturas en este pedido: permanece en la lista como cancelado.",
+  "err.edited_while_sending": "Este documento se modificó mientras se enviaba: el correo lleva la versión anterior al cambio. Revíselo y envíelo de nuevo.",
 };

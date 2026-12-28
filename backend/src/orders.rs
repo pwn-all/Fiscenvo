@@ -611,6 +611,32 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     Ok(out)
 }
 
+/// The units [`delivery_events`] takes out for each project, as `(note, item, project, units)`: the project of the invoice
+/// line that bills them (`billed`), else of their order's line.
+pub(crate) async fn delivered_projects(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    billed: &HashMap<OrderLine, Uuid>,
+) -> AppResult<Vec<(Uuid, Uuid, Option<Uuid>, Decimal)>> {
+    let notes: Vec<Note> = load_notes(st, ctx).await?.into_iter().filter(|n| n.status == "delivered").collect();
+    if notes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let orders: HashMap<Uuid, Order> = load_orders(st, ctx).await?.into_iter().map(|o| (o.id, o)).collect();
+    let mut out = Vec::new();
+    for n in &notes {
+        for (i, l) in n.doc.lines.iter().enumerate() {
+            let Some(item) = l.item_id else { continue };
+            let key = n.key(i, l);
+            let ordered = || orders.get(&key.id)?.doc.input.lines.get(key.line as usize)?.project_id;
+            let project = billed.get(&key).copied().or_else(ordered);
+            out.extend(l.components.iter().map(|c| (n.id, c.item_id, project, l.quantity * c.quantity)));
+            out.push((n.id, item, project, l.quantity));
+        }
+    }
+    Ok(out)
+}
+
 /// Units confirmed orders still have to deliver, reserved for them at the location the order ships from (the main one when
 /// it names none).
 pub async fn reserved(st: &AppState, ctx: &CompanyCtx) -> AppResult<crate::items::Units> {
@@ -1948,16 +1974,19 @@ async fn set_status(
     Ok(Json(change_status_with(&st, &ctx, id, &req.status, req.credit_override_reason.as_deref()).await?))
 }
 
-/// Records that the order was emailed to the customer.
-pub async fn mark_sent(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+/// Records that the order was emailed to the customer with `terms`; `false`: it says something else by now.
+pub(crate) async fn mark_sent(st: &AppState, ctx: &CompanyCtx, id: Uuid, terms: &Value) -> AppResult<bool> {
     let mut o = load_order(st, ctx, id).await?;
+    if json!(o.doc.input) != *terms {
+        return Ok(false);
+    }
     if o.doc.sent_at.is_none() {
         o.doc.sent_at = Some(now());
         let mut tx = ctx.begin(&st.db).await?;
         save_order(&mut tx, ctx, &mut o).await?;
         tx.commit().await?;
     }
-    Ok(())
+    Ok(true)
 }
 
 /// The order made from a quote, if any.
@@ -3012,6 +3041,7 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
             print: order_print(o, seller.clone(), buyer, fields),
             seller,
             credit: false,
+            terms: json!(o.doc.input),
         });
     }
     let n = b.notes.iter().find(|n| n.id == id).ok_or_else(AppError::not_found)?;
@@ -3040,6 +3070,7 @@ pub(crate) async fn doc_view(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id:
         print: note_print(n, &b, seller.clone(), location, fields),
         seller,
         credit: false,
+        terms: Value::Null,
     })
 }
 

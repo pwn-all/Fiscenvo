@@ -29,7 +29,9 @@ the order is billed (turned into a purchase).
   A price of AED 0.004 for 10,000 labels gives a line amount of AED 40.00.
 - **Email:** the order goes to the supplier as a bilingual plain-text email with the order attached as a
   PDF (`{number}.pdf`, the same renderer as invoices, without our bank details), the company as sender name
-  and its email as reply-to. Orders can also be marked as sent when they went out another way.
+  and its email as reply-to. Orders can also be marked as sent when they went out another way. A draft edited while its
+  letter is on the way stays a draft, because the supplier has the version before the edit: `409 edited_while_sending`,
+  send it again.
 - **Receiving goods** (full or partial; a quantity can never exceed what is outstanding):
   - enter at least one nonzero quantity, or explicitly request all outstanding goods with `receive_all: true`.
     A cleared form records nothing. Tracked lots and serials still need individual lines.
@@ -95,10 +97,13 @@ the order is billed (turned into a purchase).
     on the day both the receipt and the bill are in the books: the share still in the average cost of the stock goes to
     Inventory, the rest to Cost of sales ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). 100 units received at AED 10 and billed at
     AED 9.50 are worth AED 950. Editing the bill's price moves the difference with it. Bills linked to their receipts by
-    earlier versions keep the order's price in stock and the difference in the bill's account; so does a bill whose
-    lines are regrouped (`regrouped` on the order's bill), because they no longer say what each receipt cost, also for the
-    goods that arrive after it. Lines are regrouped when their number changes, a line takes another line's description, or
-    a line changes both its description and its net amount; another wording alone keeps the price.
+    earlier versions keep the order's price in stock and the difference in the bill's account.
+    An edit or a corrected copy is compared with the bill line by line: a line is the same one when it has the same
+    description and net amount, else the same description at another price, else the same net amount in other words, first in
+    its own place, then in another when only one line fits. So a line added, taken off or moved changes nothing about the
+    others. A line that is gone, that changed both its description and its net amount, or that took another line's
+    description no longer says what its goods cost (`regrouped` on the bill's line): they are at the order's price, also
+    those that arrive after it. Bills an earlier version regrouped as a whole (`regrouped` on the bill) stay so;
   - a filed or closed period never changes: a bill whose price differs from the order's is refused (`409 period_locked`)
     when the later of its date of supply and the receipt's date is on or before the last closed day, also in an earlier
     period still open, and any bill when it would clear a receipt on a closed day. This holds for a new, edited, approved,
@@ -122,8 +127,18 @@ the order is billed (turned into a purchase).
 
 An order is billed in as many bills as the supplier sends. Each order line keeps what arrived (`received`) and
 what was billed (`billed`, by every bill); each bill is kept on the order (`bills: [{ expense_id, date,
-document_number, lines: [{ line, quantity, unit_price, net }], variances, by, at }]`), so no quantity is billed twice
+document_number, lines: [{ line, quantity, unit_price, net }], variances, by, at, out? }]`), so no quantity is billed twice
 without it being seen.
+
+**A bill that leaves the books leaves its order.** A bill reversed without a corrected copy, deleted or rejected stays in the
+list, marked `out`, and bills nothing: its quantities are free again, the order has the status and the actions it would
+have without it (bill it again, or cancel it when nothing arrived), and the goods it covered meet the order's other bills
+in recording order, else they are received and not billed (also where another bill could only take them inside a closed
+period, which never changes). All of it is one transaction. Restoring a deleted bill, approving a rejected one or submitting it again claims the
+same quantities, behind the bills that are there by then; `409 order_billed` when they leave no room for them. On an order
+cancelled meanwhile the bill stands on its own. An order with bills recorded against it is not deleted (`409 has_bills`).
+Orders that a deleted, reversed or rejected bill still holds are put right by the next `POST /automation/run`
+(`repaired.purchase_orders`: how many bills left).
 
 Every bill is checked line by line against the company's matching rules (Purchases → Approvals → Documents, admins;
 `matching` in the approval settings):
@@ -148,8 +163,8 @@ that member.
 
 Editing the supplier's bill recalculates the variance using its original order quantities, current
 amounts and current matching tolerances. An edit that changes the supplier, currency or bill type
-requires a separate purchase (`409 linked_bill`). If the lines are regrouped, their amounts are listed as
-unordered for review. A prior exception or dispute needs a fresh decision after the bill's details
+requires a separate purchase (`409 linked_bill`). A line that is new, or that nothing identifies as one of the lines
+before, is listed as unordered for review; the others are compared with the order as before. A prior exception or dispute needs a fresh decision after the bill's details
 change, even when the revised prices are now within tolerance. The latest request controls availability
 for batches. Notes and part-payments leave the match intact. Both decisions must include the request's
 `updated_at` from the approvals queue. Reload on `409 changed`. For an older pending request whose
@@ -163,7 +178,7 @@ later (`409 linked_bill`), and must cover the landed costs and receipts already 
 (`409 landed_cost`).
 
 Orders billed by earlier versions, which allowed one bill per order, show on their lines what that bill
-covered. Limitation: a bill deleted, or reversed without a corrected copy, does not give its quantities back to the order.
+covered.
 
 ## Approvals
 

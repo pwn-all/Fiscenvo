@@ -596,6 +596,17 @@ impl ReceiptBill {
         (!exchange.is_zero()).then_some((day, exchange))
     }
 
+    /// The same link once its bill's lines are where `lines` says (`purchasing::kept_lines`). A line that is gone no longer
+    /// says what the units cost: they keep the price they came in at.
+    pub(crate) fn moved(mut self, lines: &[Option<usize>]) -> Self {
+        match lines.get(self.part).copied().flatten() {
+            _ if self.legacy_cash => {}
+            Some(part) => self.part = part,
+            None => self.billed = None,
+        }
+        self
+    }
+
     /// The cost of receipt `id` that `bill` clears.
     fn linked(&self, bill: &StoredExpense, id: Uuid, date: Date, memo: String) -> Option<LinkedCost> {
         let amount = self.cost(bill);
@@ -2321,7 +2332,7 @@ pub(crate) async fn ensure_clearing_open(
 
 /// What a purchase in the books does to a receipt it bills: the lines posted on a day, of a clearing entry on its basis or
 /// (no basis) of the receipt's price.
-type BillEffect = (Option<Basis>, Date, Uuid, Vec<PostLine>);
+pub(crate) type BillEffect = (Option<Basis>, Date, Uuid, Vec<PostLine>);
 
 pub(crate) async fn bill_effects(
     db: &mut sqlx::PgConnection,
@@ -2645,14 +2656,14 @@ pub async fn resolve_lots(
     crate::lots::resolve(st, ctx, conn, location, date, vec![want], false).await
 }
 
-/// Moves the receipts bill `old` covers to `new`, its corrected copy (or the same bill). `priced` false: its lines no
-/// longer say what each receipt cost, so the receipts keep the price they came in at.
+/// Moves the receipts bill `old` covers to `new`, its corrected copy (or the same bill), each to where `lines` says its
+/// line is now (`ReceiptBill::moved`).
 pub(crate) async fn relink_bill(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     old: Uuid,
     new: Uuid,
-    priced: bool,
+    lines: &[Option<usize>],
 ) -> AppResult<()> {
     for StoredMovement { id, data: mut m, .. } in movements_on(db, ctx).await? {
         if m.expense_id != Some(old) && !m.receipt_bills.iter().any(|b| b.expense_id == old) {
@@ -2660,8 +2671,7 @@ pub(crate) async fn relink_bill(
         }
         m.expense_id = m.expense_id.map(|e| if e == old { new } else { e });
         for b in m.receipt_bills.iter_mut().filter(|b| b.expense_id == old) {
-            b.expense_id = new;
-            b.billed = b.billed.filter(|_| priced);
+            *b = ReceiptBill { expense_id: new, ..b.clone().moved(lines) };
         }
         sqlx::query("UPDATE stock_movements SET data = $3 WHERE id = $1 AND company_id = $2")
             .bind(id)

@@ -2980,6 +2980,9 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     }
     crate::projects::keep_billed_costs(&mut tx, &ctx, &e, &data).await?;
     let effects = crate::items::bill_effects(&mut tx, &ctx, &e).await?;
+    if resubmit && e.approval.as_deref() == Some("rejected") {
+        purchasing::put_on(&st, &mut tx, &ctx, &e).await?;
+    }
     let matched = purchasing::rematch(&st, &mut tx, &ctx, &e, &data, id, Some(ctx.auth.user_id)).await?;
     if resubmit {
         crate::items::ensure_effects_open(&st, &ctx, &effects, &[]).await?; // out of the books until approved
@@ -4152,6 +4155,7 @@ async fn trash_in(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, 
     }
     let effects = crate::items::bill_effects(&mut *tx, ctx, &current).await?;
     crate::items::ensure_effects_open(st, ctx, &effects, &[]).await?;
+    purchasing::take_off(st, &mut *tx, ctx, e.id).await?;
     crate::trash::move_in(tx, ctx, "expense", e.id).await
 }
 
@@ -4406,7 +4410,10 @@ pub(crate) async fn reverse_tx(
             let booked = StoredExpense { approval: None, ..c.clone() };
             (held, crate::items::bill_effects(&mut *tx, ctx, &booked).await?)
         }
-        None => (None, Vec::new()),
+        None => {
+            purchasing::take_off(st, &mut *tx, ctx, e.id).await?;
+            (None, Vec::new())
+        }
     };
     crate::items::ensure_effects_open(st, ctx, &effects, &after).await?;
     let mut reversed = e.clone();

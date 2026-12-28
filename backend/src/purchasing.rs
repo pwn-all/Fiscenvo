@@ -246,14 +246,63 @@ pub struct PoBill {
     /// Differences from the order beyond the company's tolerances: the bill is held from payment batches until an
     /// admin approves it (`approvals`, kind `bill`).
     pub variances: Vec<Variance>,
-    /// An edit regrouped the purchase's lines (`rematch`): they no longer say what each order line cost.
+    /// An earlier version regrouped the purchase's lines as a whole: none says what an order line cost.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub regrouped: bool,
+    /// Reversed without a corrected copy, deleted or rejected (`take_off`): it bills nothing of the order until it is
+    /// restored or approved (`put_on`).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub out: bool,
     pub by: String,
     pub at: String,
 }
 
 impl PoBill {
+    /// After a change of the purchase whose lines were `before` and are `parts` now, each line of `before` where `kept`
+    /// says: takes over the prices of the lines that are still there and returns the amounts that are on no order line.
+    fn follow(&mut self, kept: &[Option<usize>], before: &[ExpenseData], parts: &[ExpenseData]) -> Vec<Decimal> {
+        if self.regrouped {
+            return parts.iter().map(|p| p.net_amount).collect();
+        }
+        let was: Vec<Option<usize>> = self
+            .lines
+            .iter()
+            .enumerate()
+            .map(|(i, l)| (!l.regrouped).then_some(l.purchase_line.unwrap_or(i)))
+            .collect();
+        for (i, l) in self.lines.iter_mut().enumerate() {
+            let part = l.purchase_line.unwrap_or(i);
+            let to = kept.get(part).copied().flatten();
+            l.regrouped |= to.is_none();
+            // A line that is gone names one that exists: its goods clear their receipt from there, at the receipt's price.
+            l.purchase_line = Some(to.unwrap_or(part).min(parts.len() - 1));
+        }
+        let mut unordered = Vec::new();
+        for (n, part) in parts.iter().enumerate() {
+            let old = kept.iter().position(|to| *to == Some(n)).filter(|old| was.contains(&Some(*old)));
+            let Some(old) = old else {
+                unordered.push(part.net_amount);
+                continue;
+            };
+            let here: Vec<usize> = (0..was.len()).filter(|i| was[*i] == Some(old)).collect();
+            let billed: Decimal = here.iter().map(|i| self.lines[*i].net).sum();
+            match here.as_slice() {
+                [one] if billed >= before[old].net_amount => {
+                    let l = &mut self.lines[*one];
+                    if l.net != part.net_amount {
+                        l.net = part.net_amount;
+                        l.unit_price = l.net.checked_div(l.quantity).map_or(l.net, |x| x.round_dp(4));
+                    }
+                }
+                // One line of the purchase for several of the order, or with a charge the order does not have: a new amount
+                // does not say which it is for, so all of it is shown for review instead of being assigned by guesswork.
+                _ if part.net_amount != before[old].net_amount => unordered.push(part.net_amount),
+                _ => unordered.extend(Some(part.net_amount - billed).filter(|rest| *rest > Decimal::ZERO)),
+            }
+        }
+        unordered
+    }
+
     /// Whether its lines still name their purchase lines. A bill entered from the order has no line outside it, so
     /// such a difference tells one regrouped before `regrouped` was recorded.
     fn mapped(&self) -> bool {
@@ -275,6 +324,9 @@ pub struct BilledLine {
     pub unit_price: Decimal,
     /// The line's amount as billed (excluding VAT).
     pub net: Decimal,
+    /// The purchase no longer has this line (`rematch`): it does not say what the goods cost.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub regrouped: bool,
 }
 
 /// A difference between a bill and its order: `quantity` (billed in all above what was received, or ordered,
@@ -450,7 +502,9 @@ impl PoDoc {
     /// arrived in full, partly received when anything arrived.
     fn progress(&self) -> &'static str {
         let lines = &self.input.lines;
-        if lines.iter().all(|l| l.billed >= l.quantity) {
+        // Closed: nothing more is expected than what arrived.
+        let closed = self.closed_at.is_some() && lines.iter().any(|l| l.billed > Decimal::ZERO);
+        if lines.iter().all(|l| l.billed >= if closed { l.received.min(l.quantity) } else { l.quantity }) {
             "billed"
         } else if lines.iter().any(|l| l.billed > Decimal::ZERO) {
             "partially_billed"
@@ -492,7 +546,23 @@ impl PoDoc {
             quantity: l.quantity - l.billed,
             unit_price: l.unit_price,
             net,
+            regrouped: false,
         })
+    }
+
+    /// The bills that count (`PoBill::out`), oldest first.
+    fn live_bills(&self) -> impl Iterator<Item = &PoBill> {
+        self.bills.iter().filter(|b| !b.out)
+    }
+
+    /// The order as its letter to the supplier states it: only while it says the same is it the order that was sent.
+    fn terms(&self) -> Value {
+        let mut input = self.input.clone();
+        input.custom_fields.clear();
+        for l in &mut input.lines {
+            (l.received, l.billed) = (Decimal::ZERO, Decimal::ZERO);
+        }
+        json!(input)
     }
 
     /// What the next bill covers when it names no lines: what arrived and is not billed yet; when nothing arrived at
@@ -505,7 +575,7 @@ impl PoDoc {
             .enumerate()
             .map(|(i, l)| {
                 let q = (if any_received { l.received } else { l.quantity } - l.billed).max(Decimal::ZERO);
-                BilledLine { line: i, purchase_line: None, quantity: q, unit_price: l.unit_price, net: l.net(q) }
+                BilledLine { line: i, quantity: q, unit_price: l.unit_price, net: l.net(q), ..Default::default() }
             })
             .filter(|b| b.quantity > Decimal::ZERO)
             .collect()
@@ -542,6 +612,26 @@ pub struct Po {
 }
 
 impl Po {
+    /// Whether purchase `id` bills this order, or did before it left it.
+    fn names(&self, id: Uuid) -> bool {
+        self.doc.bills.iter().any(|b| b.expense_id == id) || self.doc.bills.is_empty() && self.expense_id == Some(id)
+    }
+
+    /// The quantities billed, the last bill and the status as the bills on the order make them.
+    fn recount(&mut self) {
+        let mut billed = vec![Decimal::ZERO; self.doc.input.lines.len()];
+        for b in self.doc.live_bills().flat_map(|b| &b.lines) {
+            if let Some(q) = billed.get_mut(b.line) {
+                *q += b.quantity;
+            }
+        }
+        for (l, q) in self.doc.input.lines.iter_mut().zip(billed) {
+            l.billed = q;
+        }
+        self.expense_id = self.doc.live_bills().last().map(|b| b.expense_id);
+        self.status = self.doc.progress().into();
+    }
+
     pub fn can_receive(&self) -> bool {
         // Closing a short delivery also sets "billed", but leaves lines partly billed.
         (allowed(&self.status, "receive") || (self.status == "billed" && self.doc.progress() == "billed"))
@@ -835,6 +925,10 @@ async fn remove(
     if !allowed(&po.status, "delete") {
         return Err(not_allowed(&po.status));
     }
+    if !po.doc.bills.is_empty() {
+        // A bill taken off it can still be edited or restored, and its hold is decided here.
+        return Err(AppError::conflict("has_bills", "Bills were recorded against this order: it stays, cancelled"));
+    }
     let mut tx = ctx.begin(&st.db).await?;
     let gone = sqlx::query("DELETE FROM purchase_orders WHERE id = $1 AND company_id = $2 AND updated_at = $3")
         .bind(id)
@@ -987,6 +1081,7 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     st.guard.hit(&format!("supplier-email:{}", ctx.id), 200, 3600).await?;
     let profile = ctx.profile(&st.db).await?;
     let (subject, body) = compose(profile.display_name(), &po, req.message.as_deref());
+    let terms = po.doc.terms();
     let doc = pdf_doc(&po, profile.clone());
     let attachments = vec![(doc.filename(), "application/pdf".to_string(), crate::sales::render_pdf(doc).await?)];
     let out = Outgoing {
@@ -1011,6 +1106,9 @@ pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> 
     }
     // The email took a while: what it changes goes onto the order as it is now (a receipt may have landed).
     let mut po = load(st, ctx, id).await?;
+    if po.doc.terms() != terms {
+        return Err(crate::sales::edited_while_sending());
+    }
     if po.status == "draft" {
         po.status = "sent".into();
     }
@@ -1178,7 +1276,7 @@ pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveI
     });
     po.status = po.doc.progress().into();
     save_in(&mut tx, ctx, &mut po).await?;
-    link_stock(&mut tx, ctx, &po, None).await?;
+    link_stock(&mut tx, ctx, &po, po.doc.receipts.len() - 1, None).await?;
     for (mid, (_, item, m)) in movements.iter().zip(&checked) {
         let details = json!({ "item_id": item.id, "movement_id": mid, "kind": m.kind });
         ctx.audit_tx(&mut tx, "stock.movement_recorded", details).await?;
@@ -1260,11 +1358,11 @@ fn bill_lines(po: &Po, req: &[BillLineIn]) -> AppResult<Vec<BilledLine>> {
                 e.decimal(&f("unit_price"), price, Decimal::ZERO, max, 4);
                 out.push(BilledLine {
                     line: r.line,
-                    purchase_line: None,
                     quantity: r.quantity,
                     unit_price: price,
                     // Saturating: a quantity or price beyond the limit is refused above and must not overflow first.
                     net: round2(r.quantity.saturating_mul(price)),
+                    ..Default::default()
                 });
             }
             _ => e.add(f("line"), "invalid"),
@@ -1446,14 +1544,14 @@ pub async fn claim_bill(
         document_number: expense.data.document_number.clone(),
         lines: bill,
         variances: found.clone(),
-        regrouped: false,
         by: ctx.auth.name.clone(),
         at: now(),
+        ..Default::default()
     });
     po.status = po.doc.progress().into();
     po.expense_id = Some(expense.id);
     save_in(db, ctx, po).await?;
-    link_stock(db, ctx, po, Some(expense.id)).await?;
+    link_stock(db, ctx, po, 0, Some(expense.id)).await?;
     // Also while it waits for approval: it could not be approved.
     let booked = StoredExpense { approval: None, ..expense.clone() };
     items::ensure_effects_open(st, ctx, &[], &items::bill_effects(db, ctx, &booked).await?).await?;
@@ -1487,8 +1585,8 @@ async fn submit_bill(
     Ok(doc)
 }
 
-/// Find a previously billed order. Only its last bill has a plaintext link, so check the sealed
-/// lists too. Start with the known parent or last bill. Do not truncate to the most recent orders.
+/// The order purchase `id` bills, or billed before it left it. Only its last bill has a plaintext link, so check the sealed
+/// lists of every order that went out. Start with the known parent or last bill. Do not truncate to the most recent orders.
 async fn order_for_bill(
     db: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -1499,7 +1597,7 @@ async fn order_for_bill(
     let mut rows = sqlx::query(
         "SELECT id, number, status, expense_id, data, created_at, updated_at FROM purchase_orders \
          WHERE company_id = $1 AND ($3::uuid IS NULL OR id = $3) \
-         AND (expense_id = $2 OR status IN ('partially_billed','billed')) \
+         AND status <> 'draft' \
          ORDER BY (expense_id = $2) DESC NULLS LAST, created_at DESC",
     )
     .bind(ctx.id)
@@ -1508,7 +1606,7 @@ async fn order_for_bill(
     .fetch(db);
     while let Some(row) = rows.try_next().await? {
         let po = decode(ctx, &row)?;
-        if po.doc.bills.iter().any(|b| b.expense_id == id) {
+        if po.names(id) {
             return Ok(Some(po));
         }
     }
@@ -1536,6 +1634,42 @@ pub(crate) async fn replace_bill(
     Ok(held)
 }
 
+/// Where each line of a purchase (`before`) is after an edit or on its corrected copy (`after`), `None` when it is gone or
+/// nothing tells which one it became: the same wording and net, else the same wording at another price, else the same net
+/// in other words. The line in its own place comes first, one elsewhere counts when it is the only one that fits. A line
+/// that took another one's wording is not told from that one moved.
+pub(crate) fn kept_lines(before: &[ExpenseData], after: &[ExpenseData]) -> Vec<Option<usize>> {
+    if before.len() == 1 && after.len() == 1 {
+        return vec![Some(0)];
+    }
+    let mut to: Vec<Option<usize>> = vec![None; before.len()];
+    for step in 0..3 {
+        let fits = |old: &ExpenseData, new: &ExpenseData| match step {
+            0 => old.description == new.description && old.net_amount == new.net_amount,
+            1 => old.description == new.description,
+            _ => old.net_amount == new.net_amount && before.iter().all(|b| b.description != new.description),
+        };
+        for (i, old) in before.iter().enumerate() {
+            if to[i].is_none() && !to.contains(&Some(i)) && after.get(i).is_some_and(|new| fits(old, new)) {
+                to[i] = Some(i);
+            }
+        }
+        for (i, old) in before.iter().enumerate().filter(|(i, _)| to[*i].is_none()).collect::<Vec<_>>() {
+            let open: Vec<usize> =
+                (0..after.len()).filter(|j| !to.contains(&Some(*j)) && fits(old, &after[*j])).collect();
+            let Some(&j) = open.first() else { continue };
+            // Lines alike in everything are interchangeable.
+            let only = open.len() == 1
+                && before.iter().enumerate().filter(|(k, b)| to[*k].is_none() && fits(b, &after[j])).count() == 1
+                && !before.get(j).is_some_and(|b| to[j].is_none() && b.net_amount == after[j].net_amount);
+            if step == 0 || only {
+                to[i] = Some(j);
+            }
+        }
+    }
+    to
+}
+
 /// Match the edited purchase while its row is locked. The original quantities still clear the same
 /// receipts. Only this bill's money and its decision change, never quantities on later bills. `id` is the purchase
 /// that bills the order from now on: `old` itself, or its corrected copy (`replace_bill`), entered by `by`.
@@ -1550,15 +1684,10 @@ pub(crate) async fn rematch(
 ) -> AppResult<Option<crate::approvals::Submitted>> {
     let copied = id != old.id;
     let (parts, before) = (data.parts(), old.data.parts());
-    // A line reworded in its place still bills the same goods, unless it took another line's wording.
-    let same_line = |(p, old): (&ExpenseData, &ExpenseData)| {
-        p.description == old.description
-            || p.net_amount == old.net_amount && before.iter().all(|b| b.description != p.description)
-    };
-    let same_lines = parts.len() == before.len() && (parts.len() == 1 || parts.iter().zip(&before).all(same_line));
-    if copied {
+    let kept = kept_lines(&before, &parts);
+    if copied || kept.iter().enumerate().any(|(i, to)| *to != Some(i)) {
         // The purchase's row is locked by the caller and its order below: no new link can name the old bill.
-        items::relink_bill(&mut *db, ctx, old.id, id, same_lines).await?;
+        items::relink_bill(&mut *db, ctx, old.id, id, &kept).await?;
     }
     let latest = crate::approvals::latest_of(&mut *db, ctx, "bill", old.id).await?;
     let version = crate::approvals::bill_version(data);
@@ -1569,7 +1698,9 @@ pub(crate) async fn rematch(
         return Ok(None);
     }
     let parent = latest.as_ref().and_then(|r| r.doc.parent);
-    let Some(mut po) = order_for_bill(db, ctx, old.id, parent).await? else {
+    // An order billed once by an earlier version says nothing of the bill's lines.
+    let order = order_for_bill(db, ctx, old.id, parent).await?.filter(|po| !po.doc.bills.is_empty());
+    let Some(mut po) = order else {
         return if latest.is_some() {
             Err(AppError::conflict("purchase_order_changed", "Reload the purchase order before editing this bill"))
         } else {
@@ -1596,7 +1727,7 @@ pub(crate) async fn rematch(
     for line in &mut lines {
         line.billed = Decimal::ZERO;
     }
-    for prev in &po.doc.bills[..pos] {
+    for prev in po.doc.bills[..pos].iter().filter(|b| !b.out) {
         for b in &prev.lines {
             if let Some(l) = lines.get_mut(b.line) {
                 l.billed += b.quantity;
@@ -1604,23 +1735,8 @@ pub(crate) async fn rematch(
         }
     }
     let bill = &mut po.doc.bills[pos];
-    bill.regrouped = !bill.mapped() || !same_lines;
-    let mut unordered = Vec::new();
-    if !bill.regrouped
-        && parts.len() == bill.lines.len()
-        && (parts.len() == 1 || bill.lines.iter().zip(&before).all(|(b, l)| b.net == l.net_amount))
-    {
-        for (b, p) in bill.lines.iter_mut().zip(parts) {
-            if b.net != p.net_amount {
-                b.net = p.net_amount;
-                b.unit_price = b.net.checked_div(b.quantity).map_or(b.net, |x| x.round_dp(4));
-            }
-        }
-    } else {
-        // A regrouped supplier invoice does not identify which order line each new amount covers.
-        // Show those amounts for review instead of assigning them by guesswork.
-        unordered.extend(parts.into_iter().map(|p| p.net_amount));
-    }
+    bill.regrouped = !bill.mapped();
+    let unordered = bill.follow(&kept, &before, &parts);
     let matching = settings(st, ctx).await?.matching;
     let found = variances(&lines, &bill.lines, &matching, &unordered);
     bill.variances.clone_from(&found);
@@ -1628,9 +1744,6 @@ pub(crate) async fn rematch(
     bill.date.clone_from(&data.date);
     bill.expense_id = id;
     save_in(&mut *db, ctx, &mut po).await?;
-    if !copied && !same_lines {
-        items::relink_bill(&mut *db, ctx, id, id, false).await?;
-    }
     // A prior exception, including a dispute, cannot be released by the person editing the bill, nor another supplier
     // paid for the order's goods.
     if found.is_empty() && latest.is_none() && same_supplier {
@@ -1661,9 +1774,13 @@ pub async fn billed(st: &AppState, ctx: &CompanyCtx, po: &Po, expense: &StoredEx
 
 /// Order quantities are consumed in recording order on each side. The same
 /// intersection is found whether the delivery or the invoice arrived first.
-/// Cumulative rounding assigns every fils of a receipt exactly once.
-fn receipt_shares(queue: &mut VecDeque<Billed>, quantity: Decimal, unit_cost: Decimal) -> Vec<items::ReceiptBill> {
-    let (mut used, mut cost) = (Decimal::ZERO, Decimal::ZERO);
+/// Cumulative rounding assigns every fils of a receipt exactly once. `used`, `cost`: its units billed already, at AED.
+fn receipt_shares(
+    queue: &mut VecDeque<Billed>,
+    (mut used, mut cost): (Decimal, Decimal),
+    quantity: Decimal,
+    unit_cost: Decimal,
+) -> Vec<items::ReceiptBill> {
     let mut out = Vec::new();
     while used < quantity {
         let Some(b) = queue.front_mut() else { break };
@@ -1688,6 +1805,9 @@ fn receipt_shares(queue: &mut VecDeque<Billed>, quantity: Decimal, unit_cost: De
     out
 }
 
+/// Nothing of a receipt billed yet.
+const NONE: (Decimal, Decimal) = (Decimal::ZERO, Decimal::ZERO);
+
 /// Units of one order line on a bill that no receipt took yet.
 #[derive(Clone)]
 struct Billed {
@@ -1695,19 +1815,20 @@ struct Billed {
     /// The purchase's line.
     part: usize,
     left: Decimal,
-    /// All the units that line bills; `None` when it covers other goods too, or the bill's lines were regrouped, so it
-    /// does not say what these cost.
+    /// All the units that line bills; `None` when it covers other goods too, or the bill no longer has the line, so it does
+    /// not say what these cost.
     of: Option<Decimal>,
 }
 
 /// The bills of each line, in the same order for deliveries and remaining commitments.
 fn bill_queues(po: &Po) -> Vec<VecDeque<Billed>> {
     let mut queues = vec![VecDeque::new(); po.doc.input.lines.len()];
-    for b in &po.doc.bills {
+    for b in po.doc.live_bills() {
         let parts: Vec<usize> = b.lines.iter().enumerate().map(|(i, l)| l.purchase_line.unwrap_or(i)).collect();
         for (line, part) in b.lines.iter().zip(&parts) {
             if line.quantity > Decimal::ZERO {
-                let alone = b.mapped() && parts.iter().filter(|p| *p == part).count() == 1;
+                let same = b.lines.iter().zip(&parts).filter(|(l, p)| *p == part && !l.regrouped).count();
+                let alone = b.mapped() && !line.regrouped && same == 1;
                 let of = alone.then_some(line.quantity);
                 queues[line.line].push_back(Billed { expense: b.expense_id, part: *part, left: line.quantity, of });
             }
@@ -1746,9 +1867,9 @@ pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult
             let Some(item) = line.item_id else { continue };
             let expected = line.billed.min(line.quantity) - line.received;
             if expected > Decimal::ZERO {
-                receipt_shares(&mut queue, line.received, Decimal::ZERO);
+                receipt_shares(&mut queue, NONE, line.received, Decimal::ZERO);
                 let cost = line.unit_price * po.doc.input.fx();
-                pending.push((item, receipt_shares(&mut queue, expected, cost)));
+                pending.push((item, receipt_shares(&mut queue, NONE, expected, cost)));
             }
         }
     }
@@ -1762,13 +1883,22 @@ pub(crate) async fn expected_stock(st: &AppState, ctx: &CompanyCtx) -> AppResult
 
 /// Save new allocations inside the order transaction. A pending bill reserves
 /// its units but clears no cost until it enters the books (items::postings).
-/// With no bill specified only the just-received movements need updating.
-async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill: Option<Uuid>) -> AppResult<()> {
+/// What is linked already stays: the units still free on each side meet in recording order, on the receipts from
+/// `first` on and with `bill`'s units only (`None`: every bill's). Bills taken off the order (`PoBill::out`) lose their
+/// links.
+async fn link_stock(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    po: &Po,
+    first: usize,
+    bill: Option<Uuid>,
+) -> AppResult<()> {
     let mut queues = bill_queues(po);
     let receipts = &po.doc.receipts;
-    let first = if bill.is_some() { 0 } else { receipts.len().saturating_sub(1) };
-    let ids: Vec<_> = receipts[first..].iter().flat_map(|r| r.movements.iter().copied()).collect();
-    if ids.is_empty() || queues.iter().all(VecDeque::is_empty) {
+    let ids: Vec<_> = receipts.iter().flat_map(|r| r.movements.iter().copied()).collect();
+    let out: BTreeSet<Uuid> = po.doc.bills.iter().filter(|b| b.out).map(|b| b.expense_id).collect();
+    let nothing = || receipts[first..].iter().all(|r| r.movements.is_empty()) || queues.iter().all(VecDeque::is_empty);
+    if ids.is_empty() || (out.is_empty() && nothing()) {
         return Ok(());
     }
     if bill.is_none() {
@@ -1793,50 +1923,207 @@ async fn link_stock(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po, bill
         stock.insert(id, (row.get::<Uuid, _>("item_id"), data));
     }
     let changed = || AppError::conflict("purchase_order_changed", "The stock receipt no longer matches this order");
+    // Every received line with its movement: (receipt, order line, quantity, movement).
+    let mut received = Vec::new();
     for (i, receipt) in receipts.iter().enumerate() {
         // Only tracked lines have movements, in the order received. Use the
         // item and position together, including repeated items at different prices.
         let mut moves = receipt.movements.iter().peekable();
         for r in &receipt.lines {
             let item = po.doc.input.lines[r.line].item_id;
-            let movement = moves.peek().and_then(|id| stock.get(*id)).filter(|(id, _)| Some(*id) == item);
-            let unit_cost = movement.and_then(|(_, m)| m.unit_worth()).unwrap_or_default();
-            let shares = receipt_shares(&mut queues[r.line], r.quantity, unit_cost);
-            if movement.is_none() {
-                continue;
-            }
-            let mid = *moves.next().expect("checked above");
-            let (_, mut m) = stock.remove(&mid).ok_or_else(changed)?;
-            if m.quantity != r.quantity || m.kind != "receipt" {
-                return Err(changed());
-            }
-            // A whole-receipt link posted in an earlier version stays intact.
-            if m.expense_id.is_some() {
-                continue;
-            }
-            let before = m.receipt_bills.len();
-            for mut share in shares {
-                share.rate = m.exchange_rate;
-                if bill.is_none_or(|id| id == share.expense_id)
-                    && !m.receipt_bills.iter().any(|b| b.expense_id == share.expense_id)
-                {
-                    m.receipt_bills.push(share);
-                }
-            }
-            if before != m.receipt_bills.len() {
-                sqlx::query("UPDATE stock_movements SET data=$3 WHERE id=$1 AND company_id=$2")
-                    .bind(mid)
-                    .bind(ctx.id)
-                    .bind(seal_doc(&ctx.dek, "stock_movements", mid, &m))
-                    .execute(&mut *db)
-                    .await?;
-            }
+            let here = moves.peek().and_then(|id| stock.get(*id)).is_some_and(|(id, _)| Some(*id) == item);
+            let movement = if here { moves.next().copied() } else { None };
+            received.push((i, r.line, r.quantity, movement));
         }
         if i >= first && moves.next().is_some() {
             return Err(changed());
         }
     }
+    let mut dropped = BTreeSet::new();
+    for (i, line, quantity, movement) in &received {
+        let Some((id, (_, m))) = movement.and_then(|id| Some((id, stock.get_mut(&id)?))) else { continue };
+        if *i >= first && (m.quantity != *quantity || m.kind != "receipt") {
+            return Err(changed());
+        }
+        let links = m.shares().len();
+        m.receipt_bills.retain(|b| !out.contains(&b.expense_id));
+        m.expense_id = m.expense_id.filter(|id| !out.contains(id));
+        if links != m.shares().len() {
+            dropped.insert(id);
+        }
+        for b in m.shares() {
+            if let Some(q) = queues[*line].iter_mut().find(|q| q.expense == b.expense_id) {
+                q.left = (q.left - b.quantity).max(Decimal::ZERO);
+            }
+        }
+    }
+    for queue in &mut queues {
+        queue.retain(|q| q.left > Decimal::ZERO);
+    }
+    for (i, line, quantity, movement) in received {
+        let Some((id, (_, m))) = movement.and_then(|id| Some((id, stock.get_mut(&id)?))) else {
+            receipt_shares(&mut queues[line], NONE, quantity, Decimal::ZERO);
+            continue;
+        };
+        let linked = m.shares().iter().fold(NONE, |(q, a), b| (q + b.quantity, a + b.amount));
+        let shares = receipt_shares(&mut queues[line], linked, quantity, m.unit_worth().unwrap_or_default());
+        let before = m.receipt_bills.len();
+        for mut share in shares {
+            share.rate = m.exchange_rate;
+            if i >= first && bill.is_none_or(|id| id == share.expense_id) {
+                m.receipt_bills.push(share);
+            }
+        }
+        if before != m.receipt_bills.len() || dropped.contains(&id) {
+            sqlx::query("UPDATE stock_movements SET data=$3 WHERE id=$1 AND company_id=$2")
+                .bind(id)
+                .bind(ctx.id)
+                .bind(seal_doc(&ctx.dek, "stock_movements", id, &*m))
+                .execute(&mut *db)
+                .await?;
+        }
+    }
     Ok(())
+}
+
+/// What the order's bills in the books do to its receipts (`items::bill_effects`).
+async fn effects(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po) -> AppResult<Vec<items::BillEffect>> {
+    let ids: Vec<Uuid> = po.doc.live_bills().map(|b| b.expense_id).collect();
+    let mut out = Vec::new();
+    for bill in expenses::load_ids_in(&mut *db, ctx, &ids).await? {
+        out.extend(items::bill_effects(&mut *db, ctx, &bill).await?);
+    }
+    Ok(out)
+}
+
+/// Purchase `id` left the books for good (deleted, or reversed without a corrected copy) or was rejected: in the same
+/// transaction its order gets the quantities back, and the goods it covered meet the order's other bills, else they are
+/// owed again. They stay owed where another bill could only have them by changing a closed period.
+pub(crate) async fn take_off(st: &AppState, db: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
+    let Some(mut po) = order_for_bill(db, ctx, id, None).await? else { return Ok(()) };
+    if po.doc.bills.is_empty() {
+        // Billed once by an earlier version: written down as its one bill was read, so it can come back the same.
+        let all = |(i, l): (usize, &PoLine)| BilledLine {
+            line: i,
+            purchase_line: Some(0),
+            quantity: l.billed,
+            unit_price: l.unit_price,
+            net: l.net(l.billed),
+            ..Default::default()
+        };
+        let lines = po.doc.input.lines.iter().enumerate().filter(|(_, l)| l.billed > Decimal::ZERO).map(all).collect();
+        let bill = match expenses::load_locked(db, ctx, id, true).await {
+            Ok(e) => PoBill { date: e.data.date, document_number: e.data.document_number, ..Default::default() },
+            Err(AppError::Api { code: "not_found", .. }) => PoBill::default(), // purged from the trash
+            Err(e) => return Err(e),
+        };
+        po.doc.bills.push(PoBill { expense_id: id, lines, regrouped: true, at: now(), ..bill });
+    }
+    if po.status == "billed" && po.doc.progress() != "billed" {
+        po.doc.closed_at.get_or_insert_with(now); // closed by an earlier version, which left no mark
+    }
+    let Some(bill) = po.doc.bills.iter_mut().find(|b| b.expense_id == id && !b.out) else { return Ok(()) };
+    bill.out = true;
+    for r in po.doc.receipts.iter_mut().filter(|r| r.expense_id == Some(id)) {
+        r.expense_id = None;
+    }
+    po.recount();
+    save_in(&mut *db, ctx, &mut po).await?;
+    let before = effects(&mut *db, ctx, &po).await?;
+    // Past the last receipt nothing is linked anew, only the links of the bill that left go.
+    link_stock(&mut *db, ctx, &po, po.doc.receipts.len(), None).await?;
+    let mut again = sqlx::Connection::begin(&mut *db).await?;
+    link_stock(&mut again, ctx, &po, 0, None).await?;
+    let after = effects(&mut again, ctx, &po).await?;
+    match items::ensure_effects_open(st, ctx, &before, &after).await {
+        Ok(()) => again.commit().await?,
+        Err(AppError::Api { code: "period_locked", .. }) => again.rollback().await?,
+        Err(e) => return Err(e),
+    }
+    ctx.audit_tx(db, "purchase_order.bill_removed", json!({ "purchase_order_id": po.id, "expense_id": id })).await
+}
+
+/// Purchase `e`, restored from the trash, approved after all or submitted again, bills its order's quantities again
+/// (`take_off`): `409 order_billed` when the order's other bills leave no room for them. On a cancelled order it stands on its
+/// own. The caller checks the periods it posts to.
+pub(crate) async fn put_on(
+    st: &AppState,
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+) -> AppResult<()> {
+    let Some(mut po) = order_for_bill(db, ctx, e.id, None).await?.filter(|po| po.status != "cancelled") else {
+        return Ok(());
+    };
+    let Some(at) = po.doc.bills.iter().position(|b| b.expense_id == e.id && b.out) else { return Ok(()) };
+    let mut bill = po.doc.bills.remove(at);
+    let lines = &po.doc.input.lines;
+    let taken = |b: &BilledLine| {
+        lines.get(b.line).is_some_and(|l| l.billed > Decimal::ZERO && l.billed + b.quantity > l.quantity)
+    };
+    if bill.lines.iter().any(taken) {
+        return Err(AppError::conflict(
+            "order_billed",
+            "Another bill of the purchase order covers these quantities: reverse or delete that one first",
+        ));
+    }
+    let unordered: Vec<Decimal> = bill.variances.iter().filter(|v| v.kind == "unordered").map(|v| v.actual).collect();
+    let found = variances(lines, &bill.lines, &settings(st, ctx).await?.matching, &unordered);
+    // A difference it did not have before waits for a decision; one decided on keeps it.
+    let held = !found.is_empty() && found != bill.variances;
+    bill.variances.clone_from(&found);
+    bill.out = false;
+    po.doc.bills.push(bill); // what it covers comes after what the others took meanwhile
+    po.recount();
+    save_in(&mut *db, ctx, &mut po).await?;
+    link_stock(&mut *db, ctx, &po, 0, Some(e.id)).await?;
+    let details = json!({ "purchase_order_id": po.id, "expense_id": e.id, "held": held });
+    ctx.audit_tx(&mut *db, "purchase_order.billed", details).await?;
+    if held {
+        submit_bill(db, ctx, &po, e.id, &e.data, found, e.submitted_by.or(Some(ctx.auth.user_id))).await?;
+    }
+    Ok(())
+}
+
+/// Orders whose bill was reversed, deleted or rejected before orders gave its quantities back (`take_off`), put right on
+/// the company's next visit. Returns how many bills left their orders.
+// shortcut: opens every billed order and its bills on each visit, like the other repairs; mark repaired companies when one
+// has tens of thousands.
+pub(crate) async fn free_orders(st: &AppState, ctx: &CompanyCtx) -> AppResult<usize> {
+    let billed = load_where(st, ctx, |po| matches!(po.status.as_str(), "partially_billed" | "billed")).await?;
+    let legacy = |po: &Po| po.expense_id.filter(|_| po.doc.bills.is_empty());
+    let ids: Vec<Uuid> =
+        billed.iter().flat_map(|po| po.doc.live_bills().map(|b| b.expense_id).chain(legacy(po))).collect();
+    let mut standing = BTreeSet::new();
+    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, data FROM expenses WHERE company_id = $1 AND id = ANY($2) AND deleted_at IS NULL \
+         AND approval IS DISTINCT FROM 'rejected'",
+    )
+    .bind(ctx.id)
+    .bind(&ids)
+    .fetch_all(&st.db)
+    .await?;
+    for (id, sealed) in rows {
+        // One reversed with a corrected copy bills through it: the copy may stand off this order, never the goods twice.
+        let reversal = open_doc::<ExpenseData>(&ctx.dek, "expenses", id, &sealed)?.reversal;
+        if reversal.is_none_or(|r| r.replaced_by.is_some()) {
+            standing.insert(id);
+        }
+    }
+    let mut freed = 0;
+    for id in ids.into_iter().filter(|id| !standing.contains(id)) {
+        let mut tx = ctx.begin(&st.db).await?;
+        match take_off(st, &mut tx, ctx, id).await {
+            Ok(()) => {
+                tx.commit().await?;
+                freed += 1;
+            }
+            // The next visit tries again.
+            Err(AppError::Api { code, .. }) => tracing::warn!("purchase order of bill {id} not put right: {code}"),
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(freed)
 }
 
 /// The order with the approval state of each bill held by its matching (`hold`: pending, approved or rejected).
@@ -1974,7 +2261,15 @@ pub fn map_lines(po: &PoDoc, lines: &[InvoiceLine]) -> (Vec<BilledLine>, Vec<Dec
             Some(n) => {
                 taken.insert(n);
                 let unit_price = price.unwrap_or_else(|| net.checked_div(*quantity).map_or(*net, |p| p.round_dp(4)));
-                billed.push(BilledLine { line: n, purchase_line: Some(i), quantity: *quantity, unit_price, net: *net });
+                let purchase_line = Some(i);
+                billed.push(BilledLine {
+                    line: n,
+                    purchase_line,
+                    quantity: *quantity,
+                    unit_price,
+                    net: *net,
+                    regrouped: false,
+                });
             }
             None => unordered.push(*net),
         }
@@ -2237,6 +2532,11 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
     let Some(updated) = decided else {
         return Err(AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it"));
     };
+    if !approve {
+        take_off(st, &mut tx, ctx, id).await?;
+    } else if e.approval.as_deref() == Some("rejected") {
+        put_on(st, &mut tx, ctx, &e).await?;
+    }
     let mut held = None;
     if let Some(o) = &original {
         held = expenses::reverse_tx(st, ctx, &mut tx, o, o.updated_at, Some(&e)).await?.1;
@@ -2256,7 +2556,7 @@ async fn decide(st: &AppState, ctx: &CompanyCtx, id: Uuid, approve: bool, req: D
             if po.doc.bills.is_empty() && po.expense_id == Some(id)
                 || po.doc.receipts.iter().any(|r| r.expense_id == Some(id))
             {
-                link_stock(&mut tx, ctx, &po, Some(id)).await?;
+                link_stock(&mut tx, ctx, &po, 0, Some(id)).await?;
             }
         }
         if original.is_none() {
@@ -2793,7 +3093,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             one,
-            [BilledLine { line: 0, purchase_line: None, quantity: d("2"), unit_price: d("10.5"), net: d("21.00") }]
+            [BilledLine { line: 0, quantity: d("2"), unit_price: d("10.5"), net: d("21.00"), ..Default::default() }]
         );
     }
 
@@ -2804,10 +3104,10 @@ mod tests {
         let mut po = order(vec![line("100", "10", "S")]);
         let b = |q: &str, net: &str| BilledLine {
             line: 0,
-            purchase_line: None,
             quantity: d(q),
             unit_price: d("10"),
             net: d(net),
+            ..Default::default()
         };
         // 60 of 100 arrived, a bill for 60: matched; a second one for 50: more than arrived.
         po.doc.input.lines[0].received = d("60");
@@ -2829,8 +3129,13 @@ mod tests {
         assert_eq!(variances(&po.doc.input.lines, &[b("84.01", "840.10")], &lax, &[]).len(), 1);
         // Price 3% above the order with a 2% tolerance: an exception; exactly 2% above matches.
         let priced = Matching { price_tolerance_pct: d("2"), ..Matching::default() };
-        let at =
-            |net: &str| BilledLine { line: 0, purchase_line: None, quantity: d("10"), unit_price: d("0"), net: d(net) };
+        let at = |net: &str| BilledLine {
+            line: 0,
+            quantity: d("10"),
+            unit_price: d("0"),
+            net: d(net),
+            ..Default::default()
+        };
         assert!(variances(&po.doc.input.lines, &[at("102")], &priced, &[]).is_empty());
         let v = variances(&po.doc.input.lines, &[at("103")], &priced, &[]);
         assert_eq!(v, [Variance { line: Some(0), kind: "price".into(), expected: d("100"), actual: d("103") }]);
@@ -2878,6 +3183,112 @@ mod tests {
         // A received line whose quantity is so small its price overflows: its amount is the price, never a panic.
         let tiny = l(Some("1"), "A4 paper", "0.0000000000000000000000000001", "10000000000000");
         assert_eq!(map_lines(&po.doc, &[tiny]).0[0].unit_price, d("10000000000000"));
+    }
+
+    /// The lines of a purchase as an edit leaves them: `(wording, net)`.
+    fn parts(lines: &[(&str, &str)]) -> Vec<ExpenseData> {
+        let part = |(name, net): &(&str, &str)| ExpenseData {
+            description: name.to_string(),
+            net_amount: d(net),
+            ..Default::default()
+        };
+        lines.iter().map(part).collect()
+    }
+
+    /// A line added, taken off, moved, reworded or priced again leaves the others what they were; what nothing identifies
+    /// is gone.
+    #[test]
+    fn bill_lines_are_followed_one_by_one() {
+        let bill = [("red", "1200"), ("blue", "200")];
+        for (after, to) in [
+            (vec![("red", "1200"), ("blue", "200"), ("delivery", "30")], [Some(0), Some(1)]),
+            (vec![("delivery", "30"), ("red", "1300"), ("blue", "200")], [Some(1), Some(2)]),
+            (vec![("blue", "200"), ("red", "1200")], [Some(1), Some(0)]),
+            (vec![("red", "1200"), ("azure", "200")], [Some(0), Some(1)]),
+            (vec![("red", "1100"), ("azure", "200")], [Some(0), Some(1)]),
+            (vec![("red", "1200")], [Some(0), None]),
+            (vec![("blue", "200")], [None, Some(0)]),
+            // The words changed places, or the lines did and both prices with them: not told apart.
+            (vec![("blue", "1200"), ("red", "200")], [None, None]),
+            // Another wording and another net.
+            (vec![("red", "1200"), ("azure", "210")], [Some(0), None]),
+            (vec![("all of it", "1400")], [None, None]),
+        ] {
+            assert_eq!(kept_lines(&parts(&bill), &parts(&after)), to, "{after:?}");
+        }
+        // One line stays the line, whatever it says; its wording is the purchase's own once another is added.
+        assert_eq!(kept_lines(&parts(&[("PO-1: red", "1200")]), &parts(&[("red", "1300")])), [Some(0)]);
+        let split = parts(&[("red", "1200"), ("delivery", "30")]);
+        assert_eq!(kept_lines(&parts(&[("PO-1: red", "1200")]), &split), [Some(0)]);
+        // Alike in all: each once.
+        let two = parts(&[("paper", "50"), ("paper", "50")]);
+        assert_eq!(kept_lines(&two, &two), [Some(0), Some(1)]);
+    }
+
+    /// Only a line that is new is not ordered, and only a line that is gone loses its price.
+    #[test]
+    fn a_line_added_to_a_bill_and_taken_off_again() {
+        let billed = |line: usize, q: &str, net: &str| BilledLine {
+            line,
+            quantity: d(q),
+            unit_price: d("12"),
+            net: d(net),
+            ..Default::default()
+        };
+        let mut bill = PoBill { lines: vec![billed(0, "100", "1200"), billed(1, "10", "200")], ..Default::default() };
+        let two = parts(&[("red", "1200"), ("blue", "200")]);
+        let three = parts(&[("delivery", "30"), ("red", "1300"), ("blue", "200")]);
+        let change = |bill: &mut PoBill, before: &[ExpenseData], after: &[ExpenseData]| {
+            bill.follow(&kept_lines(before, after), before, after)
+        };
+        let is = |bill: &PoBill| {
+            bill.lines.iter().map(|l| (l.purchase_line, l.net, l.unit_price, l.regrouped)).collect::<Vec<_>>()
+        };
+        assert_eq!(change(&mut bill, &two, &three), [d("30")]);
+        // 1,300 for 100 units is 13 each.
+        assert_eq!(is(&bill), [(Some(1), d("1300"), d("13"), false), (Some(2), d("200"), d("12"), false)]);
+        assert_eq!(change(&mut bill, &three, &two), [] as [Decimal; 0]);
+        assert_eq!(is(&bill), [(Some(0), d("1200"), d("12"), false), (Some(1), d("200"), d("12"), false)]);
+        // Blue in other words at another price: for review, and it stays without a price of its own.
+        let azure = parts(&[("red", "1200"), ("azure", "210")]);
+        assert_eq!(change(&mut bill, &two, &azure), [d("210")]);
+        assert_eq!(change(&mut bill, &azure, &two), [d("200")]);
+        assert_eq!(is(&bill)[1], (Some(1), d("200"), d("12"), true));
+
+        // A supplier's line with a charge of 75 the order does not have (1,075 for 1,000 of goods): the charge stays the
+        // difference while the line does, and a new amount is shown as a whole.
+        let mut bill = PoBill { lines: vec![billed(0, "100", "1000")], ..Default::default() };
+        let one = parts(&[("paper", "1075"), ("ink", "50")]);
+        assert_eq!(change(&mut bill, &one, &parts(&[("paper", "1075"), ("ink", "60")])), [d("75"), d("60")]);
+        assert_eq!(change(&mut bill, &one, &parts(&[("paper", "1080"), ("ink", "50")])), [d("1080"), d("50")]);
+    }
+
+    /// A bill off the order frees its quantities; an order closed short is billed once what arrived is.
+    #[test]
+    fn a_bill_off_the_order_bills_nothing() {
+        let mut po = order(vec![line("100", "10", "S")]);
+        let id = Uuid::now_v7;
+        let bill = |q: &str| PoBill {
+            expense_id: id(),
+            lines: vec![BilledLine { quantity: d(q), ..Default::default() }],
+            ..Default::default()
+        };
+        po.doc.bills = vec![bill("60"), bill("40")];
+        po.recount();
+        assert_eq!((po.status.as_str(), po.expense_id), ("billed", Some(po.doc.bills[1].expense_id)));
+        po.doc.bills[1].out = true;
+        po.recount();
+        assert_eq!((po.status.as_str(), po.expense_id), ("partially_billed", Some(po.doc.bills[0].expense_id)));
+        assert_eq!((po.doc.input.lines[0].billed, bill_queues(&po)[0].len()), (d("60"), 1));
+        po.doc.input.lines[0].received = d("60");
+        po.doc.closed_at = Some(now());
+        po.recount();
+        assert_eq!((po.status.as_str(), po.can_receive()), ("billed", false));
+        po.doc.bills[0].out = true;
+        po.recount();
+        assert_eq!((po.status.as_str(), po.expense_id, po.can_receive()), ("partially_received", None, false));
+        assert_eq!(po.doc.billable()[0].quantity, d("60"));
+        assert!(!po.names(id()) && po.names(po.doc.bills[0].expense_id));
     }
 
     #[test]

@@ -95,7 +95,7 @@ currency:
 - for fixed-fee projects, one line for `fixed_amount`.
 
 Lines carry the project's VAT category (with its exemption reason on an exempt `E` project) and
-`project_id`. A project cannot use the domestic reverse charge (`AE`), which covers listed goods only
+`project_id`; those for time and expenses also `project_work: true`, which keeps them out of the fixed fee. A project cannot use the domestic reverse charge (`AE`), which covers listed goods only
 (Decree-Law Art. 48). The draft is created and the entries and expenses are marked billed in one
 transaction; if another request billed some of them first, nothing is created and the call fails with
 `409 already_billed`. Selected entries are locked and checked against the versions used to price them.
@@ -115,10 +115,11 @@ All amounts in AED, net of VAT, except where noted.
 | `unbilled_expenses` | tagged expenses not re-billed yet |
 | `expenses` | all tagged expenses |
 | `time_cost` | hours × each entry's cost rate |
-| `margin` | `revenue − expenses − time_cost` (`margin_percent` of revenue) |
-| `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses, in AED, compared with `budget_amount`. On a project in another currency the billable time is converted at the company's exchange-rate provider's rate of the day (the project's `fx`, [FX-RATES.md](FX-RATES.md)); `null` when no rate could be had, never a sum of two currencies |
+| `stock_cost` | cost of the goods from stock on its invoice lines, order lines and credit notes ([Goods from stock](#goods-from-stock)); `null` for a member who may not see it |
+| `margin` | `revenue − expenses − time_cost − stock_cost` (`margin_percent` of revenue); `null` with a hidden `stock_cost` |
+| `used_amount` | time at its billing rate (or its cost rate when not billed hourly) plus expenses and goods from stock, in AED, compared with `budget_amount`. On a project in another currency the billable time is converted at the company's exchange-rate provider's rate of the day (the project's `fx`, [FX-RATES.md](FX-RATES.md)); `null` when no rate could be had, never a sum of two currencies, and with a hidden `stock_cost` |
 | `hours_used_percent`, `amount_used_percent` | budget burn |
-| `fee_remaining` | fixed fee minus the project's share of invoiced work, drafts included (project currency) |
+| `fee_remaining` | fixed fee minus what its invoices billed of it, drafts included, plus what credit notes took back (project currency); the invoice form proposes it |
 
 Revenue and drafts include document discounts and charges in proportion to each project's net lines,
 including unassigned lines in the allocation (IFRS 15.47, 81 and VAT Decree-Law Art. 39). Charges for
@@ -126,6 +127,26 @@ third parties are excluded. The AED figures use the invoice's booked exchange ra
 Art. 69). For the remaining fee, a matching invoice currency needs no conversion. Other currencies
 use the booked AED amount and the same project rate as `used_amount`. Without that rate the remaining
 fee is unavailable.
+
+**What uses up the fixed fee:** every line of the project except those for time and expenses passed on (`project_work`, or a
+description ending in " (expense)" on documents made before lines were marked). A document discount is shared between
+both. An advance ([SALES-ORDERS.md](SALES-ORDERS.md)) counts with the invoice that deducts it, not when it is asked: of a fee
+of 1,000 with 200 in advance, the final invoice of 1,000 less 200 bills all of it.
+
+### Goods from stock
+
+Goods a project's documents take out of stock are a cost of the project at the value the books post for them
+([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)): on the invoice, or on the delivery note of a sales order when it is
+delivered; a credit note for returned goods takes it back. The line's project decides: of the invoice line, for a delivery
+of the invoice line that bills it, else of its order line. A kit counts its components. 100 tiles in stock at 40 sold at 50
+bring 5,000 of revenue, 4,000 of cost and a margin of 1,000.
+
+A purchase tagged to the project is its cost already. Units received on it (the purchase order's bill, or a stock receipt
+linked to the purchase) are not counted again when the project's documents take them out: with 10 units bought for the
+project and 15 sold on it, the purchase and a third of the 15 units' cost count.
+
+The cost of stock is shown to members who see the inventory. Others get `null` for it, for the margin and for the budget used
+of a project that has some, in the app, the API and the assistant alike.
 
 ## R&D projects
 
@@ -166,7 +187,7 @@ or still running.
 
 | Tool | Access | Does |
 | ---- | ------ | ---- |
-| `list_projects` | read | projects with figures |
+| `list_projects` | read | projects with figures, goods from stock included |
 | `get_project` | read | one project by id or name, with entries, expenses, invoices |
 | `create_project` | write | a new project |
 | `log_time` | write | the user's time: `hours` (1.5) or `minutes` |
@@ -181,6 +202,10 @@ Projects are found by id, exact name or code, or a single partial match among ac
 - The timesheet shows the caller's own week; managers see other members' time in each project.
 - Draft invoices keep their lines when edited: removing a time line from a draft does not unbill the
   entries (delete the draft to release them).
+- Goods from stock count at their cost on the day they leave. What a later supplier's bill or freight adds to goods already
+  sold is in the cost of sales, not in the project. Freight tagged to the project and also shared over its goods as a landed
+  cost counts in both: leave its project empty. A receipt entered without its purchase cannot be told from other stock: link
+  it when the purchase is tagged.
 - Profitability uses each expense's net amount; non-recoverable VAT is not added to project cost.
 - Imported goods count once, as the ledger books them: on arrival (also under a customs suspension or in
   a designated zone). Their release from the suspension books only the import VAT ([TAX-FILING.md](TAX-FILING.md#imported-goods)),
