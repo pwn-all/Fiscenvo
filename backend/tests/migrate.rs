@@ -1070,3 +1070,129 @@ async fn the_archive_search_reaches_the_oldest_document() {
         assert_eq!((list.as_array().unwrap().len(), list[0]["number"].as_str()), (200, Some("OLD-05000")), "{path}");
     }
 }
+
+/// What was entered of the old app belongs to the days up to the cut-over it was entered for: another opening asks for the
+/// figures of its own days, none leaves none, in the return and in the audit file. An approved return keeps what it has.
+#[tokio::test]
+async fn the_previous_apps_figures_belong_to_their_days() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(common::later_filings(AppState::new(db, test_config(url))));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("days-{run}@migrate.ae"), PW).await;
+    let cid = company(&mut ceo, "Falcon Days LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let journals = format!("{base}/ledger/journals");
+    let opened = async |ceo: &mut Browser, date: &str| {
+        let lines = json!([{ "account": "1100", "debit": "1000" }, { "account": "3000", "credit": "1000" }]);
+        let journal = json!({ "date": date, "memo": "Opening balances", "lines": lines });
+        ceo.ok("POST", &journals, Some(journal)).await["id"].as_str().unwrap().to_string()
+    };
+    let reverse = async |ceo: &mut Browser, journal: &str, date: &str| {
+        ceo.ok("POST", &format!("{journals}/{journal}/reverse"), Some(json!({ "date": date }))).await;
+    };
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    let entered = async |ceo: &mut Browser, amount: &str, vat: &str| {
+        let body = json!({ "adjustments": {}, "previous_app": { &cid: { "1b": { "amount": amount, "vat": vat } } } });
+        ceo.ok("PUT", &q3, Some(body)).await
+    };
+    // The return's payable and the VAT of the old app in the audit file.
+    let shown = async |ceo: &mut Browser| {
+        let r = ceo.ok("GET", &q3, None).await;
+        let faf = ceo.ok("GET", &format!("{base}/faf?from=2026-07-01&to=2026-09-30"), None).await;
+        let vat = faf["summary"]["previous_app"]["supplies_vat"].as_str().map(d);
+        (d(r["vat"]["payable"].as_str().unwrap()), vat, r)
+    };
+    let missing =
+        |r: &Value| r["checks"].as_array().unwrap().iter().any(|c| c["code"] == "previous_app_figures_missing");
+
+    let first = opened(&mut ceo, "2026-08-15").await;
+    entered(&mut ceo, "1000", "50").await;
+    let (payable, faf, _) = shown(&mut ceo).await;
+    assert_eq!((payable, faf), (d("50"), Some(d("50"))));
+    reverse(&mut ceo, &first, "2026-08-15").await;
+    let (payable, faf, r) = shown(&mut ceo).await;
+    assert_eq!((payable, faf, missing(&r)), (d("0"), None, false), "no opening, no days before it");
+    let second = opened(&mut ceo, "2026-08-31").await;
+    let (payable, faf, r) = shown(&mut ceo).await;
+    assert_eq!((payable, faf, missing(&r)), (d("0"), None, true), "16 more days: {}", r["checks"]);
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q3}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (status, err) = ceo.call("POST", &format!("{q3}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("previous_app_required")), "{err}");
+    entered(&mut ceo, "3000", "150").await;
+    ceo.ok("POST", &format!("{q3}/approve"), None).await;
+    reverse(&mut ceo, &second, "2026-08-31").await;
+    let (payable, faf, _) = shown(&mut ceo).await;
+    assert_eq!((payable, faf), (d("150"), Some(d("150"))), "as approved");
+}
+
+/// A Tally bill of 1 January with 30 days of credit, unpaid at the move of 30 June, falls due on 31 January: its 50 of
+/// input tax goes back on 1 August. One without terms falls due by the company's own 30 days, on 9 February, which the
+/// check says; its 50 goes back on 10 August.
+#[tokio::test]
+async fn a_tally_bill_falls_due_by_its_terms() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db, test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("terms-{run}@migrate.ae"), PW).await;
+    let bill = |number: &str, date: &str, supplier: &str, credit: &str| {
+        format!(
+            r#"<TALLYMESSAGE><VOUCHER VCHTYPE="Purchase"><DATE>{date}</DATE><VOUCHERNUMBER>{number}</VOUCHERNUMBER><PARTYLEDGERNAME>{supplier}</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>{supplier}</LEDGERNAME><AMOUNT>1050.00</AMOUNT><BILLALLOCATIONS.LIST><NAME>{number}</NAME><BILLTYPE>New Ref</BILLTYPE>{credit}<AMOUNT>1050.00</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Purchases</LEDGERNAME><AMOUNT>-1000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Input VAT 5%</LEDGERNAME><AMOUNT>-50.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+</VOUCHER></TALLYMESSAGE>"#
+        )
+    };
+    let ledger = |name: &str, group: &str| {
+        format!(r#"<TALLYMESSAGE><LEDGER NAME="{name}"><PARENT>{group}</PARENT></LEDGER></TALLYMESSAGE>"#)
+    };
+    let xml = [
+        "<ENVELOPE>".to_string(),
+        ledger("Gulf Supplies", "Sundry Creditors"),
+        ledger("Desert Paper", "Sundry Creditors"),
+        ledger("Purchases", "Purchase Accounts"),
+        ledger("Input VAT 5%", "Duties &amp; Taxes"),
+        bill("P-1", "20260101", "Gulf Supplies", "<BILLCREDITPERIOD>30 Days</BILLCREDITPERIOD>"),
+        bill("P-2", "20260110", "Desert Paper", ""),
+        "</ENVELOPE>".to_string(),
+    ]
+    .concat();
+    let cid = company(&mut ceo, "Falcon Terms LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let body = json!({ "source": "tally", "cutover": "2026-06-30" });
+    let id = ceo.ok("POST", &format!("{base}/migrate"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let read = ceo.ok("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": xml }))).await;
+    let problems = read["report"]["problems"].as_array().unwrap();
+    let told = problems.iter().find(|p| p["code"] == "bill_due_by_terms").unwrap_or_else(|| panic!("{read}"));
+    assert_eq!((&told["count"], &told["days"], &told["numbers"]), (&json!(1), &json!(30), &json!(["P-2"])));
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let list = ceo.ok("GET", &format!("{base}/expenses"), None).await;
+    let due = |number: &str| {
+        list.as_array().unwrap().iter().find(|e| e["document_number"] == number).unwrap()["due_date"].clone()
+    };
+    assert_eq!((due("P-1"), due("P-2")), (json!("2026-01-31"), json!("2026-02-09")));
+    let q3 = ceo.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    let nine = q3["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == "9").unwrap();
+    assert_eq!(nine["adjustment"], "-100.00", "{}", q3["vat"]);
+    let changes = q3["vat"]["input_vat"]["changes"].as_array().unwrap();
+    let days: Vec<_> = changes.iter().map(|c| c["date"].as_str().unwrap()).collect();
+    assert_eq!(days, ["2026-08-01", "2026-08-10"], "{changes:?}");
+}

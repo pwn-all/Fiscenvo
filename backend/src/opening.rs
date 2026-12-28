@@ -56,6 +56,9 @@ pub struct Row {
     pub open: Decimal,
     /// The VAT in `total` (a bill's: the input tax recovered on it); without it `ImportIn::vat` answers.
     pub vat: Option<Decimal>,
+    /// A bill's: how much of the input tax on what is open the old app had taken back by the cut-over
+    /// (`ExpenseData::vat_taken_back`).
+    pub vat_taken_back: Option<Decimal>,
     /// A credit note (a customer's) or a supplier credit note.
     pub credit: bool,
 }
@@ -84,10 +87,16 @@ pub struct Clean {
     pub total: Decimal,
     pub open: Decimal,
     pub vat: Decimal,
+    pub taken_back: Option<Decimal>,
     pub credit: bool,
 }
 
 impl Clean {
+    /// The share of the VAT in what is open.
+    fn open_vat(&self) -> Decimal {
+        round2(self.vat * self.open / self.total)
+    }
+
     /// What it adds to receivables (invoices) or payables (bills) in AED: credit notes lower it.
     pub fn aed(&self) -> Decimal {
         let x = round2(self.open * self.rate);
@@ -144,6 +153,21 @@ pub(crate) fn bill_vat(d: &mut ExpenseData, open: Decimal, vat: Decimal) -> bool
     (d.net_amount, d.vat_amount, d.treatment) = (open - vat, vat, "standard".into());
     d.document_fx = true; // converted as one amount: what the opening journal holds
     true
+}
+
+/// The due date of a bill brought over without one, which its six months run from (Executive Regulation Art. 54(2)): by its
+/// supplier's payment terms, else by the company's (`true`: the check names those).
+pub(crate) fn due_by_terms(d: &mut ExpenseData, date: Date, profiles: &[suppliers::Profile], days: u32) -> bool {
+    if d.credit_note || d.due_date.is_some() {
+        return false;
+    }
+    let supplier = match d.supplier_id {
+        Some(id) => profiles.iter().find(|p| p.id == id),
+        None => suppliers::payee(profiles, d.supplier_trn.as_deref(), &d.supplier_name),
+    };
+    let terms = supplier.and_then(|p| p.data.payment_terms);
+    d.due_date = Some(terms.map_or(date + time::Duration::days(days.into()), |t| t.due(date)).to_string());
+    terms.is_none()
 }
 
 /// Registered for VAT, now or until a last day: its documents may hold VAT.
@@ -207,6 +231,14 @@ pub fn clean(cutover: Date, kind: &str, vat: Option<&str>, rows: &[Row], e: &mut
         if vat < Decimal::ZERO || vat.normalize().scale() > 2 || (e.0.len() == before && taxed(total, vat).is_none()) {
             e.add(f("vat"), "out_of_range");
         }
+        let taken_back = r.vat_taken_back.filter(|_| kind == "bills" && !r.credit);
+        if let Some(x) = taken_back
+            && (x < Decimal::ZERO
+                || x.normalize().scale() > 2
+                || (e.0.len() == before && x > round2(vat * r.open / total)))
+        {
+            e.add(f("vat_taken_back"), "out_of_range");
+        }
         // Sales use our own numbering. Check bills after resolving each supplier below.
         if kind != "bills" && !number.is_empty() && !seen.insert(number.clone()) {
             e.add(f("number"), "duplicate");
@@ -223,6 +255,7 @@ pub fn clean(cutover: Date, kind: &str, vat: Option<&str>, rows: &[Row], e: &mut
                 total,
                 open: r.open,
                 vat: round2(vat),
+                taken_back,
                 credit: r.credit,
             });
         }
@@ -373,6 +406,8 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
     // What the open items already here and the rows to bring in add to the control account, in AED.
     let (mut already, mut brought, mut new) = (0usize, round2(Decimal::ZERO), round2(Decimal::ZERO));
     let mut problems = Errors::default();
+    // Bills whose due date is worked out from the company's payment terms.
+    let mut by_terms = Vec::new();
     if bills {
         let existing: Vec<expenses::StoredExpense> =
             expenses::load_range_all(st, ctx, None, None).await?.into_iter().filter(|x| x.imported.is_some()).collect();
@@ -401,13 +436,15 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
                 notes: Some(format!("Total {} {}; open at the cut-over {}", r.total, r.currency, r.open)),
                 ..Default::default()
             };
-            // The share of the VAT in what is open.
-            if !bill_vat(&mut d, r.open, round2(r.vat * r.open / r.total)) {
+            // In AED, as the return and 1310 hold it.
+            d.vat_taken_back = r.taken_back.map(|x| round2(x * r.rate));
+            if !bill_vat(&mut d, r.open, r.open_vat()) {
                 problems.add(format!("rows.{i}.vat"), "out_of_range");
                 continue;
             }
             d.normalize();
             suppliers::link_to(&profiles, &mut d)?;
+            let company_terms = due_by_terms(&mut d, r.date, &profiles, profile.payment_terms_days);
             match documents.find(&d) {
                 Some(true) => {
                     already += 1;
@@ -422,6 +459,9 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
             if d.validate().is_err() {
                 problems.add(format!("rows.{i}.number"), "invalid");
                 continue;
+            }
+            if company_terms {
+                by_terms.push(r.number.clone());
             }
             p.expenses.push((Uuid::now_v7(), r.date, d));
             new += r.aed();
@@ -511,7 +551,10 @@ async fn plan(st: &AppState, ctx: &CompanyCtx, req: &ImportIn) -> AppResult<Plan
     p.report = json!({
         "cutover": cutover.to_string(), "kind": req.kind,
         "new": p.invoices.len() + p.expenses.len(), "customers_new": p.customers.len(), "already": already,
-        "amount": new, "checks": { "account": account, "journal": control, "documents": documents,
+        "amount": new,
+        "due_by_terms": { "count": by_terms.len(), "days": profile.payment_terms_days,
+                          "numbers": &by_terms[..by_terms.len().min(20)] },
+        "checks": { "account": account, "journal": control, "documents": documents,
                                    "difference": difference, "matches": difference.abs() <= TOLERANCE },
     });
     Ok(p)
@@ -779,6 +822,25 @@ mod tests {
                 (own - vat).abs() <= d("0.01") && rest <= d("0.01") || vat.is_zero(),
                 "{total}: {net} {own} {rest}"
             );
+        }
+    }
+
+    #[test]
+    fn the_vat_a_bill_already_gave_back_is_part_of_what_is_open() {
+        let cut = date!(2026 - 12 - 31);
+        let d = |x: &str| x.parse::<Decimal>().unwrap();
+        // 50 in the 1,050, half of it open: at most 25.
+        let mut r = Row { total: Some(d("1050")), vat_taken_back: Some(d("25")), ..row("B-1", "2026-01-10", "525") };
+        let taken = |r: &Row, kind: &str| {
+            let mut e = Errors::default();
+            let ok = clean(cut, kind, Some("included"), std::slice::from_ref(r), &mut e);
+            e.finish().ok().map(|()| ok[0].taken_back)
+        };
+        assert_eq!(taken(&r, "bills"), Some(Some(d("25"))));
+        assert_eq!(taken(&r, "invoices"), Some(None), "a supplier's bill only");
+        for bad in ["25.01", "-1", "1.005"] {
+            r.vat_taken_back = Some(d(bad));
+            assert_eq!(taken(&r, "bills"), None, "{bad}");
         }
     }
 

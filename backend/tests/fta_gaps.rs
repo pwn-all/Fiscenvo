@@ -2768,6 +2768,90 @@ async fn a_receipt_handed_in_after_its_return_is_booked_when_received() {
     assert!(faf["content"].as_str().unwrap().contains("28-03-2026"), "the date on the receipt: {}", faf["summary"]);
 }
 
+/// A receipt of 28 March for 1,000 + 50 counts from the day its claim is submitted, whatever is closed. Handed in on 2
+/// April its VAT is the second quarter's, while the first is still open; handed in that day and approved once the first
+/// quarter is filed, it is claimed on the day of approval (Decree-Law Art. 55). Its recovery follows the registration on
+/// the day it counts: ended on 31 March, the 1,050 are cost.
+#[tokio::test]
+async fn a_claim_counts_from_the_day_it_was_submitted() {
+    let Some((_, mut b, _, _)) = setup(true).await else { return };
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let books = async |b: &mut Browser, last: Option<&str>| {
+        let profile = json!({ "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1",
+            "legal_id_authority": "DET", "vat_registered": true, "trn": "100123456700003",
+            "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+        let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+        let base = format!("/api/companies/{}", id(&made["company"]));
+        let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "vat_final_period_end": last,
+                               "ct_year_end_month": 12 });
+        b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+        (base, made["recovery_key"].as_str().unwrap().to_string())
+    };
+    let claimed = async |b: &mut Browser, (base, recovery): &(String, String), on: &str| {
+        let claim = id(&b.ok("POST", &format!("{base}/claims"), Some(json!({}))).await);
+        let path = format!("{base}/claims/{claim}");
+        let receipt = json!({ "date": "2026-03-28", "supplier_name": "Office Mart", "supplier_trn": "100111222333003",
+            "document_number": "R-28", "amount": "1050", "vat_amount": "50", "vat_document": "full", "category": "office" });
+        b.ok("POST", &format!("{path}/receipts"), Some(receipt)).await;
+        let c = b.ok("POST", &format!("{path}/submit"), None).await;
+        common::handed_in(&db, base, recovery, &claim, on).await;
+        b.ok("POST", &format!("{path}/approve"), Some(json!({ "updated_at": c["updated_at"] }))).await;
+        b.ok("GET", &format!("{base}/expenses"), None).await[0].clone()
+    };
+    let nine = async |b: &mut Browser, base: &str, start: &str| {
+        vat_box(&b.ok("GET", &format!("{base}/filings/vat/{start}"), None).await, "9")
+    };
+    let row = |amount: &str, vat: &str| (amount.to_string(), vat.to_string());
+
+    let open = books(&mut b, None).await;
+    let e = claimed(&mut b, &open, "2026-04-02").await;
+    assert_eq!((e["received_on"].as_str(), e["vat_date"].as_str()), (Some("2026-04-02"), None), "{e}");
+    assert_eq!(nine(&mut b, &open.0, "2026-01-01").await, row("0.00", "0.00"));
+    assert_eq!(nine(&mut b, &open.0, "2026-04-01").await, row("1000.00", "50.00"));
+
+    let filed = books(&mut b, None).await;
+    file_vat(&mut b, &filed.0, "2026-01-01", "2026-04-20").await;
+    let e = claimed(&mut b, &filed, "2026-03-28").await;
+    let today = fiscenvo::invoices::today();
+    assert_eq!((e["received_on"].as_str(), e["vat_date"].as_str()), (None, Some(today.to_string().as_str())), "{e}");
+    let first = time::Month::try_from((today.month() as u8 - 1) / 3 * 3 + 1).unwrap();
+    let quarter = time::Date::from_calendar_date(today.year(), first, 1).unwrap().to_string();
+    assert_eq!(nine(&mut b, &filed.0, &quarter).await, row("1000.00", "50.00"));
+
+    let ended = books(&mut b, Some("2026-03-31")).await;
+    let e = claimed(&mut b, &ended, "2026-04-02").await;
+    let n = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    assert_eq!((n(&e["totals"]["total_aed"]), n(&e["totals"]["recoverable_vat_aed"])), (1050.into(), 0.into()), "{e}");
+    assert_eq!(balance(&mut b, &ended.0, "2026-04-30", "1300").await, "0.00");
+    assert_eq!(balance(&mut b, &ended.0, "2026-04-30", "2210").await, "-1050.00");
+}
+
+/// The books of March are closed and its return is not filed: a foreign invoice of March received in May belongs to that
+/// return, and the refusal says to open the books, not to correct a return that does not exist.
+#[tokio::test]
+async fn closed_books_are_not_a_filed_return() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let ledger = format!("{base}/ledger/settings");
+    b.ok("PUT", &ledger, Some(json!({ "books_closed_until": "2026-03-31" }))).await;
+    let bill = json!({ "date": "2026-03-31", "received_on": "2026-05-10", "supplier_name": "Cloud Ltd", "supplier_country": "IE",
+        "description": "Hosting, March", "category": "software", "currency": "AED", "net_amount": "3000", "vat_amount": "150",
+        "treatment": "reverse_charge", "recoverable_percent": "100", "document_number": "S-1" });
+    let path = format!("{base}/expenses");
+    let (status, err) = code(b.call("POST", &path, Some(bill.clone())).await);
+    assert_eq!((status, err.as_deref()), (StatusCode::CONFLICT, Some("reverse_charge_books_closed")));
+    b.ok("PUT", &ledger, Some(json!({ "books_closed_until": null, "reason": "An invoice of March" }))).await;
+    b.ok("POST", &path, Some(bill.clone())).await;
+    let q1 = b.ok("GET", &format!("{base}/filings/vat/2026-01-01"), None).await;
+    assert_eq!(vat_box(&q1, "3"), ("3000.00".into(), "150.00".into()), "{}", q1["vat"]);
+    // Filed as well as closed: the return is what has to be corrected.
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    b.ok("PUT", &ledger, Some(json!({ "books_closed_until": "2026-03-31" }))).await;
+    let mut second = bill;
+    second["document_number"] = json!("S-2");
+    let (_, err) = code(b.call("POST", &path, Some(second)).await);
+    assert_eq!(err.as_deref(), Some("reverse_charge_filed"));
+}
+
 /// A foreign invoice of 31 March for 3,000, received on 10 May: its output VAT is due in the first quarter, whose return
 /// is filed. The refusal says so for services and goods; the two steps it names give box 3 its 150 and box 9 the 150
 /// recovered, nothing to pay. A UAE supplier's bill of the same dates is saved.

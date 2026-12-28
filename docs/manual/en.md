@@ -1441,7 +1441,10 @@ issued, even dated ahead; credit notes and payments lower what is owed from thei
   notes or due date. Use an adjusting entry to correct its opening amount and reconcile it to the
   original supplier statement. If your company is registered for VAT, say what VAT the totals hold: choose the column
   with the VAT, or answer **These totals include 5% VAT** or **These totals include no VAT**. The VAT is not declared again,
-  but a credit note, a bad debt or a bill unpaid for six months needs it. For a document already brought over without it,
+  but a credit note, a bad debt or a bill unpaid for six months needs it. If your old app had already taken back input
+  VAT on some unpaid bills, map the column **Input VAT already taken back**; without it Fiscenvo assumes it did when six
+  months had passed since the due date. Bills without a due date fall due by the supplier's payment terms, or by your
+  company's: the check tells you how many. For a document already brought over without it,
   enter it once under **VAT in the opening amount** on its page. Map a credit flag such as **IsCredit** or the type of document.
   **TRUE**, **Yes** and **1** mean credit. Check that the credit badge appears on those rows.
 
@@ -1645,7 +1648,8 @@ recovered in the return of the day it arrived, even when its own date's return i
 reverse charge (services or goods from abroad) is refused then, because the VAT you account for belongs to the filed
 return: declare it there first (a correction of box 3 for services or box 7 for goods up to AED 10,000 of tax, else a
 voluntary disclosure), then record the purchase as out of scope and enter the input VAT you may recover in the adjustment
-column of box 9 for the day the invoice arrived. To claim the VAT of a late invoice in
+column of box 9 for the day the invoice arrived. When only your books are closed on that date and its return is not filed,
+set the closing date back before it, record the purchase and close the books again. To claim the VAT of a late invoice in
 the following return instead, tick **Claim the VAT in a later return** and choose the day. A claim later than that
 is flagged in the VAT return: correct it by voluntary disclosure.
 
@@ -1754,8 +1758,8 @@ The **Documents** tab lists what waits, with **Approve** and **Reject** (a reaso
 their order's matching (5.5). If another admin changes the rules while you edit, reload before saving.
 Changing a matched bill can require another decision before it can join a payment batch.
 
-**Expense claims.** A receipt handed in after its period's return was filed keeps its own date and counts from the day
-the claim was submitted. Enter the amount paid to the supplier on each receipt. For standard-rated
+**Expense claims.** A receipt keeps its own date, and its cost and VAT count from the day the claim was submitted. If that
+day is in a filed return or closed books by the time you approve, they count on the day of approval. Enter the amount paid to the supplier on each receipt. For standard-rated
 services imported by a VAT-registered business and taxable in the UAE, choose **Reverse charge
 on services**. The company accounts for 5% separately. Select recovery only if the company has
 kept the required documents and the purchase qualifies. Check the treatment and the employee's
@@ -2158,7 +2162,9 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   expected on the order. Close a short delivery to release the unused amount. An edit must still cover
   linked receipts, expected goods and landed costs. To delete the bill, cancel its landed cost first.
 - **Returns.** Goods that come back on a credit note or a refund return to stock at the cost they left at, not at
-  today's average: a sale credited in full leaves no cost of sales.
+  today's average: a sale credited in full leaves no cost of sales. Goods written down before the sale come back at the
+  value written down to, and you can reverse the loss as before. Name the batch or serial that came back: freight entered
+  later for its receipt then counts as stock.
 - **Kits and assembly.** Give an item **components**. Without stock tracking it is a kit: selling it takes its
   components out of stock. If you change the kit between deliveries, a return restores the components
   actually delivered, earliest delivery first. With stock tracking, an **assembly order** consumes the components
@@ -2272,7 +2278,7 @@ file:
 return covers the whole period, so take your old app's VAT report from the first day of the period to the day you moved
 and enter the amount and VAT of each box, or tick **There were no sales, purchases or imports in these days**. The
 figures are added to the boxes, which show how much of them comes from your previous app, and to the tax you pay. The
-return cannot be approved before. A VAT group's return asks for each member that moved in the period.
+return cannot be approved before. If you replace the opening by one on another day, enter the figures for the new days. A VAT group's return asks for each member that moved in the period.
 
 **Reconciliation with the books.** Under the boxes, the return compares its VAT with your books: the output VAT
 booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. Figures you entered in the return
@@ -2560,7 +2566,8 @@ scheme".
 When a customer does not pay, you can write the invoice off as a bad debt and take its VAT back (Federal Decree-Law
 No. 8 of 2017, Art. 64). Open the issued invoice; the **Bad debt** card shows from when this is possible: more than six
 months after the date of supply, once the return of that supply's period is filed and the FTA account shows
-the liability settled. A pending submission does not qualify.
+the liability settled. A pending submission does not qualify. For an invoice from the app you used before, Fiscenvo asks
+you to confirm that the VAT return it was in was paid, unless that return was filed from Fiscenvo.
 
 1. **Tell the customer.** Choose **1. Tell the customer**, check the amount and, if you like, **Email it**. Fiscenvo
    makes a notice in English and Arabic with the invoice number, date, amount written off and VAT in AED after credits, keeps it in

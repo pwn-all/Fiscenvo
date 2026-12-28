@@ -307,6 +307,8 @@ are entered for the whole period as EmaraTax shows them, and so are adjustments 
   before it.
 - Until the figures are entered, or it is confirmed that there were none, the check `previous_app_figures_missing`
   (error) stops the approval (`409 previous_app_required`).
+- The figures belong to the days they were entered for. Another cut-over in the period asks for them again, and without an
+  opening (its journal reversed) they leave the return and the audit file. An approved or filed return keeps those it has.
 - A return approved or filed without them keeps its figures and warns (`previous_app_figures_unreported`). While it is
   not filed, reopen it. Once filed, correct it in a later return when its tax changes by AED 10,000 or less, or else by a
   [voluntary disclosure](#voluntary-disclosures) ([Corrections of earlier returns](#corrections-of-earlier-returns)).
@@ -356,7 +358,9 @@ tax invoice is held and payment is intended, or in the next one (Decree-Law Art.
 `input_tax_recovered_late`: correct one of the first two returns by voluntary disclosure instead. A tax invoice
 dated in a filed period but received after it is recorded in the open one. A purchase under the **reverse charge** (services
 or goods from abroad) is different: its output VAT is due on the date of supply (Arts. 25, 48), whenever the invoice
-arrives. When the return of that date is filed the entry is refused (`409 reverse_charge_filed`), and there are two
+arrives. When only the books are closed on that date and its return is not filed, the entry is refused (`409
+reverse_charge_books_closed`): set the day the books are closed up to back before the date of supply, record the purchase,
+and close them again. When the return of that date is filed the entry is refused (`409 reverse_charge_filed`), and there are two
 steps. First declare the output VAT for the filed return: a [correction](#corrections-of-earlier-returns) in box 3
 (services) or box 7 (goods) when the tax changes by AED 10,000 or less, else a voluntary disclosure. Then record the
 purchase in the open period (`received_on`) as out of scope, so that its VAT is not declared twice, and enter the input
@@ -713,11 +717,14 @@ On an issued invoice (not an advance, a deemed supply or an invoice billed as a 
    `date: too_early`), without a notice dated on or before it (`notified_on`), above what is owed, or above what is
    left once the invoice's own credit notes are counted, applied or not (`amount: credited`: their VAT already reduced
    the output tax, Art. 61); a document brought over at a cut-over only after it (`date: before_cutover`); refused (409)
-   while the return holding the date of supply is not filed (`vat_not_reported`; documents brought over at a cut-over
-   were reported by the previous app), while the FTA account lacks evidence of settlement by the claim date
+   while the return holding the date of supply is not filed (`vat_not_reported`), while the FTA account lacks evidence of settlement by the claim date
    (`vat_unpaid`, Art. 64(1)(a)), and in a filed period or closed books (`period_locked`). A submission awaiting
    confirmation cannot support relief. A settled representative return covers its VAT group members. A return
-   filed before the FTA account was kept has no assessment to settle and counts once filed. Dated after the last day of
+   filed before the FTA account was kept has no assessment to settle and counts once filed. An invoice brought over at a
+   cut-over follows the same rule when its supply falls in the return of [the period you moved in](#the-period-you-moved-in),
+   which is filed here with the previous app's figures. An earlier return was filed from the previous app: the user confirms
+   once per invoice that it reported the VAT and was paid (`previous_return_settled`, else `422 previous_return_settled:
+   required`), and so when the return filed here has no figures of the previous app. Dated after the last day of
    VAT registration it relieves nothing, as no Tax Period is left to reduce output tax in: the whole amount goes to
    **6950** (`no_relief`), and the return of the supply need not be filed. A later payment first recovers what was relieved.
 

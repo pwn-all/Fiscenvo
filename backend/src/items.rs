@@ -5,6 +5,7 @@
 //! Stock is valued in AED with a weighted moving average. Sales are not stored as movements: they
 //! are derived from issued invoices and credit notes whose lines carry an `item_id`, so stock always
 //! agrees with the documents.
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use axum::extract::{Path, Query, State};
@@ -946,24 +947,27 @@ fn mix(traces: &mut Traces, held: Decimal, new: &Traces, units: Decimal) {
     }
 }
 
-/// Units a document took out: what they cost by now and the receipts in them.
+/// Units a document took out: what they cost by now, the write-down they left with and the receipts in them.
 #[derive(Clone, Debug, Default)]
 struct Left {
     units: Decimal,
     cost: Decimal,
+    written_down: Decimal,
     traces: Traces,
 }
 
-/// The sales a credit note takes goods back from, by their document (`Links::returns`). Their cost follows what
-/// corrects cost of sales later, so a sale credited in full leaves none of it behind.
+/// Every sale and delivery by its document, for the credit notes that take goods back (`Links::returns`). Their cost
+/// follows what corrects cost of sales later, so a sale credited in full leaves none of it behind. All of them are
+/// kept, credited or not: they share a later cost in this order, which a credit note issued since must not change.
 #[derive(Default)]
 struct Sold(BTreeMap<Uuid, Left>);
 
 impl Sold {
-    fn add(&mut self, source: Uuid, units: Decimal, cost: Decimal, traces: &Traces) {
+    fn add(&mut self, source: Uuid, units: Decimal, cost: Decimal, written_down: Decimal, traces: &Traces) {
         let l = self.0.entry(source).or_default();
         mix(&mut l.traces, l.units, traces, units);
         (l.units, l.cost) = (l.units + units, l.cost + cost);
+        l.written_down += written_down;
     }
 
     /// Up to `quantity` units back from the documents in `from`, by their units on each, at the cost they left at.
@@ -979,10 +983,12 @@ impl Sold {
             if n <= Decimal::ZERO {
                 continue;
             }
-            let rest = round2(l.cost * (l.units - n) / l.units);
+            let rest = |of: Decimal| round2(of * (l.units - n) / l.units);
+            let (cost, written_down) = (rest(l.cost), rest(l.written_down));
             mix(&mut out.traces, out.units, &l.traces, n);
-            (out.units, out.cost) = (out.units + n, out.cost + l.cost - rest);
-            (l.units, l.cost) = (l.units - n, rest);
+            (out.units, out.cost) = (out.units + n, out.cost + l.cost - cost);
+            out.written_down += l.written_down - written_down;
+            (l.units, l.cost, l.written_down) = (l.units - n, cost, written_down);
         }
         out
     }
@@ -1129,11 +1135,12 @@ impl Pool {
 
     /// The bill of receipt `r` makes its units cost `per_unit` more, `share` in all for those here. Units written down
     /// are held at what they will sell for, not at cost (IAS 2.9): their write-down takes the change, as far as it
-    /// goes, and those sold short since are owed at that value. Returns the change of the value and of the write-down.
-    fn reprice(&mut self, r: Uuid, per_unit: Decimal, share: Decimal) -> (Decimal, Decimal) {
+    /// goes, and those sold short since are owed at that value (`exact`; before that rule at their average like others).
+    /// Returns the change of the value and of the write-down.
+    fn reprice(&mut self, r: Uuid, per_unit: Decimal, share: Decimal, exact: bool) -> (Decimal, Decimal) {
         let here = self.traces.get(&r).is_some_and(|t| self.at_nrv(t));
         if self.qty <= Decimal::ZERO {
-            if here {
+            if here && exact {
                 return (Decimal::ZERO, Decimal::ZERO);
             }
             // Units short are owed at the average they were sold at.
@@ -1143,7 +1150,7 @@ impl Pool {
         }
         let written_down = if here { share.max(-self.written_down) } else { Decimal::ZERO };
         self.written_down += written_down;
-        if here && self.written_down.is_zero() {
+        if here && exact && self.written_down.is_zero() {
             // Nothing is written down any more: the units are at cost again.
             self.traces.values_mut().for_each(|t| t.written_down = false);
         }
@@ -1164,6 +1171,17 @@ pub(crate) struct Used {
     /// first in, first out (`Fifo`).
     priced: Vec<(Uuid, Decimal)>,
     landed: Vec<(Uuid, Decimal)>,
+    /// Its share of each bill and landed cost of those receipts since, for what it made: a cost is rounded once over the
+    /// stock, the sales and the orders that hold its units.
+    later: Vec<Event>,
+}
+
+impl Used {
+    fn share(&mut self, of: &Event, amount: Decimal) {
+        if !amount.is_zero() {
+            self.later.push(Event { unit_cost: Some(amount), produced: true, ..of.clone() });
+        }
+    }
 }
 
 /// What one finished unit of an assembly order carries of its components' receipts, as `Used`.
@@ -1185,8 +1203,6 @@ struct Links {
     returns: HashMap<Uuid, Vec<(Uuid, Decimal)>>,
     /// Per assembly order that made the item.
     made: HashMap<Uuid, Made>,
-    /// The units of the components' receipts in `made`.
-    received: HashMap<Uuid, Decimal>,
 }
 
 impl Links {
@@ -1242,7 +1258,7 @@ pub struct Valuation {
     pub per_location: bool,
     /// Per assembly order, what it took of the item.
     #[serde(skip)]
-    pub(crate) used: HashMap<Uuid, Used>,
+    pub(crate) used: BTreeMap<Uuid, Used>,
 }
 
 impl Valuation {
@@ -1330,13 +1346,12 @@ fn value_pools(
     // The receipts bills still have to price (`Trace`): their units, and how many bills.
     let mut unpriced: BTreeMap<Uuid, (Decimal, usize)> = BTreeMap::new();
     for r in events.iter().filter(|e| e.kind == EventKind::Price).filter_map(|e| e.receipt) {
-        unpriced.entry(r.id).or_insert((links.received.get(&r.id).copied().unwrap_or_default(), 0)).1 += 1;
+        unpriced.entry(r.id).or_default().1 += 1;
     }
     let made = links.made.iter().map(|(id, m)| (*id, &m.landed)).collect();
     let mut fifo = Fifo { made, ..Default::default() };
-    let followed: HashSet<Uuid> = links.returns.values().flatten().map(|o| o.0).collect();
     let mut sold = Sold::default();
-    let mut used: HashMap<Uuid, Used> = HashMap::new();
+    let mut used: BTreeMap<Uuid, Used> = BTreeMap::new();
     for e in events {
         if !split && per_location_from.is_some_and(|d| e.date >= d) {
             split = true;
@@ -1433,13 +1448,29 @@ fn value_pools(
                     // Rounded cumulatively, so that units all held take the whole amount.
                     let share = round2(through + per_unit * p.qty) - round2(through);
                     through += per_unit * p.qty;
-                    let (value, loss) = p.reprice(r, per_unit, share);
+                    let (value, loss) = p.reprice(r, per_unit, share, links.current(e.date));
                     (change, written_down) = (change + value, written_down + loss);
                 }
-                for l in sold.0.values_mut().filter(|_| *received > Decimal::ZERO) {
-                    let Some(t) = l.traces.get(&r).filter(|t| !t.written_down) else { continue };
-                    let next = through + amount * t.units / *received * l.units;
-                    l.cost = (l.cost + round2(next) - round2(through)).max(Decimal::ZERO);
+                for (source, l) in sold.0.iter_mut().filter(|_| *received > Decimal::ZERO) {
+                    let Some(t) = l.traces.get(&r).copied() else { continue };
+                    let mut units = l.units;
+                    if t.written_down {
+                        // Those sold short are owed at the value written down to, whatever the bill says.
+                        let short = pools.values().flat_map(|p| &p.short).filter(|s| s.0 == *source);
+                        units = (units - short.map(|s| s.1).sum::<Decimal>()).max(Decimal::ZERO);
+                    }
+                    let next = through + amount * t.units / *received * units;
+                    let share = round2(next) - round2(through);
+                    // As `Pool::reprice`: what left written down comes back at that value, with the loss it has by then.
+                    let loss = if t.written_down { share.max(-l.written_down) } else { Decimal::ZERO };
+                    l.written_down += loss;
+                    l.cost = (l.cost + share - loss).max(Decimal::ZERO);
+                    through = next;
+                }
+                for u in used.values_mut().filter(|_| *received > Decimal::ZERO) {
+                    let Some((_, units)) = u.priced.iter().find(|p| p.0 == r) else { continue };
+                    let next = through + amount * units / *received;
+                    u.share(&e, round2(next) - round2(through));
                     through = next;
                 }
                 *bills -= 1;
@@ -1456,21 +1487,32 @@ fn value_pools(
                     Some(LandedReceipt { id: r, largest_remainder }) => {
                         let received: Decimal = history
                             .iter()
-                            .filter(|a: &&Applied| a.kind == EventKind::Receipt && a.source_id == r)
-                            .map(|a| a.quantity)
-                            .sum::<Decimal>()
-                            + links.received.get(&r).copied().unwrap_or_default();
+                            .filter(|a: &&Applied| matches!(a.kind, EventKind::Receipt | EventKind::Assembly))
+                            .filter(|a| a.quantity > Decimal::ZERO)
+                            .map(|a| fifo.part(Some(a.source_id), r) * a.quantity)
+                            .sum();
                         let at = fifo.held(r, e.date);
                         let weights: Vec<Decimal> = at.iter().map(|(_, n)| *n).collect();
                         let kept: Decimal = weights.iter().sum();
                         // What excise adds to units already sold stays in its own account.
                         if received > Decimal::ZERO && e.kind == EventKind::Landed {
                             let mut through = amount * kept / received;
-                            for (source, units) in fifo.sold_of(r) {
-                                let Some(l) = sold.0.get_mut(&source) else { continue };
-                                let next = through + amount * units / received;
-                                l.cost += round2(next) - round2(through);
-                                through = next;
+                            let mut share = |layers: &Layers| {
+                                let before = round2(through);
+                                through += amount * fifo.units_of(layers, r) / received;
+                                round2(through) - before
+                            };
+                            for (source, layers) in &fifo.sold {
+                                let share = share(layers);
+                                if let Some(l) = sold.0.get_mut(source) {
+                                    l.cost += share;
+                                }
+                            }
+                            for (order, layers) in &fifo.used {
+                                let share = share(layers);
+                                if let Some(u) = used.get_mut(order) {
+                                    u.share(&e, share);
+                                }
                             }
                         }
                         let part =
@@ -1496,8 +1538,11 @@ fn value_pools(
                 let c = cost.or(e.unit_cost).unwrap_or(p.avg);
                 let change = round2(e.quantity * c);
                 let mut traces = Traces::new();
-                for (r, units) in made.iter().flat_map(|m| &m.priced).filter(|(r, _)| unpriced.contains_key(*r)) {
-                    traces.insert(*r, Trace { units: *units, written_down: false });
+                for (r, units) in made.iter().flat_map(|m| &m.priced) {
+                    if let Some((received, _)) = unpriced.get_mut(r) {
+                        *received += units * e.quantity;
+                        traces.insert(*r, Trace { units: *units, written_down: false });
+                    }
                 }
                 if e.kind == EventKind::Receipt
                     && let Some((received, _)) = unpriced.get_mut(&e.source_id)
@@ -1508,7 +1553,7 @@ fn value_pools(
                 variance = p.inflow(e.quantity, c, change, &traces, &[], &mut sold);
                 (c, change)
             }
-            // Goods of a sale come back at the cost they left at; any beyond it at the average.
+            // Goods of a sale come back at the cost they left at, with their write-down; any beyond it at the average.
             EventKind::Return if !links.origins(&e).is_empty() => {
                 let from = links.origins(&e);
                 let p = pools.get_mut(&key).expect("pool");
@@ -1517,6 +1562,7 @@ fn value_pools(
                 if back.units > Decimal::ZERO {
                     let unit = back.cost / back.units;
                     variance = p.inflow(back.units, unit, back.cost, &back.traces, from, &mut sold);
+                    p.written_down += round2(back.written_down * p.qty.clamp(Decimal::ZERO, back.units) / back.units);
                 }
                 if e.quantity > back.units {
                     change += p.at_cost(e.source_id, e.quantity - back.units, true);
@@ -1525,16 +1571,17 @@ fn value_pools(
             }
             _ => {
                 let p = pools.get_mut(&key).expect("pool");
-                let sale = matches!(e.kind, EventKind::Sale | EventKind::Delivery) && followed.contains(&e.source_id);
+                let sale = matches!(e.kind, EventKind::Sale | EventKind::Delivery);
                 let out = e.quantity < Decimal::ZERO && (sale || e.kind == EventKind::Assembly);
                 let carried = if out { p.carried() } else { Traces::new() };
+                let loss = p.written_down;
                 let change = p.at_cost(e.source_id, e.quantity, links.current(e.date));
                 if out && sale {
-                    sold.add(e.source_id, -e.quantity, -change, &carried);
+                    sold.add(e.source_id, -e.quantity, -change, loss - p.written_down, &carried);
                 } else if out {
                     let priced = carried.iter().filter(|(_, t)| !t.written_down && !t.units.is_zero());
                     let priced = priced.map(|(r, t)| (*r, -e.quantity * t.units)).collect();
-                    used.insert(e.source_id, Used { value: -change, priced, landed: Vec::new() });
+                    used.insert(e.source_id, Used { value: -change, priced, ..Default::default() });
                 }
                 (p.avg, change)
             }
@@ -1555,7 +1602,8 @@ fn value_pools(
         }
         let location_on_hand = *here;
         if !watched.is_empty() {
-            fifo.apply(&e, &watched, links.origins(&e));
+            let named = if links.current(e.date) { e.lots.as_slice() } else { &[] };
+            fifo.apply(&e, &watched, links.origins(&e), named);
         }
         let applied = Applied {
             date: e.date,
@@ -1591,7 +1639,8 @@ fn value_pools(
         history.push(applied);
     }
     for (order, u) in &mut used {
-        u.landed = fifo.used.get(order).map(|units| fifo.receipts(units, &watched)).unwrap_or_default();
+        let Some(units) = fifo.used.get(order) else { continue };
+        u.landed = watched.iter().map(|r| (*r, fifo.units_of(units, *r))).filter(|l| l.1 > Decimal::ZERO).collect();
     }
     places.retain(|_, q| !q.is_zero());
     let value: Decimal = pools.values().map(|p| p.val).sum();
@@ -1622,19 +1671,35 @@ type Layers = VecDeque<(Option<Uuid>, Decimal)>;
 /// without having it (one debt per outflow, oldest first); a transfer carries the units it takes. Units given out
 /// short carry their debt's id until the next units in fill it, and are those units from then on wherever they
 /// went (sold, sent elsewhere): a backorder filled by a receipt and returned brings back that receipt's units.
-/// Sales and deliveries keep their units, latest last, so a customer return brings back those of its own sale, else the
-/// units sold last; the day's returns come back after its sales. Write-offs, assemblies and transfers never
-/// come back; the units an assembly made carry its order's id, for the receipts in them (`made`).
+/// A batch or serial that is named goes out and comes back as a unit of a receipt that brought it, if one is there.
+/// Sales and deliveries keep their units, latest last, so a customer return brings back those of its own sale, first
+/// sold first, else the units sold last; the day's returns come back after its sales. Write-offs, assemblies and
+/// transfers never come back; the units an assembly made carry its order's id, for the receipts in them (`made`).
 #[derive(Default)]
 struct Fifo<'a> {
     places: BTreeMap<Uuid, (Layers, Layers)>,
     /// By document.
     sold: Vec<(Uuid, Layers)>,
-    returns: Vec<(Date, Uuid, Decimal, Vec<Uuid>)>,
+    returns: Vec<Back>,
     debts: u128,
+    /// What each batch and serial came in with.
+    lots: HashMap<String, Vec<Option<Uuid>>>,
     /// Per assembly order: the units of each receipt in one unit it made, and the units it took of this item.
     made: HashMap<Uuid, &'a BTreeMap<Uuid, Decimal>>,
-    used: HashMap<Uuid, Vec<(Option<Uuid>, Decimal)>>,
+    used: BTreeMap<Uuid, Layers>,
+}
+
+/// Units of batches and serials: what each came in with, and how many.
+type Named = Vec<(Vec<Option<Uuid>>, Decimal)>;
+
+/// A customer return waiting for the end of its day.
+struct Back {
+    date: Date,
+    place: Uuid,
+    units: Decimal,
+    /// The documents they were sold with.
+    from: Vec<Uuid>,
+    named: Named,
 }
 
 fn push(list: &mut Layers, tag: Option<Uuid>, n: Decimal) {
@@ -1663,6 +1728,26 @@ fn pop(list: &mut Layers, mut q: Decimal, newest: bool) -> (Vec<(Option<Uuid>, D
     (out, q)
 }
 
+/// The units of `named` in `list`, taken off both.
+fn pick(list: &mut Layers, named: &mut Named) -> Vec<(Option<Uuid>, Decimal)> {
+    let mut out = Vec::new();
+    for (tags, q) in named {
+        for (tag, n) in list.iter_mut().filter(|l| tags.contains(&l.0)) {
+            let t = (*q).min(*n);
+            if t > Decimal::ZERO {
+                (*n, *q) = (*n - t, *q - t);
+                out.push((*tag, t));
+            }
+        }
+    }
+    list.retain(|l| !l.1.is_zero());
+    out
+}
+
+fn count(units: &[(Option<Uuid>, Decimal)]) -> Decimal {
+    units.iter().map(|u| u.1).sum()
+}
+
 impl Fifo<'_> {
     /// Units of receipt `r` in one unit of the layer `tag`.
     fn part(&self, tag: Option<Uuid>, r: Uuid) -> Decimal {
@@ -1673,31 +1758,31 @@ impl Fifo<'_> {
         }
     }
 
-    /// The units of each of the `watched` receipts in `layers`.
-    fn receipts(&self, layers: &[(Option<Uuid>, Decimal)], watched: &BTreeSet<Uuid>) -> Vec<(Uuid, Decimal)> {
-        let of = |r: Uuid| layers.iter().map(|(tag, n)| self.part(*tag, r) * n).sum::<Decimal>();
-        watched.iter().map(|r| (*r, of(*r))).filter(|(_, n)| *n > Decimal::ZERO).collect()
+    /// The units of receipt `r` in `layers`.
+    fn units_of(&self, layers: &Layers, r: Uuid) -> Decimal {
+        layers.iter().map(|(tag, n)| self.part(*tag, r) * n).sum()
     }
 
-    /// The units of receipt `r` sold and not returned, per document.
-    fn sold_of(&self, r: Uuid) -> Vec<(Uuid, Decimal)> {
-        let of = |layers: &Layers| layers.iter().map(|(tag, n)| self.part(*tag, r) * n).sum::<Decimal>();
-        self.sold.iter().map(|(id, layers)| (*id, of(layers))).filter(|(_, n)| *n > Decimal::ZERO).collect()
+    fn named(&self, lots: &[LotLine]) -> Named {
+        let came = |l: &LotLine| Some((self.lots.get(l.lot.as_ref()?)?.clone(), l.quantity));
+        lots.iter().filter_map(came).collect()
     }
 
-    fn take(&mut self, place: Uuid, q: Decimal) -> Vec<(Option<Uuid>, Decimal)> {
+    fn take(&mut self, place: Uuid, q: Decimal, mut named: Named) -> Layers {
         let (units, short) = self.places.entry(place).or_default();
-        let (mut out, missing) = pop(units, q, false);
+        let mut out = pick(units, &mut named);
+        let (oldest, missing) = pop(units, q - count(&out), false);
+        out.extend(oldest);
         if missing > Decimal::ZERO {
             self.debts += 1;
             let debt = Some(Uuid::from_u128(self.debts)); // never a receipt's id (those are v7)
             short.push_back((debt, missing));
             out.push((debt, missing));
         }
-        out
+        out.into()
     }
 
-    fn put(&mut self, place: Uuid, mut units: Vec<(Option<Uuid>, Decimal)>) {
+    fn put(&mut self, place: Uuid, mut units: Layers) {
         let (list, short) = self.places.entry(place).or_default();
         // Its own units given out short coming back (a return, a transfer back) cancel their debt.
         for (tag, n) in &mut units {
@@ -1741,44 +1826,59 @@ impl Fifo<'_> {
         }
     }
 
-    /// Returns of an earlier day: the units of their own sale, else those sold last, come back in the order they were
-    /// sold.
+    /// Returns of an earlier day: of their own sale the batches and serials named, then the units sold first, else those
+    /// sold last, come back in the order they were sold.
     fn settle(&mut self, date: Date) {
-        if self.returns.first().is_some_and(|r| r.0 < date) {
-            for (_, place, mut q, from) in std::mem::take(&mut self.returns) {
-                let mut units = Vec::new();
+        if self.returns.first().is_some_and(|r| r.date < date) {
+            for Back { place, units: mut q, from, mut named, .. } in std::mem::take(&mut self.returns) {
+                let mut units = Layers::new();
                 for own in [true, false] {
-                    for (_, list) in self.sold.iter_mut().rev().filter(|s| !own || from.contains(&s.0)) {
-                        let (back, missing) = pop(list, q, true);
+                    let sale = |s: &(Uuid, Layers)| own == from.contains(&s.0);
+                    for (_, list) in self.sold.iter_mut().rev().filter(|s| sale(s)) {
+                        let back = pick(list, &mut named);
+                        q -= count(&back);
                         units.extend(back);
-                        q = missing;
+                    }
+                    if own {
+                        for (_, list) in self.sold.iter_mut().filter(|s| sale(s)) {
+                            let (back, missing) = pop(list, q, false);
+                            units.extend(back);
+                            q = missing;
+                        }
+                    } else {
+                        for (_, list) in self.sold.iter_mut().rev().filter(|s| sale(s)) {
+                            let (back, missing) = pop(list, q, true);
+                            back.into_iter().for_each(|u| units.push_front(u));
+                            q = missing;
+                        }
                     }
                 }
                 self.sold.retain(|s| !s.1.is_empty());
-                units.push((None, q));
-                units.reverse();
+                units.push_front((None, q));
                 self.put(place, units);
             }
         }
     }
 
     /// After `e`'s quantities are applied.
-    fn apply(&mut self, e: &Event, watched: &BTreeSet<Uuid>, from: &[(Uuid, Decimal)]) {
+    fn apply(&mut self, e: &Event, watched: &BTreeSet<Uuid>, from: &[(Uuid, Decimal)], lots: &[LotLine]) {
         self.settle(e.date);
+        let named = self.named(lots);
         let (q, inflow) = (e.quantity.abs(), e.quantity > Decimal::ZERO);
         match e.kind {
             _ if q.is_zero() => {}
             EventKind::Move => {}
             EventKind::Transfer => {
                 let (from, to) = if inflow { (e.source_id, e.location) } else { (e.location, e.source_id) };
-                let units = self.take(from, q);
+                let units = self.take(from, q, named);
                 self.put(to, units);
             }
             EventKind::Return | EventKind::Sale | EventKind::Delivery if inflow => {
-                self.returns.push((e.date, e.location, q, from.iter().map(|o| o.0).collect()))
+                let from = from.iter().map(|o| o.0).collect();
+                self.returns.push(Back { date: e.date, place: e.location, units: q, from, named });
             }
             EventKind::Return | EventKind::Sale | EventKind::Delivery => {
-                let units = self.take(e.location, q);
+                let units = self.take(e.location, q, named);
                 if self.sold.last().is_none_or(|s| s.0 != e.source_id) {
                     self.sold.push((e.source_id, Layers::new()));
                 }
@@ -1788,10 +1888,13 @@ impl Fifo<'_> {
             _ if inflow => {
                 let receipt = e.kind == EventKind::Receipt && watched.contains(&e.source_id);
                 let tag = (receipt || self.made.contains_key(&e.source_id)).then_some(e.source_id);
-                self.put(e.location, vec![(tag, q)]);
+                for lot in e.lots.iter().filter_map(|l| l.lot.clone()) {
+                    self.lots.entry(lot).or_default().push(tag);
+                }
+                self.put(e.location, [(tag, q)].into());
             }
             _ => {
-                let units = self.take(e.location, q);
+                let units = self.take(e.location, q, named);
                 if e.kind == EventKind::Assembly {
                     self.used.insert(e.source_id, units);
                 }
@@ -1804,7 +1907,7 @@ impl Fifo<'_> {
         self.settle(date);
         self.places
             .iter()
-            .map(|(p, (units, _))| (*p, units.iter().map(|(tag, n)| self.part(*tag, r) * n).sum::<Decimal>()))
+            .map(|(p, (units, _))| (*p, self.units_of(units, r)))
             .filter(|(_, n)| *n > Decimal::ZERO)
             .collect()
     }
@@ -1938,8 +2041,6 @@ async fn valuations_with(
         }
     };
     let mut priced = Vec::new();
-    // Per receipt: its units, and what its bills and landed costs add later.
-    let (mut received, mut later) = (HashMap::new(), HashMap::<Uuid, Vec<Event>>::new());
     for m in load_movements(st, ctx).await?.into_iter().chain(pending) {
         let Some(date) = v::parse_date(&m.data.date) else { continue };
         let kind = match m.data.kind.as_str() {
@@ -1972,9 +2073,6 @@ async fn valuations_with(
             push(m.item_id, event(-m.data.quantity, m.data.lots.clone()));
             push(m.item_id, event(m.data.quantity, into));
         } else {
-            if kind == EventKind::Receipt {
-                received.insert(m.id, m.data.quantity);
-            }
             push(m.item_id, event(m.data.quantity, m.data.lots.clone()));
             for b in m.data.receipt_bills.iter().filter(|b| b.billed.is_some() && tracked.contains_key(&m.item_id)) {
                 let price = Event { kind: EventKind::Price, produced: false, ..event(Decimal::ZERO, Vec::new()) };
@@ -1989,9 +2087,7 @@ async fn valuations_with(
     for (item, e, b) in priced {
         if let Some((date, difference)) = bills.get(&b.expense_id).and_then(|bill| b.price(bill, e.date)) {
             let receipt = Some(LandedReceipt { id: e.source_id, largest_remainder: true });
-            let e = Event { date, unit_cost: Some(difference), receipt, ..e };
-            later.entry(e.source_id).or_default().push(e.clone());
-            push(item, e);
+            push(item, Event { date, unit_cost: Some(difference), receipt, ..e });
         }
     }
     let invoices = invoices::load_all(st, ctx).await?;
@@ -2041,9 +2137,6 @@ async fn valuations_with(
         push(item, e);
     }
     for (item, e) in assembled {
-        if let Some(r) = e.receipt.filter(|_| e.kind == EventKind::Landed) {
-            later.entry(r.id).or_default().push(e.clone());
-        }
         push(item, e);
     }
     let rules_from = ledger::rules(st, ctx).await?.credited;
@@ -2065,11 +2158,22 @@ async fn valuations_with(
         let mut list = events.remove(&id).unwrap_or_default();
         let returns = returns.remove(&id).unwrap_or_default();
         let mut links = Links { rules_from, returns, ..Default::default() };
+        // A later cost reaches the item once, through however many components and orders.
+        let mut later: BTreeMap<_, Event> = BTreeMap::new();
         for a in orders.remove(&id).unwrap_or_default() {
             let (mut made, mut cost) = (Made::default(), a.doc.total_cost);
             for c in &a.doc.components {
                 let Some(u) = out.get(&c.item_id).and_then(|v| v.used.get(&a.id)) else { continue };
                 cost += u.value - c.value;
+                for e in u.later.iter().filter(|e| links.current(e.date)) {
+                    match later.entry((e.date, e.kind as u8, e.source_id, e.receipt.map(|r| r.id))) {
+                        Entry::Vacant(new) => _ = new.insert(e.clone()),
+                        Entry::Occupied(mut same) => {
+                            let amount = &mut same.get_mut().unit_cost;
+                            *amount = Some(amount.unwrap_or_default() + e.unit_cost.unwrap_or_default());
+                        }
+                    }
+                }
                 for (list, carried) in [(&u.priced, &mut made.priced), (&u.landed, &mut made.landed)] {
                     for (r, units) in list {
                         *carried.entry(*r).or_default() += units / a.doc.quantity;
@@ -2080,15 +2184,7 @@ async fn valuations_with(
             made.cost = Some(cost.max(Decimal::ZERO)).filter(|_| day.is_some_and(|d| links.current(d)));
             links.made.insert(a.id, made);
         }
-        let inside: BTreeSet<Uuid> =
-            links.made.values().flat_map(|m| m.priced.keys().chain(m.landed.keys())).copied().collect();
-        for r in inside {
-            links.received.insert(r, received.get(&r).copied().unwrap_or_default());
-            let dated = |e: &&Event| links.current(e.date) && until.is_none_or(|u| e.date <= u);
-            list.extend(
-                later.get(&r).into_iter().flatten().filter(dated).map(|e| Event { produced: true, ..e.clone() }),
-            );
-        }
+        list.extend(later.into_values());
         let v = value_pools(list, tracked[&id], per_location_from, options.largest_remainder, &links);
         out.insert(id, v);
     }
@@ -4278,6 +4374,143 @@ mod tests {
         assert_eq!((v.on_hand, v.value), (d("11"), d("110")));
     }
 
+    /// Goods written down bring their loss back with them: it can be reversed, and a dearer bill raises it (IAS 2.9, 2.33).
+    #[test]
+    fn goods_returned_bring_the_write_down_they_left_with() {
+        let r = ev(1, EventKind::Receipt, "10", Some("10"));
+        let down = ev(2, EventKind::Value, "0", Some("-60"));
+        let sale = ev(3, EventKind::Sale, "-10", None);
+        let back = |day: u8, q: &str| ev(day, EventKind::Return, q, None);
+        let billed = |day: u8, aed: &str| Event {
+            receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
+            source_id: r.source_id,
+            ..ev(day, EventKind::Price, "0", Some(aed))
+        };
+        // 1200, 5000 and 5100, and the most a later reversal restores.
+        let end = |later: &[Event], rules_from: Option<Date>| {
+            let events = [vec![r.clone(), down.clone(), sale.clone()], later.to_vec()].concat();
+            let returns = later.iter().filter(|e| e.kind == EventKind::Return);
+            let returns = returns.map(|b| (b.source_id, vec![(sale.source_id, d("10"))])).collect();
+            let links = Links { returns, rules_from, ..Default::default() };
+            let v = value_pools(events.clone(), Decimal::ZERO, None, true, &links);
+            let all = [events, vec![ev(9, EventKind::Value, "0", Some("1000"))]].concat();
+            let reversal = value_pools(all, Decimal::ZERO, None, true, &links).history.last().unwrap().value;
+            let [stock, cost, loss] = balances(&v, [acct::INVENTORY, acct::COST_OF_SALES, acct::STOCK_ADJUSTMENTS]);
+            assert_eq!(stock, v.value);
+            [stock, cost, loss, reversal]
+        };
+        let aed = |a: [&str; 4]| a.map(d);
+        assert_eq!(end(&[back(4, "10")], None), aed(["40", "0", "60", "60"]));
+        assert_eq!(end(&[back(4, "10"), billed(5, "20")], None), aed(["40", "0", "80", "80"]), "cost 120, worth 40");
+        // Half of them: 5 worth 20 with 30 of the loss, and 10 of the 20 on the bill.
+        assert_eq!(end(&[back(4, "5")], None), aed(["20", "20", "60", "30"]));
+        assert_eq!(end(&[back(4, "5"), billed(5, "20")], None), aed(["20", "30", "70", "40"]));
+        // Billed while they were sold: what changed is cost of sales, and they are held against their cost by then.
+        assert_eq!(end(&[billed(4, "20"), back(5, "10")], None), aed(["40", "20", "60", "80"]));
+        assert_eq!(end(&[billed(4, "-90"), back(5, "10")], None), aed(["10", "-60", "60", "0"]), "cost 10");
+        // On days closed before the rule started they came back without it.
+        let from = Date::from_calendar_date(2026, time::Month::March, 6).unwrap();
+        assert_eq!(end(&[back(4, "10")], Some(from)), aed(["40", "0", "60", "0"]));
+
+        // Twenty sold at 4, ten of them short, then the bill at 12: 40 + 40 + the 20. Days closed before the rule keep the
+        // ten short at the 6 the bill made them: 80 + 40, and 60 owed to 1200.
+        let short = vec![r.clone(), down.clone(), Event { quantity: d("-20"), ..sale.clone() }, billed(4, "20")];
+        for (rules_from, books) in [(None, ["-40", "100", "60"]), (Some(from), ["-60", "120", "60"])] {
+            let links = Links { rules_from, ..Default::default() };
+            let v = value_pools(short.clone(), Decimal::ZERO, None, true, &links);
+            let accounts = [acct::INVENTORY, acct::COST_OF_SALES, acct::STOCK_ADJUSTMENTS];
+            assert_eq!(balances(&v, accounts), books.map(d));
+        }
+    }
+
+    /// The batch or serial named on a sale and on its credit note is the unit whose freight comes later; without one the
+    /// unit sold first comes back.
+    #[test]
+    fn freight_follows_the_unit_that_came_back() {
+        let of = |lots: &[&str], e: Event| Event {
+            lots: lots
+                .iter()
+                .map(|l| LotLine { lot: Some((*l).into()), quantity: d("1"), ..Default::default() })
+                .collect(),
+            ..e
+        };
+        let x = of(&["X"], ev(1, EventKind::Receipt, "1", Some("100")));
+        let y = of(&["Y"], ev(2, EventKind::Receipt, "1", Some("100")));
+        let run = |sales: &[Event], back: Event, rules_from: Option<Date>| {
+            let origin = sales.last().unwrap();
+            let freight = Event {
+                receipt: Some(LandedReceipt { id: x.source_id, largest_remainder: true }),
+                ..ev(5, EventKind::Landed, "0", Some("40"))
+            };
+            let returns = HashMap::from([(back.source_id, vec![(origin.source_id, -origin.quantity)])]);
+            let links = Links { returns, rules_from, ..Default::default() };
+            let events = [vec![x.clone(), y.clone()], sales.to_vec(), vec![back, freight]].concat();
+            let v = value_pools(events, Decimal::ZERO, None, true, &links);
+            balances(&v, [acct::INVENTORY, acct::COST_OF_SALES])
+        };
+        let both = [of(&["X", "Y"], ev(3, EventKind::Sale, "-2", None))];
+        let back = |lots: &[&str]| of(lots, ev(4, EventKind::Return, "1", None));
+        assert_eq!(run(&both, back(&["X"]), None), [d("140"), d("100")]);
+        assert_eq!(run(&both, back(&[]), None), [d("140"), d("100")], "sold first");
+        assert_eq!(run(&both, back(&["Y"]), None), [d("100"), d("140")]);
+        // Sold one by one, the newer first.
+        let apart = [of(&["Y"], ev(3, EventKind::Sale, "-1", None)), of(&["X"], ev(3, EventKind::Sale, "-1", None))];
+        assert_eq!(run(&apart, back(&["X"]), None), [d("140"), d("100")]);
+        let from = Date::from_calendar_date(2026, time::Month::March, 6).unwrap();
+        assert_eq!(run(&both, back(&["X"]), Some(from)), [d("100"), d("140")], "closed before the rule started");
+    }
+
+    /// A cost shared by stock, sales and orders is rounded once: 1.01 for two units is 0.51 and 0.50, whatever is credited
+    /// or made of them.
+    #[test]
+    fn a_shared_cost_is_rounded_once() {
+        let r = ev(1, EventKind::Receipt, "2", Some("10"));
+        for kind in [EventKind::Landed, EventKind::Price] {
+            let later = |aed: &str, r: &Event| Event {
+                receipt: Some(LandedReceipt { id: r.source_id, largest_remainder: true }),
+                source_id: if kind == EventKind::Price { r.source_id } else { Uuid::now_v7() },
+                ..ev(3, kind, "0", Some(aed))
+            };
+            // Two sold one by one. The second comes back in a month that is closed when the first does.
+            let (a, b) = (ev(2, EventKind::Sale, "-1", None), ev(2, EventKind::Sale, "-1", None));
+            let (back_b, back_a) = (ev(4, EventKind::Return, "1", None), ev(5, EventKind::Return, "1", None));
+            let of = |back: &Event, sale: &Event| (back.source_id, vec![(sale.source_id, Decimal::ONE)]);
+            let books = |events: &[Event], returns: Vec<(Uuid, Vec<(Uuid, Decimal)>)>| {
+                let links = Links { returns: returns.into_iter().collect(), ..Default::default() };
+                let v = value_pools(events.to_vec(), Decimal::ZERO, None, true, &links);
+                balances(&v, [acct::INVENTORY, acct::COST_OF_SALES])
+            };
+            let events = [r.clone(), a.clone(), b.clone(), later("1.01", &r), back_b.clone(), back_a.clone()];
+            let closed = [d("10.50"), d("10.51")];
+            assert_eq!(books(&events[..5], vec![of(&back_b, &b)]), closed);
+            assert_eq!(books(&events[..5], vec![of(&back_b, &b), of(&back_a, &a)]), closed);
+            assert_eq!(books(&events, vec![of(&back_b, &b), of(&back_a, &a)]), [d("21.01"), d("0")]);
+
+            // One unit stays, one goes into each order: what the item keeps and each order's product takes of `cost`.
+            let shares = |units: &str, orders: usize, cost: &str| {
+                let r = ev(1, EventKind::Receipt, units, Some("10"));
+                let used: Vec<Event> = (0..orders).map(|_| ev(2, EventKind::Assembly, "-1", None)).collect();
+                let board = value([vec![r.clone()], used.clone(), vec![later(cost, &r)]].concat(), Decimal::ZERO);
+                let mut out = vec![board.history.last().unwrap().value];
+                let mut total = balances(&board, [acct::COST_OF_SALES])[0];
+                for order in &used {
+                    let u = &board.used[&order.source_id];
+                    let per_unit = |list: &[(Uuid, Decimal)]| list.iter().copied().collect::<BTreeMap<_, _>>();
+                    let made = Made { cost: Some(u.value), priced: per_unit(&u.priced), landed: per_unit(&u.landed) };
+                    let links = Links { made: HashMap::from([(order.source_id, made)]), ..Default::default() };
+                    let made = Event { quantity: Decimal::ONE, ..order.clone() };
+                    let desk = value_pools([vec![made], u.later.clone()].concat(), Decimal::ZERO, None, true, &links);
+                    out.push(desk.value - d("10"));
+                    total += balances(&desk, [acct::COST_OF_SALES])[0];
+                }
+                assert_eq!(total, Decimal::ZERO, "nothing was sold");
+                out
+            };
+            assert_eq!(shares("2", 1, "1.01"), ["0.51", "0.50"].map(d));
+            assert_eq!(shares("3", 2, "0.05"), ["0.02", "0.01", "0.02"].map(d));
+        }
+    }
+
     /// IAS 2.10, 2.12: a component's later price and freight are the finished goods' cost, in stock and sold.
     #[test]
     fn finished_goods_carry_what_their_components_cost_later() {
@@ -4308,17 +4541,13 @@ mod tests {
                 );
                 let made =
                     Made { cost: Some(used.value), priced: per_desk(&used.priced), landed: per_desk(&used.landed) };
-                let links = Links {
-                    made: HashMap::from([(order, made)]),
-                    received: HashMap::from([(r.source_id, d(boards))]),
-                    ..Default::default()
-                };
+                let links = Links { made: HashMap::from([(order, made)]), ..Default::default() };
                 let mut events = vec![
                     Event { source_id: order, ..ev(2, EventKind::Assembly, desks, Some("1")) },
                     ev(3, EventKind::Sale, &format!("-{sold}"), None),
                 ];
                 events.extend(down.map(|aed| ev(3, EventKind::Value, "0", Some(aed))));
-                events.extend(later.map(|e| Event { produced: true, ..e }));
+                events.extend(used.later.iter().cloned());
                 let desk = value_pools(events, Decimal::ZERO, None, true, &links);
                 assert_eq!(board.value, Decimal::ZERO);
                 // The assembly's own entry only moves the boards' value to the desks in 1200 (`assembly::postings`).

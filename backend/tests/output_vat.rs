@@ -1962,8 +1962,13 @@ async fn opening_invoices_keep_the_vat_in_their_totals() {
         (note["totals"]["tax_exclusive"].as_str(), note["totals"]["tax_total"].as_str()),
         (Some("1000.00"), Some("50.00"))
     );
-    let off = json!({ "date": "2026-09-15", "notified_on": "2026-09-01" });
-    let off = b.ok("POST", &format!("{base}/invoices/{}/write-offs", inv(2)), Some(off)).await;
+    // Its VAT was in a return of the old app, which nothing here knows: the user confirms that it was paid.
+    let mut off = json!({ "date": "2026-09-15", "notified_on": "2026-09-01" });
+    let path = format!("{base}/invoices/{}/write-offs", inv(2));
+    let res = b.call("POST", &path, Some(off.clone())).await;
+    assert_eq!(field(&res, "previous_return_settled").as_deref(), Some("required"), "{}", res.1);
+    off["previous_return_settled"] = json!(true);
+    let off = b.ok("POST", &path, Some(off)).await;
     assert_eq!(
         (off["bad_debts"][0]["aed"].as_str(), off["bad_debts"][0]["vat"].as_str()),
         (Some("1050.00"), Some("50.00"))
@@ -2035,6 +2040,11 @@ async fn opening_bills_give_their_input_tax_back_when_unpaid() {
     };
     let row = |adjustment: &str| ("0.00".to_string(), "0.00".to_string(), adjustment.to_string());
     assert_eq!(nine(&mut b, "2026-07-01").await, row("-50.00"));
+    // The supplier of B-2 writes it off: the old app has taken its input tax back already.
+    let two = format!("{base}/expenses/{}", id(&bill("B-2")));
+    let notice = json!({ "date": "2026-07-15", "amount": "1050" });
+    b.ok("POST", &format!("{two}/bad-debt-notice"), Some(notice)).await;
+    assert_eq!(nine(&mut b, "2026-07-01").await, row("-50.00"));
     let path = format!("{base}/expenses/{}/opening-vat", id(&bill("B-3")));
     let given = b.ok("POST", &path, Some(json!({ "vat": "50" }))).await;
     assert_eq!(
@@ -2056,6 +2066,65 @@ async fn opening_bills_give_their_input_tax_back_when_unpaid() {
         (of("1310", "debit"), of("1300", "credit"), of("2000", "credit")),
         (json!("50.00"), json!("50.00"), json!("2100.00"))
     );
+    // Paid in two halves, B-2 gives what the old app took back again, once.
+    for (date, box9) in [("2026-10-06", "75.00"), ("2026-10-07", "100.00")] {
+        let pay = json!({ "date": date, "amount": "525", "method": "bank_transfer" });
+        b.ok("POST", &format!("{two}/payments"), Some(pay)).await;
+        assert_eq!(nine(&mut b, "2026-10-01").await, row(box9));
+    }
+    assert_eq!(nine(&mut b, "2026-07-01").await, row("-100.00"));
+}
+
+/// Moved on 15 February: an open invoice of 10 January is in the first quarter's return, filed here with the old app's 50
+/// for the days before. Its bad debt waits for that return and for its settlement, as any other (Decree-Law Art.
+/// 64(1)(a)); one of November was in the old app's own return, which the user confirms once.
+#[tokio::test]
+async fn an_opening_invoices_relief_waits_for_the_return_of_the_move() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    customer(&mut b, &base, json!({})).await;
+    let journal = json!({ "date": "2026-02-15", "memo": "Opening balances",
+        "lines": [{ "account": "1100", "debit": "2100" }, { "account": "3000", "credit": "2100" }] });
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let row = |number: &str, date: &str| {
+        json!({ "number": number, "date": date, "contact": "Oasis Retail LLC", "trn": "100765432100003", "total": "1050",
+                "open": "1050" })
+    };
+    let rows = json!([row("OLD-1", "2026-01-10"), row("OLD-2", "2025-11-10")]);
+    let import = json!({ "cutover": "2026-02-15", "kind": "invoices", "vat": "included", "rows": rows });
+    b.ok("POST", &format!("{base}/opening-items/import"), Some(import)).await;
+    let list = b.ok("GET", &format!("{base}/invoices"), None).await;
+    let off = |number: &str| {
+        let inv = list.as_array().unwrap().iter().find(|i| i["number"] == number).unwrap();
+        format!("{base}/invoices/{}/write-offs", id(inv))
+    };
+    let body = |settled: bool, amount: Option<&str>| json!({ "date": "2026-08-01", "notified_on": "2026-08-01", "previous_return_settled": settled, "amount": amount });
+    // Confirming does not replace the return that is filed here.
+    let res = b.call("POST", &off("OLD-1"), Some(body(true, None))).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("vat_not_reported")), "{}", res.1);
+    let q1 = format!("{base}/filings/vat/2026-01-01");
+    let cid = base.rsplit('/').next().unwrap();
+    let figures = json!({ "previous_app": { cid: { "1b": { "amount": "1000", "vat": "50" } } } });
+    b.ok("PUT", &q1, Some(figures)).await;
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q1}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{q1}/approve"), None).await;
+    let filed = json!({ "reference": "FTA-1", "filed_at": "2026-04-20" });
+    b.ok("POST", &format!("{q1}/mark-filed"), Some(filed)).await;
+    let res = b.call("POST", &off("OLD-1"), Some(body(true, None))).await;
+    assert_eq!((res.0, res.1["error"].as_str()), (StatusCode::CONFLICT, Some("vat_unpaid")), "{}", res.1);
+    let payment = json!({ "entry": "payment", "kind": "vat", "amount": "50", "on_date": "2026-07-20", "period_start": "2026-01-01" });
+    b.ok("POST", &format!("{base}/tax-account/entries"), Some(payment)).await;
+    let done = b.ok("POST", &off("OLD-1"), Some(body(false, None))).await;
+    assert_eq!(done["bad_debts"][0]["vat"], "50.00", "{done}");
+
+    let res = b.call("POST", &off("OLD-2"), Some(body(false, Some("525")))).await;
+    assert_eq!(field(&res, "previous_return_settled").as_deref(), Some("required"), "{}", res.1);
+    b.ok("POST", &off("OLD-2"), Some(body(true, Some("525")))).await;
+    let done = b.ok("POST", &off("OLD-2"), Some(body(false, Some("525")))).await;
+    assert_eq!(done["bad_debts"][1]["vat"], "25.00", "asked once: {done}");
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&q3, "1b").2, "-100.00");
 }
 
 /// 1,050 written off on 30 September and received on 2 October. A bank line of 29 September cannot take that receipt: the

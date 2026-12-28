@@ -844,6 +844,12 @@ async fn a_members_previous_app_reaches_the_groups_return() {
         "lines": [{ "account": "1100", "debit": "1050" }, { "account": "3000", "credit": "1050" }] });
     b.ok("POST", &format!("/api/companies/{c}/ledger/journals"), Some(opening)).await;
     let buyer = customer(&mut b, &c, "External LLC", "100999888700003").await;
+    let old = json!([{ "number": "OLD-1", "date": "2026-04-10", "contact": "External LLC", "trn": "100999888700003",
+                       "open": "1050" }]);
+    let old = json!({ "cutover": "2026-05-15", "kind": "invoices", "vat": "included", "rows": old });
+    b.ok("POST", &format!("/api/companies/{c}/opening-items/import"), Some(old)).await;
+    let list = b.ok("GET", &format!("/api/companies/{c}/invoices"), None).await;
+    let off = format!("/api/companies/{c}/invoices/{}/write-offs", list[0]["id"].as_str().unwrap());
     sell(&mut b, &c, &buyer, "2026-06-20", &[("S", "200")]).await;
     let q2 = format!("/api/companies/{a}/filings/vat/2026-04-01");
     let r = b.ok("GET", &q2, None).await;
@@ -859,7 +865,17 @@ async fn a_members_previous_app_reaches_the_groups_return() {
     let r = b.ok("PUT", &q2, Some(figures(&c))).await;
     assert_eq!(vat_box(&r, "1b"), ("1200.00".into(), "60.00".into()));
     assert_eq!(r["vat"]["previous_app"][0]["company"], c.as_str());
+    // The member's open invoice of April is in this return: its bad debt waits for it, and for its settlement.
+    let w = json!({ "date": "2026-10-11", "notified_on": "2026-10-11", "previous_return_settled": true });
+    let (_, err) = b.call("POST", &off, Some(w.clone())).await;
+    assert_eq!(err["error"], "vat_not_reported", "{err}");
     file(&mut b, &q2, "2026-07-20").await;
+    let (_, err) = b.call("POST", &off, Some(w.clone())).await;
+    assert_eq!(err["error"], "vat_unpaid", "{err}");
+    let pay = json!({ "entry": "payment", "kind": "vat", "amount": "60", "on_date": "2026-07-25", "period_start": "2026-04-01" });
+    b.ok("POST", &format!("/api/companies/{a}/tax-account/entries"), Some(pay)).await;
+    let done = b.ok("POST", &off, Some(w)).await;
+    assert_eq!(done["bad_debts"][0]["vat"], "50.00", "{done}");
 }
 
 /// The group's change to months from July 2027 reaches a member while it is one: recorded as having left on 31 March, it

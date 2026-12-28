@@ -20,6 +20,7 @@
 		customers_new: number;
 		already: number;
 		amount: string;
+		due_by_terms: { count: number; days: number };
 		checks: { account: string; journal: string; documents: string; difference: string; matches: boolean };
 	};
 
@@ -35,7 +36,7 @@
 	let rowErrors = $state<[string, string][]>([]);
 	let busy = $state(false);
 
-	const fields = Object.keys(SYNONYMS.opening);
+	const fields = $derived(Object.keys(SYNONYMS.opening).filter((f) => kind === 'bills' || f !== 'vat_taken_back'));
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(file?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
 	const order = $derived(dateOrder(file ? columnCells(file.rows, [mapping.date ?? -1, mapping.due_date ?? -1]) : []));
 	const dateFmt = $derived(order.proven ?? dateAnswer);
@@ -203,6 +204,7 @@
 	{:else if step === 4 && report}
 		<div class="stack tight">
 			<p>{t('ob.preview', { n: report.new, customers: report.customers_new, already: report.already, amount: money(report.amount) })}</p>
+			{#if report.due_by_terms.count}<p class="alert info small">{t('ob.due_by_terms', { n: report.due_by_terms.count, days: report.due_by_terms.days })}</p>{/if}
 			<dl class="checks">
 				<dt>{t('ob.journal', { code: report.checks.account, date: date(report.cutover) })}</dt>
 				<dd class="num">{money(report.checks.journal)}</dd>

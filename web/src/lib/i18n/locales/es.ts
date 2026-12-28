@@ -13187,4 +13187,9 @@ export const es: Record<string, string> = {
   "mkt.fee_recorded": "Esta factura de comisiones ya está registrada ({date}) y no puede pagarse con este informe: tiene {open} pendiente. Está pagada, espera aprobación o queda pendiente menos de lo que retuvo el marketplace.",
   "mkt.fee_other_document": "Es otro documento con el mismo número: contabilizarlo también",
   "v.not_posted": "No es posible antes de aprobar la compra",
+  "bd.previous_return": "El IVA de esta factura se incluyó en una declaración presentada desde la aplicación que usaba antes, y esa declaración se pagó.",
+  "ob.field.vat_taken_back": "IVA soportado ya devuelto",
+  "ob.due_by_terms": "{n} facturas de proveedor no tienen vencimiento en el archivo: vencen {days} días después de su fecha, según las condiciones de pago de su empresa. Si un proveedor le da otras condiciones, introdúzcalas en su ficha y compruebe de nuevo, porque el IVA soportado se devuelve seis meses después del vencimiento.",
+  "mig.problem.bill_due_by_terms": "{n} facturas de proveedor no tienen vencimiento ni condiciones de pago en la aplicación anterior: vencen {days} días después de su fecha, según las condiciones de pago de su empresa. Si un proveedor le da otras condiciones, introdúzcalas en su ficha y compruebe de nuevo, porque el IVA soportado se devuelve seis meses después del vencimiento.",
+  "err.reverse_charge_books_closed": "Sus libros están cerrados en la fecha de suministro, pero la declaración del IVA de esa fecha aún no se ha presentado. El IVA que usted mismo liquida por esta compra corresponde a esa declaración: retrase la fecha de cierre de los libros a un día anterior a la de suministro, registre la compra y vuelva a cerrar los libros.",
 };

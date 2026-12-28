@@ -8079,6 +8079,7 @@ mod tests {
             reference: None,
             counterparty: None,
             balance: None,
+            corrects: None,
         };
         let k = dedupe_keys("salt", &[l.clone(), l.clone()]);
         assert_ne!(k[0], k[1], "two identical coffees are two lines");

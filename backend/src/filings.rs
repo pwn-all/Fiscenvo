@@ -514,6 +514,18 @@ pub fn today() -> Date {
 /// Date ranges closed to changes: each filed VAT period and, as one range, every date up to the
 /// "close the books" date (docs/LEDGER.md "Closing the books"). Every module's lock check goes through here.
 pub async fn filed_vat_periods(db: &PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
+    let mut out = filed_vat_returns(db, company).await?;
+    out.extend(books_closed_until(db, company).await?.map(|d| (Date::MIN, d)));
+    Ok(out)
+}
+
+/// Whether a filed VAT return reports `date`: closed books alone are none, and its VAT can still go into it.
+pub(crate) async fn is_filed(db: &PgPool, company: Uuid, date: Option<Date>) -> AppResult<bool> {
+    let Some(date) = date else { return Ok(false) };
+    Ok(filed_vat_returns(db, company).await?.iter().any(|(s, e)| *s <= date && date <= *e))
+}
+
+async fn filed_vat_returns(db: &PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
     let rows = sqlx::query(
         // A VAT group member's periods are filed by its representative (`vat_group_periods`); its own return of a period
         // it joined or left within (a day the FTA set) closes only the days it reported (`begin_for`).
@@ -525,9 +537,7 @@ pub async fn filed_vat_periods(db: &PgPool, company: Uuid) -> AppResult<Vec<(Dat
     .bind(company)
     .fetch_all(db)
     .await?;
-    let mut out: Vec<(Date, Date)> = rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect();
-    out.extend(books_closed_until(db, company).await?.map(|d| (Date::MIN, d)));
-    Ok(out)
+    Ok(rows.iter().map(|r| (r.get("period_start"), r.get("period_end"))).collect())
 }
 
 /// What issuing a domestic reverse-charge supply without its conditions does (`invoices::rc_unmet`): `refuse` (the
@@ -799,6 +809,52 @@ async fn cut_over(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Opti
         },
     };
     Ok(on.map(|on| CutOver { company: ctx.id, from: p.start, on, within: on < p.end }))
+}
+
+/// `entered` without what was entered for other days: another cut-over needs its own figures, none has no days before it.
+fn still_previous(entered: BTreeMap<Uuid, PreviousApp>, cutovers: &[CutOver]) -> BTreeMap<Uuid, PreviousApp> {
+    let days = |c: &CutOver, x: &PreviousApp| x.from == c.from.to_string() && x.to == c.on.to_string();
+    let holds = |id: &Uuid, x: &PreviousApp| cutovers.iter().any(|c| c.within && c.company == *id && days(c, x));
+    entered.into_iter().filter(|(id, x)| holds(id, x)).collect()
+}
+
+/// Whether the return of `day` that reports a document brought over at `cutover` is one of this app: the period holds the
+/// cut-over, and the return, once filed, has the previous app's figures. Else that app filed it. `member`: the company in
+/// its VAT group on `day`, whose representative files the return and enters the figures (sealed with its own key).
+pub(crate) async fn reported_here(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    member: Option<(&crate::vat_group::Group, &crate::vat_group::Member)>,
+    day: Date,
+    cutover: Date,
+) -> AppResult<bool> {
+    let filer = member.map_or(ctx.id, |(g, _)| g.representative);
+    let filed: Option<(Date, Date)> = sqlx::query_as(
+        "SELECT period_start, period_end FROM filings WHERE company_id = $1 AND kind = 'vat' AND status = 'filed' \
+         AND $2 BETWEEN period_start AND period_end",
+    )
+    .bind(filer)
+    .bind(day)
+    .fetch_optional(&st.db)
+    .await?;
+    let period = match filed {
+        Some((start, end)) => Period { start, end, due: end },
+        None => match settings(&st.db, filer).await? {
+            Some(s) => vat_period(&s, day),
+            None => return Ok(false),
+        },
+    };
+    let days = member.and_then(|(_, m)| m.part(&period)).unwrap_or(period);
+    if days.end <= cutover {
+        return Ok(false);
+    }
+    if filed.is_none() || filer != ctx.id {
+        return Ok(true);
+    }
+    let stored = stored_returns(&st.db, ctx, "vat", (period.start, period.end), false).await?;
+    Ok(stored
+        .iter()
+        .any(|(_, d)| d.previous_app.get(&ctx.id).is_some_and(|x| x.to == cutover.to_string() && !x.boxes.is_empty())))
 }
 
 /// The figures of `figures["previous_app"]` as rows of the return's tables and files, named as what they are.
@@ -1819,8 +1875,24 @@ pub(crate) async fn snapshot(
             || d.adjustments.get("7").is_some_and(|x| !x.is_zero())
     });
     inp.corrections = corrections.iter().map(|(_, c)| c.clone()).collect();
-    // A company has one cut-over, so one return holds its previous app's figures.
-    inp.previous_app = stored.iter().flat_map(|(_, d)| d.previous_app.clone()).collect();
+    // A company has one cut-over, so one return holds its previous app's figures: as approved, or while that cut-over holds.
+    for (to, d) in stored.iter().filter(|(_, d)| !d.previous_app.is_empty()) {
+        if let Some(a) = &d.approved {
+            let kept = a.figures["previous_app"].as_array().into_iter().flatten();
+            let kept: Vec<Uuid> = kept.filter_map(|x| x["company"].as_str()?.parse().ok()).collect();
+            inp.previous_app.extend(d.previous_app.clone().into_iter().filter(|(id, _)| kept.contains(id)));
+            continue;
+        }
+        let mut cutovers = Vec::new();
+        for (id, x) in &d.previous_app {
+            let Some(start) = v::parse_date(&x.from) else { continue };
+            let member = group.and_then(|(_, members)| members.iter().find(|m| m.id == *id));
+            if let Some(c) = member.or((*id == ctx.id).then_some(ctx)) {
+                cutovers.extend(cut_over(st, c, &Period { start, end: *to, due: *to }).await?);
+            }
+        }
+        inp.previous_app.extend(still_previous(d.previous_app.clone(), &cutovers));
+    }
     let (figures, _) = vat_figures(&ctx.profile(&st.db).await?, &inp, &BTreeMap::new(), false);
     Ok(VatSnapshot {
         residual: inp.residual,
@@ -5428,8 +5500,7 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         inp.prefilled = f.data.prefilled.clone();
         inp.box7 = f.data.box7.clone();
         // Only while the period holds the cut-over: a journal reversed since, or a document before it, may end that.
-        let within = |id: &Uuid| inp.cutovers.iter().any(|c| c.within && c.company == *id);
-        inp.previous_app = f.data.previous_app.clone().into_iter().filter(|(id, _)| within(id)).collect();
+        inp.previous_app = still_previous(f.data.previous_app.clone(), &inp.cutovers);
         inp
     } else {
         inputs(st, ctx, &f.period, if f.kind == "ct" { ct_document } else { in_returns }).await?

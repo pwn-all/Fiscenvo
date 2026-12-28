@@ -2812,11 +2812,13 @@ test('ageing buckets and open items from a spreadsheet', () => {
 	const m = autoMap(['Invoice Number', 'Invoice Date', 'Due Date', 'Customer Name', 'Currency', 'Total', 'Balance Due', 'Type'], 'opening');
 	assert.deepEqual([m.number, m.date, m.due_date, m.contact, m.total, m.open, m.credit], [0, 1, 2, 3, 5, 6, 7]);
 	const row = mapOpening(['INV-7', '31/12/2026', '30/01/2027', 'Oasis', 'aed', '1,050.00', '(500.00)', 'Credit Note'], m, 'DMY');
-	assert.deepEqual(row, { number: 'INV-7', date: '2026-12-31', due_date: '2027-01-30', contact: 'Oasis', trn: undefined, currency: 'AED', rate: undefined, total: '1050.00', vat: undefined, open: '500.00', credit: true });
+	assert.deepEqual(row, { number: 'INV-7', date: '2026-12-31', due_date: '2027-01-30', contact: 'Oasis', trn: undefined, currency: 'AED', rate: undefined, total: '1050.00', vat: undefined, vat_taken_back: undefined, open: '500.00', credit: true });
 	const v = autoMap(['Invoice Number', 'Total', 'VAT Amount', 'Balance'], 'opening');
 	assert.deepEqual([v.total, v.vat, v.open], [1, 2, 3], 'the VAT in the total');
 	assert.equal(mapOpening(['CN-1', '-1,050.00', '-50.00', '-1,050.00'], v, 'DMY').vat, '50.00', 'without its sign, as the total');
 	assert.equal(mapOpening(['INV-8', '1,050.00', '', '1,050.00'], v, 'DMY').vat, undefined, 'asked, never guessed');
+	const back = (cell: string) => mapOpening([cell], { vat_taken_back: 0 }, 'DMY').vat_taken_back;
+	assert.deepEqual([back('-25.00'), back('0'), back(''), back('all')], ['25.00', '0.00', undefined, '#VALUE!']);
 	assert.equal(mapOpening(['INV-9', '1,050.00', 'n/a', '1,050.00'], v, 'DMY').vat, '#VALUE!');
 });
 
@@ -3434,6 +3436,13 @@ test('A return asks for the previous app\'s figures of each company that moved i
 	assert.deepEqual(previousBody(form, dec).new, { '9': { amount: '0', vat: '1200.50' } });
 	form.typed!.none = true;
 	assert.deepEqual(previousBody(form, dec).typed, {}, 'confirmed as none after all');
+	// Entered for a cut-over of 15 August: another day asks again, also after "none".
+	const july = { from: '2026-07-01', to: '2026-08-15' };
+	const moved = previousForm({
+		previous_app_days: days,
+		previous_app: { typed: { ...july, boxes: { '1b': { amount: '1000.00', vat: '50.00' } } }, none: { ...july, boxes: {} } }
+	});
+	assert.deepEqual([moved.typed!.boxes['1b'], moved.none!.none, previousBody(moved, dec)], [{ amount: '', vat: '' }, false, {}]);
 });
 
 test('A row with something in it is asked for what it lacks, never left out', () => {

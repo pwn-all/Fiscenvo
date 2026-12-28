@@ -25,7 +25,7 @@
 	let notice = $state({ amount: '', email: false });
 	let sent = $state<{ file_id: string; notified_on: string; amount: string; emailed: boolean } | null>(null);
 	let offOpen = $state(false);
-	let form = $state({ date: today(), amount: '', notified_on: '', reason: '' });
+	let form = $state({ date: today(), amount: '', notified_on: '', reason: '', previous_return_settled: false });
 	let errors = $state<Record<string, string>>({});
 	let busy = $state(false);
 
@@ -51,7 +51,7 @@
 	}
 
 	function openOff() {
-		form = { date: today(), amount: sent?.amount ?? inv.totals.due, notified_on: sent?.notified_on ?? '', reason: '' };
+		form = { date: today(), amount: sent?.amount ?? inv.totals.due, notified_on: sent?.notified_on ?? '', reason: '', previous_return_settled: false };
 		errors = {};
 		offOpen = true;
 	}
@@ -142,6 +142,9 @@
 			<Field id="bd-notified" label={t('bd.notified_on')} type="date" bind:value={form.notified_on} error={errors.notified_on} hint={t('bd.notified_hint')} />
 			<Field id="bd-reason" label={t('bd.reason')} bind:value={form.reason} optional maxlength={500} error={errors.reason} />
 		</div>
+		{#if errors.previous_return_settled || form.previous_return_settled}
+			<label class="check"><input type="checkbox" bind:checked={form.previous_return_settled} /><span>{t('bd.previous_return')}</span></label>
+		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => (offOpen = false)}>{t('common.cancel')}</button>
 			<button type="submit" class="btn primary" disabled={busy}>{t('bd.write_off')}</button>

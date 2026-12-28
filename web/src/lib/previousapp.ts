@@ -11,16 +11,15 @@ export type PreviousForm = Record<string, { none: boolean; boxes: Record<string,
 export const previousRows = (ecommerce: boolean): string[] =>
 	PREVIOUS_BOXES.flatMap((b) => (ecommerce && /^1[a-g]$/.test(b) ? [b, `${b}_online`] : [b]));
 
-/** The form of a return: a company stored without boxes was confirmed to have none. */
+/** The form of a return: a company stored without boxes was confirmed to have none. What was entered for other days (another
+ * cut-over) is asked for again. */
 export function previousForm(f: Pick<Filing, 'previous_app' | 'previous_app_days'>): PreviousForm {
-	const boxes = (company: string) => {
-		const stored = f.previous_app?.[company]?.boxes ?? {};
-		return Object.fromEntries(previousRows(true).map((b) => [b, { ...(stored[b] ?? { amount: '', vat: '' }) }]));
-	};
 	return Object.fromEntries(
-		(f.previous_app_days ?? []).map(({ company }) => {
-			const stored = f.previous_app?.[company];
-			return [company, { none: !!stored && !Object.keys(stored.boxes).length, boxes: boxes(company) }];
+		(f.previous_app_days ?? []).map(({ company, from, to }) => {
+			const entered = f.previous_app?.[company];
+			const stored = entered?.from === from && entered.to === to ? entered.boxes : undefined;
+			const boxes = Object.fromEntries(previousRows(true).map((b) => [b, { ...(stored?.[b] ?? { amount: '', vat: '' }) }]));
+			return [company, { none: !!stored && !Object.keys(stored).length, boxes }];
 		})
 	);
 }

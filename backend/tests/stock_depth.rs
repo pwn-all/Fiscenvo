@@ -1352,3 +1352,138 @@ async fn a_transfer_never_changes_closed_books() {
     ceo.ok("POST", &format!("{new}/send"), Some(json!({ "date": "2026-12-01" }))).await;
     assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, closed);
 }
+
+/// A purchase of freight allocated to one receipt.
+async fn freight(ceo: &mut Browser, base: &str, date: &str, amount: &str, receipt: &Value) {
+    let bill = json!({ "date": date, "supplier_name": "Gulf Freight", "supplier_country": "AE", "description": "Freight",
+                       "category": "other", "currency": "AED", "net_amount": amount, "vat_amount": "0", "treatment": "zero",
+                       "recoverable_percent": "100" });
+    let bill = ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let landed = json!({ "expense_id": bill["id"], "charge": "freight", "method": "quantity", "movement_ids": [receipt],
+                         "date": date });
+    ceo.ok("POST", &format!("{base}/stock/landed-costs"), Some(landed)).await;
+}
+
+/// Two serials sold together, one returned: the freight that comes later for its receipt is stock.
+#[tokio::test]
+async fn freight_follows_the_serial_that_came_back() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "serialback").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let body = json!({ "name": "Scanner", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "847190",
+                       "track_stock": true, "tracking": "serial" });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let serial = |s: &str| json!({ "lot": s, "quantity": "1" });
+    let mut first = Value::Null;
+    for (date, s) in [("2026-11-01", "X"), ("2026-11-02", "Y")] {
+        let body = json!({ "kind": "receipt", "date": date, "quantity": "1", "unit_cost": "100", "location_id": main,
+                           "lots": [serial(s)] });
+        let moves = ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(body)).await;
+        if s == "X" {
+            first = moves["movements"][0]["source_id"].clone();
+        }
+    }
+    let both = (item.as_str(), "2", json!([serial("X"), serial("Y")]));
+    let sold = draft(&mut ceo, &base, &cust, "2026-11-03", &main, both).await;
+    ceo.ok("POST", &format!("{base}/invoices/{sold}/issue"), None).await;
+    returned(&mut ceo, &base, &sold, "2026-11-04", "1", json!([serial("X")])).await;
+    freight(&mut ceo, &base, "2026-11-05", "40", &first).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("140"), d("100")));
+}
+
+/// 1.01 of freight for two units: 0.51 and 0.50, whoever holds them, and a credit note of the next month changes nothing.
+#[tokio::test]
+async fn an_odd_fils_is_shared_once() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "oddfils").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let tiles = stock_item(&mut ceo, &base, "Tiles").await;
+    let two =
+        json!({ "kind": "receipt", "date": "2026-11-01", "quantity": "2", "unit_cost": "10", "location_id": main });
+    let receipt =
+        ceo.ok("POST", &format!("{base}/items/{tiles}/movements"), Some(two)).await["movements"][0]["source_id"]
+            .clone();
+    let mut sales = Vec::new();
+    for _ in 0..2 {
+        let sold = draft(&mut ceo, &base, &cust, "2026-11-02", &main, (&tiles, "1", json!([]))).await;
+        ceo.ok("POST", &format!("{base}/invoices/{sold}/issue"), None).await;
+        sales.push(sold);
+    }
+    freight(&mut ceo, &base, "2026-11-03", "1.01", &receipt).await;
+    returned(&mut ceo, &base, &sales[1], "2026-11-10", "1", json!([])).await;
+    let closed = (d("10.50"), d("10.51"));
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, closed);
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    returned(&mut ceo, &base, &sales[0], "2026-12-01", "1", json!([])).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, closed);
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-12-31").await, (d("21.01"), d("0")));
+
+    // Two boards at 10, one of them in a desk: the bill at 10.505 and the freight of 1.01 are all in stock.
+    let (mut ceo, base) = company(&app, "oddboards").await;
+    let main = main_location(&mut ceo, &base).await;
+    let (board, desk) = (stock_item(&mut ceo, &base, "Board").await, stock_item(&mut ceo, &base, "Desk").await);
+    let order = json!({ "supplier": { "name": "Gulf Timber LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01",
+        "currency": "AED", "lines": [{ "item_id": board, "description": "Board", "quantity": "2", "unit_code": "H87",
+        "unit_price": "10", "tax_category": "S" }] });
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+    let arrived = json!({ "date": "2026-11-05", "receive_all": true });
+    let arrived = ceo.ok("POST", &format!("{po}/receive"), Some(arrived)).await;
+    let receipt = arrived["receipts"][0]["movements"][0].clone();
+    let made = json!({ "item_id": desk, "quantity": "1", "date": "2026-11-06", "location_id": main,
+                       "components": [{ "item_id": board, "quantity": "1" }] });
+    ceo.ok("POST", &format!("{base}/stock/assemblies"), Some(made)).await;
+    let bill = json!({ "date": "2026-11-10", "document_number": "GT-1",
+                       "lines": [{ "line": 0, "quantity": "2", "unit_price": "10.505" }] });
+    ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("21.01"), d("0")));
+    freight(&mut ceo, &base, "2026-11-12", "1.01", &receipt).await;
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("22.02"), d("0")));
+}
+
+/// One credit note for a service and for kits another invoice sold: the kits' boards come back, whichever invoice it names
+/// first, and no more of them than were sold.
+#[tokio::test]
+async fn kits_come_back_from_any_invoice_of_the_note() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "kitnotes").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let board = stock_item(&mut ceo, &base, "Board").await;
+    let moves =
+        json!({ "kind": "receipt", "date": "2026-11-01", "quantity": "10", "unit_cost": "40", "location_id": main });
+    ceo.ok("POST", &format!("{base}/items/{board}/movements"), Some(moves)).await;
+    let kit = json!({ "name": "Shelf kit", "item_type": "G", "unit_code": "H87", "price": "100", "hs_code": "940320",
+                      "components": [{ "item_id": board, "quantity": "2" }] });
+    let kit = ceo.ok("POST", &format!("{base}/items"), Some(kit)).await["id"].as_str().unwrap().to_string();
+    let service = json!({ "description": "Fitting", "item_type": "S", "quantity": "2", "unit_code": "C62", "unit_price": "50",
+                          "tax_category": "S" });
+    let kits = json!({ "description": "Shelf kit", "item_type": "G", "hs_code": "940320", "quantity": "2", "unit_code": "H87",
+                       "unit_price": "100", "tax_category": "S", "item_id": kit });
+    let mut sold = Vec::new();
+    for line in [&service, &kits] {
+        let body = json!({ "kind": "invoice", "customer_id": cust, "issue_date": "2026-11-02", "currency": "AED",
+                           "payment_means": "30", "transaction_flags": "00000000", "location_id": main, "lines": [line] });
+        let id = ceo.ok("POST", &format!("{base}/invoices"), Some(body)).await["id"].as_str().unwrap().to_string();
+        ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+        sold.push(id);
+    }
+    assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("240"), d("160")), "two kits of two boards");
+    let mut one = [service.clone(), kits.clone()];
+    one.iter_mut().for_each(|l| l["quantity"] = json!("1"));
+    for (first, second, left) in [(0, 1, ("320", "80")), (1, 0, ("400", "0"))] {
+        let cn = ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", sold[first]), None).await;
+        let url = format!("{base}/invoices/{}", cn["id"].as_str().unwrap());
+        let mut note = cn.clone();
+        note["issue_date"] = json!("2026-11-10");
+        note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+        note["credit_note"]["references"] = json!([{ "invoice_id": sold[second] }]);
+        note["lines"] = json!(one);
+        ceo.ok("PUT", &url, Some(note)).await;
+        ceo.ok("POST", &format!("{url}/issue"), None).await;
+        assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d(left.0), d(left.1)), "{first} first");
+    }
+}
