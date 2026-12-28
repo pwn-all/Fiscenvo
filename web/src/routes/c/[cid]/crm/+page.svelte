@@ -3,6 +3,7 @@
 	import { tick, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
@@ -68,9 +69,10 @@
 		}
 	}
 
+	const last = latest();
 	async function loadTasks() {
 		try {
-			tasks = await get<Task[]>(`/api/companies/${cid}/crm/tasks?scope=${scope}&include_done=${showDone}`);
+			tasks = await last(get<Task[]>(`/api/companies/${cid}/crm/tasks?scope=${scope}&include_done=${showDone}`));
 		} catch (e) {
 			toastError(e);
 		}

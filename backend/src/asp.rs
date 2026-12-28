@@ -261,13 +261,15 @@ pub const EARLIER: &str = "The provider still holds this number with the version
                            corrected one: credit and re-issue the invoice";
 
 /// The provider's news about a document it took, and (`tdd`: asked for) the Tax Data Document it reported to
-/// the FTA, where the provider serves one (A-Cube).
+/// the FTA, where the provider serves one (A-Cube). `moved`: a bridge at another address than the one that took it: only
+/// an answer naming the document's own UUID is about it, as another service may use the same reference.
 pub async fn status(
     st: &AppState,
     s: &AspSettings,
     asp_ref: &str,
     uuid: Option<Uuid>,
     tdd: bool,
+    moved: bool,
 ) -> AppResult<(EInvoiceState, Option<String>)> {
     match s.provider.as_str() {
         "sandbox" => {
@@ -292,6 +294,11 @@ pub async fn status(
                     || nonblank(&body["uuid"]).is_some_and(|u| uuid.is_none() || u.parse().ok() != uuid))
             {
                 return Err(asp_error("The provider returned a different document or version"));
+            }
+            if moved && code.is_success() && nonblank(&body["uuid"]).is_none() {
+                return Err(asp_error(
+                    "The provider's address changed, and the answer from the new one does not name this document's UUID",
+                ));
             }
             Ok((bridge_answer(code, &body, Some(asp_ref))?, None))
         }

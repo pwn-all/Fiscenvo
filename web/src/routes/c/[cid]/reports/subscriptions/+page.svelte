@@ -3,6 +3,7 @@
 	// it in the month: new subscriptions, upgrades (expansion), downgrades (contraction) and cancellations (churn).
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { date, money, monthLabel } from '#lib/format.ts';
@@ -21,11 +22,12 @@
 	let busy = $state('');
 	const path = (format?: string) => `/api/companies/${cid}/reports/mrr?${new URLSearchParams({ from, to, ...(format ? { format } : {}) })}`;
 
+	const newest = latest();
 	$effect(() => {
 		const p = path();
 		data = null;
 		error = '';
-		get<typeof data>(p).then(
+		newest(get<typeof data>(p)).then(
 			(d) => (data = d),
 			(e) => (error = errorText(e))
 		);

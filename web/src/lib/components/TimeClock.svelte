@@ -4,6 +4,7 @@
 	// member's own employee record.
 	import { onDestroy, untrack } from 'svelte';
 	import { del, get, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, monthLabel } from '#lib/format.ts';
@@ -27,9 +28,10 @@
 	const tick = setInterval(() => (now = Date.now()), 15_000);
 	onDestroy(() => clearInterval(tick));
 
+	const last = latest();
 	async function load(m = month) {
 		try {
-			me = await get<Me>(`${base}${m ? `?month=${m}` : ''}`);
+			me = await last(get<Me>(`${base}${m ? `?month=${m}` : ''}`));
 			if (me.linked) month = me.month;
 			error = '';
 		} catch (e) {

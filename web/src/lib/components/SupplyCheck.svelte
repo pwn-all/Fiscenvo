@@ -4,6 +4,7 @@
 	// Never blocks the purchase: the VAT return warns about input tax that is not verified.
 	import { untrack } from 'svelte';
 	import { get, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { dateTime, money } from '#lib/format.ts';
@@ -30,11 +31,12 @@
 		kind = c?.goods_origin === null || c?.goods_origin === undefined ? 'services' : 'goods';
 	}
 
+	const last = latest();
 	$effect(() => {
 		const path = `/api/companies/${cid}/expenses/${expense.id}/verification`;
 		untrack(async () => {
 			try {
-				v = await get<PurchaseVerification>(path);
+				v = await last(get<PurchaseVerification>(path));
 				reset(v);
 			} catch (e) {
 				error = errorText(e);

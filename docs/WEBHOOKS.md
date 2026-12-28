@@ -122,12 +122,15 @@ fn verify(secret: &str, header: &str, raw_body: &[u8], now: i64) -> bool {
 - Respond with any `2xx` within 10 seconds. Anything else, a timeout or a connection error is a failure.
 - Failures are retried after 1 minute, 5 minutes, 30 minutes, 2 hours, 5 hours, 10 hours, then every
   12 hours: 11 attempts over about 2.7 days, after which the delivery is marked failed.
-- An endpoint gets **one delivery at a time**. After a failure its other deliveries wait as well: a minute the first
-  time, five minutes after each further failure. Then one that is due finds out whether the receiver is back, and the
-  rest follow at once when it is. A burst of events during a short outage is therefore one failed attempt, not one each,
-  and events after a long one arrive within minutes of its end.
+- An endpoint gets **one delivery at a time**. When the receiver is away (no connection, a timeout, a `5xx`, `408`, `425` or
+  `429`), its other deliveries wait as well: a minute the first time, five minutes after each further failure. Then one
+  that is due finds out whether the receiver is back, and the rest follow at once when it is. A burst of events during a
+  short outage is therefore one failed attempt, not one each, and events after a long one arrive within minutes of its end.
+- Any other `4xx` is the answer of a receiver that is up: only the refused delivery waits for its own retry, and the events
+  after it go out at once. To refuse a kind of event for good, unsubscribe the endpoint from it.
 - An endpoint is **paused** when an attempt fails more than 60 hours after its first failure since the last success,
-  however few or many attempts there were, and the company's owners and admins get an email. Resume it in Settings:
+  however few or many attempts there were, and the company's owners and admins get an email. A refused event (`400`, `409`, `422`…)
+  does not count as a failure of the endpoint; an address or key that is refused (`401`, `403`, `404`, `410`) does. Resume it in Settings:
   what waited is then delivered at once. Events that happen while it is paused are not recorded for it.
 - Each server instance serves up to eight endpoints side by side, at most four of one company over all instances, and the company with
   the fewest under way goes first, so slow receivers of one company do not hold up another's.

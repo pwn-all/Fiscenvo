@@ -3,6 +3,7 @@
 	// off), downloads, and a search that opens the full history of one batch or serial.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num, today } from '#lib/format.ts';
@@ -34,10 +35,11 @@
 		return `/api/companies/${cid}/stock/expiry?${p}`;
 	};
 
+	const [last, lastFound] = [latest(), latest()];
 	$effect(() => {
 		const path = query();
 		error = '';
-		get<ExpiryReport>(path).then(
+		last(get<ExpiryReport>(path)).then(
 			(r) => {
 				report = r;
 				days ||= String(r.days); // the company's warning window
@@ -51,7 +53,7 @@
 		try {
 			const p = new URLSearchParams();
 			if (q.trim()) p.set('q', q.trim());
-			found = (await get<{ lots: LotRow[] }>(`/api/companies/${cid}/stock/lots?${p}`)).lots;
+			found = (await lastFound(get<{ lots: LotRow[] }>(`/api/companies/${cid}/stock/lots?${p}`))).lots;
 		} catch (err) {
 			toastError(err);
 		}

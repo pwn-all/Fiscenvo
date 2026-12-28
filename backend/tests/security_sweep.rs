@@ -494,6 +494,8 @@ pub const UNSEEDED: &[&str] = &[
     "chats/{id}/actions/",
     "crm/import/jobs/",
     "hooks/",
+    // Another user's key reads as one never sent (tests/integration.rs).
+    "idempotency/",
     "invoices/{id}/refunds/",
     "invoices/{id}/write-offs/",
     "messengers/links/",
@@ -579,6 +581,7 @@ pub const KEYS: &[&str] = &[
     "history/",
     "history/{kind}/",
     "hooks/",
+    "idempotency/",
     "inbound/",
     "invitations/",
     "invoices/",

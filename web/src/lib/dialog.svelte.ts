@@ -20,6 +20,9 @@ export const dialog = $state<{ current: Pending | null }>({ current: null });
  * fields of the last refusal: the latest lists them at its top (Modal.svelte), so no toast. */
 export const modals = $state<{ open: HTMLDialogElement[]; refused: number; fields: Record<string, string> }>({ open: [], refused: 0, fields: {} });
 
+/** How often the company's page is to be loaded again behind what is open (unsaved.ts `reloadBehind`). */
+export const reloads = $state({ n: 0 });
+
 /** Why the session ended while the page stays open (SignInAgain.svelte asks over it); null while signed in. */
 export const signedOut = $state<{ reason: string | null }>({ reason: null });
 

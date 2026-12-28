@@ -4,6 +4,7 @@
 	// which employee on which schedule.
 	import { untrack } from 'svelte';
 	import { get, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, hijri } from '#lib/format.ts';
@@ -115,9 +116,10 @@
 	let holOpen = $state(false);
 	let year = $state(String(new Date().getFullYear() + (new Date().getMonth() >= 10 ? 1 : 0)));
 	let holidays = $state<(Holiday & { pick: boolean })[]>([]);
+	const last = latest();
 	async function suggest() {
 		try {
-			const r = await get<{ holidays: Holiday[] }>(`${base}/holidays?year=${year}`);
+			const r = await last(get<{ holidays: Holiday[] }>(`${base}/holidays?year=${year}`));
 			const have = (h: Holiday) => s!.exceptions.some((x) => x.name === h.name && x.from.slice(0, 4) === h.from.slice(0, 4));
 			holidays = r.holidays.map((h) => ({ ...h, pick: !have(h) }));
 			holOpen = true;

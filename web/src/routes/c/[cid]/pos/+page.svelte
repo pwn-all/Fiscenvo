@@ -321,7 +321,7 @@
 		const q = cq.trim();
 		if (q.length < 2) return void (matching = []);
 		const timer = setTimeout(() => {
-			get<PosCustomer[]>(`${base}/customers?q=${encodeURIComponent(q)}`).then((list) => (matching = list), toastError);
+			get<PosCustomer[]>(`${base}/customers?q=${encodeURIComponent(q)}`).then((list) => void (cq.trim() === q && (matching = list)), toastError);
 		}, 250);
 		return () => clearTimeout(timer);
 	});
@@ -335,7 +335,7 @@
 		customersOpen = false;
 		// Its loyalty points, to pay with (docs/POS.md "Loyalty points").
 		points = null;
-		if (customer && pos?.settings.loyalty) get<{ points: string; worth: string }>(`${base}/loyalty?customer=${customer.id}`).then((p) => (points = p), () => {});
+		if (customer && pos?.settings.loyalty) get<{ points: string; worth: string }>(`${base}/loyalty?customer=${customer.id}`).then((p) => void (customer?.id === c?.id && (points = p)), () => {});
 	}
 	let points = $state<{ points: string; worth: string } | null>(null);
 	let usePoints = $state('');

@@ -286,13 +286,23 @@ fn reporting_only(s: &Stored) -> bool {
 /// one cannot be checked here). A state recorded before they were kept went to the simulator when its reference
 /// says so, else to a provider of the company's: checked with the one set up now, as before.
 fn same_service(e: &EInvoiceState, settings: &AspSettings) -> bool {
-    if e.service.as_ref().is_some_and(|k| k != &asp::feed(settings)) {
+    // An address with or without its last slash is one address (`asp::feed` hashes it as typed).
+    let at = |url: Option<String>| asp::feed(&AspSettings { endpoint_url: url, ..settings.clone() });
+    let bare = settings.endpoint_url.as_deref().map(|u| u.trim_end_matches('/').to_string());
+    let slash = bare.as_ref().map(|u| format!("{u}/"));
+    if e.service.as_ref().is_some_and(|k| *k != asp::feed(settings) && *k != at(bare) && *k != at(slash)) {
         return false;
     }
     match &e.environment {
         Some(env) => e.provider.as_deref().is_none_or(|p| p == settings.provider) && env == asp::environment(settings),
         None => (e.env() == "sandbox") == (settings.provider == "sandbox"),
     }
+}
+
+/// The document went to a bridge at another address than the one set up now: the bridge may have moved, so it is asked
+/// there and must name the document's UUID (`asp::status`).
+fn moved(e: &EInvoiceState, settings: &AspSettings) -> bool {
+    settings.provider == "http" && e.provider.as_deref() == Some("http") && !same_service(e, settings)
 }
 
 fn now() -> String {
@@ -309,7 +319,7 @@ fn merge(
     reporting_only: bool,
 ) -> EInvoiceState {
     let now = now();
-    let same = !submitted && same_service(before, settings);
+    let same = !submitted && (same_service(before, settings) || moved(before, settings));
     a.service = Some(asp::feed(settings));
     a.provider = Some(settings.provider.clone());
     a.environment = Some(asp::environment(settings).into());
@@ -556,14 +566,15 @@ async fn refresh_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, settings: &AspS
     let e = &s.doc.einvoice;
     let asp_ref = e.asp_ref.clone().filter(|r| !r.trim().is_empty());
     let asp_ref = asp_ref.ok_or_else(|| AppError::conflict("conflict", "Not submitted yet"))?;
-    if !same_service(e, settings) {
+    let moved = moved(e, settings);
+    if !moved && !same_service(e, settings) {
         return Err(AppError::conflict(
             "provider_changed",
             "This document went through another provider or environment than the one set up now",
         ));
     }
     let reported = e.reporting.as_ref().is_some_and(|r| r.status == "reported");
-    let (answer, tdd) = asp::status(st, settings, &asp_ref, s.doc.uuid, !reported).await?;
+    let (answer, tdd) = asp::status(st, settings, &asp_ref, s.doc.uuid, !reported, moved).await?;
     record(st, ctx, &mut s, answer, settings, false, tdd).await?;
     Ok(s)
 }
@@ -811,7 +822,7 @@ async fn correct_held(
     if correctable(e)
         && e.attempts.iter().any(|a| a.outcome == "error")
         && e.asp_ref.as_deref().is_none_or(|r| r.trim().is_empty())
-        && same_service(e, &settings)
+        && (same_service(e, &settings) || moved(e, &settings))
     {
         s = send_held(st, ctx, id, &settings, None).await?;
     }
@@ -1391,9 +1402,20 @@ mod tests {
         let sent = merge(&sandbox, answer("submitted", Some("F-1")), &live, true, false);
         assert_eq!((sent.env(), sent.sent(), sent.attempts.len()), ("live", true, 2));
         assert!(!same_service(&sent, &settings("flick", Some("https://other.example"))));
-        let mut moved = live.clone();
-        moved.account = Some("different".into());
-        assert!(!same_service(&sent, &moved));
+        let mut other = live.clone();
+        other.account = Some("different".into());
+        assert!(!same_service(&sent, &other));
+        // A bridge's address: its last slash says nothing, another host is a bridge that moved.
+        let mut bridge = settings("http", Some("https://bridge.example/v1"));
+        let taken = merge(&EInvoiceState::default(), answer("submitted", Some("B-1")), &bridge, true, false);
+        for (url, same) in [("https://bridge.example/v1/", true), ("https://new.example/v1", false)] {
+            bridge.endpoint_url = Some(url.into());
+            assert_eq!((same_service(&taken, &bridge), moved(&taken, &bridge)), (same, !same), "{url}");
+            let done = merge(&taken, answer("accepted", Some("B-1")), &bridge, false, false);
+            assert_eq!(done.sent_at, taken.sent_at, "the same transmission");
+            assert!(taken.sent_at.is_some() && same_service(&done, &bridge));
+        }
+        assert!(!moved(&sent, &settings("flick", Some("https://other.example"))) && !moved(&sent, &bridge));
         // States written before the environment was kept: the simulator's reference says sandbox.
         let old = EInvoiceState { status: "accepted".into(), asp_ref: Some("SANDBOX-x".into()), ..Default::default() };
         assert_eq!((old.env(), old.sent()), ("sandbox", false));

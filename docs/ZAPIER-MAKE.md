@@ -102,7 +102,7 @@ the webhook is deleted.
 - `event`: one event of the [webhook catalogue](WEBHOOKS.md#thin-events-what-a-delivery-contains-and-why).
   The apps offer `invoice.issued`, `invoice.paid`, `customer.created` and `expense.created`.
 - The subscription is an ordinary webhook endpoint: same thin payload, `Fiscenvo-Signature` with the
-  returned `secret`, retries for about 2.7 days, pausing after 20 failures in a row, and the limit of 20
+  returned `secret`, retries for about 2.7 days, pausing after 60 hours without a success, and the limit of 20
   endpoints per company (shared with Settings). A target that answers `410 Gone` has dropped the
   subscription: it is deleted (unless its URL was changed while that delivery was under way: then it
   counts as an ordinary failure and the retry goes to the new URL).

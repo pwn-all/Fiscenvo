@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money, num } from '#lib/format.ts';
@@ -28,13 +29,14 @@
 	let detailOpen = $state(false);
 	let tab = $state<'details' | 'stock'>('details');
 
+	const last = latest();
 	async function load(id: string, arch: boolean) {
 		error = '';
 		try {
-			[items, stock] = await Promise.all([
+			[items, stock] = await last(Promise.all([
 				get<Item[]>(`/api/companies/${id}/items${arch ? '?archived=true' : ''}`),
 				get<StockSummary>(`/api/companies/${id}/stock`)
-			]);
+			]));
 		} catch (e) {
 			error = errorText(e);
 		}

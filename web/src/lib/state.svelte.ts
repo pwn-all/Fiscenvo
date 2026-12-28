@@ -1,5 +1,5 @@
 import { page } from '$app/state';
-import { ApiError, get, onUnauthorized } from './api';
+import { ApiError, get, onSettled, onUnauthorized } from './api';
 import { areaOf, type Area, type Level } from './access';
 import { t, tc } from './i18n/index.svelte';
 import type { Company, Me } from './types';
@@ -62,6 +62,8 @@ export function toast(text: string, kind: Toast['kind'] = 'ok') {
 		if (i >= 0) toasts.splice(i, 1);
 	}, kind === 'err' ? 7000 : 3500);
 }
+
+onSettled((state) => (state === 'done' ? toast(t('common.done_after_all')) : toast(t('err.request_interrupted'), 'err')));
 
 /** Human message for any thrown error, translated by API error code. */
 /** Codes too generic to say what went wrong: the server's own message says more. */

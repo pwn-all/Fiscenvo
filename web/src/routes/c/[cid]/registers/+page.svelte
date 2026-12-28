@@ -2,6 +2,7 @@
 	// Shareholders and beneficial owners (Cabinet Decision 109/2023). Owners and admins edit; the row is sealed.
 	import { page } from '$app/state';
 	import { get, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { downloadBlob, getBlob } from '#lib/api.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, today } from '#lib/format.ts';
@@ -37,14 +38,15 @@
 
 	const kinds = ['mainland', 'difc', 'adgm', 'financial_free_zone', 'government'];
 
+	const last = latest();
 	async function load() {
 		try {
 			const q = asOf ? `?as_of=${asOf}` : '';
-			const [list, cfg, bos] = await Promise.all([
+			const [list, cfg, bos] = await last(Promise.all([
 				get<{ people: Held[] }>(`${base}/shareholders${q}`),
 				get<{ jurisdiction: string; dissolved_on?: string | null }>(`${base}/settings`),
 				get<{ beneficial: Owner[]; warn: boolean }>(`${base}/beneficial${q}`)
-			]);
+			]));
 			people = list.people;
 			owners = bos.beneficial;
 			warn = bos.warn;

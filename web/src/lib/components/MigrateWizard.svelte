@@ -3,6 +3,7 @@
 	// at a cut-over date, plus the archive of settled documents (docs/MIGRATION.md). Owners and admins.
 	import { onMount } from 'svelte';
 	import { del, get, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { readText } from '#lib/importers.ts';
@@ -141,9 +142,10 @@
 		move = null;
 	}
 
+	const last = latest();
 	async function search() {
 		try {
-			archive = await get<Record<string, unknown>[]>(`/api/companies/${cid}/archive?q=${encodeURIComponent(query)}`);
+			archive = await last(get<Record<string, unknown>[]>(`/api/companies/${cid}/archive?q=${encodeURIComponent(query)}`));
 		} catch (e) {
 			toastError(e);
 		}

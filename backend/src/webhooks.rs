@@ -11,8 +11,8 @@
 //! - **Outbox.** Each event and endpoint is a row. An instance claims an endpoint with `FOR UPDATE SKIP LOCKED` and a
 //!   lease, then sends its due rows one after another: each at least once, one at a time per endpoint, a few
 //!   endpoints side by side, companies in turn; a crash only delays. Failures retry with exponential backoff for
-//!   about three days and hold the endpoint's other rows back meanwhile; one that took nothing in all that time is
-//!   paused and the company's admins are alerted.
+//!   about three days. While the receiver is away they hold the endpoint's other rows back; one it refuses waits
+//!   alone. An endpoint that took nothing for days is paused and the company's admins are alerted.
 //! - **Safe targets.** https only, public addresses only (checked when saved and when dialled), and the
 //!   data residency allow-list; `ALLOW_PRIVATE_WEBHOOKS` allows http and private networks for an
 //!   automation tool running next to the server (e.g. self-hosted n8n).
@@ -354,6 +354,32 @@ async fn serve(st: &AppState, key: &Secret32, (endpoint, lease): (Uuid, OffsetDa
     sent
 }
 
+/// What a receiver that is up refuses (a 4xx, but not "later": 408, 425, 429): only that delivery waits for its retry.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Refusal {
+    /// This event; it may well take the next one.
+    Event,
+    /// Its address or key is no good (a deleted flow): the endpoint is still paused when nothing else gets through.
+    Address,
+}
+
+fn refusal(status: Option<i32>) -> Option<Refusal> {
+    match status? {
+        408 | 425 | 429 => None,
+        401 | 403 | 404 | 410 => Some(Refusal::Address),
+        400..500 => Some(Refusal::Event),
+        _ => None,
+    }
+}
+
+async fn receiver_is_up(st: &AppState, endpoint: Uuid) -> AppResult<()> {
+    sqlx::query("UPDATE webhook_endpoints SET failures = 0, failing_since = NULL, held_until = NULL WHERE id = $1")
+        .bind(endpoint)
+        .execute(&st.db)
+        .await?;
+    Ok(())
+}
+
 async fn deliver_one(
     st: &AppState,
     key: &Secret32,
@@ -426,12 +452,7 @@ async fn deliver_one(
             if done.rows_affected() == 0 {
                 return Ok(());
             }
-            sqlx::query(
-                "UPDATE webhook_endpoints SET failures = 0, failing_since = NULL, held_until = NULL WHERE id = $1",
-            )
-            .bind(endpoint)
-            .execute(&st.db)
-            .await?;
+            receiver_is_up(st, endpoint).await?;
         }
         Err(err) => {
             let status: Option<i32> = err.strip_prefix("HTTP ").and_then(|c| c.parse().ok());
@@ -498,11 +519,16 @@ async fn deliver_one(
             if done.rows_affected() == 0 {
                 return Ok(());
             }
+            let refused = refusal(status);
+            if refused == Some(Refusal::Event) {
+                return receiver_is_up(st, endpoint).await;
+            }
             // The endpoint's other deliveries wait a little: every few minutes one of them finds out whether the receiver
-            // is back, and then the rest follow at once.
+            // is back, and then the rest follow at once. One that answers is up: nothing else waits for it.
             let paused: Option<bool> = sqlx::query_scalar(
                 "UPDATE webhook_endpoints SET failures = failures + 1, failing_since = COALESCE(failing_since, now()), \
-                        held_until = now() + make_interval(mins => CASE WHEN failures = 0 THEN 1 ELSE 5 END), \
+                        held_until = CASE WHEN $3 THEN NULL \
+                                     ELSE now() + make_interval(mins => CASE WHEN failures = 0 THEN 1 ELSE 5 END) END, \
                         active = COALESCE(failing_since > now() - make_interval(hours => $2), true), \
                         paused_reason = CASE WHEN failing_since <= now() - make_interval(hours => $2) THEN 'failing' \
                                              ELSE paused_reason END \
@@ -510,6 +536,7 @@ async fn deliver_one(
             )
             .bind(endpoint)
             .bind(PAUSE_HOURS)
+            .bind(refused.is_some())
             .fetch_optional(&st.db)
             .await?;
             if paused == Some(true) {
@@ -947,6 +974,21 @@ async fn unsubscribe(
 
 #[cfg(test)]
 mod tests {
+    use super::{Refusal, refusal};
+
+    #[test]
+    fn only_a_receiver_that_is_away_holds_the_others_back() {
+        for away in [None, Some(301), Some(408), Some(425), Some(429), Some(500), Some(503)] {
+            assert_eq!(refusal(away), None, "{away:?}");
+        }
+        for event in [400, 409, 413, 422, 499] {
+            assert_eq!(refusal(Some(event)), Some(Refusal::Event), "{event}");
+        }
+        for address in [401, 403, 404, 410] {
+            assert_eq!(refusal(Some(address)), Some(Refusal::Address), "{address}");
+        }
+    }
+
     #[test]
     fn signature_matches_the_documented_recipe() {
         // HMAC-SHA256("whsec_test", "1700000000.{}") computed independently (Python hmac).

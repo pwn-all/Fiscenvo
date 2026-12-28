@@ -2,6 +2,7 @@
 	// The official holidays statutory deadlines skip (docs/TAX-FILING.md "Due dates"): the server's list with this
 	// company's own corrections, which an owner or admin makes when a date is announced before the list is updated.
 	import { del, get, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { date } from '#lib/format.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -19,10 +20,11 @@
 	let errs = $state<Record<string, string>>({});
 	const base = $derived(`/api/companies/${cid}/tax-settings/holidays`);
 
+	const last = latest();
 	$effect(() => {
 		const path = `${base}?year=${year}`;
 		list = null;
-		get<{ holidays: PublicHoliday[] }>(path).then((r) => (list = r.holidays), toastError);
+		last(get<{ holidays: PublicHoliday[] }>(path)).then((r) => (list = r.holidays), toastError);
 	});
 
 	async function change(fn: () => Promise<{ year: number; holidays: PublicHoliday[] }>) {

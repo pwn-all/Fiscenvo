@@ -4,6 +4,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { ApiError, get, post } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
@@ -78,10 +79,11 @@
 		}
 	}
 
+	const last = latest();
 	async function find(e: SubmitEvent) {
 		e.preventDefault();
 		try {
-			const found = (await get<{ receipts: StockReceipt[] }>(`/api/companies/${cid}/stock/receipts?q=${encodeURIComponent(q.trim())}`)).receipts;
+			const found = (await last(get<{ receipts: StockReceipt[] }>(`/api/companies/${cid}/stock/receipts?q=${encodeURIComponent(q.trim())}`))).receipts;
 			// Chosen receipts stay listed while searching for more.
 			receipts = [...picked, ...found.filter((r) => !f.movement_ids.includes(r.movement_id))];
 		} catch (err) {

@@ -2,6 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { del, downloadBlob, get, getBlob, post, postBlob, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
@@ -49,9 +50,9 @@
 	let bank = $state<PayrollBank | null>(null);
 	const ministryLatest = $derived(bank?.features.includes('wps_status') ? bank.wps_status?.months.toSorted((a, b) => b.month.localeCompare(a.month))[0] : undefined);
 
-	async function load<T>(path: string, set: (v: T) => void) {
+	async function load<T>(path: string, set: (v: T) => void, last = latest()) {
 		try {
-			set(await get<T>(`${base}${path}`));
+			set(await last(get<T>(`${base}${path}`)));
 		} catch (e) {
 			error = errorText(e);
 		}
@@ -381,17 +382,19 @@
 	// --- Gratuity and settings --------------------------------------------------------------------
 	// People's offboarding links here with the last working day (final settlement).
 	let asOf = $state(page.url.searchParams.get('as_of') || today());
+	const lastGratuity = latest();
 	function loadGratuity() {
-		load<Gratuity>(`/payroll/gratuity?as_of=${asOf}`, (v) => (gratuity = v));
+		load<Gratuity>(`/payroll/gratuity?as_of=${asOf}`, (v) => (gratuity = v), lastGratuity);
 	}
 
 	// The WPS calendar: when each month's wages were due and paid (Ministerial Resolution 340/2026).
 	let wpsYear = $state(today().slice(0, 4));
 	let wps = $state<WpsCompliance | null>(null);
 	const showMinistry = $derived(!!wps?.ministry_checked_at || !!bank?.features.includes('wps_status'));
+	const lastWps = latest();
 	function loadWps() {
 		wps = null;
-		load<WpsCompliance>(`/payroll/wps-compliance?year=${wpsYear}`, (v) => (wps = v));
+		load<WpsCompliance>(`/payroll/wps-compliance?year=${wpsYear}`, (v) => (wps = v), lastWps);
 	}
 
 	let setErrors = $state<Record<string, string>>({});

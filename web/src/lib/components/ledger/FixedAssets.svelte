@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { downloadBlob, getBlob, get, post, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { isAdmin, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -40,10 +41,11 @@
 	let rows = $state<Record<string, string>[] | null>(null);
 	let from = $state(today().slice(0, 4) + '-01-01');
 	let to = $state(today());
+	const last = latest();
 	async function report(format = 'json') {
 		const url = `${base}/roll-forward?from=${from}&to=${to}&format=${format}`;
 		try {
-			if (format === 'json') rows = (await get<{ rows: Record<string, string>[]; }>(url)).rows;
+			if (format === 'json') rows = (await last(get<{ rows: Record<string, string>[]; }>(url))).rows;
 			else downloadBlob(await getBlob(url), `fixed-assets-${to}.${format}`);
 		} catch (e) { toastError(e); }
 	}

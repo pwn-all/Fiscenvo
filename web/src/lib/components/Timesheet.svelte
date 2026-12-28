@@ -1,6 +1,7 @@
 <script lang="ts">
 	// The member's week: a row per project, hours per day. Each cell saves on change.
 	import { get, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t } from '#lib/i18n/index.svelte.ts';
 	import { addDays, date, today } from '#lib/format.ts';
@@ -15,9 +16,10 @@
 	let adding = $state('');
 	let bad = $state<string | null>(null);
 
+	const last = latest();
 	async function load(w: string) {
 		try {
-			sheet = await get<Timesheet>(`/api/companies/${cid}/timesheet?week=${w}`);
+			sheet = await last(get<Timesheet>(`/api/companies/${cid}/timesheet?week=${w}`));
 			extra = extra.filter((x) => !sheet!.rows.some((r) => r.project_id === x.project_id));
 		} catch (e) {
 			toastError(e);

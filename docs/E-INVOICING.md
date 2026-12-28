@@ -1033,7 +1033,10 @@ their own per document, so for them a reference an earlier version was answered 
 
 A status reply naming another reference or UUID fails with `424 asp_error`. The current state and archive
 stay intact. A status reply may leave out `id` and `uuid`, or give them as `null`. Refresh checks the provider URL and account as well as environment and provider for transmissions
-with a saved service identifier. Earlier records without that identifier use the provider information they hold.
+with a saved service identifier. A bridge may move: documents under way are asked for at the endpoint URL set up now, and
+after a change of it (more than a last slash) only a status reply that names the document's `uuid` counts, as another
+service may use the same `id` for another document. So a bridge that is to move must answer `uuid`; without it the documents keep their state and the
+check fails with `424 asp_error`. Earlier records without that identifier use the provider information they hold.
 A correction checks the buyer's reverse-charge declarations and verification again. A change to whether
 the supply was internal to a VAT group requires credit and reissue (`409 group_treatment_changed`).
 

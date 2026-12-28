@@ -5,6 +5,7 @@
 	import { api, ApiError, get, logoUrl, poll, post } from '#lib/api.ts';
 	import { logout } from '#lib/auth.ts';
 	import { hasDeviceKey } from '#lib/device.ts';
+	import { reloads } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, didWork, errorText, isAdmin, isEmployee, level, loadMe, toast } from '#lib/state.svelte.ts';
 	import { areaOf, areasOf } from '#lib/access.ts';
 	import { i18n, t, tc, type Key } from '#lib/i18n/index.svelte.ts';
@@ -331,7 +332,7 @@
 	// Quick search: the palette (desktop, Ctrl/⌘+K or /) and the field atop the phone's sheet.
 	let finding = $state(false);
 	let sheetQuery = $state('');
-	// Pages read `?new` and `?tab` when they mount: a pick on the page already open mounts it again.
+	// Pages read `?new` and `?tab` when they mount: a pick on the page already open mounts it again (as does `reloads`).
 	let mount = $state(0);
 	async function go(href: string) {
 		finding = false;
@@ -506,7 +507,7 @@
 					</div>
 				</div>
 			{/if}
-			{#key mount}{@render children()}{/key}
+			{#key mount + reloads.n}{@render children()}{/key}
 		{/if}
 	</main>
 

@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Floating AI assistant: chats are stored (encrypted) on the server for 90 days.
 	import { tick } from 'svelte';
-	import { ApiError, del, get, post } from '#lib/api.ts';
+	import { ApiError, del, endUnanswered, get, post } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { errorText, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, intlLocale, t } from '#lib/i18n/index.svelte.ts';
@@ -231,6 +231,7 @@
 			scrollDown();
 		} catch (e) {
 			toastError(e);
+			if (e instanceof ApiError && e.error === 'saved_before') await openChat(chat.id); // as it was decided first
 		} finally {
 			deciding = null;
 		}
@@ -263,6 +264,7 @@
 	}
 
 	async function openChat(id: string) {
+		endUnanswered((w) => w.at.includes(`/chats/${id}/`)); // the chat shows itself what was done
 		try {
 			chat = await get<Chat>(`/api/companies/${cid}/chats/${id}`);
 			view = 'chat';

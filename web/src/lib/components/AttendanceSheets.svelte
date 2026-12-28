@@ -4,6 +4,7 @@
 	// to CSV or Excel; overtime cost is in it only for members who reach payroll.
 	import { untrack } from 'svelte';
 	import { get, getBlob, downloadBlob, post, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, monthLabel, today } from '#lib/format.ts';
@@ -21,10 +22,11 @@
 	let error = $state('');
 	let busy = $state(false);
 
+	const [last, lastDetail] = [latest(), latest()];
 	async function load() {
 		rows = null;
 		try {
-			const r = await get<{ employees: SheetRow[]; closed: boolean }>(`${base}/timesheets?month=${month}`);
+			const r = await last(get<{ employees: SheetRow[]; closed: boolean }>(`${base}/timesheets?month=${month}`));
 			rows = r.employees;
 			closed = r.closed;
 		} catch (e) {
@@ -53,7 +55,7 @@
 	let open = $state(false);
 	async function show(id: string) {
 		try {
-			detail = await get<Detail>(`${base}/timesheets/${id}?month=${month}`);
+			detail = await lastDetail(get<Detail>(`${base}/timesheets/${id}?month=${month}`));
 			open = true;
 		} catch (e) {
 			toastError(e);

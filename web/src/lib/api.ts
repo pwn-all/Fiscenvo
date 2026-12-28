@@ -1,7 +1,7 @@
 // Signed fetch wrapper for the Fiscenvo API (see docs/API.md, "Session security").
 import { goto } from '$app/navigation';
-import { signedOut } from './dialog.svelte';
-import { hasUnsaved, unanswered } from './unsaved';
+import { modals, signedOut } from './dialog.svelte';
+import { hasUnsaved, reloadBehind, unanswered, type Unanswered } from './unsaved';
 import { fingerprint, sha256hex, signMessage, wirePath } from './device';
 
 export class ApiError extends Error {
@@ -32,11 +32,69 @@ const OPEN = new Set(['request_running', 'request_interrupted', 'request_done'])
 /** Refusals that do not judge the request: someone else is at work, or the person has something else to do first. */
 const UNHEARD = new Set(['busy', 'request_running', 'mfa_setup_required', 'password_change_required']);
 
+/** Writes of a session: done once under their key. The routes used without one take no key. */
+const KEYED = /^\/api\/(companies|groups|practice|local|oauth\/authorize|invitations\/accept)(\/|$)/;
+/** What saves nothing yet (a preview, a check, a text read from a file, a piece of an upload) … */
+const DRY = /[?&]preview=true|\/(preview|test|check|check-file|inspect|extract|suggest|draft|transcribe|speak|bill-inquiry|chunks)$/;
+const dry = (path: string, text: string) => DRY.test(path) || /"(dry_run|preview)":true/.test(text);
+/** … and the till's sales, card payments and closing, which find their own way back (offline.ts, pos.ts). */
+const TILL = /\/pos\/(sales|terminal|sessions\/[^/]+\/close)(\/|$)/;
+/** Another write there is another message or file, never the first one corrected: it goes out all the same. */
+const ANOTHER = /\/(chats(\/[^/]+\/messages)?|files|documents|inbound)$/;
+
 let unauthorizedHook: ((reason: string, background: boolean) => boolean) | null = null;
 /** Called when the session is lost: true when the page stays (someone signs in over it), else the app's state is cleared
  * before the way to /login. */
 export function onUnauthorized(fn: (reason: string, background: boolean) => boolean) {
 	unauthorizedHook = fn;
+}
+
+let settledHook: ((state: 'done' | 'interrupted') => void) | null = null;
+/** Called when a write whose answer was lost turns out done (or stopped half way) and nobody waits for it any more. */
+export function onSettled(fn: (state: 'done' | 'interrupted') => void) {
+	settledHook = fn;
+}
+
+/** What became of a write, as the server knows: `unknown` never came, or was refused and saved nothing. */
+const fate = async (w: Unanswered, background: boolean) =>
+	(await request<{ state: 'done' | 'running' | 'interrupted' | 'unknown' }>('GET', `/api/idempotency/${w.key}`, undefined, json, background)).state;
+
+/** Before `write` goes out: what became of the earlier ones to the same place. One that was done after all is told, and
+ * `write`, which may be the same thing corrected, is not sent. */
+async function settleFirst(write: string, at: string) {
+	for (const [other, w] of [...unanswered]) {
+		if (w.at !== at || !w.ask || !w.lost || (other === write && !w.over)) continue;
+		const state = await fate(w, false);
+		if (state === 'running') throw new ApiError(0, 'request_running', 'The server is still working on this');
+		unanswered.delete(other);
+		if (state === 'unknown') continue;
+		if (state === 'done') reloadBehind(true);
+		if (ANOTHER.test(at)) settledHook?.(state);
+		else if (state === 'done') throw new ApiError(409, 'saved_before', 'What was sent first was saved');
+		else throw new ApiError(0, 'request_interrupted', 'The server was interrupted while it worked on this');
+	}
+}
+
+/** The dialog, page or chat of these writes is gone: the same action later is a new one, never the old answer again.
+ * What became of them is asked in the background, and told when it was done. */
+export function endUnanswered(which: (w: Unanswered) => boolean) {
+	for (const [write, w] of unanswered) {
+		if (w.over || !w.ask || !which(w)) continue;
+		w.over = true;
+		if (w.lost) void settle(write, w);
+	}
+}
+
+async function settle(write: string, w: Unanswered) {
+	// Given up after a good quarter of an hour: the next write to the same place asks again.
+	for (let n = 0; n < 20 && unanswered.get(write) === w; n++) {
+		if (n) await new Promise((r) => setTimeout(r, n * 5000));
+		const state = await fate(w, true).catch(() => 'running' as const);
+		if (state === 'running' || unanswered.get(write) !== w) continue;
+		unanswered.delete(write);
+		if (state === 'done') reloadBehind(true);
+		if (state !== 'unknown') settledHook?.(state);
+	}
 }
 
 // Server clock offset learned from the `Date` header, so a device with a wrong clock can still sign
@@ -61,16 +119,29 @@ async function request<T>(method: string, path: string, body: string | undefined
 	if (background && signedOut.reason) throw new ApiError(401, signedOut.reason, ''); // waits for the sign-in
 	path = wirePath(path, location.origin);
 	const text = body ?? '';
+	const hash = await sha256hex(text);
+	const at = `${method} ${path}`;
+	const write = `${at} ${hash}`;
+	const keyed = method !== 'GET' && KEYED.test(path) && !dry(path, text);
+	const ask = keyed && !background && !TILL.test(path);
+	if (ask && !retried) await settleFirst(write, at);
 	const ts = Math.round(Date.now() + clockOffset).toString();
 	const headers: Record<string, string> = { 'X-Einv-Fp': await fingerprint() };
 	if (body !== undefined) headers['Content-Type'] = 'application/json';
-	const hash = await sha256hex(text);
-	const write = `${method} ${path} ${hash}`;
+	let mine: Unanswered | undefined;
 	if (method !== 'GET') {
-		headers['Idempotency-Key'] = unanswered.get(write) ?? crypto.randomUUID();
-		unanswered.set(write, headers['Idempotency-Key']);
+		mine = unanswered.get(write) ?? { key: crypto.randomUUID(), at, ask, lost: false, over: false };
+		mine.lost = false;
+		if (!mine.over) mine.dialog = modals.open.at(-1);
+		unanswered.set(write, mine);
+		headers['Idempotency-Key'] = mine.key;
 	}
-	const lost = () => new ApiError(0, 'network', 'Network error', {}, method !== 'GET' && !path.startsWith('/api/auth/') ? { lost: true } : {});
+	const noAnswer = () => {
+		if (!mine) return;
+		mine.lost = true;
+		if (mine.over) void settle(write, mine);
+	};
+	const lost = () => (noAnswer(), new ApiError(0, 'network', 'Network error', {}, keyed ? { lost: true } : {}));
 	const sig = await signMessage(`${ts}\n${method}\n${path}\n${hash}`);
 	if (sig) {
 		headers['X-Einv-Ts'] = ts;
@@ -108,6 +179,7 @@ async function request<T>(method: string, path: string, body: string | undefined
 		// Only a clear refusal of the request itself ends its key. Anything else (a gateway's page, a server that failed or is
 		// busy, a lost session) may come before the server looked whether an earlier attempt is done.
 		if (data.error && res.status < 500 && ![401, 408, 429].includes(res.status) && !UNHEARD.has(data.error)) unanswered.delete(write);
+		else noAnswer();
 		const err = new ApiError(OPEN.has(data.error ?? '') ? 0 : res.status, data.error ?? 'http_' + res.status, data.message ?? res.statusText, data.fields, data);
 		// A stale timestamp is rejected without revoking the session: retry once with the corrected clock.
 		if (err.error === 'bad_signature' && clockChanged && !retried) return request(method, path, body, read, background, true);
@@ -137,6 +209,7 @@ async function request<T>(method: string, path: string, body: string | undefined
 		throw lost();
 	}
 	unanswered.delete(write);
+	if (ask) endUnanswered((w) => w.lost && w.at === at);
 	return answer;
 }
 

@@ -2,7 +2,8 @@
 	import { tick, untrack, type Snippet } from 'svelte';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { modals } from '#lib/dialog.svelte.ts';
-	import { discard, guardUnsaved } from '#lib/unsaved.ts';
+	import { discard, guardUnsaved, reloadBehind } from '#lib/unsaved.ts';
+	import { endUnanswered } from '#lib/api.ts';
 	import { isEdit, lightDismiss } from '#lib/dismiss.ts';
 	import { hiddenProblems, problemsIn, type Problem } from '#lib/refusal.ts';
 	import Icon from './Icon.svelte';
@@ -38,9 +39,17 @@
 			el.showModal();
 			untrack(() => modals.open.push(el));
 		}
-		if (!open && el.open) el.close();
+		if (!open && el.open) {
+			el.close();
+			untrack(gone);
+		}
 	});
-	$effect(() => () => void (modals.open = modals.open.filter((d) => d !== el)));
+	$effect(() => () => untrack(gone));
+	/** Closed: what was sent from here without an answer is settled, and what was behind may load again. */
+	function gone() {
+		modals.open = modals.open.filter((d) => d !== el);
+		endUnanswered((w) => w.dialog === el);
+	}
 
 	// A form here refused with field errors (state.svelte.ts `toastError`): list them at the top, each linked to its
 	// field, and move to the first. The list follows the fields (the page clears them when it sends again).
@@ -110,8 +119,9 @@
 	onsubmit={() => ((problems = null), (hidden = []))}
 	onclose={() => {
 		open = false;
-		modals.open = modals.open.filter((d) => d !== el);
+		gone();
 		onclose?.();
+		reloadBehind();
 	}}
 >
 	{#if open}

@@ -2,6 +2,7 @@
 	// Records flagged for review. Notes stay sealed; the list shows only areas this member can see.
 	import { page } from '$app/state';
 	import { get, put } from '#lib/api.ts';
+	import { latest } from '#lib/latest.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateTime } from '#lib/format.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
@@ -26,9 +27,10 @@
 	let error = $state('');
 	let busy = $state(false);
 
+	const last = latest();
 	async function load() {
 		try {
-			items = await get<Item[]>(`/api/companies/${cid}/review?open=${openOnly}`);
+			items = await last(get<Item[]>(`/api/companies/${cid}/review?open=${openOnly}`));
 			error = '';
 			if (picked) picked = items.find((i) => i.record_id === picked!.record_id && i.kind === picked!.kind) ?? null;
 		} catch (e) {

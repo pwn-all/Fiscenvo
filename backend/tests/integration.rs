@@ -1324,6 +1324,47 @@ async fn a_key_belongs_to_one_request_of_one_user() {
     assert_eq!(keyed(&ceo, &key, "POST", &path, &body("Palm Garden")).await.0, StatusCode::CREATED);
     assert_eq!(rows(&db, "customers", &base).await, 3);
 
-    let guessable = keyed(&ceo, "payment-1", "POST", &path, &oasis).await;
-    assert_eq!(code(&guessable), (400, "bad_idempotency_key".into()));
+    // Any visible characters are a key, for the same promise; more than 255 of them, or a space, are none.
+    let order = keyed(&ceo, "order-1001", "POST", &path, &oasis).await;
+    assert_eq!(order.0, StatusCode::CREATED);
+    assert_eq!(keyed(&ceo, "order-1001", "POST", &path, &oasis).await, order);
+    assert_eq!(code(&keyed(&ceo, "order-1001", "POST", &path, &body("Palm Garden")).await), reused);
+    assert_eq!(rows(&db, "customers", &base).await, 4);
+    for bad in ["order 1001", &"k".repeat(256)] {
+        assert_eq!(code(&keyed(&ceo, bad, "POST", &path, &oasis).await), (400, "bad_idempotency_key".into()));
+    }
+}
+
+/// What became of a write whose answer was lost: only the state, and only to the user who sent it.
+#[tokio::test]
+async fn a_user_can_ask_what_became_of_a_write() {
+    let Some((db, app, inbox)) = setup().await else { return };
+    let (ceo, base, me) = owner(&app, &inbox).await;
+    let (other, ..) = owner(&app, &inbox).await;
+    let state = async |who: &Browser, key: &str| who.clone().ok("GET", &format!("/api/idempotency/{key}"), None).await;
+    let is = |state: &str| json!({ "state": state });
+    let path = format!("{base}/customers");
+    let buyer = json!({ "kind": "individual", "name": "Oasis Garden",
+                        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+
+    let key = new_key();
+    assert_eq!(state(&ceo, &key).await, is("unknown"), "never sent");
+    assert_eq!(keyed(&ceo, &key, "POST", &path, &json!({})).await.0, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(state(&ceo, &key).await, is("unknown"), "refused: nothing was saved");
+    assert_eq!(keyed(&ceo, &key, "POST", &path, &buyer).await.0, StatusCode::CREATED);
+    assert_eq!(state(&ceo, &key).await, is("done"));
+    assert_eq!(state(&other, &key).await, is("unknown"), "another user's key");
+    let set = async |set: &str| {
+        let sql = format!("UPDATE idempotency_keys SET {set} WHERE id = $1");
+        sqlx::query(sqlx::AssertSqlSafe(sql)).bind(row_id(&me, &key)).execute(&db).await.unwrap();
+    };
+    set("done = false, beat_at = now()").await;
+    assert_eq!(state(&ceo, &key).await, is("running"));
+    set("beat_at = now() - interval '5 minutes'").await;
+    assert_eq!(state(&ceo, &key).await, is("interrupted"));
+
+    assert_eq!(keyed(&ceo, "order/1001", "POST", &path, &buyer).await.0, StatusCode::CREATED);
+    assert_eq!(state(&ceo, "order%2F1001").await, is("done"));
+    let signed_out = Browser::new(&app).call("GET", &format!("/api/idempotency/{key}"), None).await;
+    assert_eq!(signed_out.0, StatusCode::UNAUTHORIZED);
 }

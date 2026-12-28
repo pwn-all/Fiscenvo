@@ -3,6 +3,7 @@ import { fingerprint, newDeviceKey } from './device';
 import { post } from './api';
 import { app, loadMe } from './state.svelte';
 import { signedOut } from './dialog.svelte';
+import { unanswered } from './unsaved';
 import type { User } from './types';
 
 /** Register/login/recover all bind a fresh device key and fingerprint to the new session. */
@@ -76,6 +77,7 @@ export async function logout() {
 	} catch {
 		/* session may already be gone */
 	}
+	unanswered.clear(); // nobody is left to be told
 	const { clearDeviceKey } = await import('./device');
 	await clearDeviceKey();
 	// Signed out, the till no longer opens offline here (its queued sales stay, sealed, for the next sign-in).
