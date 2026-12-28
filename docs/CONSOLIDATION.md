@@ -71,7 +71,8 @@ removed.
 
 - income and expense accounts: the intercompany sale and the matching cost;
 - receivables, accrued income, prepayments, payables, deferred revenue and accrued expenses: the
-  amounts the members owe each other, including customer and supplier retentions in their designated accounts.
+  amounts the members owe each other, including customer and supplier retentions in their designated accounts,
+  and the cheques between them the bank has not paid yet (1120 and 2060), until they clear or come back.
   Closing-rate runs and their reversals follow the underlying documents, whatever each member's ledger rules
   date, so unrelated balances remain. The
   reconciliation lists sales from their ledger booking date and imported items from cutover.

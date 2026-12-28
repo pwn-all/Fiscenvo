@@ -124,6 +124,7 @@
 	</div>
 	{#if c?.closed}<div class="alert ok" role="status"><Icon name="lock" size={16} /> {t('cl.closed', { date: date(c.books_closed_until ?? end) })}</div>{/if}
 	{#if c?.signed}<p class="small muted">{t('cl.signed', { name: c.signed.by, date: dateTime(c.signed.at) })}{c.signed.override_reason ? ` · ${c.signed.override_reason}` : ''}</p>{/if}
+	{#each c?.signed_before ?? [] as s, i (i)}<p class="small muted">{t('cl.signed_before', { name: s.by, date: s.at ? dateTime(s.at) : '' })}{s.override_reason ? ` · ${s.override_reason}` : ''}</p>{/each}
 </section>
 
 {#if !c}

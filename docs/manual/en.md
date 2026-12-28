@@ -1146,7 +1146,8 @@ note's, quote's and order's total in English and Arabic below its totals ("… D
    its number (a deposit with the number and exact amount is matched on import by itself). Without bank statements,
    **Mark as cleared**.
 5. If it bounces (also after you marked it cleared by hand), choose **Bounced** with the bank's reason: the invoice is
-   owed again from that day, the cheque keeps its history, and **Replace** records the new cheque. If the bank paid
+   owed again from that day, the cheque keeps its history, and **Replace** records the new cheque, received on that day
+   or later. If the bank paid
    only part, choose **Record collection**. After it clears, tick **Show cleared and closed cheques too**, open the
    cheque and record further collections up to the unpaid amount.
    To correct an additional collection, reset its bank line and choose **Undo latest collection**. Work backwards.
@@ -1958,6 +1959,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
   receives (**New entry**), top it up from the bank (a transfer, posted once), pay purchases from it (**Paid from** in
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
+  A purchase you match to a float's entry is paid in cash, with the cash limit of its input VAT.
 - **Reconciliation statement.** Select a bank account → **Reconciliation statement**: enter the statement's closing
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
   not in the books. If you edit the date or balance, or the statement changes, choose **Reconcile** and check it again.
@@ -3262,7 +3264,9 @@ Excise returns not filed). The count includes registered periods ending in the i
 books** and confirm the date; tasks you have not saved yet are saved first. If a colleague changed
 the checklist after you opened it, nothing is saved or closed: reload the page to see their tasks. **Open** beside a check leads to its records.
 Bank lines left on an archived account count too: unarchive it to reconcile or ignore them. The app checks again at sign-off, including purchases saved while the checklist was open.
-With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed. A filed Corporate Tax return offers to
+With something still open only an owner can close, giving the reason. Closed checklists keep their tasks as signed.
+When the books are reopened, the sign-off ends (the checklist still shows who had signed) and those days are closed again
+from the checklist, with a new sign-off. A filed Corporate Tax return offers to
 close the books to the end of its year.
 
 Check drafts that post into the period, or whose goods left in it, even if dated later. Signing keeps the period start and freezes the

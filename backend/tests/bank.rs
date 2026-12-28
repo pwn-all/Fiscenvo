@@ -4074,3 +4074,131 @@ async fn a_pay_run_and_its_bank_line_never_part() {
     assert_eq!(state(&mut b).await, paid);
     assert_eq!(b.ok("POST", &visit, None).await["repaired"]["bank"]["completed"], 0, "once");
 }
+
+/// What a cash float receives and pays is cash, as when it is typed: a dealer's cash sale of AED 55,000 or more needs the
+/// customer's identification, and the payment of a bill is a payment in cash. A cheque never clears into a float.
+#[tokio::test]
+async fn a_float_receives_and_pays_in_cash() {
+    let Some((_, mut b, base, customer, _)) = bank_fixture("float-cash").await else { return };
+    b.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": "2026-12-01" }))).await;
+    let float = b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Till", "kind": "cash" }))).await;
+    let entries = format!("{base}/bank/accounts/{}/entries", float["id"].as_str().unwrap());
+    let entry = async |b: &mut Browser, amount: &str| {
+        let e = json!({ "date": "2026-12-05", "amount": amount, "description": "Cash" });
+        let e = b.ok("POST", &entries, Some(e)).await;
+        format!("{base}/bank/transactions/{}/match", e["id"].as_str().unwrap())
+    };
+    let gold = sale(&mut b, &base, &customer, "2026-12-01", "60000").await; // 63,000 with VAT
+    let small = sale(&mut b, &base, &customer, "2026-12-01", "1000").await;
+    let link = |id: &Value, kind: &str| Some(json!({ "links": [{ "kind": kind, "id": id }] }));
+    let line = entry(&mut b, "63000").await;
+    let (status, err) = b.call("POST", &line, link(&gold["id"], "invoice")).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cdd_required")), "{err}");
+    let line = entry(&mut b, "1050").await;
+    b.ok("POST", &line, link(&small["id"], "invoice")).await;
+    let paid = b.ok("GET", &format!("{base}/invoices/{}", small["id"].as_str().unwrap()), None).await;
+    let how = |p: &Value| (p["method"].clone(), p["account"].clone());
+    assert_eq!(how(&paid["payments"][0]), (json!("10"), json!("1001")));
+
+    let bill = json!({ "date": "2026-12-02", "supplier_name": "Scrap Souk", "description": "Scrap", "category": "cost_of_sales",
+                       "currency": "AED", "net_amount": "300", "vat_amount": "0", "treatment": "out_of_scope",
+                       "due_date": "2026-12-20" });
+    let bill = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await;
+    let line = entry(&mut b, "-300").await;
+    b.ok("POST", &line, link(&bill["id"], "expense")).await;
+    let paid = b.ok("GET", &format!("{base}/expenses/{}", bill["id"].as_str().unwrap()), None).await;
+    assert_eq!(how(&paid["payments"][0]), (json!("cash"), json!("1001")));
+
+    let cheque = json!({ "direction": "in", "number": "000101", "bank": "ADCB", "contact_id": customer["id"], "amount": "500",
+                         "date": "2026-12-01", "cheque_date": "2026-12-03", "links": [{ "id": gold["id"] }] });
+    let cheque = b.ok("POST", &format!("{base}/cheques"), Some(cheque)).await;
+    let line = entry(&mut b, "500").await;
+    let (_, err) = b.call("POST", &line, link(&cheque["id"], "cheque")).await;
+    assert_eq!(err["fields"]["links"], "payment_not_matchable", "{err}");
+}
+
+/// Files of several accounts import nothing, and the refusal names the accounts.
+#[tokio::test]
+async fn a_file_of_several_accounts_imports_nothing() {
+    let Some((_, mut b, base, _, acc)) = bank_fixture("mixed-files").await else { return };
+    let path = format!("{base}/bank/accounts/{acc}");
+    let block = |name: &str, amount: &str| {
+        format!("!Account\nN{name}\nTBank\n^\n!Type:Bank\nD20/12/2026\nT{amount}\nPShop\n^\n")
+    };
+    let qif = block("Main", "100") + &block("Reserve", "-40");
+    let csv = "Date,Account Number,Description,Amount\n20/12/2026,1001,Sale,100\n20/12/2026,1002,Fee,-40\n";
+    for (text, names) in [(qif.as_str(), "Main, Reserve"), (csv, "1001, 1002")] {
+        for op in ["preview", "import"] {
+            let (s, err) = b.call("POST", &format!("{path}/{op}"), Some(json!({ "content": text }))).await;
+            assert_eq!(
+                (s, err["fields"]["content"].as_str(), err["mixed"].as_str()),
+                (StatusCode::UNPROCESSABLE_ENTITY, Some("mixed_statement"), Some(names)),
+                "{err}"
+            );
+        }
+    }
+    assert_eq!(b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await["total"], 0);
+    let r = b.ok("POST", &format!("{path}/import"), Some(json!({ "content": block("Main", "100") }))).await;
+    assert_eq!(r["imported"], 1);
+}
+
+/// Opening 1,000 and a line of -100 the bank replaces with -90: 910, however often the file comes. A deletion takes the
+/// line out, also from the original file imported again. A reconciled line, or one the account never had, refuses the file.
+#[tokio::test]
+async fn ofx_corrections_change_the_line_they_name() {
+    let Some((_, mut b, base, _, _)) = bank_fixture("ofx-corrections").await else { return };
+    let acc = json!({ "name": "Corrected", "opening_balance": "1000" });
+    let acc = b.ok("POST", &format!("{base}/bank/accounts"), Some(acc)).await["id"].as_str().unwrap().to_string();
+    let path = format!("{base}/bank/accounts/{acc}/import");
+    let line = |id: &str, amount: &str, more: &str| {
+        format!("<STMTTRN><DTPOSTED>20261205<TRNAMT>{amount}<FITID>{id}{more}<NAME>Shop {id}</STMTTRN>")
+    };
+    let fix = |of: &str, action: &str| format!("<CORRECTFITID>{of}<CORRECTACTION>{action}");
+    let file =
+        |lines: &[String]| json!({ "content": format!("<OFX><STMTRS><CURDEF>AED{}</STMTRS></OFX>", lines.concat()) });
+    let books = async |b: &mut Browser| {
+        let rows = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+        let all = rows["items"].as_array().unwrap().iter().map(|t| dec(t["amount"].as_str().unwrap()));
+        (rows["total"].as_u64().unwrap(), dec("1000") + all.sum::<rust_decimal::Decimal>())
+    };
+    let original = file(&[line("A", "-100", "")]);
+    b.ok("POST", &path, Some(original.clone())).await;
+    let replaced = file(&[line("B", "-90", &fix("A", "REPLACE"))]);
+    let p = b.ok("POST", &path.replace("/import", "/preview"), Some(replaced.clone())).await;
+    assert_eq!((p["new"].as_u64(), p["corrections"].as_u64()), (Some(0), Some(1)), "{p}");
+    assert_eq!(p["lines"][0]["correction"], "replace");
+    for corrected in [1, 0] {
+        let r = b.ok("POST", &path, Some(replaced.clone())).await;
+        assert_eq!((r["imported"].as_u64(), r["corrected"].as_u64()), (Some(0), Some(corrected)), "{r}");
+        assert_eq!(books(&mut b).await, (1, dec("910")));
+    }
+    // The replacement sent again as an ordinary line, and the original file, add nothing.
+    for again in [file(&[line("B", "-90", "")]), original.clone()] {
+        assert_eq!(b.ok("POST", &path, Some(again)).await["imported"], 0);
+    }
+    // Both in one file, then a deletion of the replacement.
+    let both = file(&[line("C", "-50", ""), line("D", "-45", &fix("C", "REPLACE"))]);
+    let r = b.ok("POST", &path, Some(both.clone())).await;
+    assert_eq!((r["imported"].as_u64(), r["corrected"].as_u64()), (Some(1), Some(1)));
+    assert_eq!(books(&mut b).await, (2, dec("865")));
+    let deleted = file(&[line("E", "-45", &fix("D", "DELETE"))]);
+    for file in [&deleted, &deleted, &both, &original] {
+        b.ok("POST", &path, Some(file.clone())).await;
+        assert_eq!(books(&mut b).await, (1, dec("910")), "{file}");
+    }
+    // Reconciled: the file is refused whole, with the line.
+    let rows = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+    let kept = format!("{base}/bank/transactions/{}", rows["items"][0]["id"].as_str().unwrap());
+    b.ok("POST", &format!("{kept}/categorise"), Some(json!({ "account": "7100" }))).await;
+    let late = file(&[line("G", "-7", ""), line("F", "-80", &fix("B", "REPLACE"))]);
+    let (status, err) = b.call("POST", &path, Some(late.clone())).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("correction_reconciled")));
+    assert!(err["message"].as_str().unwrap().contains("2026-12-05 -90"), "{err}");
+    assert_eq!(books(&mut b).await, (1, dec("910")));
+    b.ok("POST", &format!("{kept}/reset"), None).await;
+    b.ok("POST", &path, Some(late)).await;
+    assert_eq!(books(&mut b).await, (2, dec("913")));
+    let stray = file(&[line("H", "-1", &fix("NEVER", "REPLACE"))]);
+    let (status, err) = b.call("POST", &path, Some(stray)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("correction_unknown")), "{err}");
+}

@@ -12471,4 +12471,12 @@ export const zh: Record<string, string> = {
   "io.rates_title": "文件中没有汇率时采用的阿联酋中央银行汇率",
   "io.rate_used": "{currency} 1 = AED {rate}，发布于 {date}",
   "io.more_rates": "另有 {n} 行",
+  "bank.correction.replace": "替换先前的一笔流水",
+  "bank.correction.delete": "删除先前的一笔流水",
+  "bank.corrections": "更正先前流水：{n} 笔",
+  "err.correction_reconciled": "此文件更正了一笔已对账的流水。请先撤销其对账，再重新导入文件。流水：{left}",
+  "err.correction_unknown": "此文件更正的流水不在此账户中。请先导入包含该流水的对账单。银行流水编号：{left}",
+  "v.before_bounce": "早于原支票退回的日期",
+  "cl.signed_before": "曾由 {name} 于 {date} 签核，重新开账后失效",
+  "err.sign_off_needed": "这些日期在重新开账前已签核，因此需要重新签核。请在“会计”→“结账”中使用 {left} 的检查清单结账",
 };

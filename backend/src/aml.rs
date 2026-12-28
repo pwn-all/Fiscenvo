@@ -75,13 +75,14 @@ async fn settings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Settings> {
     })
 }
 
-/// The method a payment form uses, as the detector names it. A cheque counts as cash later.
+/// The method a payment form uses (on invoices its UNTDID 4461 code), as the detector names it. A cheque counts as cash
+/// later.
 pub fn money_method(m: &str) -> String {
     match m {
-        "cash" => "cash",
-        "cheque" | "check" => "cheque",
-        "card" => "card",
-        "bank_transfer" | "transfer" | "wire" => "wire",
+        "cash" | "10" => "cash",
+        "cheque" | "check" | "20" | "21" => "cheque",
+        "card" | "48" | "54" | "55" => "card",
+        "bank_transfer" | "transfer" | "wire" | "30" => "wire",
         "virtual_asset" => "virtual_asset",
         other => other,
     }
@@ -722,5 +723,7 @@ mod tests {
         assert!(counts("broker", false, "cash") && counts("broker", true, "virtual_asset"));
         assert!(!counts("broker", true, "wire"));
         assert!(!counts("none", true, "cash"));
+        // An invoice's payment names its means by code: 10 cash, 20 cheque, 30 credit transfer, 55 debit card.
+        assert_eq!(["10", "20", "30", "55"].map(money_method), ["cash", "cheque", "wire", "card"]);
     }
 }

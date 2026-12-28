@@ -13043,4 +13043,12 @@ export const es: Record<string, string> = {
   "io.rates_title": "Tipos de cambio del Banco Central de los EAU usados donde el archivo no indica ninguno",
   "io.rate_used": "{currency} 1 = AED {rate}, publicado el {date}",
   "io.more_rates": "y {n} líneas más",
+  "bank.correction.replace": "sustituye un movimiento anterior",
+  "bank.correction.delete": "elimina un movimiento anterior",
+  "bank.corrections": "Correcciones de movimientos anteriores: {n}",
+  "err.correction_reconciled": "Este archivo corrige un movimiento ya conciliado. Deshaga su conciliación y vuelva a importar el archivo. Movimiento: {left}",
+  "err.correction_unknown": "Este archivo corrige un movimiento que no está en esta cuenta. Importe primero el extracto que lo contiene. Número del movimiento en el banco: {left}",
+  "v.before_bounce": "Antes de que se devolviera el cheque anterior",
+  "cl.signed_before": "Aprobado por {name}, {date}, hasta que se reabrió la contabilidad",
+  "err.sign_off_needed": "Estos días se aprobaron antes de reabrir la contabilidad, así que necesitan una nueva aprobación. Ciérrelos en Contabilidad → Cierre, con la lista de control del {left}",
 };

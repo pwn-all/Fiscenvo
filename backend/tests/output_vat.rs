@@ -1895,3 +1895,59 @@ async fn an_adjustment_percentage_beyond_the_limit_is_refused() {
         "{err}"
     );
 }
+
+/// 1,050 written off on 30 September and received on 2 October. A bank line of 29 September cannot take that receipt: the
+/// debt would be paid before it was written off, and the relief would stay. A line after the write-off takes it, and
+/// undone it goes back. A line also brings back a debt no payment was typed for.
+#[tokio::test]
+async fn a_bank_line_never_takes_a_recovery_before_its_write_off() {
+    let Some((_, mut owner, base)) = setup(json!({})).await else { return };
+    let oasis = customer(&mut owner, &base, json!({})).await;
+    let sale = || invoice(&oasis, "2026-01-10", json!([line("Fit-out", "S", "1000", "S")]));
+    let debt = id(&issued(&mut owner, &base, sale()).await);
+    let other = id(&issued(&mut owner, &base, sale()).await);
+    file_vat(&mut owner, &base, "2026-01-01", "2026-04-20").await;
+    for inv in [&debt, &other] {
+        let off = json!({ "date": "2026-09-30", "notified_on": "2026-09-30", "reason": "Customer insolvent" });
+        owner.ok("POST", &format!("{base}/invoices/{inv}/write-offs"), Some(off)).await;
+    }
+    let pay = json!({ "date": "2026-10-02", "amount": "1050", "method": "30", "reference": "TT-9001" });
+    owner.ok("POST", &format!("{base}/invoices/{debt}/payments"), Some(pay)).await;
+    let acc = id(&owner.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Current" }))).await);
+    let import = |csv: &str| json!({ "content": format!("Date,Description,Amount\n{csv}") });
+    let path = format!("{base}/bank/accounts/{acc}/import");
+    let early = owner.ok("POST", &path, Some(import("2026-09-29,TT-9001 OASIS,1050.00\n"))).await;
+    assert_eq!(early["automation"]["invoices"], 0, "not by itself either: {early}");
+    let shown = owner.ok("GET", &format!("{base}/invoices/{debt}"), None).await;
+    let link = json!({ "links": [{ "kind": "payment", "id": debt, "payment_id": shown["payments"][0]["id"] }] });
+    let lines = owner.ok("GET", &format!("{base}/bank/transactions?status=unmatched"), None).await;
+    let first = format!("{base}/bank/transactions/{}", lines["items"][0]["id"].as_str().unwrap());
+    let res = owner.call("POST", &format!("{first}/match"), Some(link.clone())).await;
+    assert_eq!((res.0, field(&res, "date").as_deref()), (StatusCode::UNPROCESSABLE_ENTITY, Some("before_write_off")));
+    owner.ok("POST", &format!("{first}/ignore"), Some(json!({ "ignored": true }))).await;
+
+    owner.ok("POST", &path, Some(import("2026-10-05,ARRIVED,1050.00\n2026-10-06,LATE PAYER,1050.00\n"))).await;
+    let lines = owner.ok("GET", &format!("{base}/bank/transactions?status=unmatched"), None).await;
+    let at = |text: &str| {
+        let l = lines["items"].as_array().unwrap().iter().find(|l| l["description"] == text).unwrap();
+        format!("{base}/bank/transactions/{}", l["id"].as_str().unwrap())
+    };
+    owner.ok("POST", &format!("{}/match", at("ARRIVED")), Some(link)).await;
+    let day = async |b: &mut Browser| {
+        let i = b.ok("GET", &format!("{base}/invoices/{debt}"), None).await;
+        i["payments"][0]["date"].as_str().unwrap().to_string()
+    };
+    assert_eq!(day(&mut owner).await, "2026-10-05");
+    owner.ok("POST", &format!("{}/reset", at("ARRIVED")), None).await;
+    assert_eq!(day(&mut owner).await, "2026-10-02");
+    // As a payment entered by hand, the other debt's money brings back what was written off.
+    let bring = json!({ "links": [{ "kind": "invoice", "id": other }] });
+    owner.ok("POST", &format!("{}/match", at("LATE PAYER")), Some(bring)).await;
+    let tb = owner.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-12-31"), None).await;
+    let bal = |code: &str| {
+        let n = |r: &Value, k: &str| r[k].as_str().unwrap().parse::<f64>().unwrap();
+        let rows = tb["rows"].as_array().unwrap().iter().filter(|r| r["code"] == code);
+        rows.map(|r| n(r, "debit") - n(r, "credit")).sum::<f64>()
+    };
+    assert_eq!((bal("1100"), bal("6950")), (0.0, 0.0), "both debts came back in full");
+}

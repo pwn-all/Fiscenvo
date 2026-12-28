@@ -879,7 +879,9 @@ pub async fn plan(
     let x = amount.abs();
     let fits = match (f.kind.as_str(), part) {
         ("loan", "drawdown") => money_in,
-        ("loan", "instalment") | ("lc" | "guarantee", "margin" | "invocation") | (_, "charge") => !money_in,
+        ("loan", "instalment") | ("lc" | "guarantee", "margin") | (_, "charge") => !money_in,
+        // Only what the company had issued is claimed from it: a credit pays its bills, a received guarantee claims.
+        ("guarantee", "invocation") => !money_in && f.data.direction.as_deref() != Some("received"),
         ("lc" | "guarantee", "release") => money_in,
         _ => false,
     };
@@ -915,8 +917,11 @@ pub async fn plan(
                 return Err(invalid("repayment_order"));
             }
             let outstanding = (m.drawn - m.repaid).max(Decimal::ZERO);
+            // Money drawn later repays nothing before it: repayments are matched in date order, so this day's balance
+            // is what was drawn by then less all that was repaid.
+            let drawn = moved_through(st, ctx, Some(date)).await?.remove(&id).unwrap_or_default().drawn;
             let next = remaining(&f.data, &m).find(|(_, p, i)| !(p + i).is_zero());
-            if m.drawn.is_zero() {
+            if drawn.is_zero() {
                 return Err(invalid("not_drawn")); // its drawdown is matched first
             }
             if outstanding.is_zero() {
@@ -937,7 +942,10 @@ pub async fn plan(
                 },
             };
             let principal = x - interest;
-            if principal > outstanding + CENT {
+            // Repaid in full, the entry clears the whole principal (below).
+            let full = payoff || outstanding - principal <= CENT;
+            let booked = if full { outstanding } else { principal };
+            if principal > outstanding + CENT || booked > (drawn - m.repaid).max(Decimal::ZERO) + CENT {
                 return Err(invalid("exceeds_balance"));
             }
             // What a final settlement's own split leaves of the app's principal is what earlier instalments matched at
@@ -962,7 +970,7 @@ pub async fn plan(
             }
             let mut parts = Vec::new();
             let mut trued_up = None;
-            if payoff || outstanding - principal <= CENT {
+            if full {
                 check_later_accruals(st, ctx, &f.data, date).await?;
                 // Repaid in full, to the fils or as the bank's final settlement: 2610 and 2620 clear, and what the
                 // payment leaves beyond them is interest, what the bank charged beyond or short of what accrued
@@ -1934,6 +1942,20 @@ async fn undo_event_held(
         check_invocation_dates(&st, &ctx, &f, d).await?;
         let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
         margin_limits(&f, &m).map_err(|_| AppError::conflict("facility_used", "Undo the invocation debits first"))?;
+    }
+    // What the credit's margin paid of a bill stands on the bill's documents.
+    if let Some(bill) = last.expense_id.filter(|_| last.kind == "documents") {
+        let presented = |on: Date| {
+            let kept = f.data.events.iter().filter(|e| e.kind == "documents" && e.expense_id == Some(bill));
+            kept.filter_map(|e| day(&e.date)).any(|d| d <= on)
+        };
+        let paid = crate::bank::margin_payments(&st, &ctx, id, bill).await?;
+        if paid.into_iter().any(|on| !presented(on)) {
+            return Err(AppError::conflict(
+                "facility_used",
+                "Undo the bank line that paid the bill from the margin first",
+            ));
+        }
     }
     // Taking back a loan's cancellation brings back the interest it accrued.
     if f.kind == "loan" && last.kind == "cancelled" {

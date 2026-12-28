@@ -1710,6 +1710,7 @@ pub(crate) fn balance_lines(page: &Value) -> Vec<crate::bank::FeedLine> {
                 counterparty: Some("Stripe".into()),
                 batch_identity: None,
                 fitid: None,
+                corrects: None,
                 balance: None,
             },
             bank_reference: None,

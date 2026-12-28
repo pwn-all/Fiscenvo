@@ -58,6 +58,28 @@ struct Data {
     signed_at: Option<String>,
     /// Why an owner closed with checks failing or tasks open.
     override_reason: Option<String>,
+    /// The sign-offs that ended when the books were reopened, oldest first.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    ended: Vec<SignOff>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, Default)]
+#[serde(default)]
+struct SignOff {
+    by: String,
+    at: Option<String>,
+    override_reason: Option<String>,
+}
+
+impl Data {
+    /// Takes the sign-off off the checklist and into its history; whether there was one.
+    fn end_sign_off(&mut self) -> bool {
+        let Some(by) = self.signed_by.take() else { return false };
+        let (at, override_reason) = (self.signed_at.take(), self.override_reason.take());
+        self.signed_from = None;
+        self.ended.push(SignOff { by, at, override_reason });
+        true
+    }
 }
 
 pub fn routes() -> Router<AppState> {
@@ -386,26 +408,82 @@ fn reserve_due(profit: Decimal, rate: Decimal, capital: Decimal, opening: Decima
     (amount, (capital > Decimal::ZERO && opening + amount > half).then_some(half))
 }
 
+/// The checklists of the days after `day`, for closing and reopening the books (the caller holds the company).
+async fn checklists_after(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    day: Option<Date>,
+) -> AppResult<Vec<(Date, Saved, Data)>> {
+    let rows = sqlx::query(
+        "SELECT id, period_end, data, updated_at FROM close_periods WHERE company_id = $1 \
+         AND ($2::date IS NULL OR period_end > $2) ORDER BY period_end",
+    )
+    .bind(ctx.id)
+    .bind(day)
+    .fetch_all(&mut *tx)
+    .await?;
+    rows.iter()
+        .map(|r| {
+            let id: Uuid = r.get("id");
+            let data = open_doc(&ctx.dek, "close_periods", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok((r.get("period_end"), (id, r.get("updated_at")), data))
+        })
+        .collect()
+}
+
+/// The books are open again after `until`: the sign-offs of the days after it end, since the tasks and the entries they
+/// covered may change. Each stays in its checklist's history.
+pub(crate) async fn end_sign_offs(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, until: Option<Date>) -> AppResult<()> {
+    for (end, saved, mut data) in checklists_after(&mut *tx, ctx, until).await? {
+        if data.end_sign_off() {
+            save(&mut *tx, ctx, Some(saved), end, &data).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `409 sign_off_needed` when closing to `until` outside the checklist would close days that were signed off before they
+/// were reopened: they need a new sign-off, which the checklist gives.
+pub(crate) async fn ensure_not_signed_before(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    until: Date,
+) -> AppResult<()> {
+    let closed = crate::filings::books_closed_until(&mut *tx, ctx.id).await?;
+    let signed = checklists_after(&mut *tx, ctx, closed)
+        .await?
+        .into_iter()
+        .find(|(end, _, data)| *end <= until && (data.signed_by.is_some() || !data.ended.is_empty()));
+    match signed {
+        Some((end, ..)) => Err(AppError::conflict(
+            "sign_off_needed",
+            format!(
+                "The checklist of this day was signed off before the books were reopened; close with Accounting → Close, which signs it again: {end}"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// The period a checklist closed to `end` covers (`closed_from`).
 async fn period(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<(Date, Option<Date>)> {
     let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
-    Ok((closed_from(closed, end), closed))
+    Ok((closed_from(closed, end, ledger::year_end_month(st, ctx).await?), closed))
 }
 
 /// After taking the company lock, keep a closed period's signed tasks and override reason intact.
-async fn open_period(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, end: Date) -> AppResult<Date> {
+async fn open_period(st: &AppState, db: &mut sqlx::PgConnection, ctx: &CompanyCtx, end: Date) -> AppResult<Date> {
     let closed = crate::filings::books_closed_until(db, ctx.id).await?;
     if closed.is_some_and(|date| date >= end) {
         return Err(AppError::conflict("already_closed", "The books are closed to this day already"));
     }
-    Ok(closed_from(closed, end))
+    Ok(closed_from(closed, end, ledger::year_end_month(st, ctx).await?))
 }
 
 /// The first day closing the books to `end` closes: the day after the date they were closed to, or the start of `end`'s
-/// year when they never were.
-pub fn closed_from(closed: Option<Date>, end: Date) -> Date {
-    let year_start = Date::from_calendar_date(end.year(), time::Month::January, 1).expect("valid date");
-    closed.and_then(|c| c.next_day()).filter(|d| *d <= end).unwrap_or(year_start)
+/// financial year (ending in `year_end`) when they never were.
+pub fn closed_from(closed: Option<Date>, end: Date, year_end: u8) -> Date {
+    closed.and_then(|c| c.next_day()).filter(|d| *d <= end).unwrap_or_else(|| ledger::year_start(end, year_end))
 }
 
 fn blocked(checks: &[Value], data: &Data) -> bool {
@@ -414,13 +492,11 @@ fn blocked(checks: &[Value], data: &Data) -> bool {
 
 async fn to_json(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<Value> {
     let (from, closed) = period(st, ctx, end).await?;
-    let (saved, data) = load(&st.db, ctx, end).await?;
-    let from = data
-        .signed_from
-        .as_deref()
-        .and_then(v::parse_date)
-        .filter(|_| closed.is_some_and(|c| c >= end))
-        .unwrap_or(from);
+    let (saved, mut data) = load(&st.db, ctx, end).await?;
+    if closed.is_none_or(|c| c < end) {
+        data.end_sign_off(); // reopened before sign-offs ended with it
+    }
+    let from = data.signed_from.as_deref().and_then(v::parse_date).unwrap_or(from);
     let checks = checks(st, ctx, from, end).await?;
     let blocked = blocked(&checks, &data);
     Ok(json!({
@@ -429,6 +505,7 @@ async fn to_json(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<Value>
         "checks": checks, "tasks": data.tasks, "ready": !blocked,
         "updated_at": saved.map(|(_, at)| rfc3339(at)),
         "signed": data.signed_by.as_ref().map(|by| json!({ "by": by, "at": data.signed_at, "override_reason": data.override_reason })),
+        "signed_before": data.ended,
     }))
 }
 
@@ -482,7 +559,7 @@ async fn update(
         .bind(format!("close_periods:{}:{end}", ctx.id))
         .execute(&mut *tx)
         .await?;
-    open_period(&mut tx, &ctx, end).await?;
+    open_period(&st, &mut tx, &ctx, end).await?;
     let (saved, mut data) = load(&mut *tx, &ctx, end).await?;
     unchanged(&req.updated_at, saved)?;
     let now = rfc3339(OffsetDateTime::now_utc());
@@ -534,7 +611,7 @@ async fn close(
     ctx.require(Role::Admin)?;
     let end = end_of(&end)?;
     let mut tx = ctx.begin_exclusive(&st.db).await?;
-    let from = open_period(&mut tx, &ctx, end).await?;
+    let from = open_period(&st, &mut tx, &ctx, end).await?;
     let (saved, mut data) = load(&mut *tx, &ctx, end).await?;
     unchanged(&req.updated_at, saved)?;
     let items = crate::items::load_items(&st, &ctx).await?;
@@ -560,6 +637,7 @@ async fn close(
         }
     }
     let action = ledger::close_books(&st, &ctx, &mut tx, end).await?;
+    data.end_sign_off();
     (data.signed_by, data.signed_at) = (Some(ctx.auth.name.clone()), Some(rfc3339(OffsetDateTime::now_utc())));
     data.signed_from = Some(from.to_string());
     data.override_reason = reason.filter(|_| override_needed);
@@ -579,6 +657,26 @@ async fn close(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use time::macros::date;
+
+    /// A March year end: the first close looks at the whole year from April, a later one from the day after the last.
+    #[test]
+    fn the_first_close_covers_the_financial_year() {
+        let end = date!(2026 - 03 - 31);
+        assert_eq!(closed_from(None, end, 3), date!(2025 - 04 - 01));
+        assert_eq!(closed_from(None, end, 12), date!(2026 - 01 - 01));
+        assert_eq!(closed_from(Some(date!(2025 - 12 - 31)), end, 3), date!(2026 - 01 - 01));
+        assert_eq!(closed_from(Some(date!(2026 - 06 - 30)), end, 3), date!(2025 - 04 - 01), "closed already");
+    }
+
+    #[test]
+    fn a_sign_off_ends_once_and_is_kept() {
+        let mut data =
+            Data { signed_by: Some("Aisha".into()), signed_from: Some("2026-01-01".into()), ..Default::default() };
+        assert!(data.end_sign_off() && !data.end_sign_off());
+        assert_eq!((data.signed_by, data.signed_from, data.ended.len()), (None, None, 1));
+    }
+
     #[test]
     fn reserve_limits() {
         let due = |form, profit: i64, opening: i64| {

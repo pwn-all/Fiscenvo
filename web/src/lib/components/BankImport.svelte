@@ -1,6 +1,6 @@
 <script lang="ts">
 	// Statement import: file → preview (CSV column mapping, duplicates, warnings) → import.
-	import { post } from '#lib/api.ts';
+	import { ApiError, post } from '#lib/api.ts';
 	import { errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
@@ -91,7 +91,7 @@
 			reviewed = request;
 		} catch (e) {
 			const f = fieldErrors(e);
-			error = f.content ? tc('v', f.content) : errorText(e);
+			error = f.content ? tc('v', f.content) + (e instanceof ApiError && e.data.mixed ? ` (${e.data.mixed})` : '') : errorText(e);
 		} finally {
 			busy = false;
 		}
@@ -112,7 +112,7 @@
 	}
 
 	async function doImport() {
-		if (!ready || !preview?.new || busy) return;
+		if (!ready || !(preview?.new || preview?.corrections) || busy) return;
 		const { account: destination, ...body } = ready;
 		busy = true;
 		error = '';
@@ -172,7 +172,7 @@
 				<span class="badge accent">{tc('bank.format', preview.format)}</span>
 				<span class="small muted">{filename}</span>
 			</span>
-			{#if ready}<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}</span>{/if}
+			{#if ready}<span class="small">{t('bank.preview_counts', { new: preview.new, dup: preview.duplicates })}{preview.corrections ? ` · ${t('bank.corrections', { n: preview.corrections })}` : ''}</span>{/if}
 		</div>
 		{#if ready}
 			{#each preview.warnings as w}<div class="alert warn" role="status">{tc('bank.warn', w)}</div>{/each}
@@ -227,7 +227,7 @@
 								<td class="description">
 									<time class="inline-date small muted" datetime={l.date}>{date(l.date)}</time>
 									<span>{l.description}</span>
-									{#if l.duplicate}<span class="badge">{t('bank.duplicate')}</span>{/if}
+									{#if l.duplicate}<span class="badge">{t('bank.duplicate')}</span>{:else if l.correction}<span class="badge warn">{tc('bank.correction', l.correction)}</span>{/if}
 									{#if l.counterparty || l.reference}<span class="small muted block">{[l.counterparty, l.reference].filter(Boolean).join(' · ')}</span>{/if}
 								</td>
 								<td class="num small muted">{l.balance ?? ''}</td>
@@ -245,8 +245,8 @@
 	<div class="row end">
 		{#if preview}
 			<button type="button" class="btn ghost" disabled={busy} onclick={() => { preview = null; reviewed = null; }}>{t('common.back')}</button>
-			<button type="button" class="btn primary" onclick={doImport} disabled={busy || !ready || !preview.new}>
-				{ready ? t('bank.do_import', { n: preview.new }) : t('bank.import')}
+			<button type="button" class="btn primary" onclick={doImport} disabled={busy || !ready || !(preview.new || preview.corrections)}>
+				{ready && preview.new ? t('bank.do_import', { n: preview.new }) : t('bank.import')}
 			</button>
 		{:else}
 			<button type="button" class="btn ghost" onclick={oncancel}>{t('common.cancel')}</button>

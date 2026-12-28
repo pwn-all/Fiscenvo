@@ -267,21 +267,28 @@ async fn usable_accounts(st: &AppState, ctx: &CompanyCtx, mut records: Vec<Va>) 
     Ok(records)
 }
 
-/// Per customer, what names its virtual account in a bank line (normalised as `bank::norm`): the number, the IBAN and
-/// the references of its statement's lines, six characters or more. Closed ones still name their customer; one that
-/// several customers' accounts name (a test bank's fixed answers, a bridge's mistake) names none of them.
-pub(crate) async fn identifiers(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<String>>> {
-    let mut owner: HashMap<String, Option<Uuid>> = HashMap::new();
+/// What names a virtual account in a bank line (normalised as `bank::norm`), and the app bank account whose lines it
+/// counts on (`None`: any).
+pub(crate) type Identifier = (String, Option<Uuid>);
+
+/// Per customer, what names its virtual account: the number and the IBAN anywhere, the references of its statement's
+/// lines only on the account it pays into (another bank gives the same reference to another payer), six characters or
+/// more. Closed ones still name their customer; one that several customers' accounts name (a test bank's fixed answers,
+/// a bridge's mistake) names none of them.
+pub(crate) async fn identifiers(st: &AppState, ctx: &CompanyCtx) -> AppResult<HashMap<Uuid, Vec<Identifier>>> {
+    let mut owner: HashMap<Identifier, Option<Uuid>> = HashMap::new();
     for va in usable_accounts(st, ctx, load_all(st, ctx).await?).await? {
         let d = va.data;
-        for id in d.number.iter().chain(&d.iban).chain(&d.refs).map(|s| norm(s)).filter(|s| s.chars().count() >= 6) {
+        let own = d.number.iter().chain(&d.iban).map(|s| (norm(s), None));
+        let learned = d.refs.iter().filter(|_| d.bank_account_id.is_some()).map(|s| (norm(s), d.bank_account_id));
+        for id in own.chain(learned).filter(|(s, _)| s.chars().count() >= 6) {
             let c = owner.entry(id).or_insert(Some(va.customer_id));
             if *c != Some(va.customer_id) {
                 *c = None;
             }
         }
     }
-    let mut out: HashMap<Uuid, Vec<String>> = HashMap::new();
+    let mut out: HashMap<Uuid, Vec<Identifier>> = HashMap::new();
     for (id, c) in owner {
         if let Some(c) = c {
             out.entry(c).or_default().push(id);
@@ -708,7 +715,11 @@ async fn statement(
                        "from": from.to_string(), "to": to.to_string() });
     let v = bankfeeds::capability(&st, &ctx, offer.feed, FEATURE, FEATURE, body, false).await?;
     let lines = statement_lines(&v)?;
-    let refs: Vec<String> = lines.iter().filter_map(|l| l.reference.clone()).filter(|r| norm(r).len() >= 6).collect();
+    // In the currency of the account it pays into: only that account's lines are matched by them (`identifiers`).
+    let accounts = crate::bank::account_names(&st, &ctx).await?;
+    let paid_into = accounts.iter().find(|(id, ..)| Some(*id) == va.data.bank_account_id).map(|(_, _, c)| c.as_str());
+    let learned = lines.iter().filter(|l| Some(l.currency.as_str()) == paid_into);
+    let refs: Vec<String> = learned.filter_map(|l| l.reference.clone()).filter(|r| norm(r).len() >= 6).collect();
     if refs.iter().any(|r| !va.data.refs.contains(r)) {
         // Added to the references as stored now, under the row's lock: a statement asked meanwhile keeps its own.
         let mut tx = ctx.begin(&st.db).await?;

@@ -217,7 +217,10 @@
 		try {
 			let saved: Cheque;
 			if (action === 'replace') {
-				saved = await post<Cheque>(`${base}/cheques/${c.id}/replace`, { number: act.number.trim() || undefined, cheque_date: act.cheque_date, date: act.date });
+				const body = { number: act.number.trim() || undefined, cheque_date: act.cheque_date, date: act.date };
+				const made = await askDuplicate((allow_duplicate) => post<Cheque>(`${base}/cheques/${c.id}/replace`, { ...body, allow_duplicate }), t('chq.duplicate'));
+				if (!made) return;
+				saved = made;
 			} else if (action === 'edit') {
 				saved = await put<Cheque>(`${base}/cheques/${c.id}`, { number: act.number.trim() || undefined, cheque_date: act.cheque_date, reason: undefined });
 			} else {
