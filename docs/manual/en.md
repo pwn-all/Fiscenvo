@@ -875,7 +875,9 @@ provider has finished with both: until then it can be neither corrected nor sent
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
 **Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
 credit note cancels it and a copy opens as a new draft to correct and issue. The copy keeps the date of supply; if that day
-belongs to an earlier VAT return or the books are closed, it is left off and the draft says so. If the first invoice was paid,
+belongs to an earlier VAT return or the books are closed, it is left off and the draft says so (a summary invoice then becomes
+an ordinary one that states its period). Issued with the same goods, the copy moves no stock: they left with the first
+invoice. If you change an item, quantity, location, batch or serial number, the old goods come back and the new ones leave. If the first invoice was paid,
 undo its match in **Bank** and match the same line to the new invoice: it counts on the day the money came, without a second
 VAT. The copy of a sales order's invoice bills the order in its place, without moving stock. For invoices that sell a fixed
 asset, handle the credit separately and check the asset register before invoicing again. Automatic reissue is unavailable for
@@ -1839,7 +1841,8 @@ reimbursed or in an approved pay run, undo that first.
    **Receive goods** needs at least one quantity. Stock items go into stock. For excise goods from a supplier abroad,
    choose whether you import them (you owe the excise) or their excise is already paid.
    If you entered more than came, choose **Take back** at the receipt on the order, enter what did not arrive and why. It
-   leaves stock and is outstanding again. Goods a bill covers stay until that bill is reversed or deleted.
+   leaves stock and is outstanding again. Goods a bill covers stay until that bill is reversed or deleted, and so do goods a
+   later stock count has counted: correct those with an adjustment.
 4. When the supplier's bill arrives, bill the order. For an overseas supplier, check each taxable line.
    Catalogue goods default to a customs import, services and uncatalogued lines to box 3. Select the actual
    customs treatment, enter the permit and clearance date and check the import value (5.7). On a standard-rated
@@ -2219,8 +2222,9 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   value change and say why, or **Correct it** there to enter the right figures in the same step. Stock, average cost, cost of sales
   and what you owe follow as if you had been right at once. The item keeps it under **Taken back** with your name and the
   reason. If units were sold in the meantime, stock may show less than zero until you enter the right figures. An entry in a
-  closed period stays: correct the stock with an adjustment dated today.
-- **The bill of a receipt.** Correct a bill, and a receipt that took a whole line of it takes the new cost. If you delete or
+  closed period stays, and so do units that a stock count approved since has counted: correct the stock with an adjustment dated
+  today. The price of counted units can still be corrected.
+- **The bill of a receipt.** Correct a bill, and a receipt that took a whole line of it takes the new cost, if that line is on the same account. If you delete or
   reverse the bill, the goods are owed again: choose **Link a purchase** at the receipt and pick the right one.
 - **Planning purchases.** Enter lead and safety days on the item. **Inventory → Reorder** uses 90 days
   of demand and incoming orders to show when to order. Review quantities before creating draft orders.

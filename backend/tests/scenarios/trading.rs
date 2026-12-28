@@ -1343,3 +1343,23 @@ async fn intercompany_margin_follows_each_bill_of_a_shared_receipt() {
         check_books(u, &buyer, "2026-04-30", "resold", Expect::default()).await;
     }
 }
+
+/// The seller corrects its invoice with a credit note and a copy after the buyer booked the scanner, and the buyer's bill then
+/// names the copy: the scanner still cost the group 80, and nothing is earned until it is sold.
+#[tokio::test]
+async fn intercompany_goods_invoiced_again_keep_the_group_cost() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let (invoices, expenses) = (format!("{}/invoices", g.co.base), format!("{}/expenses", g.buyer));
+    let u = &mut g.co.owner;
+    let sale = id(&u.get(&invoices).await[0]);
+    let copy = id(&u.post(&format!("{invoices}/{sale}/reissue"), json!({})).await["draft"]);
+    let copy = u.post(&format!("{invoices}/{copy}/issue"), json!({})).await;
+    let bill = id(&u.get(&expenses).await[0]);
+    let bill = format!("{expenses}/{bill}");
+    let mut named = u.get(&bill).await;
+    named["document_number"] = copy["number"].clone();
+    u.put(&bill, named).await;
+    let today = fiscenvo::invoices::today().to_string();
+    assert_eq!(g.account(&today, "1200").await, dec("80"));
+    assert_eq!(g.profit("2026-03-01", &today).await, Decimal::ZERO);
+}

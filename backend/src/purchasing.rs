@@ -1431,17 +1431,23 @@ struct TakeBackIn {
     /// Default: everything of it that is not billed.
     lines: Vec<TakeBackLine>,
     reason: String,
-    /// `updated_at` of the order the page showed.
-    updated_at: Option<String>,
 }
 
 /// Takes a receipt of the order back, whole or in part, as far as no bill covers it: the units leave stock as if they
 /// had never been entered (`items::store_taken_back`), and the order waits for them again.
-async fn take_back_receipt(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: TakeBackIn) -> AppResult<Po> {
+async fn take_back_receipt(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    req: TakeBackIn,
+    seen: Option<OffsetDateTime>,
+) -> AppResult<Po> {
     ctx.require(Role::Accountant)?;
     let reason = items::taken_back_reason(&req.reason)?;
+    // Always asked for: what a part of a receipt taken back leaves looks like the receipt, and could be taken back again.
+    let seen = seen.ok_or_else(|| AppError::field("updated_at", "required"))?;
     let mut po = load(st, ctx, id).await?;
-    v::check_seen(v::version(&req.updated_at)?, po.updated_at)?;
+    v::check_seen(Some(seen), po.updated_at)?;
     let changed =
         || AppError::conflict("purchase_order_changed", "This purchase order was changed meanwhile; reload it");
     let receipt = po.doc.receipts.get(req.receipt).filter(|r| r.at == req.at).cloned().ok_or_else(changed)?;
@@ -1462,6 +1468,8 @@ async fn take_back_receipt(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: TakeB
     if !all {
         return Err(changed());
     }
+    let catalogue = items::load_items(st, ctx).await?;
+    let serial = |m: &items::StoredMovement| catalogue.iter().any(|i| i.id == m.item_id && i.data.tracking == "serial");
     let stored = |line: usize| moves[line].and_then(|m| old.iter().find(|o| o.id == m));
     // What no bill covers of each line of the receipt.
     let free = |i: usize| {
@@ -1498,7 +1506,7 @@ async fn take_back_receipt(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: TakeB
         }
         let kept = receipt.lines[i].quantity - w.quantity;
         if let Some(m) = stored(i) {
-            let units = match taken_lots(&m.data.lots, w, kept) {
+            let units = match taken_lots(&m.data.lots, w, kept, serial(m)) {
                 Ok(units) => units,
                 Err(code) => {
                     e.add(format!("lines.{k}.lots"), code);
@@ -1555,8 +1563,13 @@ fn taken_lots(
     lots: &[items::LotLine],
     w: &mut TakeBackLine,
     kept: Decimal,
+    serial: bool,
 ) -> Result<Vec<items::LotLine>, &'static str> {
     items::LotLine::normalize(&mut w.lots);
+    // A serial number is one whole unit.
+    if serial && (!w.quantity.fract().is_zero() || w.lots.iter().any(|l| !l.quantity.fract().is_zero())) {
+        return Err("invalid");
+    }
     if w.lots.is_empty() {
         let named: BTreeSet<_> = lots.iter().filter_map(|l| l.lot.as_ref()).collect();
         if !kept.is_zero() && named.len() > 1 {
@@ -1616,9 +1629,9 @@ async fn take_back(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<TakeBackIn>,
+    Edit(req, seen): Edit<TakeBackIn>,
 ) -> AppResult<Json<Value>> {
-    let po = take_back_receipt(&st, &ctx, id, req).await?;
+    let po = take_back_receipt(&st, &ctx, id, req, seen).await?;
     Ok(Json(with_holds(&st, &ctx, &po).await?))
 }
 
@@ -3399,11 +3412,16 @@ mod tests {
         };
         let m = items::StoredMovement { id: Uuid::now_v7(), item_id: Uuid::nil(), data };
         let mut two = TakeBackLine { line: 0, quantity: d("2"), lots: Vec::new() };
-        assert_eq!(taken_lots(&m.data.lots, &mut two, d("1")), Err("required"), "which two?");
+        assert_eq!(taken_lots(&m.data.lots, &mut two, d("1"), true), Err("required"), "which two?");
+        let part = |quantity: &str, lots| TakeBackLine { line: 0, quantity: d(quantity), lots };
+        let (one, half) = ([lot("S1")], items::LotLine { quantity: d("0.5"), ..lot("S1") });
+        assert_eq!(taken_lots(&one, &mut part("0.5", vec![]), d("0.5"), true), Err("invalid"), "half a phone");
+        assert_eq!(taken_lots(&one, &mut part("0.5", vec![half.clone()]), d("0.5"), true), Err("invalid"));
+        assert_eq!(taken_lots(&one, &mut part("0.5", vec![]), d("0.5"), false), Ok(vec![half]), "half a batch can go");
         two.lots = vec![lot("A"), lot("D")];
-        assert_eq!(taken_lots(&m.data.lots, &mut two, d("1")), Err("mismatch"));
+        assert_eq!(taken_lots(&m.data.lots, &mut two, d("1"), true), Err("mismatch"));
         two.lots = vec![lot("A"), lot(" C ")];
-        let units = taken_lots(&m.data.lots, &mut two, d("1")).unwrap();
+        let units = taken_lots(&m.data.lots, &mut two, d("1"), true).unwrap();
         let back = items::TakenBack {
             at: String::new(),
             by: String::new(),

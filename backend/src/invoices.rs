@@ -1047,6 +1047,11 @@ pub struct InvoiceDoc {
     pub replaces: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reissued_as: Option<Uuid>,
+    /// Set as the copy of a re-issued invoice is issued with the same goods (`lots::on_paper`), on the copy and on the
+    /// credit note between the two: the invoice whose dispatch, at its day and cost, stands for all three. Nothing came back
+    /// and nothing left again (`moves_goods`), and the copy releases no excise goods a second time (`excise::invoice_kind`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub dispatched_by: Option<Uuid>,
     /// On that draft: the date of supply of the invoice it replaces, left off because its VAT return is approved or filed or
     /// the books are closed over it.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1301,6 +1306,13 @@ pub fn goods_move(kind: &str, input: &InvoiceInput) -> bool {
     }
 }
 
+/// Copies that bill goods again which another invoice sent, each with that invoice (`InvoiceDoc::dispatched_by`): what a
+/// credit note of the copy takes back left there.
+pub(crate) fn dispatches(docs: &[Stored]) -> HashMap<Uuid, Uuid> {
+    let paper = |s: &&Stored| s.kind == "invoice" && s.doc.moves_goods == Some(false);
+    docs.iter().filter(paper).filter_map(|s| Some((s.id, s.doc.dispatched_by?))).collect()
+}
+
 impl InvoiceDoc {
     fn prepare_postings(&mut self) {
         self.freeze_posting_dates();
@@ -1312,8 +1324,11 @@ impl InvoiceDoc {
         self.booked_on_supply = self.retaxed_on.is_none();
         let event = self.input.debit_note.as_ref().and_then(|n| n.event_date.clone());
         self.debit_tax_date = event.or_else(|| self.retaxed_on.clone());
-        self.period_is_reference =
-            self.input.flag(pint_ae::FLAG_SUMMARY) && (self.input.credit() || self.input.debit_note.is_some());
+        // A copy counts on its own date where it left the date of supply off, as the credit note does: the invoice it
+        // replaces keeps the revenue of the period both state.
+        let own_day = self.supply_dropped.is_some() && self.input.supply_date.is_none();
+        self.period_is_reference = own_day
+            || self.input.flag(pint_ae::FLAG_SUMMARY) && (self.input.credit() || self.input.debit_note.is_some());
     }
 
     /// A legacy restore can leave both documents detached. The UUID in
@@ -3709,6 +3724,14 @@ async fn ready(
     // Stock leaves the chosen location, else the issuer's default one (a POS register passes its own).
     if s.doc.input.lines.iter().any(|l| l.item_id.is_some()) {
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
+        // The same goods billed again on a copy: they came back, if at all, with the credit note, so they are there from
+        // its day on.
+        let paper = crate::lots::on_paper(st, ctx, &mut tx, &s).await?;
+        if let Some((note, sent)) = &paper {
+            s.doc.dispatched_by = Some(*sent);
+            s.doc.input.stock_release_date =
+                Some(s.doc.input.issue_date.clone().max(note.doc.input.issue_date.clone()));
+        }
         // Excise goods: not into a filed excise period, and not on the market without their tax stamps.
         let ids: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
         if let Some(d) = v::parse_date(stock_day(&s)) {
@@ -3716,7 +3739,16 @@ async fn ready(
         }
         // Which batches and serials leave (or come back), and what a kit issues: frozen on the document.
         crate::lots::resolve_invoice(st, ctx, &mut tx, &mut s).await?;
-        crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?;
+        match paper {
+            // Neither the note nor the copy moves them, while the note's day is open.
+            Some((mut note, sent)) if crate::items::may_change(st, ctx, stock_day(&note), &ids).await? => {
+                (note.doc.moves_goods, note.doc.dispatched_by) = (Some(false), Some(sent));
+                save_in(&mut tx, ctx, &mut [&mut note]).await?;
+                s.doc.moves_goods = Some(false);
+                s.doc.input.stock_release_date = None;
+            }
+            _ => crate::excise::check_stamps(st, ctx, &mut tx, s.id, crate::excise::Pending::Invoice(&s)).await?,
+        }
     } else {
         s.doc.input.stock_release_date = None;
     }

@@ -6,6 +6,7 @@
 	import { ApiError, del, downloadBlob, get, getBlob, post, put, seen } from '#lib/api.ts';
 	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
@@ -225,10 +226,11 @@
 		busy = 'back';
 		undoErrs = {};
 		try {
-			po = await post<PurchaseOrder>(`${base}/receipts/take-back`, { receipt: undo.at, at: r.at, reason: undo.reason.trim(), lines: lines.map(({ i: _, ...x }) => x), updated_at: po?.updated_at });
+			po = await post<PurchaseOrder>(`${base}/receipts/take-back`, { receipt: undo.at, at: r.at, reason: undo.reason.trim(), lines: lines.map(({ i: _, ...x }) => x), updated_at: po!.updated_at });
 			backOpen = false;
 			toast(t('po.back_done'));
 		} catch (err) {
+			// Someone else took some of it back, or billed it: the order as it is now, with what can still go.
 			if (await changedMeanwhile(err, reload)) return;
 			undoErrs = Object.fromEntries(
 				Object.entries(fieldErrors(err)).map(([k, v]) => {

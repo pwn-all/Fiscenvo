@@ -2511,3 +2511,26 @@ async fn stock_on_its_way_between_warehouses_is_in_the_stockpile() {
     }
     assert_eq!(boxed(&r, "5").1, d("58.00"));
 }
+
+/// Ten cans left the zone with their invoice: 10 x 5 of tax. The invoice credited and re-issued with the same cans releases
+/// nothing again: January's box 3 and what is owed stay at 50, and the month of the correction has none.
+#[tokio::test]
+async fn a_re_issued_invoice_releases_nothing_again() {
+    let Some(mut w) = warehouse("2026-01-01").await else { return };
+    let receipt = json!({"kind":"receipt","date":"2026-01-01","quantity":"100","unit_cost":"3","location_id":w.zone,"excise":"import"});
+    movement(&mut w.b, &w.base, &w.energy, receipt).await;
+    let sale = w.sale("2026-01-10", &w.energy, "10", &w.zone);
+    let path = w.issue(sale).await;
+    let out = w.b.ok("POST", &format!("{path}/reissue"), Some(json!({}))).await;
+    let copy = out["draft"]["id"].as_str().unwrap();
+    w.b.ok("POST", &format!("{}/invoices/{copy}/issue", w.base), None).await;
+    assert_eq!(boxed(&w.period("2026-01").await, "3").1, d("50"));
+    let today = fiscenvo::invoices::today().to_string();
+    if !today.starts_with("2026-01") {
+        assert_eq!(boxed(&w.period(&today[..7]).await, "3").1, d("0"));
+    }
+    let bs = w.b.ok("GET", &format!("{}/ledger/reports/balance-sheet?as_of={today}", w.base), None).await;
+    assert_eq!(line(&bs["liabilities"], "2150"), d("50"));
+    let item = w.b.ok("GET", &format!("{}/items/{}", w.base, w.energy), None).await;
+    assert_eq!(num(&item["stock"]["on_hand"]), d("90"));
+}

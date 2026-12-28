@@ -1288,7 +1288,7 @@ It creates no draft or stock movement in that case.
 
 The copy of a sales order's invoice bills the order in its place ([SALES-ORDERS.md](SALES-ORDERS.md#how-it-works)). Goods that
 left on a delivery note stay with the customer: the reason is then `DL8.61.1.C` by default, and `A` or `D`, which bring goods
-back, are refused (`422 reason_code: invalid`). Goods the invoice took out of stock itself leave again with the copy, so
+back, are refused (`422 reason_code: invalid`). The copy bills the goods the invoice took out of stock itself, so
 their credit note must bring them back (`A` or `D`, else `422 reason_code: invalid`). An invoice with both kinds is not
 re-issued in one step (`409 mixed_goods`): credit the delivered goods with reason `C` and the others with reason `A`, then
 bill both again. The copy of a subscription's invoice stands for its period: a later change of
@@ -1296,18 +1296,30 @@ plan credits the copy.
 
 An e-invoice the buyer has is corrected by a credit note (MD 243/2025 Art. 6(2)(d) for administrative or numerical
 errors). **Credit and re-issue** (`POST …/reissue`) does both steps: a credit note for the whole invoice, issued at
-once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew, so goods come back to
-stock with the credit note and leave again with the new invoice), which settles what is still owed on it; and a
+once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and invoiced anew), which settles what is still owed on it; and a
 draft copy dated today, to correct and issue. The copy keeps the invoice's date of supply (Executive Regulation Art.
 59(1)(f)) and its rate while that day lies in the VAT return of today: its VAT and revenue then count on that day, those of
 the credit note on the day it is issued. When the day belongs to an earlier VAT return, or a return with it is approved or the
 books are closed over it, the copy states no date of
-supply and says which one it left off (`supply_dropped`); goods whose release day is closed leave stock again today. The
+supply and says which one it left off (`supply_dropped`); its exchange rate stays that of the supply (VAT Law Art. 69), so a
+paper correction moves no dirham. Without a filing calendar each month counts as a return of its own.
+Such a copy counts wholly on its own date, as the credit note does: a service period it states is for the reader, and the
+replaced invoice keeps the revenue of that period. It is no summary invoice, which must state its date of supply. The
 copy is not counted as issued late for a supply the first invoice declared: its deadline runs from its own date. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once: it is
 marked before its credit note is issued, so when the mark cannot be saved (the invoice kept changing meanwhile,
 `409 invoice_changed`) nothing is issued and a retry never credits it twice. Where
 the member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)) it is refused (`409
 approval_required`): the credit note is then made and issued for approval on its own.
+
+**The goods of a copy.** A copy issued with the goods its credit note takes back (the same items, quantities, batches and serial
+numbers, at the same location; prices, bins and services do not matter) is a correction on paper. The first dispatch stands, at
+its day and cost: neither the credit note nor the copy moves stock, cost of sales or Excise Tax (`moves_goods: false`, and
+`dispatched_by` names the invoice that sent the goods). Goods returned later with a credit note of the copy come back at the
+cost of that dispatch, and a project bears the cost when the copy's lines name it; tracking dimensions stay those of the first
+invoice. Until the copy is issued, or when it is discarded, the credit note's goods are back in stock. Other goods come back with
+the credit note and leave with the copy, on its date of supply, or today where that day is closed. The credit note also keeps its
+return when its own day has closed, or a Corporate Tax return with it was approved, before the copy is issued: the same goods then
+leave again with the copy, from the day they came back, and no Excise Tax is due a second time.
 
 **A payment of the invoice it replaces** fits the new one on the day the money came, also before the new invoice's date:
 undo the bank match (or delete the payment) on the old invoice and match or enter it on the new one. The old invoice

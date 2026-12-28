@@ -467,7 +467,7 @@ struct Back {
 }
 
 /// The order documents were issued in.
-fn issued_in_order(s: &Stored) -> (OffsetDateTime, OffsetDateTime, Uuid) {
+pub(crate) fn issued_in_order(s: &Stored) -> (OffsetDateTime, OffsetDateTime, Uuid) {
     (moment(&s.doc.issued_at).unwrap_or(s.created_at), s.created_at, s.id)
 }
 

@@ -1824,6 +1824,9 @@ async fn import_backup(
         for p in &mut doc.payments {
             p.applied_with = p.applied_with.map(remap);
         }
+        for id in [&mut doc.replaces, &mut doc.reissued_as, &mut doc.dispatched_by].into_iter().flatten() {
+            *id = remap(*id);
+        }
         for refund in &mut doc.online_refunds {
             refund.credit_note_id = refund.credit_note_id.map(remap);
         }

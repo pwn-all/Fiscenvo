@@ -722,6 +722,10 @@ pub struct MovementData {
     /// Taken back (`take_back`), set by the server: it moves no stock and only the item's history shows it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub taken_back: Option<TakenBack>,
+    /// The entry this one took the place of (the first of several), kept by the server: a count approved since counted its
+    /// units (`ensure_uncounted`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub first: Option<Uuid>,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
@@ -2384,6 +2388,7 @@ async fn taken_back(
     invoices: &[invoices::Stored],
 ) -> AppResult<HashMap<Uuid, HashMap<Uuid, Vec<(Uuid, Decimal)>>>> {
     let by_id: HashMap<Uuid, &invoices::Stored> = invoices.iter().map(|s| (s.id, s)).collect();
+    let sent = invoices::dispatches(invoices);
     let mut credits = Vec::new();
     for s in invoices.iter().filter(|s| s.issued() && stock_effect(s).is_some_and(|e| e.0 == EventKind::Return)) {
         let Some(note) = &s.doc.input.credit_note else { continue };
@@ -2406,7 +2411,7 @@ async fn taken_back(
                 let own = sale.doc.input.lines.iter().filter(|x| x.item_id == Some(item) && x.order_line.is_none());
                 let own: Decimal = own.map(|x| x.quantity).sum();
                 if own > Decimal::ZERO {
-                    from.push((sale.id, own));
+                    from.push((sent.get(&sale.id).copied().unwrap_or(sale.id), own));
                 }
                 from.extend(delivered.get(&(sale.id, item)).into_iter().flatten().copied());
             }
@@ -2686,6 +2691,14 @@ pub(crate) async fn bill_effects(
     Ok(out)
 }
 
+/// Where a purchase's effects differ (`before`, `after`): the first day a receipt's price does, and the days of entries.
+fn effect_days(before: &[BillEffect], after: &[BillEffect]) -> (Option<Date>, Vec<Date>) {
+    let gone = before.iter().filter(|e| !after.contains(e));
+    let new = after.iter().filter(|e| !before.contains(e));
+    let (prices, entries): (Vec<_>, Vec<_>) = gone.chain(new).partition(|e| e.0.is_none());
+    (prices.iter().map(|e| e.1).min(), entries.iter().map(|e| e.1).collect())
+}
+
 /// `409 period_locked` when a change of a purchase (its `bill_effects` before and after) would move a closed period: a
 /// receipt's price changes every later cost of sales, a clearing entry only its own day.
 pub(crate) async fn ensure_effects_open(
@@ -2694,13 +2707,11 @@ pub(crate) async fn ensure_effects_open(
     before: &[BillEffect],
     after: &[BillEffect],
 ) -> AppResult<()> {
-    let gone = before.iter().filter(|e| !after.contains(e));
-    let new = after.iter().filter(|e| !before.contains(e));
-    let (prices, entries): (Vec<_>, Vec<_>) = gone.chain(new).partition(|e| e.0.is_none());
-    if let Some(first) = prices.iter().map(|e| e.1).min() {
+    let (first, days) = effect_days(before, after);
+    if let Some(first) = first {
         ensure_after_locked(st, ctx, first).await?;
     }
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, entries.iter().map(|e| e.1)).await
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
 }
 
 /// What goods received at their own rate (`MovementData::exchange_rate`) are owed for in their order's currency, on the
@@ -2928,17 +2939,36 @@ async fn record_in(
     } else {
         resolve_lots(st, ctx, &mut *tx, item, &mut m, "lots", instead).await?;
     }
+    m.first = instead.map(|old| old.data.first.unwrap_or(old.id));
     if let Some(expense) = m.expense_id {
-        let amount = round2(m.quantity * m.unit_cost.unwrap_or_default());
-        crate::assembly::reserve_cost(st, ctx, &mut *tx, expense, amount, "expense_id").await?;
-        // Store new manual links the same way as purchase-order allocations.
-        m.receipt_bills = m.shares();
+        if let Some(link) = instead.and_then(|old| kept_link(&old.data, &m)) {
+            m.receipt_bills = vec![link];
+        } else {
+            let amount = round2(m.quantity * m.unit_cost.unwrap_or_default());
+            crate::assembly::reserve_cost(st, ctx, &mut *tx, expense, amount, "expense_id").await?;
+            // Store new manual links the same way as purchase-order allocations.
+            m.receipt_bills = m.shares();
+        }
         m.expense_id = None;
     }
     let id = insert_movement(&mut *tx, ctx, item.id, &m).await?;
     ctx.audit_tx(tx, "stock.movement_recorded", json!({ "item_id": item.id, "movement_id": id, "kind": m.kind }))
         .await?;
     Ok(StoredMovement { id, item_id: item.id, data: m })
+}
+
+/// What pays receipt `old` once `new` takes its place with the same purchase, the same price typed and no more units: they
+/// go on costing what that purchase charges for them.
+fn kept_link(old: &MovementData, new: &MovementData) -> Option<ReceiptBill> {
+    let [link] = &old.receipt_bills[..] else { return None };
+    let fewer = old.quantity - new.quantity;
+    let same = Some(link.expense_id) == new.expense_id && old.unit_cost == new.unit_cost;
+    (same && fewer >= Decimal::ZERO && link.quantity == old.quantity).then(|| ReceiptBill {
+        quantity: new.quantity,
+        amount: new.worth(),
+        billed: link.billed.map(|(through, of)| (through - fewer, of)),
+        ..link.clone()
+    })
 }
 
 /// The documents stored movements belong to: the order whose goods came in, the count that found the difference.
@@ -3035,7 +3065,11 @@ pub async fn take_back(
     let old = own_movement(st, ctx, item, id).await?;
     ensure_takeable(st, ctx, std::slice::from_ref(&old)).await?;
     let replacement = match replacement {
-        Some(m) => Some(checked_movement(st, ctx, item, m).await?),
+        Some(m) => {
+            let m = checked_movement(st, ctx, item, m).await?;
+            ensure_takeable(st, ctx, &[StoredMovement { id, item_id: item.id, data: m.clone() }]).await?;
+            Some(m)
+        }
         None => None,
     };
     let mut tx = ctx.begin(&st.db).await?;
@@ -3088,7 +3122,8 @@ pub(crate) async fn ensure_takeable(st: &AppState, ctx: &CompanyCtx, list: &[Sto
             e => e,
         })?;
         crate::excise::ensure_open(st, ctx, day, &[m.item_id]).await?;
-        crate::filings::ensure_ct_open(st, ctx, day).await?;
+        // Every later sale costs something else then.
+        crate::filings::ensure_ct_open(st, ctx, &[(day, Date::MAX)]).await?;
     }
     Ok(())
 }
@@ -3135,8 +3170,9 @@ pub(crate) async fn store_taken_back(
         // The part of a receipt that never came is worth its quantity at the receipt's price.
         back.value = history.find(|a| a.source_id == m.id && a.kind == kind).map_or(worth, |a| a.value - a.variance);
     }
+    let will = valuations_with(st, ctx, &items, None, edits).await?;
+    ensure_uncounted(st, ctx, old, &was, &will).await?;
     if old.iter().any(|m| m.data.lots.iter().any(|l| l.lot.is_some())) {
-        let will = valuations_with(st, ctx, &items, None, edits).await?;
         let none = Valuation::default();
         for m in old {
             let serial = items.iter().any(|i| i.id == m.item_id && i.data.tracking == "serial");
@@ -3158,6 +3194,48 @@ pub(crate) async fn store_taken_back(
         if m.data.taken_back.is_some() {
             let details = json!({ "item_id": m.item_id, "movement_id": id, "kind": m.data.kind });
             ctx.audit_tx(&mut *tx, "stock.movement_taken_back", details).await?;
+        }
+    }
+    Ok(())
+}
+
+/// `409` when an approved stock count counted units of `old`, entered before it: without them (`will`; `was`: with them) the
+/// books held something else at a place it counted, and the difference it booked would be wrong.
+async fn ensure_uncounted(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    old: &[StoredMovement],
+    was: &HashMap<Uuid, Valuation>,
+    will: &HashMap<Uuid, Valuation>,
+) -> AppResult<()> {
+    let counts = inventory::load_all::<inventory::CountDoc>(st, ctx, inventory::COUNTS, None).await?;
+    for c in counts.iter().filter(|c| c.status == "approved") {
+        let Some(day) = v::parse_date(&c.doc.date) else { continue };
+        let approved = v::version(&c.doc.approved_at)?.map(|at| at.unix_timestamp_nanos() / 1_000_000);
+        // An entry has the millisecond it was made in its id (UUID version 7).
+        let before = |m: &StoredMovement| {
+            let made = m.data.first.unwrap_or(m.id).get_timestamp().map(|t| t.to_unix());
+            let made = made.map(|(secs, nanos)| i128::from(secs) * 1000 + i128::from(nanos) / 1_000_000);
+            made.zip(approved).is_none_or(|(made, approved)| made <= approved)
+        };
+        for m in old.iter().filter(|m| before(m)) {
+            let held = |of: &HashMap<Uuid, Valuation>| {
+                of.get(&m.item_id).map(|v| crate::lots::held_at(v, c.doc.location_id, day)).unwrap_or_default()
+            };
+            let (was, will) = (held(was), held(will));
+            let moved = |l: &inventory::CountLine| {
+                let place = (l.bin.clone(), l.lot.clone());
+                let at = |of: &BTreeMap<crate::lots::Key, Decimal>| of.get(&place).copied().unwrap_or_default();
+                l.item_id == m.item_id && l.counted.is_some() && at(&was) != at(&will)
+            };
+            if c.doc.lines.iter().any(moved) {
+                let message = format!(
+                    "A stock count approved since has counted these units, so only their price can change; correct the \
+                     quantity with an adjustment today: {}",
+                    c.number
+                );
+                return Err(AppError::conflict("stock_counted", message));
+            }
         }
     }
     Ok(())
@@ -3199,6 +3277,9 @@ pub async fn link_bill(st: &AppState, ctx: &CompanyCtx, item: &Item, id: Uuid, e
     save_movement(&mut tx, ctx, id, &m).await?;
     let after = bill_effects(&mut tx, ctx, &bill).await?;
     ensure_effects_open(st, ctx, &before, &after).await?;
+    let (first, days) = effect_days(&before, &after);
+    let days = days.into_iter().map(|d| (d, d)).chain(first.map(|d| (d, Date::MAX)));
+    crate::filings::ensure_ct_open(st, ctx, &Vec::from_iter(days)).await?;
     let details = json!({ "item_id": item.id, "movement_id": id, "expense_id": expense });
     ctx.audit_tx(&mut tx, "stock.movement_billed", details).await?;
     tx.commit().await?;
@@ -3232,6 +3313,21 @@ pub(crate) async fn ensure_after_locked(st: &AppState, ctx: &CompanyCtx, date: D
     Ok(())
 }
 
+/// Whether what moved `items` on `day` may still change: the books are open from then on, no excise return of theirs is filed
+/// and no Corporate Tax return with those days is approved.
+pub(crate) async fn may_change(st: &AppState, ctx: &CompanyCtx, day: &str, items: &[Uuid]) -> AppResult<bool> {
+    let Some(day) = v::parse_date(day) else { return Ok(false) };
+    let open = async {
+        ensure_after_locked(st, ctx, day).await?;
+        crate::excise::ensure_open(st, ctx, day, items).await?;
+        crate::filings::ensure_ct_open(st, ctx, &[(day, Date::MAX)]).await
+    };
+    match open.await {
+        Err(AppError::Api { code: "period_locked" | "ct_return_approved", .. }) => Ok(false),
+        done => done.map(|()| true),
+    }
+}
+
 /// The checks of `record_movement`, for a caller that inserts on its own transaction (`insert_movement`).
 pub async fn checked_movement(
     st: &AppState,
@@ -3242,7 +3338,7 @@ pub async fn checked_movement(
     ctx.require(Role::Accountant)?;
     m.receipt_bills.clear();
     m.written_to = None;
-    (m.exchange_rate, m.foreign, m.taken_back) = (None, None, None);
+    (m.exchange_rate, m.foreign, m.taken_back, m.first) = (None, None, None, None);
     if !item.data.track_stock {
         return Err(AppError::conflict("stock_not_tracked", "Turn on stock tracking for this item first"));
     }
@@ -3357,6 +3453,11 @@ pub(crate) async fn follow_bill(
     let (parts, after) = (now.data.parts(), next.data.parts());
     let kept = crate::purchasing::kept_lines(&parts, &after);
     let costs: Vec<Decimal> = (0..parts.len()).map(|i| ledger::part_cost(&now.data, i)).collect();
+    // A line of another cost account or other dimensions is no other line of the receipt's goods.
+    let alike = |a: usize, b: usize| {
+        let of = |i: usize| parts.get(i).map(|p| (p.cost_account(), &p.dims));
+        of(a) == of(b)
+    };
     let changed = |i: usize| kept[i].is_some_and(|to| ledger::part_cost(&next.data, to) != costs[i]);
     if !(0..parts.len()).any(changed) {
         return Ok(());
@@ -3367,7 +3468,7 @@ pub(crate) async fn follow_bill(
     if links.is_empty() || crate::purchasing::order_for_bill(&mut *db, ctx, now.id, None).await?.is_some() {
         return Ok(());
     }
-    for (receipts, part) in whole_lines(&links, now.id, &costs) {
+    for (receipts, part) in whole_lines(&links, now.id, &costs, &alike) {
         if !changed(part) {
             continue;
         }
@@ -3386,33 +3487,38 @@ pub(crate) async fn follow_bill(
 }
 
 /// The receipts (their places in `links`) of one item at one price that together cost what exactly one line of `bill`
-/// does (`costs`), with that line. A price typed to four decimals can miss it by its rounding.
-fn whole_lines(links: &[StoredMovement], bill: Uuid, costs: &[Decimal]) -> Vec<(Vec<usize>, usize)> {
+/// does (`costs`), with that line: one of the cost account and dimensions they are cleared from (`alike`). A price typed to
+/// four decimals can miss it by its rounding.
+fn whole_lines(
+    links: &[StoredMovement],
+    bill: Uuid,
+    costs: &[Decimal],
+    alike: &dyn Fn(usize, usize) -> bool,
+) -> Vec<(Vec<usize>, usize)> {
     let mut taken = BTreeSet::new();
-    let mut groups: BTreeMap<(Uuid, Option<Decimal>), (Vec<usize>, Decimal, Decimal)> = BTreeMap::new();
+    let mut groups: BTreeMap<(Uuid, Option<Decimal>, usize), (Vec<usize>, Decimal, Decimal)> = BTreeMap::new();
     for (i, m) in links.iter().enumerate() {
         let share = m.data.receipt_bills.iter().find(|b| b.expense_id == bill);
         match share {
             Some(b) if b.billed.is_some() => _ = taken.insert(b.part),
             Some(b) => {
-                let g = groups.entry((m.item_id, m.data.unit_cost)).or_default();
+                let g = groups.entry((m.item_id, m.data.unit_cost, b.part)).or_default();
                 g.0.push(i);
                 (g.1, g.2) = (g.1 + b.amount, g.2 + m.data.quantity);
             }
             None => {}
         }
     }
-    let fits = |(_, amount, units): &(Vec<usize>, Decimal, Decimal), cost: Decimal| {
-        cost > Decimal::ZERO && (*amount - cost).abs() <= *units * Decimal::new(5, 5)
-    };
-    let lines = |g: &(Vec<usize>, Decimal, Decimal)| -> Vec<usize> {
-        (0..costs.len()).filter(|i| fits(g, costs[*i])).collect()
+    let fits = |part: usize, (_, amount, units): &(Vec<usize>, Decimal, Decimal), line: usize| {
+        let cost = costs[line];
+        cost > Decimal::ZERO && alike(part, line) && (*amount - cost).abs() <= *units * Decimal::new(5, 5)
     };
     let mut out = Vec::new();
     for (k, g) in &groups {
-        if let [line] = lines(g)[..]
+        let lines: Vec<usize> = (0..costs.len()).filter(|i| fits(k.2, g, *i)).collect();
+        if let [line] = lines[..]
             && !taken.contains(&line)
-            && !groups.iter().any(|(other, x)| other != k && fits(x, costs[line]))
+            && !groups.iter().any(|(other, x)| other != k && fits(other.2, x, line))
         {
             out.push((g.0.clone(), line));
         }
@@ -4232,7 +4338,8 @@ mod tests {
             StoredMovement { id: Uuid::now_v7(), item_id, data }
         };
         let lines = |links: &[StoredMovement], costs: &[&str]| {
-            let mut found = whole_lines(links, bill, &costs.iter().map(|c| d(c)).collect::<Vec<_>>());
+            let costs: Vec<Decimal> = costs.iter().map(|c| d(c)).collect();
+            let mut found = whole_lines(links, bill, &costs, &|_, _| true);
             found.sort();
             found
         };
@@ -4254,6 +4361,10 @@ mod tests {
         tied[0].data.receipt_bills[0].billed = Some((d("10"), d("10")));
         tied[0].data.receipt_bills[0].part = 1;
         assert_eq!(lines(&tied, &["600", "400"]), [], "line 1 is the lamps'");
+        // One lamp of ten on a bill of 1,000 for lamps and 100 of office services in another account.
+        let one = [receipt(lamp, "1", "100")];
+        assert_eq!(lines(&one, &["1000", "100"]), [(vec![0], 1)], "the same account");
+        assert_eq!(whole_lines(&one, bill, &[d("1000"), d("100")], &|a, b| a == b), [], "another account");
     }
 
     #[test]

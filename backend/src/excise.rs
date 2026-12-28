@@ -576,8 +576,9 @@ fn replay_layers(
     invoices: &[Stored],
     (raised, raised_from): (&[Raised], Option<Date>),
 ) {
-    let returns: HashMap<_, _> =
-        invoices.iter().filter_map(|s| Some((s.id, s.doc.input.credit_note.as_ref()?))).collect();
+    let returns: HashMap<Uuid, &Stored> =
+        invoices.iter().filter(|s| s.doc.input.credit_note.is_some()).map(|s| (s.id, s)).collect();
+    let sent = invoices::dispatches(invoices);
     let mut stock: HashMap<(Uuid, Place), Vec<PaidLayer>> = HashMap::new();
     events.sort_by_key(|e| {
         let rank = if !locations {
@@ -638,9 +639,8 @@ fn replay_layers(
             if e.kind == "return" {
                 // A credit may name several invoices. Take their unreturned units in reference order.
                 if let Some(note) = returns.get(&e.source_id) {
-                    for id in
-                        note.original_invoice_id.into_iter().chain(note.references.iter().filter_map(|r| r.invoice_id))
-                    {
+                    for id in invoices::credits::references(note) {
+                        let id = sent.get(&id).copied().unwrap_or(id);
                         if let Some(pool) = stock.get_mut(&(e.item_id, Place::Sold(id))) {
                             take_layers(pool, &lot, &mut qty, &mut e.paid);
                         }
@@ -914,7 +914,8 @@ pub fn moves_goods(s: &Stored) -> bool {
 /// zone stay suspended (Law Art. 12–13), duty-paid UAE sales owe nothing more, and credit notes change
 /// nothing (see the return's checks).
 pub fn invoice_kind(b: &Books, s: &Stored) -> Option<&'static str> {
-    if s.kind != "invoice" || !moves_goods(s) {
+    // Goods billed again on a copy were released, or exported, once (`InvoiceDoc::dispatched_by`).
+    if s.kind != "invoice" || !moves_goods(s) || s.doc.dispatched_by.is_some() {
         return None;
     }
     let zone = b.zone(s.doc.input.location_id.unwrap_or(b.main())).is_some();
@@ -1832,6 +1833,7 @@ pub async fn figures(
             .iter()
             .filter(|s| {
                 s.kind == "invoice"
+                    && s.doc.dispatched_by.is_none()
                     && destination(&b, s).is_some()
                     && in_period(invoices::stock_day(s))
                     && has_excise(s)

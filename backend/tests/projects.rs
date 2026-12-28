@@ -938,3 +938,33 @@ async fn a_timesheet_cell_is_changed_only_as_it_was_shown() {
     let found = ceo.ok("GET", &path, None).await;
     assert_eq!((&found["project_id"], found["project_name"].as_str()), (&json!(other), Some("Office")));
 }
+
+/// Ten tiles at 40 sold for 500 to project A, invoiced again to project B with a credit note between: B has the sale and its
+/// cost, A neither, and the tiles left once.
+#[tokio::test]
+async fn a_re_issued_invoice_takes_the_cost_of_its_goods_along() {
+    let Some((_, _db, mut ceo, base, customer)) = setup().await else { return };
+    let a = hourly(&mut ceo, &base, &customer, "Bathroom", "200").await;
+    let b = hourly(&mut ceo, &base, &customer, "Kitchen", "200").await;
+    let tiles = json!({ "name": "Tiles", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721",
+                        "track_stock": true });
+    let tiles = ceo.ok("POST", &format!("{base}/items"), Some(tiles)).await["id"].as_str().unwrap().to_string();
+    let receipt = json!({ "kind": "receipt", "date": "2026-10-01", "quantity": "10", "unit_cost": "40" });
+    ceo.ok("POST", &format!("{base}/items/{tiles}/movements"), Some(receipt)).await;
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-10-10", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "project_id": a, "item_id": tiles,
+        "description": "Tiles", "item_type": "G", "hs_code": "690721", "quantity": "10", "unit_code": "H87",
+        "unit_price": "50", "tax_category": "S" }] });
+    let invoices = format!("{base}/invoices");
+    let sale = ceo.ok("POST", &invoices, Some(sale)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{invoices}/{sale}/issue"), None).await;
+    let mut copy = ceo.ok("POST", &format!("{invoices}/{sale}/reissue"), Some(json!({}))).await["draft"].clone();
+    copy["lines"][0]["project_id"] = json!(b);
+    let url = format!("{invoices}/{}", copy["id"].as_str().unwrap());
+    ceo.ok("PUT", &url, Some(copy)).await;
+    ceo.ok("POST", &format!("{url}/issue"), None).await;
+    for (project, revenue, cost) in [(&a, 0, 0), (&b, 500, 400)] {
+        let f = ceo.ok("GET", &format!("{base}/projects/{project}"), None).await["figures"].clone();
+        assert_eq!((dec(&f["revenue"]), dec(&f["stock_cost"])), (revenue.into(), cost.into()), "{f}");
+    }
+}

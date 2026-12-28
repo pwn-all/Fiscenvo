@@ -3616,10 +3616,21 @@ pub(crate) async fn move_openings(
 ) -> AppResult<usize> {
     let all = load_journals(st, ctx).await?;
     let reversed: std::collections::HashSet<Uuid> = all.iter().filter_map(|j| j.data.reverses).collect();
+    let requests = crate::approvals::latest(st, ctx, &["journal"]).await?;
+    let mut waiting = all_journals(&mut *tx, ctx).await?;
+    waiting.retain(|j| requests.get(&j.id).is_some_and(|r| r.status == "pending"));
     let day = from.to_string();
     let openings = all.iter().filter(|j| j.data.date == day && j.data.reverses.is_none() && !reversed.contains(&j.id));
     let mut n = 0;
     for j in openings {
+        // Approved later, it would reverse this journal a second time.
+        if waiting.iter().any(|w| w.data.reverses == Some(j.id)) {
+            let name = j.data.reference.as_deref().filter(|r| !r.trim().is_empty()).unwrap_or(&j.data.memo);
+            return Err(AppError::conflict(
+                "cutover_reversal",
+                format!("A reversal of this opening journal waits for approval; approve or reject it first: {name}"),
+            ));
+        }
         let copy = JournalData { date: to.to_string(), ..j.data.clone() };
         for data in [reversal_of(j, day.clone()), copy] {
             let id = Uuid::now_v7();

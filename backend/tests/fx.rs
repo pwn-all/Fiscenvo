@@ -332,7 +332,7 @@ async fn exchange_rates() {
     let supplied = old["supply_date"].as_str().or(old["issue_date"].as_str());
     let draft = &replacement["draft"];
     assert_eq!((draft["supply_date"].as_str(), draft["supply_dropped"].as_str()), (None, supplied), "{draft}");
-    assert_eq!(replacement["draft"]["exchange_rate"], "0.03");
+    assert_eq!(draft["exchange_rate"], "0.03");
     let mut ahead = invoice(Some("0.0266"));
     ahead["currency"] = json!("ISK");
     ahead["issue_date"] = json!((today + time::Duration::days(30)).to_string());
