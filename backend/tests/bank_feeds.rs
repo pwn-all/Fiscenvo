@@ -1600,6 +1600,92 @@ async fn bank_notifications_between_statements() {
     assert_eq!(got.iter().filter(|l| l["amount"] == "-45.00").count(), 1);
 }
 
+/// The bank is connected again after its consent ran out: the feed starts five days before the last line it brought, so
+/// what the bank booked since on those days arrives, each line once. A line entered by hand ahead of today holds no feed
+/// back; lines of a statement file are never repeated.
+#[tokio::test]
+async fn a_bank_connected_again_brings_its_late_lines_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let (bridge_url, fake) = notify_bridge().await;
+    let mut cfg = test_config(url);
+    cfg.bank_bridge = Some(Bridge { url: bridge_url, token: TOKEN.into() });
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut b = Browser::new(&app);
+    b.register("Aisha", &format!("again-{run}@falcon.ae"), "correct horse battery staple").await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let made = b.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
+    let feeds = format!("{base}/bank-feeds");
+    let today = fiscenvo::invoices::today();
+    let day = |ago: i64| (today - time::Duration::days(ago)).to_string();
+    let account = async |b: &mut Browser, name: &str| {
+        let new = json!({ "name": name, "opening_balance": "1000", "opening_date": day(60) });
+        b.ok("POST", &format!("{base}/bank/accounts"), Some(new)).await["id"].as_str().unwrap().to_string()
+    };
+    // A new connection to the same bank, its account mapped: the feed's id and the date it starts from.
+    let connect = async |b: &mut Browser, acc: &str| {
+        let id = b.ok("POST", &feeds, Some(json!({ "provider": "notify" }))).await["id"].as_str().unwrap().to_string();
+        b.ok("POST", &format!("{feeds}/{id}/accounts"), None).await;
+        b.ok("PUT", &format!("{feeds}/{id}/mapping"), Some(json!({ "mapping": { "ext-aed": acc } }))).await;
+        id
+    };
+    let sync = async |b: &mut Browser, id: &str| {
+        let s = b.ok("POST", &format!("{feeds}/{id}/sync"), None).await;
+        s["accounts"][0]["imported"].as_u64().unwrap()
+    };
+    let amounts = async |b: &mut Browser, acc: &str| {
+        let v = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+        let mut out: Vec<String> =
+            v["items"].as_array().unwrap().iter().map(|l| l["amount"].as_str().unwrap().to_string()).collect();
+        out.sort();
+        out
+    };
+    let (a, z) = (booked("a", &day(8), "100.00", "RA"), booked("z", &day(1), "200.00", "RZ"));
+    let (late, same_day) = (booked("late", &day(2), "-40.00", "RL"), booked("c", &day(1), "5000.00", "RC"));
+
+    let main = account(&mut b, "Main").await;
+    fake.lock().unwrap().lines = vec![a.clone(), z.clone()];
+    let first = connect(&mut b, &main).await;
+    assert_eq!(sync(&mut b, &first).await, 2);
+    // Entered by hand ahead: it moves no start either.
+    let entry =
+        json!({ "date": (today + time::Duration::days(10)).to_string(), "amount": "-10.00", "description": "Ahead" });
+    b.ok("POST", &format!("{base}/bank/accounts/{main}/entries"), Some(entry.clone())).await;
+    fake.lock().unwrap().lines = vec![a.clone(), late.clone(), z.clone(), same_day.clone()];
+    let again = connect(&mut b, &main).await;
+    assert_eq!((sync(&mut b, &again).await, sync(&mut b, &again).await), (2, 0));
+    assert_eq!(amounts(&mut b, &main).await, ["-10.00", "-40.00", "100.00", "200.00", "5000.00"]);
+
+    let ahead = account(&mut b, "Entry ahead").await;
+    b.ok("POST", &format!("{base}/bank/accounts/{ahead}/entries"), Some(entry)).await;
+    let id = connect(&mut b, &ahead).await;
+    assert_eq!(sync(&mut b, &id).await, 4);
+
+    // Its last line came from a file: the feed takes over the day after it.
+    let filed = account(&mut b, "From a file").await;
+    let d = today - time::Duration::days(1);
+    let csv = format!(
+        "Transaction Date;Description;Ref No.;Debit;Credit;Running Balance\n{:02}/{:02}/{};FROM A STATEMENT;R1;;200.00;1200.00\n",
+        d.day(),
+        d.month() as u8,
+        d.year()
+    );
+    b.ok("POST", &format!("{base}/bank/accounts/{filed}/import"), Some(json!({ "content": csv }))).await;
+    let id = connect(&mut b, &filed).await;
+    assert_eq!(sync(&mut b, &id).await, 0);
+    assert_eq!(amounts(&mut b, &filed).await, ["200.00"]);
+}
+
 /// A statement's ids are the bank's postings, whatever order notifications and statements come in: two postings of the
 /// same reference and amount are two lines, one posting is one line, every line confirmed by the statement in the end
 /// (the bank giving a notification its statement line's id, or ids of their own; repeats; separate pulls).

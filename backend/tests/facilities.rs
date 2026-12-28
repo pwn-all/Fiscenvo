@@ -1351,6 +1351,37 @@ async fn a_variable_rate_early_payoff_takes_the_banks_interest() {
     assert_eq!(dec(ct["ct"]["interest"]["expense"].as_str().unwrap()), dec("240"), "{}", ct["ct"]["interest"]);
 }
 
+/// The bank charges less than a variable rate's schedule: 100 and 70 against 150 and 100. Each repayment settles what
+/// accrued to its day, so 2620 is zero and 7150 is what the bank charged: 100, then 170. A principal of 5,000 paid ahead
+/// on 10 February with no interest settles none. One of 5,000 on 20 February with 40 of the bank's interest takes them
+/// out of the 100 the instalment of 1 March accrues; that instalment, with 30, then leaves 170 in all.
+#[tokio::test]
+async fn a_variable_rate_that_fell_leaves_no_interest_accrued() {
+    let Some((_, _, mut ceo, base, acc)) = setup("rate-fell").await else { return };
+    let rows = [["2026-02-01", "10000", "150"], ["2026-03-01", "10000", "100"], ["2026-04-01", "10000", "50"]];
+    let loan = bank_loan(&mut ceo, &base, &acc, "30000", &rows, true).await;
+    let csv = "01/02/2026;LOAN INSTALMENT;I1;10,100.00;\n10/02/2026;PREPAYMENT;P0;5,000.00;\n\
+               20/02/2026;PREPAYMENT;P1;5,040.00;\n01/03/2026;LOAN INSTALMENT;I2;5,030.00;\n";
+    let lines = statement(&mut ceo, &base, &acc, csv).await;
+    let books =
+        async |b: &mut Browser, on: &str| (balance(b, &base, on, "2620").await, balance(b, &base, on, "7150").await);
+    let (status, t) = repay(&mut ceo, &base, &lines["I1"], &loan, Some("100"), false).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(
+        splits(&t),
+        [("2610".into(), dec("10000")), ("2620".into(), dec("150")), ("7150".into(), dec("-50"))].into()
+    );
+    assert_eq!(books(&mut ceo, "2026-02-01").await, (dec("0"), dec("100")));
+    let (status, t) = repay(&mut ceo, &base, &lines["P0"], &loan, Some("0"), false).await;
+    assert_eq!((status, splits(&t)), (StatusCode::OK, [("2610".into(), dec("5000"))].into()), "{t}");
+    let (status, t) = repay(&mut ceo, &base, &lines["P1"], &loan, Some("40"), false).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(splits(&t), [("2610".into(), dec("5000")), ("2620".into(), dec("40"))].into());
+    let (status, t) = repay(&mut ceo, &base, &lines["I2"], &loan, Some("30"), false).await;
+    assert_eq!(status, StatusCode::OK, "{t}");
+    assert_eq!(books(&mut ceo, "2026-03-01").await, (dec("0"), dec("170")));
+}
+
 /// Anything but the instalment the schedule asks next needs the bank's interest, on a fixed rate too: 452,500 on a
 /// variable-rate loan of 500,000 is its 252,500 instalment and 200,000 paid ahead, all of it principal but the 2,500 of
 /// interest; on a fixed-rate 10,100 with a small last instalment (10,000 + 200, then 100 + 1), 10,250 and 10,150 against

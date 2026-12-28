@@ -3586,3 +3586,17 @@ test('an e-invoice dated today keeps its date of supply, but for a continuous su
 	const rate = (flags: string, more = {}) => calendar.redatedRate({ ...inv(flags), exchange_rate: '4', ...more }, '2027-10-01');
 	assert.deepEqual([rate('00000000'), rate('00001000'), rate('00001000', { kind: 'credit_note' })], ['4', undefined, '4']);
 });
+
+test('a budget starts with a financial year as the tax settings have it', () => {
+	const none = { ct_year_end_month: 12 };
+	assert.deepEqual(calendar.financialYear('2026-12-28', none), ['2026-01-01', '2026-12-31']);
+	assert.deepEqual(calendar.financialYear('2026-02-28', { ct_year_end_month: 2 }), ['2025-03-01', '2026-02-28']);
+	assert.deepEqual(calendar.budgetStarts('2026-12-28', none), ['2025-01-01', '2026-01-01', '2027-01-01']);
+	// A first Tax Period of 16 months, and a year end moved from December to June.
+	const first = { ...none, ct_first_period_start: '2026-09-01', ct_first_period_end: '2027-12-31' };
+	assert.deepEqual(calendar.financialYear('2027-03-31', first), ['2026-09-01', '2027-12-31']);
+	assert.deepEqual(calendar.budgetStarts('2026-12-28', first), ['2026-01-01', '2026-09-01', '2027-01-01', '2028-01-01']);
+	const moved = { ct_year_end_month: 6, ct_transitions: [{ start: '2026-01-01', end: '2026-06-30' }] };
+	const start = (day: string) => calendar.financialYear(day, moved)[0];
+	assert.deepEqual(['2025-12-31', '2026-06-30', '2026-07-01'].map(start), ['2025-01-01', '2026-01-01', '2026-07-01']);
+});

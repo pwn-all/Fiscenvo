@@ -6,6 +6,7 @@
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
+	import { budgetStarts, financialYear } from '#lib/dates.ts';
 	import { date, money, monthLabel, today } from '#lib/format.ts';
 	import { decimalInput, spreadAnnual, sumAmounts } from '#lib/calc.ts';
 	import { accountName, toCsv, type Account, type Basis, type PlGroup } from '#lib/ledger.ts';
@@ -26,7 +27,7 @@
 	let basis = $state<Basis>(untrack(() => defaultBasis));
 	let report = $state<BudgetReport | null>(null);
 	let error = $state('');
-	let yearEnd = $state(12);
+	let tax = $state<Pick<TaxSettings, 'ct_year_end_month' | 'ct_first_period_start' | 'ct_first_period_end' | 'ct_transitions'>>({ ct_year_end_month: 12 });
 
 	const budget = $derived(budgets?.find((b) => b.id === selected) ?? null);
 	const plAccounts = $derived(accounts.filter((a) => a.type === 'income' || a.type === 'expense'));
@@ -37,19 +38,14 @@
 		return `${Number(start.slice(0, 4)) + Math.floor(m / 12)}-${String((m % 12) + 1).padStart(2, '0')}`;
 	}
 	const monthName = (start: string, i: number) => `${monthLabel(ym(start, i))} ${ym(start, i).slice(0, 4)}`;
-	function yearStart(d: string, end: number): string {
-		const first = (end % 12) + 1;
-		const y = Number(d.slice(0, 4)) - (Number(d.slice(5, 7)) >= first ? 0 : 1);
-		return `${y}-${String(first).padStart(2, '0')}-01`;
-	}
 
 	async function loadList() {
 		try {
-			const [list, tax] = await Promise.all([get<Budget[]>(`/api/companies/${cid}/budgets`), get<TaxSettings>(`/api/companies/${cid}/tax-settings`).catch(() => null)]);
-			if (tax) yearEnd = tax.ct_year_end_month;
+			const [list, settings] = await Promise.all([get<Budget[]>(`/api/companies/${cid}/budgets`), get<TaxSettings>(`/api/companies/${cid}/tax-settings`).catch(() => null)]);
+			if (settings) tax = settings;
 			budgets = list;
 			if (!list.some((b) => b.id === selected)) {
-				const current = yearStart(today(), yearEnd);
+				const current = financialYear(today(), tax)[0];
 				selected = (list.find((b) => b.is_default && b.start === current) ?? list.find((b) => b.is_default) ?? list[0])?.id ?? '';
 			}
 		} catch (e) {
@@ -89,18 +85,12 @@
 	const valueName = (id: string | null | undefined) => dims.flatMap((d) => d.values.map((v) => ({ id: v.id, label: `${d.name} · ${v.name}` }))).find((v) => v.id === id)?.label;
 	let createErrs = $state<Record<string, string>>({});
 	function openCreate() {
-		const start = yearStart(today(), yearEnd);
+		const start = financialYear(today(), tax)[0];
 		draft = { name: `${t('lg.tab.budgets')} ${start.slice(0, 4)}`, start, mode: 'actuals', percent: '0', is_default: true, value_id: '' };
 		createErrs = {};
 		creating = true;
 	}
-	const yearChoices = $derived.by(() => {
-		const current = yearStart(today(), yearEnd);
-		return [-1, 0, 1].map((n) => {
-			const start = `${Number(current.slice(0, 4)) + n}${current.slice(4)}`;
-			return { value: start, label: date(start) };
-		});
-	});
+	const yearChoices = $derived(budgetStarts(today(), tax).map((start) => ({ value: start, label: date(start) })));
 	let busy = $state(false);
 	async function create(e: SubmitEvent) {
 		e.preventDefault();

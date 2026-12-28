@@ -130,7 +130,8 @@ struct FeedData {
     /// Bank account id at the bank → latest booking date received.
     synced_to: BTreeMap<String, String>,
     /// Bank account id at the bank → first booking date the feed brings: the day after the last line the
-    /// mapped account already had (from statement files), so the feed never repeats them.
+    /// mapped account already had (from statement files), so the feed never repeats them; a few days before that line
+    /// once the first sync finds that this feed brought it.
     handover: BTreeMap<String, String>,
     /// Bank account id at the bank → an unfinished fetch (page cap reached): resumed by the next sync
     /// before the checkpoint moves.
@@ -746,19 +747,21 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
             );
             continue; // its checkpoint is untouched: the next sync starts there
         }
-        let handover = f.data.handover.get(&ext).and_then(|d| date(d));
+        let mut handover = f.data.handover.get(&ext).and_then(|d| date(d));
         let resume = f.data.resume.get(&ext).cloned();
+        let synced = f.data.synced_to.get(&ext).and_then(|d| date(d));
+        // Not synced since it was mapped: the day of the last line the account had then.
+        let last_had = handover
+            .filter(|_| synced.is_none() && resume.is_none())
+            .map(|h| h.saturating_sub(time::Duration::days(1)));
         let (from, to, mut cursor) = match resume.as_ref().and_then(|r| Some((date(&r.from)?, date(&r.to)?, &r.cursor)))
         {
             Some((from, to, c)) => (from, to, Some(c.clone())),
             None => {
-                let from = f
-                    .data
-                    .synced_to
-                    .get(&ext)
-                    .and_then(|d| date(d))
+                let from = synced
                     .map_or(today - time::Duration::days(FIRST_SYNC_DAYS), |d| d - time::Duration::days(OVERLAP_DAYS));
-                (handover.map_or(from, |h| from.max(h)), today, None)
+                let start = last_had.map(|d| d.saturating_sub(time::Duration::days(OVERLAP_DAYS))).or(handover);
+                (start.map_or(from, |h| from.max(h)), today, None)
             }
         };
         let (mut lines, mut bad, mut latest) = (Vec::new(), 0, None::<Date>);
@@ -791,10 +794,19 @@ async fn sync_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Val
                 break;
             }
         }
+        // The last line the account had is this feed's (its bank connected again): what the bank booked late around that
+        // day is taken, and the lines already here are known by their keys.
+        let source = format!("{}:{ext}", f.provider);
+        if let Some(last) = last_had
+            && bank::fed_on(st, ctx, app, &source, &lines, last).await?
+        {
+            handover = Some(from);
+            f.data.handover.insert(ext.clone(), from.to_string());
+        }
         // Lines the account already had from statement files stay with them.
         lines.retain(|l| handover.is_none_or(|h| l.line.date >= h));
         let (imported, duplicates, skipped, mut issues) =
-            bank::feed_import(st, ctx, app, &format!("{}:{ext}", f.provider), &lines, false).await?;
+            bank::feed_import(st, ctx, app, &source, &lines, false).await?;
         imported_total += imported;
         if let Some(prev) = resume {
             issues.extend(prev.issues);

@@ -2039,6 +2039,9 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   With no difference, choose **Sign off**. The lines up to that date are locked until the owner reopens it
   (the reopening is in the audit log). Download it as PDF or Excel for your auditor. If someone is matching or undoing
   one of those lines at that moment, the sign-off asks you to try again.
+- **Connecting a bank again** (Bank → Bank feeds → **Reconnect**, when the consent has run out): map the same account.
+  The feed looks back five days before the last line it brought, so what the bank booked late arrives and nothing comes
+  twice. Entries you typed by hand do not stop the feed: remove those it brings again.
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
   as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
   wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
@@ -2057,7 +2060,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   repayment in **Find and match** of a variable-rate loan, or one that is not exactly the next scheduled instalment,
   type the **Interest in this repayment** from the bank statement. Interest rounded by the bank, up to AED 1.00 in all, stays in accrued interest and the next instalment is still
   suggested. A variable-rate instalment suggested on the line
-  has the same field beside **Accept**, and **Accept clear matches** leaves it to you), letters of credit with their margin, documents and settlement by
+  has the same field beside **Accept**, and **Accept clear matches** leaves it to you; when the bank charges less than the
+  schedule, the interest accrued beyond it is taken back that day), letters of credit with their margin, documents and settlement by
   payment or a trust receipt, guarantees issued (margin, commission, extension, release, invocation) or received, and
   the credit lines they use. Expiries and maturities within 30 days are in the bell. The **Commitments report** lists
   guarantees, undrawn credits and loans for the notes to the accounts, as they stood on the date you choose.
@@ -3369,6 +3373,9 @@ A period is closed in either of two ways:
   every date up to and including it is closed. Use it to close a month or a financial year, also inside
   a VAT quarter whose return is not filed yet, and also if the company is not registered for VAT. The
   date cannot be in the future. Closing further (a later date) needs an owner or admin, who confirms the date first.
+
+Reports, budgets and the close follow your financial year: a first Tax Period of up to 18 months entered in the tax
+settings is one year, and a change of the year end leaves the years you have closed as they were.
 
 **Accounting → Close** is the checklist for it: pick the last day of the period and Fiscenvo checks bank lines not
 reconciled, draft invoices, purchases waiting for approval and payroll runs not approved (these must be resolved),

@@ -62,9 +62,14 @@ Both or neither. With `DATA_RESIDENCY=ae` the bridge host must be listed in `RES
 1. For each mapped account, statements are requested from the last booking date received minus 5 days
    (the first sync: 90 days) to today, following `next_cursor` pages (at most 200 per sync).
    - **Handover.** When an app account is mapped, the feed starts the day after the last line already
-     in it (from statement files, for example; a line from the bank's notifications does not count, as
-     its statement still has to bring it): earlier lines are neither requested nor imported, as their
-     ids differ from the file's and would come in twice. The mapping shows this date as `from`.
+     in it (from statement files, for example): earlier lines are not imported, as their ids differ from
+     the file's and would come in twice. A line from the bank's notifications does not count, as its
+     statement still has to bring it, nor does a line entered by hand or dated after today: remove the
+     entries by hand the feed brings again. The mapping shows this date as `from`.
+   - **The same bank again.** The first sync asks for 5 days more. When it finds the account's last line
+     among the feed's own (a consent renewed, an account mapped again), the feed starts those 5 days
+     before it, so what the bank booked late arrives, and the lines already there are left out by their
+     `id` (test `a_bank_connected_again_brings_its_late_lines_once`).
    - **Remapping** an account (or unmapping it) forgets its progress; the next sync starts afresh
      with a new handover date.
    - **Page cap.** When the 200 pages run out, the sync keeps the period and the cursor reached and

@@ -1037,3 +1037,63 @@ async fn a_company_outside_vat_sells_a_fixed_asset_out_of_scope() {
         }
     }
 }
+
+/// A first financial year of 16 months, 1 September 2024 to 31 December 2025, as entered for Corporate Tax: the 100,000
+/// earned in 2024 are this year's at its end, as the profit and loss has them; the close looks at all of it and asks for
+/// 5% of it as statutory reserve. The year after begins on 1 January.
+#[tokio::test]
+async fn a_first_year_of_sixteen_months_is_one_year() {
+    let Some((_, mut b, base)) = falcon("long-year").await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2024-10-01", "ct_year_end_month": 12,
+        "ct_first_period_start": "2024-09-01", "ct_first_period_end": "2025-12-31" });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    journal(&mut b, &base, "2024-11-10", "1010", "7900", "100000").await;
+    journal(&mut b, &base, "2026-02-10", "1010", "7900", "30000").await;
+    let sheet = async |b: &mut Browser, on: &str| {
+        let s = b.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={on}"), None).await;
+        assert_balanced(&s);
+        [&s["prior_years_earnings"], &s["current_year_earnings"]].map(num)
+    };
+    assert_eq!(sheet(&mut b, "2025-12-31").await, [dec("0"), dec("100000")]);
+    assert_eq!(sheet(&mut b, "2026-03-31").await, [dec("100000"), dec("30000")]);
+    let year = b.ok("GET", &format!("{base}/ledger/reports/profit-and-loss?to=2025-12-31"), None).await;
+    assert_eq!((year["from"].as_str(), num(&year["net_profit"])), (Some("2024-09-01"), dec("100000")), "{year}");
+    let close = b.ok("GET", &format!("{base}/close/2025-12-31"), None).await;
+    assert_eq!(close["period_start"], "2024-09-01");
+    let reserve = close["checks"].as_array().unwrap().iter().find(|c| c["key"] == "statutory_reserve").unwrap();
+    assert_eq!(num(&reserve["amount"]), dec("5000"), "{reserve}");
+}
+
+/// 100,000 earned in 2024 and 100,000 in 2025 (30,000 by June), the books closed to 31 December 2025. The year end then
+/// moves to June: the closed sheets keep the years they were closed with, until the books are opened again.
+#[tokio::test]
+async fn a_new_year_end_leaves_the_closed_years_alone() {
+    let Some((_, mut b, base)) = falcon("year-end").await else { return };
+    let calendar = |month: u32| json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": month });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(12))).await;
+    for (date, amount) in
+        [("2024-05-10", "60000"), ("2024-11-10", "40000"), ("2025-02-10", "30000"), ("2025-08-10", "70000")]
+    {
+        journal(&mut b, &base, date, "1010", "7900", amount).await;
+    }
+    let sheet = async |b: &mut Browser, on: &str| {
+        let s = b.ok("GET", &format!("{base}/ledger/reports/balance-sheet?as_of={on}"), None).await;
+        [&s["prior_years_earnings"], &s["current_year_earnings"]].map(num)
+    };
+    let settings = format!("{base}/ledger/settings");
+    b.ok("PUT", &settings, Some(json!({ "books_closed_until": "2025-12-31" }))).await;
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(6))).await;
+    assert_eq!(sheet(&mut b, "2024-12-31").await, [dec("0"), dec("100000")]);
+    assert_eq!(sheet(&mut b, "2025-12-31").await, [dec("100000"), dec("100000")]);
+    b.ok("PUT", &settings, Some(json!({ "books_closed_until": "2024-12-31", "reason": "Year end corrected" }))).await;
+    assert_eq!(sheet(&mut b, "2024-12-31").await, [dec("0"), dec("100000")]);
+    // From July 2025 on: 70,000 of the year, 130,000 before it.
+    assert_eq!(sheet(&mut b, "2025-12-31").await, [dec("130000"), dec("70000")]);
+}
+
+/// A journal of `amount` dated `date`: `debit` against `credit`.
+async fn journal(b: &mut Browser, base: &str, date: &str, debit: &str, credit: &str, amount: &str) {
+    let lines = json!([{ "account": debit, "debit": amount }, { "account": credit, "credit": amount }]);
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(json!({ "date": date, "memo": "Entry", "lines": lines })))
+        .await;
+}

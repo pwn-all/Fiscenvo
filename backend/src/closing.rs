@@ -314,8 +314,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
         if crate::payroll::hidden(st, ctx).await? {
             list.push(item("capital_review", 1, false, reports));
         } else {
-            let month = ledger::year_end_month(st, ctx).await?;
-            let start = ledger::year_start(to, month);
+            let (start, year_end) = ledger::years(st, ctx).await?.of(to);
             let bs = books.balance_sheet(&postings, to, start, ledger::Basis::Accrual);
             let equity = |code: &str| bs.equity.iter().find(|l| l.code == code).map(|l| l.amount).unwrap_or_default();
             let capital = equity(acct::SHARE_CAPITAL);
@@ -333,7 +332,7 @@ pub async fn checks(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> Ap
                 check["amount"] = json!(crate::calc::round2(loss));
                 list.push(check);
             }
-            if u8::from(to.month()) == month && to.day() == to.month().length(to.year()) {
+            if to == year_end {
                 // Use a named equity account so unrelated reserves never satisfy this check.
                 let reserves: Vec<_> = custom
                     .iter()
@@ -468,7 +467,7 @@ pub(crate) async fn ensure_not_signed_before(
 /// The period a checklist closed to `end` covers (`closed_from`).
 async fn period(st: &AppState, ctx: &CompanyCtx, end: Date) -> AppResult<(Date, Option<Date>)> {
     let closed = crate::filings::books_closed_until(&st.db, ctx.id).await?;
-    Ok((closed_from(closed, end, ledger::year_end_month(st, ctx).await?), closed))
+    Ok((closed_from(closed, end, &ledger::years(st, ctx).await?), closed))
 }
 
 /// After taking the company lock, keep a closed period's signed tasks and override reason intact.
@@ -477,13 +476,13 @@ async fn open_period(st: &AppState, db: &mut sqlx::PgConnection, ctx: &CompanyCt
     if closed.is_some_and(|date| date >= end) {
         return Err(AppError::conflict("already_closed", "The books are closed to this day already"));
     }
-    Ok(closed_from(closed, end, ledger::year_end_month(st, ctx).await?))
+    Ok(closed_from(closed, end, &ledger::years(st, ctx).await?))
 }
 
 /// The first day closing the books to `end` closes: the day after the date they were closed to, or the start of `end`'s
-/// financial year (ending in `year_end`) when they never were.
-pub fn closed_from(closed: Option<Date>, end: Date, year_end: u8) -> Date {
-    closed.and_then(|c| c.next_day()).filter(|d| *d <= end).unwrap_or_else(|| ledger::year_start(end, year_end))
+/// financial year when they never were.
+pub fn closed_from(closed: Option<Date>, end: Date, years: &ledger::Years) -> Date {
+    closed.and_then(|c| c.next_day()).filter(|d| *d <= end).unwrap_or_else(|| years.start(end))
 }
 
 fn blocked(checks: &[Value], data: &Data) -> bool {
@@ -663,10 +662,14 @@ mod tests {
     #[test]
     fn the_first_close_covers_the_financial_year() {
         let end = date!(2026 - 03 - 31);
-        assert_eq!(closed_from(None, end, 3), date!(2025 - 04 - 01));
-        assert_eq!(closed_from(None, end, 12), date!(2026 - 01 - 01));
-        assert_eq!(closed_from(Some(date!(2025 - 12 - 31)), end, 3), date!(2026 - 01 - 01));
-        assert_eq!(closed_from(Some(date!(2026 - 06 - 30)), end, 3), date!(2025 - 04 - 01), "closed already");
+        assert_eq!(closed_from(None, end, &ledger::Years::ending(3)), date!(2025 - 04 - 01));
+        assert_eq!(closed_from(None, end, &ledger::Years::ending(12)), date!(2026 - 01 - 01));
+        assert_eq!(closed_from(Some(date!(2025 - 12 - 31)), end, &ledger::Years::ending(3)), date!(2026 - 01 - 01));
+        assert_eq!(
+            closed_from(Some(date!(2026 - 06 - 30)), end, &ledger::Years::ending(3)),
+            date!(2025 - 04 - 01),
+            "closed already"
+        );
     }
 
     #[test]

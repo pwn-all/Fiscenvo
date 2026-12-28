@@ -129,21 +129,24 @@ fn shift(d: Date, months: i32) -> Date {
     if d == month_end(d) { last } else { last.replace_day(d.day().min(last.day())).expect("a day of the month") }
 }
 
-/// `[from, to]` cut into months, quarters or financial years (ending in month `end_month`; quarters counted from its
-/// start), the first and last clipped to the range (B113).
-pub fn split(from: Date, to: Date, by: &str, end_month: u8) -> Vec<(Date, Date)> {
-    let step = match by {
-        "month" => 1,
-        "quarter" => 3,
-        _ => 12,
+/// `[from, to]` cut into months, quarters or financial years (quarters counted from the year's start), the first and last
+/// clipped to the range (B113).
+pub fn split(from: Date, to: Date, by: &str, years: &Years) -> Vec<(Date, Date)> {
+    let after = |start: Date| {
+        let year = years.of(start).1 + Duration::days(1);
+        match by {
+            "month" => add_months(start, 1).min(year),
+            "quarter" => add_months(start, 3).min(year),
+            _ => year,
+        }
     };
-    let mut start = year_start(from, end_month);
-    while add_months(start, step) <= from {
-        start = add_months(start, step);
+    let mut start = years.start(from);
+    while after(start) <= from {
+        start = after(start);
     }
     let mut out = Vec::new();
     while start <= to && out.len() <= MAX_COLUMNS {
-        let next = add_months(start, step);
+        let next = after(start);
         out.push((start.max(from), next.previous_day().expect("after the start").min(to)));
         start = next;
     }
@@ -170,11 +173,10 @@ pub fn earlier(from: Date, to: Date, by: &str, count: u8) -> Vec<(Date, Date)> {
         .collect()
 }
 
-/// Whether statements whose latest period ends on `to` are for a financial year (ending in month `end_month`) IFRS 18
-/// applies to: one beginning on or after 1 January 2027 (IFRS 18.C1); their comparatives, 2026 included, are presented
+/// Whether statements whose latest period ends on `to` are for a financial year IFRS 18 applies to: one beginning on or after 1 January 2027 (IFRS 18.C1); their comparatives, 2026 included, are presented
 /// the same way (IFRS 18.C2-C3, applied retrospectively).
-pub fn ifrs18_applies(to: Date, end_month: u8) -> bool {
-    year_start(to, end_month) >= Date::from_calendar_date(2027, Month::January, 1).expect("valid date")
+pub fn ifrs18_applies(to: Date, years: &Years) -> bool {
+    years.start(to) >= Date::from_calendar_date(2027, Month::January, 1).expect("valid date")
 }
 
 // ---------------------------------------------------------------------------
@@ -334,19 +336,13 @@ fn profit_or_loss(chart: &Chart, postings: &[Posting], periods: &[(Date, Date)],
     rows
 }
 
-/// Earnings not closed to an equity account at each date: all of them, and those of the financial year it is in.
-fn earnings(chart: &Chart, postings: &[Posting], dates: &[Date], end_month: u8) -> (Amounts, Amounts) {
-    let sum = |from: Option<Date>, to: Date| -> Decimal {
-        -net_by_account(postings, from, to)
-            .into_iter()
-            .filter(|(c, _)| matches!(chart.get(c).kind, AccountType::Income | AccountType::Expense))
-            .map(|x| x.1)
-            .sum::<Decimal>()
-    };
-    (
-        dates.iter().map(|d| sum(None, *d)).collect(),
-        dates.iter().map(|d| sum(Some(year_start(*d, end_month)), *d)).collect(),
-    )
+/// Earnings not closed to an equity account at `to`: all of them, or those since `from`.
+fn earnings(chart: &Chart, postings: &[Posting], from: Option<Date>, to: Date) -> Decimal {
+    -net_by_account(postings, from, to)
+        .into_iter()
+        .filter(|(c, _)| matches!(chart.get(c).kind, AccountType::Income | AccountType::Expense))
+        .map(|x| x.1)
+        .sum::<Decimal>()
 }
 
 /// Balances at each date in each account's natural direction (assets debit; liabilities and equity credit).
@@ -380,7 +376,7 @@ fn financial_position(
     chart: &Chart,
     postings: &[Posting],
     dates: &[Date],
-    end_month: u8,
+    years: &Years,
     loans: &[(Decimal, Decimal)],
 ) -> Vec<Row> {
     let per = balances(chart, postings, dates);
@@ -392,7 +388,8 @@ fn financial_position(
         section(&mut rows, chart, &per, "current_assets", |a| is(a, AccountType::Asset, &["current", "cash"]));
     rows.push(row("total", "total_assets", &plus(&fixed, &current)));
     let (lines, own) = account_rows(chart, &per, |a| a.kind == AccountType::Equity);
-    let (all, this_year) = earnings(chart, postings, dates, end_month);
+    let all: Amounts = dates.iter().map(|d| earnings(chart, postings, None, *d)).collect();
+    let this_year: Amounts = dates.iter().map(|d| earnings(chart, postings, Some(years.start(*d)), *d)).collect();
     rows.push(heading("equity"));
     rows.extend(lines);
     rows.push(row("line", "prior_years_earnings", &minus(&all, &this_year)));
@@ -1002,7 +999,7 @@ fn changes_in_equity(chart: &Chart, postings: &[Posting], from: Date, to: Date) 
             opening[column(&a)] += b;
         }
     }
-    opening[1] += earnings(chart, postings, &[before], 12).0[0];
+    opening[1] += earnings(chart, postings, None, before);
     let profit: Decimal = pl_amounts(chart, postings, &[(from, to)])[0]
         .iter()
         .map(|(c, x)| if chart.get(c).kind == AccountType::Income { *x } else { -*x })
@@ -1070,7 +1067,7 @@ pub(crate) struct Spec {
     pub extra: Extra,
     pub ifrs18: bool,
     pub framework: Option<String>,
-    pub end_month: u8,
+    pub years: Years,
 }
 
 fn build_from(
@@ -1087,7 +1084,7 @@ fn build_from(
     let (mut columns, rows, layout): (Vec<Column>, Vec<Row>, &'static str) = match spec.kind {
         "balance_sheet" => (
             spec.periods.iter().map(at).collect(),
-            financial_position(chart, postings, &dates, spec.end_month, loans),
+            financial_position(chart, postings, &dates, &spec.years, loans),
             "classified",
         ),
         "trial_balance" => (
@@ -1508,7 +1505,7 @@ pub(crate) fn periods(
     columns: Option<&str>,
     compare: Option<&str>,
     count: Option<&str>,
-    end_month: u8,
+    years: &Years,
 ) -> AppResult<(Vec<(Date, Date)>, Extra)> {
     let single = matches!(kind, "trial_balance" | "changes_in_equity");
     match (columns, compare) {
@@ -1517,7 +1514,7 @@ pub(crate) fn periods(
         }
         (Some(_), Some(_)) => Err(AppError::field("compare", "invalid")),
         (Some(by @ ("month" | "quarter" | "year")), None) => {
-            let out = split(from, to, by, end_month);
+            let out = split(from, to, by, years);
             if out.len() > MAX_COLUMNS {
                 return Err(AppError::field("columns", "too_many"));
             }
@@ -1555,14 +1552,14 @@ pub(super) async fn report(
     }
     let s = settings(&st, &ctx).await?;
     let basis = q.basis.unwrap_or(s.basis);
-    let end_month = year_end_month(&st, &ctx).await?;
+    let years = years(&st, &ctx).await?;
     let to = opt_date("to", &q.to)?.or(opt_date("as_of", &q.as_of)?).unwrap_or_else(invoices::today);
-    let from = opt_date("from", &q.from)?.unwrap_or(year_start(to, end_month));
+    let from = opt_date("from", &q.from)?.unwrap_or(years.start(to));
     if from > to {
         return Err(AppError::field("from", "out_of_range"));
     }
     let (periods, extra) =
-        periods(kind, from, to, q.columns.as_deref(), q.compare.as_deref(), q.count.as_deref(), end_month)?;
+        periods(kind, from, to, q.columns.as_deref(), q.compare.as_deref(), q.count.as_deref(), &years)?;
     let books = Books::load(&st, &ctx).await?;
     let postings = books.postings(basis);
     let spec = Spec {
@@ -1570,9 +1567,9 @@ pub(super) async fn report(
         basis,
         periods,
         extra,
-        ifrs18: s.framework.as_deref() == Some("ifrs") && ifrs18_applies(to, end_month),
+        ifrs18: s.framework.as_deref() == Some("ifrs") && ifrs18_applies(to, &years),
         framework: s.framework.clone(),
-        end_month,
+        years,
     };
     let mut out = books.statement(&postings, &spec);
     if kind == "profit_and_loss" && spec.periods.len() == 1 {
@@ -1655,7 +1652,7 @@ mod tests {
 
     #[test]
     fn columns_and_earlier_periods() {
-        let months = split(day("2026-01-15"), day("2026-03-31"), "month", 12);
+        let months = split(day("2026-01-15"), day("2026-03-31"), "month", &Years::ending(12));
         assert_eq!(
             months,
             [
@@ -1666,16 +1663,27 @@ mod tests {
         );
         // A financial year ending in February: quarters from March.
         assert_eq!(
-            split(day("2026-01-01"), day("2026-06-30"), "quarter", 2),
+            split(day("2026-01-01"), day("2026-06-30"), "quarter", &Years::ending(2)),
             [
                 (day("2026-01-01"), day("2026-02-28")),
                 (day("2026-03-01"), day("2026-05-31")),
                 (day("2026-06-01"), day("2026-06-30"))
             ]
         );
-        assert_eq!(split(day("2025-07-01"), day("2027-03-31"), "year", 6).len(), 2);
+        assert_eq!(split(day("2025-07-01"), day("2027-03-31"), "year", &Years::ending(6)).len(), 2);
+        // A first year of 16 months is one column, its quarters counted from its start; the next one begins on 1 January.
+        let first = Years::with(12, Some((day("2026-09-01"), day("2027-12-31"))), &[]);
         assert_eq!(
-            split(day("2026-01-01"), day("2028-12-31"), "month", 12).len(),
+            split(day("2026-09-01"), day("2028-12-31"), "year", &first),
+            [(day("2026-09-01"), day("2027-12-31")), (day("2028-01-01"), day("2028-12-31"))]
+        );
+        assert_eq!(
+            split(day("2027-09-01"), day("2028-03-31"), "quarter", &first),
+            [("2027-09-01", "2027-11-30"), ("2027-12-01", "2027-12-31"), ("2028-01-01", "2028-03-31")]
+                .map(|(a, b)| (day(a), day(b)))
+        );
+        assert_eq!(
+            split(day("2026-01-01"), day("2028-12-31"), "month", &Years::ending(12)).len(),
             MAX_COLUMNS + 1,
             "stops past the limit"
         );
@@ -1702,14 +1710,23 @@ mod tests {
             earlier(day("2026-01-01"), day("2026-12-14"), "previous_year", 1)[1],
             (day("2025-01-01"), day("2025-12-14"))
         );
-        assert!(!ifrs18_applies(day("2026-12-31"), 12));
-        assert!(ifrs18_applies(day("2027-01-01"), 12));
-        assert!(!ifrs18_applies(day("2027-02-01"), 3), "a year from April 2026 is not one beginning in 2027");
-        assert!(ifrs18_applies(day("2027-04-01"), 3));
-        assert!(periods("trial_balance", q1.0, q1.1, None, Some("previous_year"), None, 12).is_err());
-        assert!(periods("profit_and_loss", q1.0, q1.1, None, Some("previous_year"), Some("13"), 12).is_err());
-        assert!(periods("profit_and_loss", q1.0, q1.1, Some("week"), None, None, 12).is_err());
-        assert!(periods("profit_and_loss", q1.0, q1.1, Some("month"), Some("previous_year"), None, 12).is_err());
+        assert!(!ifrs18_applies(day("2026-12-31"), &Years::ending(12)));
+        assert!(ifrs18_applies(day("2027-01-01"), &Years::ending(12)));
+        assert!(
+            !ifrs18_applies(day("2027-02-01"), &Years::ending(3)),
+            "a year from April 2026 is not one beginning in 2027"
+        );
+        assert!(ifrs18_applies(day("2027-04-01"), &Years::ending(3)));
+        assert!(periods("trial_balance", q1.0, q1.1, None, Some("previous_year"), None, &Years::ending(12)).is_err());
+        assert!(
+            periods("profit_and_loss", q1.0, q1.1, None, Some("previous_year"), Some("13"), &Years::ending(12))
+                .is_err()
+        );
+        assert!(periods("profit_and_loss", q1.0, q1.1, Some("week"), None, None, &Years::ending(12)).is_err());
+        assert!(
+            periods("profit_and_loss", q1.0, q1.1, Some("month"), Some("previous_year"), None, &Years::ending(12))
+                .is_err()
+        );
     }
 
     /// Sales, a cost, interest on a loan, an asset bought for cash and depreciated, sold for cash at a gain, a bill
@@ -1749,7 +1766,7 @@ mod tests {
         assert!(ifrs18.iter().any(|r| r.key == "investing" && r.kind == "heading"));
 
         // Month columns add up to the quarter.
-        let months = split(q1[0].0, q1[0].1, "month", 12);
+        let months = split(q1[0].0, q1[0].1, "month", &Years::ending(12));
         let by_month = profit_or_loss(&c, &postings, &months, false);
         let sum: Decimal = (0..3).map(|i| amount(&by_month, "net_profit", i)).sum();
         assert_eq!(sum, amount(&smes, "net_profit", 0));
@@ -1783,7 +1800,7 @@ mod tests {
             assert_eq!(amount(&by_month, key, 3), amount(&cf, key, 0), "{key}");
         }
 
-        let bs = financial_position(&c, &postings, &[day("2027-03-31")], 12, &[]);
+        let bs = financial_position(&c, &postings, &[day("2027-03-31")], &Years::ending(12), &[]);
         assert_eq!(amount(&bs, "total_assets", 0), amount(&bs, "total_equity_and_liabilities", 0));
         assert_eq!(amount(&bs, "non_current_liabilities", 0), d("3000"), "the lease liability");
         assert_eq!(amount(&bs, "current_liabilities", 0), d("19000") + d("1000") + d("250") + d("40"));
@@ -2029,7 +2046,7 @@ mod tests {
         let postings = vec![post("2026-12-01", "bank", &[("1010", "601000"), ("2610", "-601000")])];
         let dates = [day("2026-11-30"), day("2026-12-31")];
         let loans = [Default::default(), (d("120000"), d("480000"))];
-        let rows = financial_position(&c, &postings, &dates, 12, &loans);
+        let rows = financial_position(&c, &postings, &dates, &Years::ending(12), &loans);
         let of = |key: &str| (amount(&rows, key, 0), amount(&rows, key, 1));
         assert_eq!(of("non_current_liabilities"), (d("0"), d("480000")));
         assert_eq!(of("current_liabilities"), (d("0"), d("121000")));
@@ -2041,7 +2058,7 @@ mod tests {
         assert_eq!(non_current_loans(d("300000"), "borrowings", loan), d("300000"));
         assert_eq!(non_current_loans(d("-50"), "borrowings", loan), d("0"));
         // Without facilities the account's sub-type decides alone.
-        let rows = financial_position(&c, &postings, &dates[1..], 12, &[]);
+        let rows = financial_position(&c, &postings, &dates[1..], &Years::ending(12), &[]);
         assert_eq!((amount(&rows, "non_current_liabilities", 0), amount(&rows, "2610", 0)), (d("0"), d("601000")));
     }
 

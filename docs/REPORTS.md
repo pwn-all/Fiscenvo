@@ -66,8 +66,8 @@ type ReportDef = {
 ```
 
 - **Relative periods** are worked out on the day the report runs (UAE time). Months and quarters are
-  calendar ones; "year to date" and "last year" follow the financial year of Tax settings (its year end
-  month), as Budgets do. A source without dates (`customers`) refuses a period.
+  calendar ones; "year to date" and "last year" follow the
+  [financial year](LEDGER.md#financial-years), as Budgets do. A source without dates (`customers`) refuses a period.
 - **Value filters** apply only where the source has the field (`filters.account` on invoices is
   `not_supported`).
 - **Grouping** by month (`2026-11`), calendar quarter (`2026-Q4`) or a field; accounts group as

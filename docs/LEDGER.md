@@ -268,7 +268,9 @@ in `receipts` that it includes them, saved runs without it stay as they are). Ex
 4,000; a run at 4.10 restates it to 4,100 and the goods stay at 4,000. The carrying value is the posted AED amount less the actual settlement
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
 lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation and, in runs that
-keep `cheques`, cheques marked cleared by hand from that day until a bank line takes the marking over) at the rates they were posted at: a line categorised or matched
+keep `cheques`, cheques marked cleared by hand from that day until a bank line takes the marking over; in runs that keep
+`moved`, money the line of another own account moved there before its own line is entered, purchases paid at once and
+payments of documents in another currency or without an account: [BANK.md](BANK.md#balances-and-totals)) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
 rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
 currencies held only in bank accounts too. The difference posts to **7310 Unrealised exchange differences** (source
@@ -748,10 +750,27 @@ the trash and restoring one are such writes, and restoring an expense checks its
 months as deleting it does. Of two requests closing the books at once, the second gets `409 conflict`. A
 request that changes `basis` and `books_closed_until` together saves both or neither.
 
+## Financial years
+
+One rule gives the financial year of a day (`ledger::Years`), for the balance sheet's earnings of this and of earlier
+years, the default range of the reports, the close checklist, the dashboard, budgets, saved reports and report packs:
+
+- the first Tax Period as entered in the tax settings, 6 to 18 months (`ct_first_period_start`, `ct_first_period_end`):
+  Federal Decree-Law 32/2021 Art. 28 allows a first financial year of up to 18 months, and the Tax Period is the
+  financial year (Decree-Law 47/2022 Art. 57);
+- the period of a recorded change of the year end (`ct_transitions`), the years before it ending as they did;
+- else the twelve months to the year-end month (December without tax settings).
+
+Days of closed books keep the financial years they were closed with when the tax settings change them later; opened again,
+they take the new ones. Days before `ledger_rules2_from` are read without the first Tax Period. A budget has twelve
+months: in a longer year it starts with the year or with the twelve months to the year-end month. A consolidation uses
+its group's own year end. Tests: `financial_years_follow_the_tax_settings`, `a_first_year_of_sixteen_months_is_one_year`,
+`a_new_year_end_leaves_the_closed_years_alone`.
+
 ## Closing a period
 
 **Accounting → Close** is the checklist before closing the books to a day (`GET /close/:period_end`), for the days from
-the one after the current close date (the start of the financial year, by the company's year end, when the books were
+the one after the current close date (the start of the [financial year](#financial-years) when the books were
 never closed; the tax archive of a closing covers the same days):
 
 | Check | Blocks closing |
@@ -846,7 +865,7 @@ Prepare these notes separately from the statements.
   ([IASB project summary](https://www.ifrs.org/content/dam/ifrs/project/primary-financial-statements/ifrs-standard/projectsummary-ifrs18-april2024.pdf)).
 
 **Columns** (profit and loss, balance sheet, cash flows). One period; or by month, by quarter (counted from the
-financial year's first month) or by financial year inside the range, with a total column (a balance sheet shows the
+first month of the [financial year](#financial-years)) or by financial year inside the range, with a total column (a balance sheet shows the
 balance at each period's end, without a total; the cash flows' total starts from the first period's opening cash and
 ends at the last one's closing cash); or beside 1 to 12 earlier periods (IAS 1.38): the previous period, as
 long as the range (in months when it runs from a month's first to a month's last day, else in days), or the same
