@@ -970,13 +970,14 @@ async fn schedule(
     ctx.audit(&st.db, "recruitment.interview_scheduled", json!({ "applicant_id": id, "notify": i.notify })).await;
     let mut out = a.to_json(true);
     if i.notify {
-        let company = ctx.profile(&st.db).await?.display_name().to_string();
+        let company = ctx.profile(&st.db).await?;
         let job = job_title(&load_jobs(&st, &ctx).await?, a.job_id);
         let mailer = crate::smtp::mailer(&st, &ctx).await?;
-        let (subject, to_applicant, to_team) = interview_mail(&company, &job, &a.data.name, &interview);
+        let (subject, to_applicant, to_team) = interview_mail(company.display_name(), &job, &a.data.name, &interview);
         let mut sent = 0;
         if let Some(email) = a.data.email.clone() {
-            sent += usize::from(mail::send_later_with(mailer.clone(), vec![email], subject.clone(), to_applicant));
+            let letter = mail::Outgoing::from_company(&ctx, &company, email, subject.clone(), to_applicant);
+            sent += usize::from(mail::send_later_full(mailer.clone(), letter));
         }
         let team: Vec<String> = members.into_iter().map(|m| m.1).collect();
         let n = team.len();
@@ -1043,11 +1044,11 @@ async fn reject(
     ctx.audit(&st.db, "recruitment.applicant_rejected", json!({ "applicant_id": id, "notify": r.notify })).await;
     let mut out = a.to_json(true);
     if let (true, Some(email)) = (r.notify, a.data.email.clone()) {
-        let company = ctx.profile(&st.db).await?.display_name().to_string();
+        let company = ctx.profile(&st.db).await?;
         let job = job_title(&load_jobs(&st, &ctx).await?, a.job_id);
-        let (subject, body) = rejection_mail(&company, &job, &a.data.name, r.message.as_deref());
-        out["emailed"] =
-            json!(mail::send_later_with(crate::smtp::mailer(&st, &ctx).await?, vec![email], subject, body));
+        let (subject, body) = rejection_mail(company.display_name(), &job, &a.data.name, r.message.as_deref());
+        let letter = mail::Outgoing::from_company(&ctx, &company, email, subject, body);
+        out["emailed"] = json!(mail::send_later_full(crate::smtp::mailer(&st, &ctx).await?, letter));
     }
     Ok(Json(out))
 }

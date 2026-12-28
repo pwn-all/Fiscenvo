@@ -518,6 +518,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    **Emiratisation** card on **People → Employees** shows the target for the next deadline (30 June or 31 December),
    the Emiratis who count (registered with the pension fund, paid at least AED 6,000) and the yearly contribution
    for those missing. Set the company's size band, sector and the contribution under **People → Reminders**.
+7. **Two people, one record.** If someone else changed the person after you opened them, here or in Payroll, your save is
+   refused and nothing of theirs is lost: close the person, open them again and make your change.
 
 ### Payroll
 
@@ -536,7 +538,7 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    still to come shows in the list. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
    chosen month would leave out because their pay or bank details are missing; complete them first.
 2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
-   the instalments; remove one from a run to skip a month.
+   the instalments; remove one from a run to skip a month. A draft names the instalments due that it does not take.
 3. In **Pay runs**, create the month's run and adjust variable pay, unpaid leave and typed deductions.
    Choose **Save changes**, review the saved totals and then **Approve**. If someone else changed the draft,
    reopen it and review the new figures. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
@@ -548,7 +550,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    turns out wrong after approval, correct it on the employee and choose **Use the new details** on the run, as long as nothing
    of it is paid or with the bank. If anything else is wrong, choose **Take back the approval** and give the reason: the run is a
    draft again and its entries leave the books. Correct it (a changed pay on the employee, with its first day in this month),
-   choose **Make the draft again** and approve. Take back a payment marked by hand first, and a later run or settlement of the
+   choose **Make the draft again** and approve. That also takes loans recorded or corrected since; an instalment you changed or
+   removed yourself stays as you left it. Take back a payment marked by hand first, and a later run or settlement of the
    same people before this one. It is not possible once the bank has the file or the period is closed. When people joined, left or
    were insured since the draft was made, the approval asks you to make it again; what you typed for the others stays. If your opening balances hold provisions for gratuity, leave or air tickets, the first
    approval takes them over and says so. Download also the **Pension contributions**
@@ -562,7 +565,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    notice pay, the ticket home, overtime of approved timesheets no run took and outstanding loans are worked out; approve and pay it
    within 14 days, or within 10 days of learning of an employee's death (enter that day when it is later than the last one).
    What the leaver owes comes off the gratuity, leave, notice pay and ticket in full, and off the last
-   salary and overtime within the limits on deductions from wages; the rest is shown as still owed. Download
+   salary and overtime within the limits on deductions from wages; the rest is shown as still owed. A loan or advance
+   without the employee's signed consent is not deducted: the settlement names it, so you can get the consent first. Download
    the statement for the employee to sign, and issue the **Experience certificate**. The last month's salary is
    paid once: a settlement never pays days the month's approved run already counted, paid or unpaid. If a draft pay run holds the
    leaver's timesheets, take them out of it first, so that the settlement counts them. If you approve the settlement

@@ -61,6 +61,8 @@ export type Pay = { from?: string | null; basic: string; housing: string; transp
 export const fixedPay = (p: Pay) => sumAmounts([p.basic, p.housing, p.transport, p.other_allowances]);
 export type Employee = EmployeeInput & {
 	id: string;
+	/** The version read, which an edit sends back. */
+	updated_at?: string;
 	/** Today's: the pay on the record can be a change still to come (`coming_pay`). */
 	fixed_monthly: string;
 	coming_pay?: { from: string; fixed_monthly: string } | null;
@@ -158,6 +160,8 @@ export type Settlement = {
 	overtime?: string;
 	/** What the pay could not cover of loans, notice, overpaid salary and pension shares: still owed. */
 	unrecovered?: string;
+	/** Loans and advances still owed and not deducted: no signed consent. */
+	without_consent?: Deduction[];
 };
 export type SettlementReason = 'resignation' | 'termination' | 'contract_expiry' | 'dismissal' | 'death';
 export type Run = {
@@ -203,8 +207,9 @@ export type Run = {
 	left_over?: Provisions | null;
 	/** Draft regular runs: employees whose approved settlement ended their service before their last working day now. */
 	left_out?: { employee_id: string; name: string; last_day: string }[];
-	/** Draft regular runs: whom they no longer fit. Approval refuses all but `pay`; `POST …/redraft` makes the draft again. */
-	outdated?: { employee_id: string; name: string; why: 'added' | 'left' | 'coverage' | 'pay' }[];
+	/** Draft regular runs: whom they no longer fit. Approval refuses all but `pay` and the loan instalments due (`amount`) that
+	 * are not on the line (`loan`) or are there with another amount (`loan_amount`); `POST …/redraft` makes the draft again. */
+	outdated?: { employee_id: string; name: string; why: 'added' | 'left' | 'coverage' | 'pay' | 'loan' | 'loan_amount'; amount?: string }[];
 	/** Approved runs: the last run approved after it that counts on it, to be taken back first. */
 	later_run?: RunSummary | null;
 	/** Approved runs: the first day it can be paid (a loan it recovers was lent then). */

@@ -419,6 +419,10 @@ pub struct RunLine {
     /// attendance's half-pay days; lines from before typed deductions have none, only the total.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub deduction_items: Vec<Deduction>,
+    /// The loan instalments due when the draft was made: one changed or taken out by hand differs from them
+    /// (`draft::keep_typed`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub offered: Vec<Deduction>,
     /// The month's pension contributions (docs/PAYROLL.md "Pensions").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub pension: Option<pension::Contribution>,
@@ -738,11 +742,13 @@ impl RunLine {
     /// (below 0: they are above it): together at most half the wage (25(2)), overpaid wages 20% (25(1)(b)), penalties
     /// 5% (25(1)(f)), damage five days' wage a month (25(1)(h)). Pay not earned is no deduction from the wage. The
     /// limits are the wage's: the end-of-service `benefits` in a final settlement's pay are free for what is owed
-    /// (Art. 51(7)), so they carry what the limits leave out.
+    /// (Art. 51(7)), so they carry what the limits leave out. A pension share given back is no wage either: it was withheld
+    /// from the wages overpaid.
     fn room(&self, kind: &str, benefits: Decimal) -> Decimal {
         let wage = self.wage_due() - benefits;
+        let given_back = (-self.pension_employee()).max(Decimal::ZERO);
         let limits = [
-            ("overpayment", self.typed(&["overpayment"]) + self.overpaid(), percent(wage, 20)),
+            ("overpayment", self.typed(&["overpayment"]) + self.overpaid(), percent(wage, 20) + given_back),
             ("penalty", self.typed(&["penalty"]), percent(wage, 5)),
             ("damage", self.typed(&["damage"]), cut(self.pay().fixed() * Decimal::from(5) / Decimal::from(30))),
         ];
@@ -1163,13 +1169,15 @@ impl Employee {
     }
 
     /// The record as Payroll edits it, whose pay can be a change still to come (`coming_pay`): `fixed_monthly` and the
-    /// insurance category are today's. `next_pay_from`: the first day of a change saved without one.
-    fn to_json(&self, runs: &[Run]) -> Value {
+    /// insurance category are today's. `next_pay_from`: the first day of a change saved without one. `updated_at`: the
+    /// version an edit sends back (`unchanged`).
+    fn to_json(&self, runs: &[Run], updated_at: OffsetDateTime) -> Value {
         let today = crate::invoices::today();
         let now = self.data.on(today);
         let mut o = serde_json::to_value(&self.data).expect("serialises");
         o.as_object_mut().expect("employee").remove("legacy_service");
         o["id"] = json!(self.id);
+        o["updated_at"] = json!(rfc3339(updated_at));
         o["fixed_monthly"] = json!(now.fixed());
         o["coming_pay"] = json!(
             self.data.coming(today).map(|from| json!({ "from": from.to_string(), "fixed_monthly": self.data.fixed() }))
@@ -1233,19 +1241,55 @@ fn pays_twice(lines: &[RunLine], employees: &[Employee]) -> bool {
 }
 
 async fn load_employees_in(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
-    let rows = sqlx::query("SELECT id, data FROM employees WHERE company_id = $1 ORDER BY created_at")
-        .bind(ctx.id)
-        .fetch_all(db)
-        .await?;
+    Ok(load_versions(db, ctx, None).await?.into_iter().map(|(e, _)| e).collect())
+}
+
+/// The employees (`id`: one of them), each with when it was last changed.
+async fn load_versions(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    id: Option<Uuid>,
+) -> AppResult<Vec<(Employee, OffsetDateTime)>> {
+    let rows = sqlx::query(
+        "SELECT id, data, updated_at FROM employees WHERE company_id = $1 AND ($2::uuid IS NULL OR id = $2) \
+         ORDER BY created_at",
+    )
+    .bind(ctx.id)
+    .bind(id)
+    .fetch_all(db)
+    .await?;
     let mut all = rows
         .iter()
         .map(|r| {
             let id: Uuid = r.get("id");
-            Ok(Employee { id, data: open_doc(&ctx.dek, "employees", id, r.get::<Vec<u8>, _>("data").as_slice())? })
+            let data = open_doc(&ctx.dek, "employees", id, r.get::<Vec<u8>, _>("data").as_slice())?;
+            Ok((Employee { id, data }, r.get("updated_at")))
         })
         .collect::<AppResult<Vec<_>>>()?;
-    all.sort_by_key(|e| e.data.name.to_lowercase());
+    all.sort_by_key(|(e, _)| e.data.name.to_lowercase());
     Ok(all)
+}
+
+/// Refuses an edit made from another version of the employee than the one stored (`read`: its `updated_at`; none sent: the
+/// last write wins). Payroll and People edit the same record. Locks its row, after `lock_people`.
+pub(crate) async fn unchanged(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    read: &Option<String>,
+) -> AppResult<()> {
+    let Some(read) = v::version(read)? else { return Ok(()) };
+    let now: OffsetDateTime =
+        sqlx::query_scalar("SELECT updated_at FROM employees WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(conn)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    if now != read {
+        return Err(AppError::conflict("employee_changed", "This employee was changed meanwhile; reload it"));
+    }
+    Ok(())
 }
 
 pub(crate) async fn load_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Employee> {
@@ -1451,11 +1495,11 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
         j["payable_from"] = json!(loans::payable_from(st, ctx, run).await?.map(|d| d.to_string()));
     }
     if run.status == "draft" && run.kind == "regular" {
-        let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
+        let (mut runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
         j["left_out"] = left_out_json(&employees, &runs, run.month);
         let outdated = Box::pin(draft::outdated(st, ctx, run, &runs, &employees)).await?.into_iter();
         let row = |(e, why): (&Employee, &str)| json!({ "employee_id": e.id, "name": e.data.name, "why": why });
-        j["outdated"] = json!(outdated.map(row).collect::<Vec<_>>());
+        let mut outdated: Vec<Value> = outdated.map(row).collect();
         // What approval would refuse on its lines, seen while there is time to correct it.
         let mut e = Errors::default();
         if !imported(run) {
@@ -1470,10 +1514,18 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
                 e.add(format!("lines.{i}.attendance"), "attendance_changed");
             }
         }
-        loans::check(&loans::load(st, ctx, None).await?, &runs, run, &mut e);
+        let loans = loans::load(st, ctx, None).await?;
+        loans::check(&loans, &runs, run, &mut e);
         for (i, _) in line_problems(run, &runs, &employees, &load_settings(st, ctx).await?, &mut e) {
             e.add(format!("lines.{i}"), "below_emirati_minimum_wage");
         }
+        if !imported(run) {
+            runs.retain(|r| r.id != run.id);
+            outdated.extend(draft::instalments(run, &runs, &loans).into_iter().map(
+                |(l, why, due)| json!({ "employee_id": l.employee_id, "name": l.name, "why": why, "amount": due }),
+            ));
+        }
+        j["outdated"] = json!(outdated);
         j["problems"] = json!(e.0.into_iter().collect::<BTreeMap<_, _>>());
     }
     Ok(j)
@@ -2979,7 +3031,7 @@ async fn put_settings(
 async fn list_employees(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Admin)?;
     let runs = load_runs(&st, &ctx).await?;
-    Ok(Json(load_employees(&st, &ctx).await?.iter().map(|e| e.to_json(&runs)).collect()))
+    Ok(Json(load_versions(&st.db, &ctx, None).await?.iter().map(|(e, at)| e.to_json(&runs, *at)).collect()))
 }
 
 async fn read_employee(
@@ -2989,7 +3041,8 @@ async fn read_employee(
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let runs = load_runs(&st, &ctx).await?;
-    Ok(Json(load_employee(&st, &ctx, id).await?.to_json(&runs)))
+    let (e, at) = load_versions(&st.db, &ctx, Some(id)).await?.pop().ok_or_else(AppError::not_found)?;
+    Ok(Json(e.to_json(&runs, at)))
 }
 
 async fn create_employee(
@@ -3006,23 +3059,32 @@ async fn create_employee(
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     ensure_one_person(&lock_people(&mut tx, &ctx).await?, None, &data)?;
-    sqlx::query("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3)")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "employees", id, &data))
-        .execute(&mut *tx)
-        .await?;
+    let at =
+        sqlx::query_scalar("INSERT INTO employees (id, company_id, data) VALUES ($1, $2, $3) RETURNING updated_at")
+            .bind(id)
+            .bind(ctx.id)
+            .bind(seal_doc(&ctx.dek, "employees", id, &data))
+            .fetch_one(&mut *tx)
+            .await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_created", json!({ "employee_id": id })).await;
     crate::people::emit(&st, &ctx, id, "created", &[]).await;
-    Ok((StatusCode::CREATED, Json(Employee { id, data }.to_json(&[]))).into_response())
+    Ok((StatusCode::CREATED, Json(Employee { id, data }.to_json(&[], at))).into_response())
+}
+
+/// An employee as an edit sends it, with `updated_at` of the version it started from (`unchanged`).
+#[derive(Deserialize)]
+struct EmployeeIn {
+    #[serde(flatten)]
+    data: EmployeeData,
+    updated_at: Option<String>,
 }
 
 async fn update_employee(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut data): Input<EmployeeData>,
+    Input(EmployeeIn { mut data, updated_at }): Input<EmployeeIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     data.normalize();
@@ -3030,7 +3092,9 @@ async fn update_employee(
     crate::dimensions::check_default(&st, &ctx, &data.dims, "dims").await?;
     let changed = crate::custom_fields::check(&st, &ctx, "employee", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
-    ensure_one_person(&lock_people(&mut tx, &ctx).await?, Some(id), &data)?;
+    let everyone = lock_people(&mut tx, &ctx).await?;
+    unchanged(&mut tx, &ctx, id, &updated_at).await?;
+    ensure_one_person(&everyone, Some(id), &data)?;
     let mut previous = lock_employee(&mut tx, &ctx, id).await?;
     previous.preserve_service();
     data.legacy_service = previous.legacy_service;
@@ -3038,17 +3102,19 @@ async fn update_employee(
     ensure_not_settled(&runs, id, &previous, &data)?;
     data.date_pay(&previous, pay::prepared(&runs, id, &data.joining_date));
     crate::revisions::track(&mut tx, &ctx, "employees", id, &data).await?; // pay and bank details, sealed (B046)
-    sqlx::query("UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(seal_doc(&ctx.dek, "employees", id, &data))
-        .execute(&mut *tx)
-        .await?;
+    let at = sqlx::query_scalar(
+        "UPDATE employees SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2 RETURNING updated_at",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(seal_doc(&ctx.dek, "employees", id, &data))
+    .fetch_one(&mut *tx)
+    .await?;
     crate::people::sync_leaver(&mut tx, id, data.end_date.is_some()).await?;
     tx.commit().await?;
     ctx.audit(&st.db, "payroll.employee_updated", json!({ "employee_id": id })).await;
     crate::people::emit(&st, &ctx, id, "updated", &changed).await;
-    Ok(Json(Employee { id, data }.to_json(&runs)))
+    Ok(Json(Employee { id, data }.to_json(&runs, at)))
 }
 
 async fn delete_employee(
@@ -4239,7 +4305,11 @@ async fn run_tool(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             let req = settlement_request(input, e.id)?;
             let run = settlement::create(st, ctx, req).await?;
             let net = totals(&run.data.lines).2;
-            Ok((run.to_json(), card(format!("Draft final settlement of {}: net AED {net}", e.data.name))))
+            let mut summary = format!("Draft final settlement of {}: net AED {net}", e.data.name);
+            for d in run.data.settlement.iter().flat_map(|s| &s.without_consent) {
+                summary += &format!(". Not deducted, no signed consent: {} of AED {}", d.kind, d.amount);
+            }
+            Ok((run.to_json(), card(summary)))
         }
         "get_gratuity_estimate" => {
             let as_of = s("as_of").and_then(|d| v::parse_date(&d)).unwrap_or_else(|| uae_now().date());
@@ -5459,6 +5529,12 @@ mod tests {
         l.allocate(Decimal::ZERO, d("4000"));
         assert_eq!((l.pension_carried, l.deductions, l.net()), (d("0"), d("-500"), d("4500")));
         assert_eq!((l.sif_amounts(), l.evp_amounts().iter().sum::<Decimal>()), ((d("0"), d("4500")), d("4500")));
+        // Without benefits or wages the 500 repays wages overpaid, not a penalty, whose limit is of the wage alone.
+        let mut none = RunLine { variable: d("0"), ..l.clone() };
+        assert_eq!((none.room("overpayment", d("0")), none.room("penalty", d("0"))), (d("500"), d("0")));
+        none.deduction_items = vec![item("overpayment", "500")];
+        none.recompute();
+        assert_eq!((none.net(), none.within_art25(d("0"))), (d("0"), true));
         let id = Uuid::now_v7();
         let employee = Employee { id, data: EmployeeData { joining_date: "2026-11-01".into(), ..Default::default() } };
         let run = run_of(id, date!(2026 - 11 - 01), "10000", |l| l.pension = Some(given));

@@ -263,8 +263,9 @@ async fn hr_hire_to_leave_with_attendance_payroll_wps_and_gratuity() {
     );
 
     let profile = p(&format!("people/{rajesh}"));
-    let original = khalid.get(&profile).await;
+    let mut original = khalid.get(&profile).await;
     let mut correction = original.clone();
+    original.as_object_mut().unwrap().remove("updated_at"); // put back over the correction
     correction["joining_date"] = json!("2023-02-01");
     khalid.put(&profile, correction).await;
     let after = check_books(

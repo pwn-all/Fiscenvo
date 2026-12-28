@@ -17,6 +17,7 @@ use lettre::transport::smtp::extension::ClientId;
 use std::time::Duration;
 
 use crate::AppState;
+use crate::company::{CompanyCtx, CompanyProfile};
 use crate::error::{AppError, AppResult};
 use crate::smtp::{LATER, UNANSWERED};
 use uuid::Uuid;
@@ -156,6 +157,28 @@ pub struct Outgoing {
     pub subject: String,
     pub body: String,
     pub attachments: Vec<(String, String, Vec<u8>)>,
+}
+
+impl Outgoing {
+    /// A letter from a company to someone outside it: its name is the sender, and an answer goes to the company's address,
+    /// else to whoever sends it, never to the server's operator.
+    pub(crate) fn from_company(
+        ctx: &CompanyCtx,
+        company: &CompanyProfile,
+        to: String,
+        subject: String,
+        body: String,
+    ) -> Self {
+        Self {
+            to: vec![to],
+            cc: Vec::new(),
+            reply_to: company.email.clone().or_else(|| Some(ctx.auth.email.clone())),
+            from_name: Some(company.display_name().to_string()),
+            subject,
+            body,
+            attachments: Vec::new(),
+        }
+    }
 }
 
 impl Mailer {
@@ -355,10 +378,21 @@ pub fn send_later(st: &AppState, to: Vec<String>, subject: String, body: String)
 /// place in the code: the address can be that of an employee, an applicant or a customer, which the database keeps sealed.
 #[track_caller]
 pub fn send_later_with(mailer: Option<Arc<Mailer>>, to: Vec<String>, subject: String, body: String) -> bool {
+    send_later_full(mailer, plain(to, subject, body))
+}
+
+/// `send_later_with` for a letter with its own sender's name and reply-to ([`Outgoing::from_company`]).
+#[track_caller]
+pub(crate) fn send_later_full(mailer: Option<Arc<Mailer>>, letter: Outgoing) -> bool {
     let Some(mailer) = mailer else { return false };
     let now = std::iter::once(Duration::ZERO).chain(mailer.again.iter().copied()).collect();
-    background(mailer, now, to, subject, body, std::panic::Location::caller());
+    background(mailer, now, letter, std::panic::Location::caller());
     true
+}
+
+/// A letter in the mailer's own name.
+fn plain(to: Vec<String>, subject: String, body: String) -> Outgoing {
+    Outgoing { to, cc: Vec::new(), reply_to: None, from_name: None, subject, body, attachments: Vec::new() }
 }
 
 /// `send_later_with` for a letter just refused for now ([`passing`]): only its repeats.
@@ -366,7 +400,7 @@ pub fn send_later_with(mailer: Option<Arc<Mailer>>, to: Vec<String>, subject: St
 pub(crate) fn send_again(mailer: Arc<Mailer>, to: Vec<String>, subject: String, body: String) {
     let waits = mailer.again.to_vec();
     if !to.is_empty() {
-        background(mailer, waits, to, subject, body, std::panic::Location::caller());
+        background(mailer, waits, plain(to, subject, body), std::panic::Location::caller());
     }
 }
 
@@ -376,19 +410,18 @@ pub(crate) fn send_again(mailer: Arc<Mailer>, to: Vec<String>, subject: String, 
 fn background(
     mailer: Arc<Mailer>,
     waits: Vec<Duration>,
-    to: Vec<String>,
-    subject: String,
-    body: String,
+    mut m: Outgoing,
     letter: &'static std::panic::Location<'static>,
 ) {
     tokio::spawn(async move {
-        let total = to.len();
-        let mut left: Vec<(usize, String)> = to.into_iter().enumerate().collect();
+        let total = m.to.len();
+        let mut left: Vec<(usize, String)> = std::mem::take(&mut m.to).into_iter().enumerate().collect();
         for wait in waits {
             tokio::time::sleep(wait).await;
             let mut again = Vec::new();
             for (n, addr) in left {
-                if let Err(e) = mailer.send(&addr, &subject, body.clone()).await {
+                m.to = vec![addr.clone()];
+                if let Err(e) = mailer.send_full(&m).await {
                     tracing::warn!("email from {letter} to recipient {} of {total} failed: {e}", n + 1);
                     if passing(&e) {
                         again.push((n, addr));

@@ -58,6 +58,9 @@
 			error = errorText(e);
 		}
 	}
+	// Every employee anew: an approval moves the first day of the next raise, a settlement sets the last working day.
+	const lastEmployees = latest();
+	const loadEmployees = () => load<Employee[]>('/employees', (v) => (employees = v), lastEmployees);
 	$effect(() => {
 		const current = tab;
 		cid;
@@ -66,7 +69,7 @@
 			if (!bank) load<PayrollBank>('/payroll/bank', (v) => (bank = v));
 			if (current === 'runs' && !runs) load<RunSummary[]>('/payroll/runs', (v) => (runs = v));
 			// The runs tab lists who a run would refuse (their pay is missing).
-			if ((current === 'employees' || current === 'loans' || current === 'runs') && !employees) load<Employee[]>('/employees', (v) => (employees = v));
+			if ((current === 'employees' || current === 'loans' || current === 'runs') && !employees) loadEmployees();
 			if (current === 'gratuity') loadGratuity();
 			if (current === 'wps') loadWps();
 			if (current === 'settings' && !settings) load<PayrollSettings>('/payroll/settings', (v) => (settings = v));
@@ -91,7 +94,7 @@
 	let settleOpen = $state(!!page.url.searchParams.get('settle'));
 	const settlePreset = page.url.searchParams.get('settle') ? { employee_id: page.url.searchParams.get('settle')!, last_day: page.url.searchParams.get('last_day') ?? undefined } : null;
 	$effect(() => {
-		if (settleOpen && isAdmin()) untrack(() => !employees && load<Employee[]>('/employees', (v) => (employees = v)));
+		if (settleOpen && isAdmin()) untrack(() => !employees && loadEmployees());
 	});
 	let lineErrors = $state<Record<string, string>>({});
 	let paidOn = $state(today());
@@ -224,6 +227,7 @@
 				const body = kind === 'paid' ? { date: paidOn } : { updated_at: reviewed.updated_at, minimum_wage_override: override ? overrideReason : undefined };
 				const r = await post<Run>(`${base}/payroll/runs/${run.id}/${kind}`, body);
 				showRun(r);
+				if (kind === 'approve') loadEmployees();
 				toast(kind === 'approve' ? t('prl.approved') : t('prl.marked_paid'));
 				if (r.warnings?.length) run.warnings = r.warnings;
 			}
@@ -295,7 +299,9 @@
 
 	// The staff, their insurance or their pay changed since the draft was made.
 	const outdated = $derived(run?.outdated ?? []);
-	const refusing = $derived(outdated.some((x) => x.why !== 'pay'));
+	const staffChanged = $derived(outdated.filter((x) => !x.why.startsWith('loan')));
+	const loansChanged = $derived(outdated.filter((x) => x.why.startsWith('loan')));
+	const refusing = $derived(staffChanged.some((x) => x.why !== 'pay'));
 	async function redraft() {
 		if (!run || dirty) return;
 		busy = 'redraft';
@@ -333,7 +339,7 @@
 			}
 			showRun(back);
 			toast(t('prl.reopened'));
-			if (r.settlement) employees = null; // the last working day it set is gone
+			loadEmployees();
 			refreshRuns();
 		} catch (e) {
 			toastError(e);
@@ -390,14 +396,17 @@
 
 	async function downloadSif() {
 		if (!run) return;
+		const { id } = run;
 		try {
-			const f = await get<{ name: string; content: string }>(`${base}/payroll/runs/${run.id}/sif`);
+			const f = await get<{ name: string; content: string }>(`${base}/payroll/runs/${id}/sif`);
 			const a = document.createElement('a');
 			a.href = URL.createObjectURL(new Blob([f.content], { type: 'text/plain' }));
 			a.download = f.name;
 			a.click();
 			setTimeout(() => URL.revokeObjectURL(a.href), 1000);
-			run.sif_at ??= new Date().toISOString(); // recorded by the server: no longer sent through the bank
+			// The download is recorded on the run: its new version, which the next step sends back.
+			const now = await get<Run>(`${base}/payroll/runs/${id}`);
+			if (runOpen && run?.id === id) showRun(now);
 		} catch (e) {
 			toastError(e);
 		}
@@ -417,7 +426,7 @@
 		other_allowances: '0',
 		custom_fields: {}
 	});
-	let emp = $state<EmployeeInput & { id?: string; iloe?: Employee['iloe'] }>(blank());
+	let emp = $state<EmployeeInput & { id?: string; updated_at?: string; iloe?: Employee['iloe'] }>(blank());
 	let empOpen = $state(false);
 	const attention = $derived(employees && newMonth ? needsPay(employees, newMonth) : []);
 	// A deep link from People or the bell: `?employee={id}` opens their pay.
@@ -436,7 +445,14 @@
 	let payFrom = $state<string | undefined>();
 	const firstDay = $derived(payFrom ?? payFirstDay(saved, emp));
 
-	function editEmployee(e: Employee | null) {
+	async function editEmployee(row: Employee | null) {
+		let e = row;
+		try {
+			// As it is now: People edits the same person, and the list can be hours old.
+			if (row) e = await get<Employee>(`${base}/employees/${row.id}`);
+		} catch (err) {
+			return toastError(err);
+		}
 		emp = e ? { ...e, custom_fields: { ...e.custom_fields }, pension: e.pension ? { ...e.pension, components: e.pension.components && [...e.pension.components] } : null, eos: e.eos ? { ...e.eos } : null } : blank();
 		ticket = { amount: e?.air_ticket?.amount ?? '', every: String(e?.air_ticket?.every_months ?? 12) };
 		saved = e ?? undefined;
@@ -863,6 +879,12 @@
 					</dl>
 					{#if run.status === 'draft' && run.lines[0]?.attendance}<p class="small muted">{t('stl.timesheets_taken')}</p>{/if}
 					{#if s.unrecovered}<div class="alert warn" role="note">{t('stl.unrecovered', { amount: money(s.unrecovered) })}</div>{/if}
+					{#if s.without_consent?.length}
+						<div class="alert warn stack tight" role="note">
+							{#each s.without_consent as d (d.loan_id)}<span>{t('stl.without_consent', { kind: t(d.kind === 'advance' ? 'loan.k_advance' : 'loan.k_loan'), amount: money(d.amount) })}</span>{/each}
+							{#if run.status === 'draft'}<span class="small">{t('stl.without_consent_hint')}</span>{/if}
+						</div>
+					{/if}
 					{#if s.undated_overpayment}<div class="alert warn" role="note">{t('stl.undated_overpayment', { amount: money(s.undated_overpayment) })}</div>{/if}
 					<p class="small muted">{t(s.reason === 'death' ? 'stl.due_line_death' : 'stl.due_line', { date: date(run.due_on) })}</p>
 					<div class="row wrap">
@@ -999,8 +1021,10 @@
 			{/if}
 			{#if outdated.length}
 				<div class="alert warn stack tight" role="status">
-					<span>{t(refusing ? 'prl.outdated' : 'prl.outdated_pay')}</span>
-					{#each outdated as x (x.employee_id)}<span class="small">{t(`prl.out_${x.why}`, { name: x.name })}</span>{/each}
+					{#if staffChanged.length}<span>{t(refusing ? 'prl.outdated' : 'prl.outdated_pay')}</span>{/if}
+					{#each staffChanged as x (x.employee_id)}<span class="small">{t(`prl.out_${x.why}`, { name: x.name })}</span>{/each}
+					{#if loansChanged.length}<span>{t('prl.outdated_loan')}</span>{/if}
+					{#each loansChanged as x, i (i)}<span class="small">{t(`prl.out_${x.why}`, { name: x.name, amount: money(x.amount!) })}</span>{/each}
 					<div class="row"><button class="btn sm" onclick={redraft} disabled={!!busy || dirty}><Icon name="refresh" size={16} />{t('prl.redraft')}</button></div>
 				</div>
 			{/if}

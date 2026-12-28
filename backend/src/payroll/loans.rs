@@ -110,11 +110,12 @@ pub fn due(loans: &[Loan], runs: &[Run], employee: Uuid, month: Date) -> Vec<Ded
         .collect()
 }
 
-/// Every outstanding consented loan of a leaver, in full, for the final settlement.
-pub fn outstanding(loans: &[Loan], runs: &[Run], employee: Uuid, last: Date) -> Vec<Deduction> {
+/// Every outstanding loan of a leaver, in full: those the final settlement deducts (`consented`), or those without the
+/// signed consent, which it names only.
+pub fn outstanding(loans: &[Loan], runs: &[Run], employee: Uuid, last: Date, consented: bool) -> Vec<Deduction> {
     loans
         .iter()
-        .filter(|l| l.employee_id == employee && l.data.consent_file.is_some())
+        .filter(|l| l.employee_id == employee && l.data.consent_file.is_some() == consented)
         .filter(|l| l.data.recoverable(last, true))
         .filter_map(|l| {
             let left = round2(balance(l, runs));
@@ -464,9 +465,12 @@ mod tests {
             run(date!(2026 - 11 - 01), "approved", vec![take(1_500)]),
         ];
         assert_eq!(due(&loans, &runs, employee, date!(2026 - 12 - 01))[0].amount, Decimal::from(500));
-        assert_eq!(outstanding(&loans, &runs, employee, date!(2026 - 12 - 31))[0].amount, Decimal::new(50_000, 2));
-        assert!(outstanding(&loans, &[], employee, date!(2026 - 09 - 19)).is_empty());
-        assert_eq!(outstanding(&loans, &[], employee, date!(2026 - 09 - 20))[0].amount, Decimal::from(3000));
+        assert_eq!(
+            outstanding(&loans, &runs, employee, date!(2026 - 12 - 31), true)[0].amount,
+            Decimal::new(50_000, 2)
+        );
+        assert!(outstanding(&loans, &[], employee, date!(2026 - 09 - 19), true).is_empty());
+        assert_eq!(outstanding(&loans, &[], employee, date!(2026 - 09 - 20), true)[0].amount, Decimal::from(3000));
         let mut early = Errors::default();
         check(&loans, &[], &run(date!(2026 - 09 - 01), "draft", vec![take(100)]), &mut early);
         assert_eq!(early.0[0].1, "not_due");
@@ -478,6 +482,8 @@ mod tests {
         let mut loans = loans;
         loans[0].data.consent_file = None;
         assert!(due(&loans, &[], employee, date!(2026 - 12 - 01)).is_empty());
+        assert!(outstanding(&loans, &[], employee, date!(2026 - 12 - 31), true).is_empty());
+        assert_eq!(outstanding(&loans, &runs, employee, date!(2026 - 12 - 31), false)[0].amount, Decimal::from(500));
         let mut e = Errors::default();
         check(&loans, &[], &run(date!(2026 - 12 - 01), "draft", vec![take(100)]), &mut e);
         assert_eq!(e.0, vec![("lines.0.deduction_items.0.loan_id".to_string(), "consent_required")]);

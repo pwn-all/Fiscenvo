@@ -1578,12 +1578,16 @@ async fn put_person(
     }
     s.people.insert(id, req.person);
     store_settings(&mut tx, &ctx, &s).await?;
-    let linked = sqlx::query("UPDATE employees SET user_id = $3 WHERE id = $1 AND company_id = $2")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(req.user_id)
-        .execute(&mut *tx)
-        .await;
+    // People edits the link too: another one is another version of the profile.
+    let linked = sqlx::query(
+        "UPDATE employees SET user_id = $3, updated_at = now() \
+         WHERE id = $1 AND company_id = $2 AND user_id IS DISTINCT FROM $3",
+    )
+    .bind(id)
+    .bind(ctx.id)
+    .bind(req.user_id)
+    .execute(&mut *tx)
+    .await;
     if let Err(sqlx::Error::Database(d)) = &linked {
         if d.is_unique_violation() {
             return Err(AppError::field("user_id", "linked_elsewhere"));

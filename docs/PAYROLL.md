@@ -143,8 +143,13 @@ and savings scheme, and refuses it with the names when they differ (`409 draft_o
 working day set or moved, an insurance or a scheme registered or changed. Otherwise the WPS file would leave out a worker and
 the books a contribution. The draft shows them before (`outdated`), and **Make the draft again** (`POST …/runs/:id/redraft`)
 makes its lines from the staff, pay, insurance and loans of now. What was typed for those who stay is kept: variable pay,
-unpaid days, deductions (a skipped instalment stays skipped), encashed leave, tickets; their timesheets are added again at the
+unpaid days, deductions, encashed leave, tickets; their timesheets are added again at the
 new pay, and the claims of those who stay are still paid with it. A new pay alone is shown and does not stop the approval.
+Loan instalments are those of now: a loan recorded since is added, a corrected instalment replaces the old one. One changed
+by hand or taken out to skip the month stays so (the line keeps in `offered` what was due when it was made). Where a draft
+does not take what is due, it says so with the amount, also after it was made again, and can still be approved: `loan` (an
+instalment due that is not on the line) and `loan_amount` (there with another amount). Test
+`a_draft_made_again_takes_the_loans_of_now`.
 Unpaid and half-pay days a settlement had left to the run go with that settlement: taken back, they are on their timesheet
 again, and the run is refused until its draft is made again (test `unpaid_days_of_a_settlement_taken_back_count_once`).
 An imported register pays whom the other system paid and is not compared (test
@@ -203,7 +208,8 @@ The wage is the line's gross pay less absence and half-pay sick days, which are 
 deductions: 50.00% passes, 50.01% does not. The amounts worked out here share that half once: the pension share first
 (the rest is carried), then, beside what is entered, overpaid wages from timesheets (the rest is shown,
 `attendance.unrecovered`) and pension shares given back. 25 unpaid November days on 10,000 leave 1,666.67: 833.33 goes to
-the pension, 266.67 is carried, and 322.58 for an unpaid October day waits.
+the pension, 266.67 is carried, and 322.58 for an unpaid October day waits. A pension share a final settlement
+[gives back](#pensions) is no wage: it is free for wages overpaid and for loans.
 
 In a [final settlement](#final-settlement) what the worker owes comes off the end-of-service benefits without these
 limits (Art. 51(7); Executive Regulation, Cabinet Resolution No. 1 of 2022, Art. 29); its salary days and overtime are
@@ -378,10 +384,15 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
 
 - **Owing more than the settlement can take** never stops it: the deductions worked out here end where the benefits and
   the limits on the last wages do, and the rest is shown on the settlement and its statement (`settlement.unrecovered`). A
-  loan keeps that balance in 1460. 18 leave days on 10,000 against a loan of 20,000: 6,000 recovered, net 0, 14,000 still
+  loan keeps that balance in 1460. A pension share given back for a last month that does not count was withheld from the
+  same wages, so it goes the same way: 20,000 paid for all of November, the last day the 27th and no leave left: 2,000
+  overpaid against 1,000 given back, net 0, 1,000 still owed (test `a_share_given_back_repays_what_the_leaver_owes`). 18 leave days on 10,000 against a loan of 20,000: 6,000 recovered, net 0, 14,000 still
   owed. Ten salary days of October on 9,300 (3,000) and nothing else, against 1,550 overpaid in September: 20%, 600, comes
   off, 2,400 is paid, 950 stays owed; against a loan of 2,000, half: 1,500. Amounts entered by hand are never lowered:
   more than the pay (`422 deductions: exceeds_pay`) or than these limits (`exceeds_legal_limit`) is refused.
+- **Loans without the signed consent** are not deducted. The settlement and its statement name each with what is left of it
+  (`settlement.without_consent: [{ kind, amount, loan_id }]`). To deduct one, attach the consent to the loan, delete the draft
+  and create the settlement again (test `a_settlement_names_an_advance_without_consent`).
 - **Approved timesheets no run took** are taken by the settlement (none is offered to a leaver's later run): their
   overtime is paid, their unpaid days come off the service and, where a run paid them, off the pay. Days after the last
   working day are left out. The last month's timesheet can be approved from the day after the last working day, once that
@@ -1035,16 +1046,16 @@ All routes require Owner or Admin.
 | GET, PUT | `/api/companies/:cid/payroll/settings` | `{ employer_id, routing_code, reference?, evp?, payment_account?, import_presets? }` (PUT keeps the presets; `evp`: write EVP records in the SIF, default `false`) |
 | PUT | `/api/companies/:cid/payroll/import-presets` | `{ presets: [{ name, columns: { field: header }, date_format }] }`, at most 20 |
 | POST | `/api/companies/:cid/payroll/import` | `{ month: "YYYY-MM", rows: [{ person_id?, emirates_id?, iban?, name?, employee_id?, basic, housing, transport, other_allowances, overtime, deductions, net?, employer_costs?, leave_days?, start?, end?, nationality?, joining_date?, routing_code?, designation?, monthly_gross? }], dry_run?, create_unknown?, expected_run? }`. Dry run → report `{ rows: [{ row, match, errors }], problems, new_employees, existing_run, expected_run: { month, id, updated_at }, replaces_draft, totals }`. Import → `201 { run, new_employees, replaced }`; `422` with the report when any row has a problem; `409 run_locked` |
-| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?, off_payroll?` (`422 person_id \| emirates_id: taken` when a current employee has it; with `off_payroll: true` the pay and bank details are optional; read only: `payroll_ready`, `fixed_monthly` (today's), `coming_pay: { from, fixed_monthly }`, `next_pay_from`, `pay_before: [{ from?, basic, housing, transport, other_allowances }]`) |
-| GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | PUT: also `pay_from` (`YYYY-MM-DD`, the first day of a changed pay; left out, `next_pay_from`; `422 pay_from: invalid_date`), `409 employee_settled` when the dates put service after an approved final settlement. DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
+| GET, POST | `/api/companies/:cid/employees` | Employee: `name, person_id, nationality, joining_date, end_date?, routing_code, iban, basic, housing, transport, other_allowances, emirates_id?, designation?, department?, notes?, off_payroll?` (`422 person_id \| emirates_id: taken` when a current employee has it; with `off_payroll: true` the pay and bank details are optional; read only: `payroll_ready`, `fixed_monthly` (today's), `coming_pay: { from, fixed_monthly }`, `next_pay_from`, `updated_at`, `pay_before: [{ from?, basic, housing, transport, other_allowances }]`) |
+| GET, PUT, DELETE | `/api/companies/:cid/employees/:id` | PUT: also `pay_from` (`YYYY-MM-DD`, the first day of a changed pay; left out, `next_pay_from`; `422 pay_from: invalid_date`) and `updated_at` of the version read: `409 employee_changed` when the person changed since, here or in People (left out, the last write wins). `409 employee_settled` when the dates put service after an approved final settlement. DELETE: `409 employee_has_payroll` once the person was paid, `409 employee_has_attendance` with shifts or leave |
 | GET, POST | `/api/companies/:cid/employees/:id/iban-check` | GET `{ iban, available, sandbox, provider, last }`; POST asks the bank about the salary IBAN with the employee's name → `IbanCheck` (`cached: true` within 24 hours; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported`, `bank_*` errors). Shapes in [SUPPLIERS.md](SUPPLIERS.md#api); a run's `GET` adds `iban_warnings: [{ employee_id, result, valid }]` |
-| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay, `409 all_settled` when final settlements ended everybody's service; those `off_payroll` are left out). A draft regular run's `GET` has `left_out: [{ employee_id, name, last_day }]` and `outdated: [{ employee_id, name, why: added \| left \| coverage \| pay }]` |
+| GET, POST | `/api/companies/:cid/payroll/runs` | POST `{ month: "YYYY-MM" }` → run (`409 run_exists`, `409 no_employees`, `409 payroll_details_missing` naming who has no pay, `409 all_settled` when final settlements ended everybody's service; those `off_payroll` are left out). A draft regular run's `GET` has `left_out: [{ employee_id, name, last_day }]` and `outdated: [{ employee_id, name, why: added \| left \| coverage \| pay \| loan \| loan_amount, amount? }]` (`amount`: the instalment due, of the last two) |
 | GET, PUT, DELETE | `/api/companies/:cid/payroll/runs/:id` | PUT `{ updated_at?, lines: [{ employee_id, variable, deductions, leave_days }], preview? }` (drafts only; `409 run_changed` when changed meanwhile; `preview: true` answers the run as it would be and saves nothing). `DELETE ?updated_at=` (a draft; `409 run_changed` when changed since that version) |
 | POST | `/api/companies/:cid/payroll/runs/:id/redraft` | `{ updated_at? }`: makes a regular draft again from the staff of now, keeping what was typed → the run; `409 not_draft \| settlement_run \| imported_run \| run_changed \| payroll_details_missing`, `422 lines.N.leave_days: out_of_range`, `422 lines.N.deductions: exceeds_pay` |
 | POST | `/api/companies/:cid/payroll/runs/:id/reopen` | `{ reason, updated_at?, confirm? }`, approved → draft ([Taking a run back](#taking-a-run-back)); `409 not_approved \| run_paid \| paid_by_bank \| run_with_bank \| later_run \| period_locked \| ct_return_approved \| file_downloaded \| hired_again \| run_changed \| bank_file_busy`; tokens need `full`. An approved run's `GET` has `later_run` and `payable_from`, every run's `taken_back` |
 | POST, DELETE | `/api/companies/:cid/payroll/runs/:id/paid` | POST `{ date }`, approved → paid; DELETE takes back a payment marked by hand, paid → approved (`409 not_paid \| paid_by_bank \| salary_returned \| period_locked \| ct_return_approved`); tokens need `full` |
 | POST | `/api/companies/:cid/payroll/runs/:id/bank-details` | `{ updated_at }`: an approved run, nothing of it paid or with the bank, takes its employees' routing codes, IBANs and labour card numbers of today → the run; `409 not_approved \| details_with_bank \| run_changed \| bank_file_busy`, `422 lines.N.iban \| routing_code \| person_id: invalid`; tokens need `full`. An approved run's `GET` lists who has other details now: `details_changed: [employee_id]` |
-| GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`) |
+| GET | `/api/companies/:cid/payroll/runs/:id/sif` | `{ name, content }` (approved or paid; `409 payroll_settings_missing`). The first download is recorded on the run (`sif_at`), which gives it a new `updated_at`: read the run again before the next change |
 | POST | `/api/companies/:cid/payroll/runs/:id/attendance` | `{ updated_at?, employee_ids, remove? }`: adds (or takes out) approved attendance timesheets' suggestions on a draft run; a draft run's `GET` lists them as `attendance: [{ employee_id, suggested, changed }]` (`changed`: the line does not have these figures) |
 | GET | `/api/companies/:cid/payroll/gratuity?as_of=YYYY-MM-DD` | per-employee years, entitlement and provision; `pension` (the scheme) and `settlement_id` (settled) |
 | PUT | `/api/companies/:cid/payroll/runs/:id` | also `lines[].deduction_items: [{ kind, amount, loan_id?, note? }]` (every typed deduction; without it `deductions` is one `other` deduction) |
@@ -1074,7 +1085,7 @@ days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measur
 from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered, unpaid_on, insured_days }` (the
 dates of the unpaid days; those of them that are sick leave), `allowances` (`[housing, transport, other]` of the fixed pay), `pay_parts` (the pays of a line whose pay changed within
 it, each with its first day), `taken_over { gratuity, leave, ticket }`,
-`hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `pension_owed`, `unpaid_on`, `half_pay_on` and `known_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
+`hours_ratio` and `temporary`; `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `without_consent`, `pension_owed`, `unpaid_on`, `half_pay_on` and `known_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`
 and `lines[].air_ticket`. Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
 { amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and
 `leave_salary_basis` (`basic` or `gross`); the gratuity report `hours_ratio`, `temporary`, `scheme`,

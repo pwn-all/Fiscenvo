@@ -1269,6 +1269,12 @@ async fn payslips_certificates_and_provisions() {
         "no address for Lina: {sent}"
     );
     let mail = common::wait_mail(&inbox, "salary slip from Falcon Trading LLC for 2026-11").await;
+    // The company has no address of its own: an answer goes to whoever sent the slips.
+    let slip = inbox.lock().unwrap().iter().find(|m| decode_mail(m).contains("salary slip from")).unwrap().clone();
+    assert!(
+        slip.contains("From: \"Falcon Trading LLC\"") && slip.contains(&format!("Reply-To: {ceo_email}")),
+        "{slip}"
+    );
     let link = mail.split("https://books.test/s/").nth(1).unwrap().split('#').next().unwrap().to_string();
     let share = Browser::new(&app).ok("GET", &format!("/api/share/{link}"), None).await;
     assert_eq!(share["kind"], "payslip");
@@ -4215,6 +4221,7 @@ async fn an_approved_run_takes_corrected_bank_details() {
     let (id, path) = (ravi["id"].clone(), format!("{base}/employees/{}", ravi["id"].as_str().unwrap()));
     (ravi["routing_code"], ravi["iban"], ravi["person_id"]) =
         (json!("302620122"), json!("AE850261234567890123456"), json!("12345670"));
+    ravi.as_object_mut().unwrap().remove("updated_at"); // saved twice
     ravi["basic"] = json!("9999"); // a raise is no bank detail: the run keeps the pay it approved
     w.ceo.ok("PUT", &path, Some(ravi.clone())).await;
     let before = w.ceo.ok("GET", &w.runs(&nov), None).await;
@@ -5059,6 +5066,180 @@ async fn a_settlement_takes_back_contributions_not_owed() {
     let t = tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await;
     // Badr's 2,350 and Hessa's 333.33 + 1,000; the employer's 1,250 and 1,000.
     assert_eq!((t["2310"], t["6305"], t["2320"]), (d("-3683.33"), d("2250"), d("-460.01")));
+}
+
+/// Leaving within a month whose run paid all of it on 20,000, with no leave left: the pension share given back was withheld
+/// from the wages overpaid, so it repays them and nothing is paid. Three days, 2,000, against 1,000 given back leave 1,000
+/// owed; for a new member of the ADPF twenty days, 13,333.33, against 2,200 × 20 / 30 = 1,466.67 leave 11,866.66. A loan of
+/// 2,000 goes first: it takes the 1,000, and 1,000 of it and one day, 666.67, stay owed.
+#[tokio::test]
+async fn a_share_given_back_repays_what_the_leaver_owes() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let adpf = Some(json!({ "scheme": "adpf", "registered_on": "2024-03-01" }));
+    let mut staff = Vec::new();
+    for (name, number, pension) in
+        [("Amna", "761", gpssa("2015-03-01")), ("Hessa", "762", adpf), ("Khalid", "763", gpssa("2015-03-01"))]
+    {
+        let e = person(name, number, "AE", "2024-03-01", "20000", "0", pension);
+        staff.push(w.ceo.ok("POST", &p("employees"), Some(e)).await);
+    }
+    approved_run(&mut w.ceo, &base, "2026-11").await;
+    lend(&mut w.ceo, &base, &staff[2], "2026-10-05", "2000", None).await;
+    for (e, last, share, owed) in [
+        (&staff[0], "2026-11-27", "-1000", "1000"),
+        (&staff[1], "2026-11-10", "-1466.67", "11866.66"),
+        (&staff[2], "2026-11-29", "-1000", "1666.67"),
+    ] {
+        let leaving = json!({ "employee_id": e["id"], "last_day": last, "reason": "resignation", "leave_days": "0" });
+        let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+        assert_eq!(dec(&s["lines"][0]["pension"]["employee"]), d(share), "{s}");
+        assert_eq!((dec(&s["totals"]["net"]), dec(&s["settlement"]["unrecovered"])), (d("0"), d(owed)), "{s}");
+        w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
+    }
+    // November's net pay stays owed, nothing more: 19,000 + 17,800 + 19,000. Of the loan 1,000 is left.
+    let t = tb_of(&mut w.ceo, &base, "2026-11-30", "accrual").await;
+    assert_eq!((t["2200"], t["1460"]), (d("-55800"), d("1000")));
+}
+
+/// Two people open one record. The raise of the first is not undone by the second, who read it before, in Payroll or in
+/// People; read again, both edits stand: December pays 15 of 31 days on 12,000, 5,806.45. Without a version the last write
+/// wins. Linking the login in Time is a change of the profile too.
+#[tokio::test]
+async fn an_employee_is_not_overwritten_from_an_old_copy() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let made = person("Ravi", "801", "IN", "2024-01-01", "10000", "0", None);
+    let made = w.ceo.ok("POST", &p("employees"), Some(made)).await;
+    let id = made["id"].as_str().unwrap().to_string();
+    let (pay, hr) = (p(&format!("employees/{id}")), p(&format!("people/{id}")));
+    let (read, profile) = (w.ceo.ok("GET", &pay, None).await, w.ceo.ok("GET", &hr, None).await);
+    assert!(read["updated_at"].is_string() && read["updated_at"] == made["updated_at"], "{read}");
+    assert_eq!(read["updated_at"], profile["updated_at"], "one record");
+    let with = |v: &Value, k: &str, x: Value| {
+        let mut v = v.clone();
+        v[k] = x;
+        v
+    };
+    let mut raised = with(&read, "basic", json!("12000"));
+    raised["pay_from"] = json!("2026-12-01");
+    let raised = w.ceo.ok("PUT", &pay, Some(raised)).await;
+    assert_ne!(raised["updated_at"], read["updated_at"]);
+    let leaving = json!("2026-12-15");
+    let changed = |(status, err): (StatusCode, Value)| {
+        assert_eq!((status, &err["error"]), (StatusCode::CONFLICT, &json!("employee_changed")), "{err}");
+    };
+    changed(w.ceo.call("PUT", &hr, Some(with(&profile, "end_date", leaving.clone()))).await);
+    let profile = w.ceo.ok("GET", &hr, None).await;
+    let left = w.ceo.ok("PUT", &hr, Some(with(&profile, "end_date", leaving))).await;
+    for old in [&read, &raised] {
+        changed(w.ceo.call("PUT", &pay, Some(with(old, "routing_code", json!("302620122")))).await);
+    }
+    let now = w.ceo.ok("GET", &pay, None).await;
+    assert_eq!((&now["updated_at"], dec(&now["basic"])), (&left["updated_at"], d("12000")));
+    assert_eq!((&now["end_date"], &now["routing_code"]), (&json!("2026-12-15"), &json!("803320101")));
+    w.ceo.ok("PUT", &pay, Some(with(&now, "routing_code", json!("302620122")))).await;
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    assert_eq!(dec(&run["totals"]["net"]), d("5806.45"));
+
+    let (status, err) = w.ceo.call("PUT", &pay, Some(with(&now, "updated_at", json!("yesterday")))).await;
+    assert_eq!((status, &err["fields"]["updated_at"]), (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid")));
+    w.ceo.ok("PUT", &pay, Some(with(&now, "updated_at", Value::Null))).await;
+    let me = w.ceo.ok("GET", &p("members"), None).await["members"][0]["user_id"].clone();
+    let profile = w.ceo.ok("GET", &hr, None).await;
+    let link = json!({ "user_id": me, "overtime_exempt": false, "annual_adjustment": "0" });
+    for _ in 0..2 {
+        w.ceo.ok("PUT", &p(&format!("attendance/people/{id}")), Some(link.clone())).await;
+    }
+    changed(w.ceo.call("PUT", &hr, Some(profile)).await);
+}
+
+/// November taken back because Badr's loan was forgotten and Asha's instalment was 1,000 for 500. The draft names both, and
+/// Carl's, changed by hand to 700, and Dina's, taken out to skip the month; made again it takes the loans of now and leaves
+/// those two as they were typed. Naming stops no approval.
+#[tokio::test]
+async fn a_draft_made_again_takes_the_loans_of_now() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let mut staff = Vec::new();
+    for (name, number) in [("Asha", "811"), ("Badr", "812"), ("Carl", "813"), ("Dina", "814")] {
+        let e = person(name, number, "IN", "2024-01-01", "10000", "0", None);
+        staff.push(w.ceo.ok("POST", &p("employees"), Some(e)).await);
+    }
+    let mut loans = Vec::new();
+    for k in [0, 2, 3] {
+        loans.push(lend(&mut w.ceo, &base, &staff[k], "2026-11-05", "3000", Some("2026-11")).await);
+    }
+    let named = |run: &Value| -> Vec<(String, String, Decimal)> {
+        let row =
+            |x: &Value| (x["name"].as_str().unwrap().into(), x["why"].as_str().unwrap().into(), dec(&x["amount"]));
+        run["outdated"].as_array().unwrap().iter().map(row).collect()
+    };
+    let nets =
+        |run: &Value| -> Vec<Decimal> { run["lines"].as_array().unwrap().iter().map(|l| dec(&l["net"])).collect() };
+    let run = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-11" }))).await;
+    assert_eq!((nets(&run), named(&run)), (vec![d("9000"), d("10000"), d("9000"), d("9000")], vec![]));
+    let path = p(&format!("payroll/runs/{}", run["id"].as_str().unwrap()));
+    let edit = json!({ "lines": [
+        { "employee_id": staff[2]["id"], "deduction_items": [{ "kind": "loan", "amount": "700", "loan_id": loans[1] }] },
+        { "employee_id": staff[3]["id"], "deduction_items": [] }] });
+    let saved = w.ceo.ok("PUT", &path, Some(edit)).await;
+    let row = |name: &str, why: &str, due: &str| (name.to_string(), why.to_string(), d(due));
+    let typed = [row("Carl", "loan_amount", "1000"), row("Dina", "loan", "1000")];
+    assert_eq!(named(&saved), typed);
+    w.ceo.approve_payroll(&path).await;
+    w.ceo.ok("POST", &format!("{path}/reopen"), Some(json!({ "reason": "A loan was forgotten" }))).await;
+
+    let first = p(&format!("payroll/loans/{}", loans[0]));
+    let mut loan = w.ceo.ok("GET", &first, None).await;
+    loan["instalment"] = json!("500");
+    w.ceo.ok("PUT", &first, Some(loan)).await;
+    lend(&mut w.ceo, &base, &staff[1], "2026-11-05", "3000", Some("2026-11")).await;
+    let draft = w.ceo.ok("GET", &path, None).await;
+    let [carl, dina] = typed.clone();
+    assert_eq!(named(&draft), [row("Asha", "loan_amount", "500"), row("Badr", "loan", "1000"), carl, dina]);
+    let made = w.ceo.ok("POST", &format!("{path}/redraft"), Some(json!({ "updated_at": draft["updated_at"] }))).await;
+    assert_eq!(nets(&made), [d("9500"), d("9000"), d("9300"), d("10000")]);
+    assert_eq!(named(&made), typed);
+    w.ceo.approve_payroll(&path).await;
+    assert_eq!(dec(&w.ceo.ok("GET", &first, None).await["balance"]), d("2500"));
+}
+
+/// An advance of 5,000 without the worker's signed consent is not deducted by itself (Art. 25(1)(a)): 18 days' leave on
+/// 10,000, 6,000, is paid in full, and the settlement names the advance. With the consent the draft is out of date; made
+/// again it pays 1,000.
+#[tokio::test]
+async fn a_settlement_names_an_advance_without_consent() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let e = person("Omar", "821", "EG", "2026-03-01", "10000", "0", None);
+    let e = w.ceo.ok("POST", &p("employees"), Some(e)).await;
+    let mut advance = json!({ "employee_id": e["id"], "kind": "advance", "date": "2026-10-05", "amount": "5000",
+                              "instalment": "1000", "start_month": "2027-01" });
+    let loan = w.ceo.ok("POST", &p("payroll/loans"), Some(advance.clone())).await;
+    let leaving =
+        json!({ "employee_id": e["id"], "last_day": "2026-11-30", "reason": "resignation", "leave_days": "18" });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving.clone())).await;
+    let named = &s["settlement"]["without_consent"];
+    assert_eq!((named[0]["kind"].as_str(), &named[0]["loan_id"]), (Some("advance"), &loan["id"]), "{s}");
+    assert_eq!((dec(&named[0]["amount"]), dec(&s["totals"]["net"])), (d("5000"), d("6000")));
+    let run = |s: &Value| p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    let statement = w.ceo.ok("GET", &format!("{}/statement", run(&s)), None).await;
+    assert!(statement.as_str().unwrap().starts_with("%PDF"));
+
+    let consent = json!({ "name": "Consent", "filename": "consent.pdf", "file": consent_pdf(),
+                          "links": [{ "kind": "employee", "id": e["id"] }] });
+    advance["consent_file"] = w.ceo.ok("POST", &p("files"), Some(consent)).await["id"].clone();
+    w.ceo.ok("PUT", &p(&format!("payroll/loans/{}", loan["id"].as_str().unwrap())), Some(advance)).await;
+    let (status, err) = w.ceo.try_approve_payroll(&run(&s)).await;
+    assert_eq!((status, &err["error"]), (StatusCode::CONFLICT, &json!("settlement_changed")), "{err}");
+    w.ceo.ok("DELETE", &run(&s), None).await;
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!((dec(&s["totals"]["net"]), s["settlement"].get("without_consent")), (d("1000"), None), "{s}");
 }
 
 /// Raised from 10,000 to 16,000 on 16 November, a new member of the ADPF: the run books 11% and 15% of 13,000. Leaving on

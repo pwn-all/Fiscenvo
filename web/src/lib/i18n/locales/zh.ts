@@ -12696,4 +12696,10 @@ export const zh: Record<string, string> = {
   "err.charge_not_issued": "贷项通知单已冲回该销售，以便用此借项通知单重新计费。请先开具；如无应付金额，之后再用贷项通知单冲销。",
   "err.correction_limit": "批准后提交的另一份申报表也更正了同一份先前的申报表，合计更正超过 10,000 迪拉姆。请重新打开本申报表，删除这些更正并进行自愿披露。如果 FTA 已按批准的内容收到本申报表，请在标记为已提交时确认。",
   "fw.accept_limit": "已在 EmaraTax 上连同这些更正提交",
+  "err.employee_changed": "在您打开此员工记录后，其他人对其进行了修改。请先关闭该记录并重新打开以查看对方的修改内容，然后进行您的修改。",
+  "prl.outdated_loan": "本月到期的贷款分期与本批次中的不一致。重新生成草稿即可计入新增和更正的分期。您修改或移除的分期保持不变。",
+  "prl.out_loan": "{name}：有一笔 {amount} 的分期到期，但不在本批次中",
+  "prl.out_loan_amount": "{name}：到期分期为 {amount}，本批次中的金额不同",
+  "stl.without_consent": "{kind}：仍欠 {amount}，因缺少员工签署的同意书而未扣除。",
+  "stl.without_consent_hint": "如需扣除，请在“贷款与预付款”中附上同意书，然后删除此草稿并重新创建结算。",
 };

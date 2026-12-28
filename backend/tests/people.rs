@@ -86,7 +86,7 @@ async fn people_and_recruitment_end_to_end() {
         .await;
     assert_eq!(omar.call("GET", &p("people"), None).await.0, StatusCode::FORBIDDEN, "accountants see no HR data");
     assert_eq!(omar.call("GET", &p("recruitment/applicants"), None).await.0, StatusCode::FORBIDDEN);
-    let head = sara
+    let mut head = sara
         .ok(
             "POST",
             &p("people"),
@@ -96,6 +96,7 @@ async fn people_and_recruitment_end_to_end() {
         .await;
     assert!(head.get("basic").is_none() && head.get("iban").is_none(), "People shows no pay: {head}");
     assert_eq!(head["payroll_ready"], false);
+    head.as_object_mut().unwrap().remove("updated_at"); // saved again below, whatever changed since
 
     // Both proposed reporting lines are valid in the old chart. Only one can be committed.
     let peer = ceo
@@ -558,8 +559,19 @@ async fn people_and_recruitment_end_to_end() {
     assert_eq!(with["notes"][0]["text"], "Strong on VAT.");
     let invitation = wait_mail(&inbox, "invite you to an interview").await;
     assert!(invitation.contains("Dear Mariam Khan") && invitation.contains("Office 12, Business Bay"), "{invitation}");
-    assert!(inbox.lock().unwrap().iter().any(|m| m.contains(&format!("To: mariam-{run}@example.ae"))));
+    // Whoever is outside the company answers the company, not the server's operator; its own members get the note as before.
+    let headers = |part: &str| {
+        let all = inbox.lock().unwrap();
+        all.iter().find(|m| common::decode_mail(m).contains(part)).unwrap().split("\n\n").next().unwrap().to_string()
+    };
+    let ours = |h: &str| {
+        h.contains("From: \"Falcon Trading LLC\" <no-reply@books.test>") && h.contains("Reply-To: hr@falcon.ae")
+    };
+    let invited = headers("invite you to an interview");
+    assert!(ours(&invited) && invited.contains(&format!("To: mariam-{run}@example.ae")), "{invited}");
     wait_mail(&inbox, "Interview with Mariam Khan").await;
+    assert!(!headers("Interview with Mariam Khan").contains("Reply-To:"));
+    assert!(ours(&headers("invited you to join")), "{}", headers("invited you to join"));
     // A stage in use cannot be removed.
     let mut s = sara.ok("GET", &p("people/settings"), None).await;
     s["stages"] = json!([{ "id": "new", "name": "New" }, { "id": "offer", "name": "Offer" }]);
@@ -590,6 +602,7 @@ async fn people_and_recruitment_end_to_end() {
     let rejected = sara.ok("POST", &a_path(&omar_a, "/reject"), Some(json!({ "notify": true }))).await;
     assert_eq!((rejected["status"].as_str(), rejected["emailed"].as_bool()), (Some("rejected"), Some(true)));
     wait_mail(&inbox, "will not take it further").await;
+    assert!(ours(&headers("will not take it further")));
     let late = sara
         .ok("POST", &p("recruitment/applicants"), Some(json!({ "name": "Late Applicant", "job_id": id(&job) })))
         .await;

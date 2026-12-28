@@ -708,6 +708,10 @@ async fn files_workspace() {
     let mail = wait_mail(&inbox, "asks you to read and accept").await;
     let sl = link_of(sign["url"].as_str().unwrap());
     assert!(mail.contains(&sl.id), "the email carries the link");
+    // The signer answers the company: without an address of its own, whoever sent the document.
+    let sent = inbox.lock().unwrap().iter().find(|m| m.contains("To: khalid@oasis.ae")).unwrap().clone();
+    let reply = format!("Reply-To: omar-files-{run}@falcon.ae");
+    assert!(sent.contains("From: \"Falcon Trading LLC\"") && sent.contains(&reply), "{sent}");
     let spath = format!("/api/file-links/{}", sl.id);
     let (_, page) = public(&mut visitor, "GET", &spath, &sl.proof, None, None).await;
     let snapshot: Value = serde_json::from_slice(&open(&sl, &format!("files-link:{}", sl.id), &page)).unwrap();

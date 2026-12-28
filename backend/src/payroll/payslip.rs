@@ -272,7 +272,8 @@ async fn send(
     st.guard.hit(&format!("payslips-send:{}", ctx.id), 10, 3600).await?;
     let to = crate::people::emails(&st, &ctx).await?;
     let employees = load_employees(&st, &ctx).await?;
-    let company = ctx.profile(&st.db).await?.legal_name;
+    let profile = ctx.profile(&st.db).await?;
+    let company = &profile.legal_name;
     let (title, intro) = title(&run);
     let month = month_key(run.month);
     // Every link is made before the first email leaves: a request that has to be retried mails nobody twice.
@@ -284,7 +285,7 @@ async fn send(
         };
         let e = employees.iter().find(|e| e.id == l.employee_id).map(|e| &e.data);
         let snapshot = json!({ "v": 1, "kind": "payslip", "title": title, "intro": intro,
-                               "rows": rows(&company, &run, l, e), "created_at": crate::rfc3339(OffsetDateTime::now_utc()) });
+                               "rows": rows(company, &run, l, e), "created_at": crate::rfc3339(OffsetDateTime::now_utc()) });
         let url = crate::sales::new_share(&st, &ctx, "payslip", run.id, &snapshot).await?;
         let body = format!(
             "Your salary slip from {company} for {month} is ready. Open it with this link, valid for 90 days. It is \
@@ -297,7 +298,8 @@ async fn send(
     }
     let sent = letters.len();
     for (address, subject, body) in letters {
-        crate::mail::send_later_with(Some(mailer.clone()), vec![address], subject, body);
+        let letter = crate::mail::Outgoing::from_company(&ctx, &profile, address, subject, body);
+        crate::mail::send_later_full(Some(mailer.clone()), letter);
     }
     ctx.audit(&st.db, "payroll.payslips_sent", json!({ "run_id": id, "sent": sent, "skipped": skipped.len() })).await;
     Ok(Json(json!({ "sent": sent, "skipped": skipped })))

@@ -30,6 +30,8 @@ export type Doc = {
 /** An HR profile: the person (shared with payroll) and the HR fields; never the pay. */
 export type Person = {
 	id?: string;
+	/** The version read, which an edit sends back. */
+	updated_at?: string;
 	user_id?: string | null;
 	name: string;
 	nationality: string;
