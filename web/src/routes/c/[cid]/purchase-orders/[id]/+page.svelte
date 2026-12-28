@@ -6,7 +6,6 @@
 	import { ApiError, del, downloadBlob, get, getBlob, post, put, seen } from '#lib/api.ts';
 	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { changedMeanwhile } from '#lib/changed.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
