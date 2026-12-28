@@ -2904,6 +2904,47 @@ async fn relief_of_later_filed_years_ends_with_an_earlier_one() {
     }
 }
 
+/// A person with two licences files 2024 with 1,200,000 of revenue here and a turnover of 2,900,000, and 2025 under the relief
+/// with 600,000 of profit. A sale of 200,000 left out of 2024 takes that turnover to 3,100,000 (MD 73/2023 Art. 2): its
+/// disclosure names 2025, whose own costs 9% of 600,000 - 375,000 = 20,250. So does one recorded before results kept the
+/// turnover.
+#[tokio::test]
+async fn a_disclosed_sale_moves_a_natural_persons_turnover() {
+    let rows = [
+        ("2024-06-01", "1010", "4000", "1200000"),
+        ("2024-07-01", "6300", "1010", "1200000"),
+        ("2025-06-01", "1010", "4000", "600000"),
+    ];
+    let Some((mut b, base)) = traded("ct-turnover-vd", &rows).await else { return };
+    b.ok("PUT", &format!("{base}/ct-profile"), Some(json!({"entity":"natural_person","resident":true}))).await;
+    let ct = |y: u32| format!("{base}/filings/ct/{y}-01-01");
+    b.ok("PUT", &ct(2024), Some(json!({"ct":{"turnover":"2900000"}}))).await;
+    file(&mut b, &ct(2024), "2025-03-01").await;
+    let f = b.ok("PUT", &ct(2025), Some(json!({"ct":{"turnover":"1100000"},"sbr_elected":true}))).await;
+    assert_eq!((&f["ct"]["sbr_blockers"], &f["ct"]["tax_due"]), (&json!([]), &json!("0.00")));
+    file(&mut b, &ct(2025), "2026-03-01").await;
+    let sale = json!([{"box":"taxable_income","amount":"200000"},{"box":"revenue","amount":"200000"}]);
+    let sale = json!({"rows":sale,"reason":"Sales omitted","aware_on":"2026-04-01"});
+    let vd = b.ok("POST", &format!("{}/disclosures", ct(2024)), Some(sale)).await;
+    assert_eq!(vd["relief_lost"], json!(["2025-01-01"]));
+    let id = vd["id"].as_str().unwrap();
+    b.ok("POST", &format!("{base}/disclosures/{id}/approve"), None).await;
+    let submit = json!({"reference":"VD-24","submitted_on":"2026-04-01"});
+    b.ok("POST", &format!("{base}/disclosures/{id}/submit"), Some(submit)).await;
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let key = b.ok("POST", &format!("{base}/recovery-key"), Some(json!({"password":PW}))).await;
+    common::edit_sealed(&db, &base, key["recovery_key"].as_str().unwrap(), "disclosures", id, |d| {
+        let turnover = d["figures"]["ct_result"].as_object_mut().unwrap().remove("turnover");
+        assert_eq!(turnover, Some(json!("3100000.00")));
+    })
+    .await;
+    let f = b.ok("GET", &ct(2026), None).await;
+    assert_eq!(check_refs(&f, "ct_filed_return_relief_lost"), json!(["2025-01-01"]));
+    let same = json!({"rows":[{"box":"taxable_income","amount":"0"}],"reason":"Relief lost","aware_on":"2026-04-01"});
+    let vd = b.ok("POST", &format!("{}/disclosures", ct(2025)), Some(same)).await;
+    assert_eq!(vd["after"]["tax_due"], "20250.00");
+}
+
 /// CT Law Art. 37: without relief 2025 is a loss of 440,000, which its filed return does not carry. As a row in 2026 the
 /// error adds nothing and the loss is lost (56,250); a disclosure of 2025 carries it on: 560,000, 16,650.
 #[tokio::test]

@@ -9,8 +9,6 @@
 	import { date, money, monthLabel, today } from '#lib/format.ts';
 	import { accountName, toCsv, type Basis } from '#lib/ledger.ts';
 	import type { Group, GroupReport } from '#lib/reporting.ts';
-	import { firstDayOutside } from '#lib/ct.ts';
-	import { uaeToday } from '#lib/dates.ts';
 	import Field from '#lib/components/Field.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -86,7 +84,7 @@
 	function toggle(id: string, on: boolean) {
 		draft.companies = on ? [...draft.companies, id] : draft.companies.filter((c) => c !== id);
 		if (on) delete draft.left_on[id];
-		else if (taxGroup && wasMember(id) && id !== taxGroup.parent) draft.left_on[id] = firstDayOutside(taxGroup, id, uaeToday());
+		else if (taxGroup && wasMember(id) && id !== taxGroup.parent) draft.left_on[id] = groups?.find((g) => g.id === draft.id)?.left_on?.[id] ?? '';
 	}
 	let busy = $state(false);
 	async function save(e: SubmitEvent) {

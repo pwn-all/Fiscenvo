@@ -1477,6 +1477,8 @@ export type CtFigures = {
 	basis: CtBasis;
 	basis_requested: CtBasis;
 	basis_change?: { from: CtBasis; adjustment: string; approval_required: boolean };
+	/** The first return after a Tax Group: it goes on with the group's accrual basis. */
+	basis_from_group?: boolean;
 	revenue: string;
 	revenue_accrual: string;
 	tp_revenue_adjustment?: string;
