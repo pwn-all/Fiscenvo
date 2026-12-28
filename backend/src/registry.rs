@@ -401,7 +401,9 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let mut tx = ctx.begin(&st.db).await?;
     let projects = projects::release_credited(&mut tx, ctx, None).await?;
     tx.commit().await?;
-    let repaired = json!({ "bank": bank::repair(st, ctx).await?, "credit_notes": credit_notes, "projects": projects });
+    let orders = purchasing::free_orders(st, ctx).await?;
+    let repaired = json!({ "bank": bank::repair(st, ctx).await?, "credit_notes": credit_notes, "projects": projects,
+                           "purchase_orders": orders });
     Ok(json!({
         "repaired": repaired,
         // Payments recorded while the exchange rates did not answer get theirs before anything reads the books.

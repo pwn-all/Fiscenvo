@@ -2246,7 +2246,7 @@ export const zh: Record<string, string> = {
   "pj.budget_hours": "预算（小时）",
   "pj.budget_amount": "预算（AED）",
   "pj.budget_amount_hint":
-    "与按计费费率（或成本费率）计算的工时金额加上费用进行比较。",
+    "与按计费费率（或成本费率）计算的工时金额加上费用和库存商品进行比较。",
   "pj.start_date": "开始日期",
   "pj.end_date": "结束日期",
   "pj.notes": "备注",
@@ -12461,4 +12461,11 @@ export const zh: Record<string, string> = {
   "fc.src.booked": "已预先录入",
   "vacc.opening": "期初结转",
   "vacc.opening_hint": "期初结转：期初分录计入这些账户的以前期间增值税。此处的任何申报表均不包含该金额，账簿一栏也不计入。",
+  "pj.costs": "成本",
+  "pj.stock_cost": "库存商品",
+  "pj.stock_hidden": "已使用库存商品。其成本仅向可查看库存的成员显示。",
+  "wf.bill_out": "不属于此订单：已冲销、已删除或已拒绝",
+  "err.order_billed": "该采购订单的另一张账单已涵盖这些数量。请先冲销或删除那张账单。",
+  "err.has_bills": "此订单已记录过账单：它将以已取消状态保留在列表中。",
+  "err.edited_while_sending": "此单据在发送过程中被修改：邮件中是修改前的版本。请核对后重新发送。",
 };

@@ -144,6 +144,8 @@ export type PoBill = {
 	document_number?: string | null;
 	lines: { line: number; quantity: string; unit_price: string; net: string }[];
 	variances: Variance[];
+	/** Reversed without a corrected copy, deleted or rejected: it bills nothing of the order. */
+	out?: boolean;
 	by: string;
 	at: string;
 	hold?: 'pending' | 'approved' | 'rejected' | null;

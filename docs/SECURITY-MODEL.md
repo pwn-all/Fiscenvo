@@ -211,7 +211,8 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   the dashboard needs
   sales and purchases, the FTA Audit File sales, purchases and accounting, the practice view's figures
   sales, purchases, tax and bank, a consolidation group accounting in every member, and a project (its
-  invoices, expenses and profit) sales and purchases; time entries, the timer and the timesheet need a
+  invoices, expenses and profit) sales and purchases, and a view of inventory for what its goods from stock cost and any
+  figure that would tell it; time entries, the timer and the timesheet need a
   view of projects and must be the member's own (the app's projects page keeps them, without the project
   list, for such a member). Sales orders
   are the sales area; delivery notes (they move stock at a location) also need a view of inventory, as do

@@ -85,7 +85,8 @@ the company; replies go to the company email (or the member's). Requires `SMTP_U
 email_disabled` otherwise. An SMTP failure is logged and returns `424 email_failed`, or `424 email_try_later` when the
 mail server asks to send it later. `424 email_unconfirmed`: the server took the letter and the connection broke before
 its reply, so it may have arrived; ask the recipient before sending it again (the log says *Not confirmed*). Sending a draft
-quote marks it `sent`.
+quote marks it `sent`. A quote or sales order edited while its letter is on the way is not marked as sent: the letter has the
+version before the edit, and the call answers `409 edited_while_sending` (the log keeps the letter). Send it again.
 
 `GET /api/companies/:cid/{invoices|quotes}/:id/sales` returns the sidebar card:
 `{ share, emails: EmailLog[], origin: { quote } | { recurring } | null, email_enabled }`. The log keeps

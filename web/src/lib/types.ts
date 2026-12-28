@@ -321,6 +321,8 @@ export type Line = {
 	item_id?: string;
 	/** Project the line bills (project profitability). */
 	project_id?: string | null;
+	/** Time or a cost billed from the project: no part of its fixed fee. */
+	project_work?: boolean;
 	/** The fixed asset this line sells: its net is the disposal's proceeds (docs/LEDGER.md "Selling a fixed asset"). */
 	asset_id?: string | null;
 	/** An out-of-scope line for a supply made abroad that would be taxable in the UAE (recovery percentage from 2028). */

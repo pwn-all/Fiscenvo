@@ -25,7 +25,7 @@ use crate::error::{AppError, AppResult};
 use crate::invoices::{self, InvoiceInput, Line};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
 use crate::validate::{self as v, Errors, Input};
-use crate::{AppState, customers, expenses, rfc3339};
+use crate::{AppState, customers, expenses, items, rfc3339};
 
 pub const BILLING: [&str; 4] = ["project_rate", "member_rate", "fixed_fee", "non_billable"];
 pub const STATUSES: [&str; 3] = ["active", "completed", "archived"];
@@ -1124,12 +1124,12 @@ pub async fn start_timer(st: &AppState, ctx: &CompanyCtx, req: EntryIn) -> AppRe
 // Profitability
 // ---------------------------------------------------------------------------
 
-/// Project share of an invoice net, signed for credit notes. Both AED and the project currency
-/// when the latter can be valued.
+/// Project share of an invoice net, signed for credit notes.
 #[derive(Clone, Copy, Debug)]
 pub struct Billed {
     pub aed: Decimal,
-    pub amount: Option<Decimal>,
+    /// What of it bills the fixed fee, in the project currency.
+    pub fee: Option<Decimal>,
     pub issued: bool,
 }
 
@@ -1155,14 +1155,17 @@ pub struct Figures {
     pub draft: Decimal,
     pub expenses: Decimal,
     pub time_cost: Decimal,
-    pub margin: Decimal,
+    /// Cost of the goods from stock its documents took out (`stock_costs`), AED; `None`: there is one this member may not
+    /// see, and then no figure that would tell it.
+    pub stock_cost: Option<Decimal>,
+    pub margin: Option<Decimal>,
     pub margin_percent: Option<Decimal>,
-    /// Time at its billing rate (else its cost rate) plus expenses, AED; `None` on a project in another
-    /// currency when no rate could be had for its billable time.
+    /// Time at its billing rate (else its cost rate) plus expenses and goods from stock, AED; `None` on a project in
+    /// another currency when no rate could be had for its billable time.
     pub used_amount: Option<Decimal>,
     pub hours_used_percent: Option<Decimal>,
     pub amount_used_percent: Option<Decimal>,
-    /// Fixed fee not invoiced yet (drafts included), in the project currency.
+    /// Fixed fee not invoiced yet (drafts count as invoiced, time and costs passed on do not), in the project currency.
     pub fee_remaining: Option<Decimal>,
 }
 
@@ -1170,19 +1173,27 @@ fn percent(part: Decimal, whole: Option<Decimal>) -> Option<Decimal> {
     whole.filter(|w| !w.is_zero()).map(|w| (part * Decimal::ONE_HUNDRED / w).round_dp(1))
 }
 
-/// `fx`: AED per unit of the project currency (1 for AED), from the company's exchange-rate provider.
-pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Billed], fx: Option<Decimal>) -> Figures {
+/// `fx`: AED per unit of the project currency (1 for AED), from the company's exchange-rate provider. `stock_cost`: see
+/// `Figures`.
+pub fn figures(
+    p: &ProjectData,
+    entries: &[&Entry],
+    costs: &[Cost],
+    billed: &[Billed],
+    stock_cost: Option<Decimal>,
+    fx: Option<Decimal>,
+) -> Figures {
     let minutes = |f: &dyn Fn(&Entry) -> bool| hours(entries.iter().filter(|e| f(e)).map(|e| e.data.minutes).sum());
     let revenue: Decimal = billed.iter().filter(|b| b.issued).map(|b| b.aed).sum();
     let expenses: Decimal = costs.iter().map(|c| c.aed).sum();
     let time_cost: Decimal = entries.iter().map(|e| e.data.cost()).sum();
-    let margin = revenue - expenses - time_cost;
+    let margin = stock_cost.map(|stock| revenue - expenses - time_cost - stock);
     // Billable time is valued in the project currency; its cost and the expenses are AED.
     let time_used: Option<Decimal> = entries
         .iter()
         .map(|e| if e.data.rate.is_some() { fx.map(|r| round2(e.data.value() * r)) } else { Some(e.data.cost()) })
         .sum();
-    let used_amount = time_used.map(|t| t + expenses);
+    let used_amount = time_used.zip(stock_cost).map(|(time, stock)| time + expenses + stock);
     let all_hours = minutes(&|_| true);
     Figures {
         hours: all_hours,
@@ -1194,17 +1205,21 @@ pub fn figures(p: &ProjectData, entries: &[&Entry], costs: &[Cost], billed: &[Bi
         draft: billed.iter().filter(|b| !b.issued).map(|b| b.aed).sum(),
         expenses,
         time_cost,
+        stock_cost,
         margin,
-        margin_percent: percent(margin, Some(revenue).filter(|r| *r > Decimal::ZERO)),
+        margin_percent: margin.and_then(|m| percent(m, Some(revenue).filter(|r| *r > Decimal::ZERO))),
         used_amount,
         hours_used_percent: percent(all_hours, p.budget_hours),
         amount_used_percent: used_amount.and_then(|u| percent(u, p.budget_amount)),
         fee_remaining: p.fixed_fee.and_then(|f| {
-            let used: Decimal = billed.iter().map(|b| b.amount).sum::<Option<_>>()?;
+            let used: Decimal = billed.iter().map(|b| b.fee).sum::<Option<_>>()?;
             Some((f - used).max(Decimal::ZERO))
         }),
     }
 }
+
+/// How the description of a passed-on cost's line ends.
+const COST: &str = " (expense)";
 
 /// IFRS 15.47, 81 and VAT Decree-Law Arts. 39, 69. Include untagged work in the weights.
 fn billed_share(s: &invoices::Stored, p: &Project, fx: Option<Decimal>) -> Option<Billed> {
@@ -1218,6 +1233,9 @@ fn billed_share(s: &invoices::Stored, p: &Project, fx: Option<Decimal>) -> Optio
     }
     let t = s.doc.totals();
     let mut groups: Vec<(Option<Uuid>, Decimal)> = Vec::new();
+    // This project's lines: its fee's (`false`), and time and costs passed on. Documents made before lines said which
+    // they are name a cost by the wording it is given (`invoice_project`).
+    let mut parts: Vec<(bool, Decimal)> = Vec::new();
     let mut net = t.tax_exclusive - t.margin_vat - t.on_behalf;
     for (line, lt) in input.lines.iter().zip(&t.lines) {
         if line.asset_id.is_some() || line.retention || line.retention_of.is_some() {
@@ -1225,7 +1243,15 @@ fn billed_share(s: &invoices::Stored, p: &Project, fx: Option<Decimal>) -> Optio
             continue;
         }
         if line.deposit_id.is_some() {
+            net -= lt.net; // the advance was billed for this work: it is part of what the lines bill
             continue;
+        }
+        if line.project_id == Some(p.id) {
+            let work = line.project_work || line.description.ends_with(COST);
+            match parts.iter_mut().find(|(w, _)| *w == work) {
+                Some((_, weight)) => *weight += lt.net,
+                None => parts.push((work, lt.net)),
+            }
         }
         if let Some((_, weight)) = groups.iter_mut().find(|(id, _)| *id == line.project_id) {
             *weight += lt.net;
@@ -1239,16 +1265,113 @@ fn billed_share(s: &invoices::Stored, p: &Project, fx: Option<Decimal>) -> Optio
             .find(|(id, _)| *id == Some(p.id))
             .map(|(_, amount)| amount)
     };
+    let fee = |total| {
+        let parts = crate::ledger::apportion_by(total, &parts, || false);
+        parts.into_iter().find(|(work, _)| !work).map_or(Decimal::ZERO, |(_, amount)| amount)
+    };
     let sign = if input.credit() { -Decimal::ONE } else { Decimal::ONE };
     let aed = sign * share(s.doc.revenue_aed())?;
-    let amount = if p.data.currency == "AED" {
-        Some(aed)
+    let billed = if input.deposit {
+        Some(Decimal::ZERO) // counted by the invoice that deducts it, as its revenue is
+    } else if p.data.currency == "AED" {
+        Some(fee(aed))
     } else if input.currency == p.data.currency {
-        share(net).map(|amount| sign * amount)
+        share(net).map(|amount| sign * fee(amount))
     } else {
-        fx.and_then(|rate| aed.checked_div(rate)).map(round2)
+        fx.and_then(|rate| fee(aed).checked_div(rate)).map(round2)
     };
-    Some(Billed { aed, amount, issued: s.issued() })
+    Some(Billed { aed, fee: billed, issued: s.issued() })
+}
+
+/// Units per document and item, by the project of the lines that moved them.
+type Taken = HashMap<(Uuid, Uuid), Vec<(Option<Uuid>, Decimal)>>;
+
+/// What the goods each project's documents took out of stock cost, less those that came back (IAS 2.34), as the valuation
+/// posted it. `bought`: units per project and item received on purchases tagged to it, whose cost it already bears.
+fn stock_costs(
+    taken: &Taken,
+    bought: &HashMap<(Uuid, Uuid), Decimal>,
+    vals: &HashMap<Uuid, items::Valuation>,
+) -> HashMap<Uuid, Decimal> {
+    let mut used: HashMap<(Uuid, Uuid), (Decimal, Decimal)> = HashMap::new();
+    for (item, val) in vals {
+        // One document can move an item on several lines.
+        let mut documents: HashMap<Uuid, (Decimal, Decimal)> = HashMap::new();
+        for a in val.history.iter().filter(|a| {
+            matches!(a.kind, items::EventKind::Sale | items::EventKind::Return | items::EventKind::Delivery)
+        }) {
+            let d = documents.entry(a.source_id).or_default();
+            *d = (d.0 - a.quantity, d.1 - a.value);
+        }
+        for (document, (units, cost)) in documents {
+            let Some(groups) = taken.get(&(document, *item)) else { continue };
+            let sign = if units < Decimal::ZERO { -Decimal::ONE } else { Decimal::ONE };
+            for ((project, cost), group) in crate::ledger::apportion_by(cost, groups, || None).iter().zip(groups) {
+                if let Some(project) = project {
+                    let u = used.entry((*project, *item)).or_default();
+                    *u = (u.0 + sign * group.1, u.1 + cost);
+                }
+            }
+        }
+    }
+    let mut out = HashMap::new();
+    for (key, (units, cost)) in used {
+        let own = bought.get(&key).copied().unwrap_or_default();
+        let cost = if own.is_zero() {
+            cost
+        } else if units > own {
+            round2(cost * (units - own) / units)
+        } else {
+            Decimal::ZERO
+        };
+        *out.entry(key.0).or_insert(Decimal::ZERO) += cost;
+    }
+    out
+}
+
+/// `stock_costs` of every project with goods from stock on its invoices, credit notes and delivery notes.
+async fn project_stock(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    invoices: &[invoices::Stored],
+    purchases: &[expenses::StoredExpense],
+) -> AppResult<HashMap<Uuid, Decimal>> {
+    let (mut taken, mut billed) = (Taken::new(), HashMap::new());
+    for s in invoices.iter().filter(|s| s.issued()) {
+        for l in &s.doc.input.lines {
+            let Some(item) = l.item_id else { continue };
+            if let Some(key) = l.order_line {
+                billed.extend(l.project_id.map(|p| (key, p)));
+                if s.kind != "credit_note" {
+                    continue; // its delivery note took the goods out
+                }
+            }
+            for (quantity, components) in l.kit_units() {
+                for c in components {
+                    taken.entry((s.id, c.item_id)).or_default().push((l.project_id, quantity * c.quantity));
+                }
+            }
+            taken.entry((s.id, item)).or_default().push((l.project_id, l.quantity));
+        }
+    }
+    for (note, item, project, units) in crate::orders::delivered_projects(st, ctx, &billed).await? {
+        taken.entry((note, item)).or_default().push((project, units));
+    }
+    if taken.values().flatten().all(|(project, _)| project.is_none()) {
+        return Ok(HashMap::new());
+    }
+    let purchases: HashMap<Uuid, &expenses::StoredExpense> = purchases.iter().map(|e| (e.id, e)).collect();
+    let mut bought = HashMap::new();
+    for m in items::load_movements(st, ctx).await? {
+        for b in m.data.shares() {
+            let project = purchases.get(&b.expense_id).and_then(|e| e.data.parts().get(b.part)?.project_id);
+            if let Some(project) = project {
+                *bought.entry((project, m.item_id)).or_insert(Decimal::ZERO) += b.quantity;
+            }
+        }
+    }
+    let vals = items::valuations(st, ctx, &items::load_items(st, ctx).await?).await?;
+    Ok(stock_costs(&taken, &bought, &vals))
 }
 
 /// Everything profitability needs, loaded once for all projects.
@@ -1257,20 +1380,24 @@ struct Book {
     expenses: Vec<expenses::StoredExpense>,
     billed_expenses: Billings,
     invoices: Vec<invoices::Stored>,
+    stock: HashMap<Uuid, Decimal>,
+    /// Whether this member may see what stock costs: a view of the inventory shows it.
+    sees_stock: bool,
 }
 
 impl Book {
     async fn load(st: &AppState, ctx: &CompanyCtx, project: Option<Uuid>) -> AppResult<Self> {
+        // A release from customs suspension books only import VAT: its goods were counted when they arrived.
+        let expenses: Vec<_> =
+            expenses::load_range(st, ctx, None, None).await?.into_iter().filter(|e| !e.data.customs_release).collect();
+        let invoices = invoices::load_all(st, ctx).await?;
         Ok(Self {
             entries: load_entries(st, ctx, project).await?,
-            // A release from customs suspension books only import VAT: its goods were counted when they arrived.
-            expenses: expenses::load_range(st, ctx, None, None)
-                .await?
-                .into_iter()
-                .filter(|e| !e.data.customs_release)
-                .collect(),
             billed_expenses: billed_expenses(&st.db, ctx, None).await?,
-            invoices: invoices::load_all(st, ctx).await?,
+            stock: project_stock(st, ctx, &invoices, &expenses).await?,
+            sees_stock: ctx.reaches(crate::access::Area::Inventory, false),
+            expenses,
+            invoices,
         })
     }
 
@@ -1285,7 +1412,8 @@ impl Book {
         let fx =
             if p.data.currency == "AED" { Some(Decimal::ONE) } else { rates.get(&p.data.currency).map(|q| q.rate) };
         let billed: Vec<Billed> = self.invoices.iter().filter_map(|s| billed_share(s, p, fx)).collect();
-        figures(&p.data, &entries, &costs, &billed, fx)
+        let stock = self.stock.get(&p.id).copied().unwrap_or_default();
+        figures(&p.data, &entries, &costs, &billed, Some(stock).filter(|s| self.sees_stock || s.is_zero()), fx)
     }
 }
 
@@ -1367,6 +1495,7 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
                 tax_category: p.data.tax_category.clone(),
                 exemption_code: p.data.exemption_code.clone(),
                 project_id: Some(p.id),
+                project_work: true,
                 ..Default::default()
             }
         })
@@ -1425,7 +1554,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             .collect::<Vec<_>>()
             .join(" — ");
         lines.push(Line {
-            description: format!("{what} (expense)").chars().take(500).collect(),
+            description: format!("{}{COST}", what.chars().take(500 - COST.len()).collect::<String>()),
             item_type: "S".into(),
             quantity: Decimal::ONE,
             unit_code: "C62".into(),
@@ -1434,6 +1563,7 @@ pub async fn invoice_project(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Inv
             tax_category: p.data.tax_category.clone(),
             exemption_code: p.data.exemption_code.clone(),
             project_id: Some(id),
+            project_work: true,
             ..Default::default()
         });
         costs.push((e.id, share.lines));
@@ -1911,7 +2041,7 @@ fn obj(props: Value, required: &[&str]) -> Value {
 pub const TOOLS: &[Tool] = &[
     Tool {
         name: "list_projects",
-        description: "Projects with customer, billing, hours logged, unbilled time and expenses, revenue, margin and budget use.",
+        description: "Projects with customer, billing, hours logged, unbilled time and expenses, revenue, costs (stock_cost: goods from stock its documents took out), margin and budget use.",
         access: Access::Read,
         min_role: Role::Viewer,
         schema: || obj(json!({ "include_closed": { "type": "boolean" } }), &[]),
@@ -2243,30 +2373,37 @@ mod tests {
         p.budget_amount = Some(d("5000"));
         let costs = [Cost { aed: d("300"), billed: true }, Cost { aed: d("200"), billed: false }];
         let billed = [
-            Billed { aed: d("1100"), amount: Some(d("1100")), issued: true },
-            Billed { aed: d("-100"), amount: Some(d("-100")), issued: true },
-            Billed { aed: d("600"), amount: Some(d("600")), issued: false },
+            Billed { aed: d("1100"), fee: Some(d("1100")), issued: true },
+            Billed { aed: d("-100"), fee: Some(d("-100")), issued: true },
+            Billed { aed: d("600"), fee: Some(d("600")), issued: false },
         ];
-        let f = figures(&p, &refs, &costs, &billed, Some(Decimal::ONE));
+        let none = Some(Decimal::ZERO);
+        let f = figures(&p, &refs, &costs, &billed, none, Some(Decimal::ONE));
         assert_eq!((f.hours, f.billable_hours, f.unbilled_hours), (d("4.5"), d("3.5"), d("1.5")));
         assert_eq!(f.unbilled_time, d("600.00"));
         assert_eq!((f.revenue, f.draft, f.expenses, f.unbilled_expenses), (d("1000"), d("600"), d("500"), d("200")));
         assert_eq!(f.time_cost, d("675.00")); // 4.5 h × 150
-        assert_eq!(f.margin, d("-175.00"));
+        assert_eq!(f.margin, Some(d("-175.00")));
         assert_eq!(f.margin_percent, Some(d("-17.5")));
         // 3.5 billable hours at 400 + 1 hour at cost 150 + expenses 500.
         assert_eq!(f.used_amount, Some(d("2050.00")));
         assert_eq!((f.hours_used_percent, f.amount_used_percent), (Some(d("45.0")), Some(d("41.0"))));
         assert_eq!(f.fee_remaining, None);
+        // 75 of goods from stock is a cost like the others; who may not see it sees nothing that tells it.
+        let f = figures(&p, &refs, &costs, &billed, Some(d("75")), Some(Decimal::ONE));
+        assert_eq!((f.stock_cost, f.margin, f.margin_percent), (Some(d("75")), Some(d("-250.00")), Some(d("-25.0"))));
+        assert_eq!((f.used_amount, f.amount_used_percent), (Some(d("2125.00")), Some(d("42.5"))));
+        let f = figures(&p, &refs, &costs, &billed, None, Some(Decimal::ONE));
+        assert_eq!((f.stock_cost, f.margin, f.margin_percent, f.used_amount), (None, None, None, None));
         p.billing = "fixed_fee".into();
         p.fixed_fee = Some(d("2000"));
-        assert_eq!(figures(&p, &refs, &costs, &billed, Some(Decimal::ONE)).fee_remaining, Some(d("400")));
+        assert_eq!(figures(&p, &refs, &costs, &billed, none, Some(Decimal::ONE)).fee_remaining, Some(d("400")));
         // A USD project: 3.5 h × USD 400 = USD 1,400 at 3.6725 is AED 5,141.50, plus 1 hour at
         // cost (AED 150) and AED 500 of expenses; without a rate the amount used is unknown, not mixed.
         p.currency = "USD".into();
-        let f = figures(&p, &refs, &costs, &billed, Some(d("3.6725")));
+        let f = figures(&p, &refs, &costs, &billed, none, Some(d("3.6725")));
         assert_eq!((f.used_amount, f.amount_used_percent), (Some(d("5791.50")), Some(d("115.8"))));
-        let f = figures(&p, &refs, &costs, &billed, None);
+        let f = figures(&p, &refs, &costs, &billed, none, None);
         assert_eq!((f.used_amount, f.amount_used_percent, f.time_cost), (None, None, d("675.00")));
     }
 

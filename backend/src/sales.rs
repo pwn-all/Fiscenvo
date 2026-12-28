@@ -618,6 +618,16 @@ pub(crate) struct DocView {
     pub(crate) print: pdf::Doc,
     /// An invoice's credit note: it asks for nothing.
     pub(crate) credit: bool,
+    /// What a quote or an order says: it was sent only while it still says the same (`edited_while_sending`).
+    pub(crate) terms: Value,
+}
+
+/// An edit saved while the letter was on its way: what left is not what is recorded, so nothing is marked as sent.
+pub(crate) fn edited_while_sending() -> AppError {
+    AppError::conflict(
+        "edited_while_sending",
+        "This document was edited while it was being sent: the letter has the version before the edit. Send it again",
+    )
 }
 
 /// The supplier of a self-billed invoice in the seller's place (our brand colour: we produce the document).
@@ -1020,6 +1030,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 pay_url: print.pay_url.clone(),
                 print,
                 credit: s.kind == "credit_note",
+                terms: Value::Null,
             })
         }
         DocKind::Quote => {
@@ -1046,6 +1057,7 @@ async fn load_doc(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) -> A
                 xml: None,
                 print,
                 credit: false,
+                terms: json!(q.doc.input),
             })
         }
         DocKind::Order | DocKind::Delivery => crate::orders::doc_view(st, ctx, kind, id).await,
@@ -1587,7 +1599,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
 }
 
 /// Builds and sends one customer email; SMTP failures come back in the log (`ok: false`), not as
-/// errors, so callers always record what happened.
+/// errors, so callers always record what happened. The last value: whether the document still says what was sent.
 async fn deliver(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1595,7 +1607,7 @@ async fn deliver(
     id: Uuid,
     req: &SendReq,
     origin: &str,
-) -> AppResult<(EmailLog, Option<Uuid>)> {
+) -> AppResult<(EmailLog, Option<Uuid>, bool)> {
     req.validate()?;
     if req.proforma && ![DocKind::Quote, DocKind::Order].contains(&kind) {
         return Err(AppError::field("proforma", "invalid"));
@@ -1645,17 +1657,23 @@ async fn deliver(
     if let Err(e) = &sent {
         tracing::warn!("customer email for {} {id} failed: {e}", kind.as_str());
     }
+    let mut current = true;
     if sent.is_ok() && kind == DocKind::Order {
-        crate::orders::mark_sent(st, ctx, id).await?;
+        current = crate::orders::mark_sent(st, ctx, id, &doc.terms).await?;
     }
     if sent.is_ok() && kind == DocKind::Quote {
         let mut q = load_quote(st, ctx, id).await?;
-        if q.status == "draft" {
-            q.status = "sent".into();
+        current = json!(q.doc.input) == doc.terms;
+        if current {
+            if q.status == "draft" {
+                q.status = "sent".into();
+            }
+            q.doc.sent_at.get_or_insert_with(now);
+            if q.doc.customer.is_none() {
+                q.doc.customer.clone_from(&doc.print.buyer); // as the letter names it
+            }
+            save_quote(st, ctx, &mut q).await?;
         }
-        q.doc.sent_at.get_or_insert_with(now);
-        freeze_customer(st, ctx, &mut q).await;
-        save_quote(st, ctx, &mut q).await?;
     }
     ctx.audit(
         &st.db,
@@ -1675,7 +1693,7 @@ async fn deliver(
         attachments: attachments.into_iter().map(|a| a.0).collect(),
         at: now(),
     };
-    Ok((log, buyer(&doc)))
+    Ok((log, buyer(&doc), current))
 }
 
 /// The customer a document is for (its timeline), none for a deleted one.
@@ -1736,10 +1754,13 @@ pub async fn send_document(
 ) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     st.guard.hit(&format!("customer-email:{}", ctx.id), 200, 3600).await?;
-    let (log, customer) = deliver(st, ctx, kind, id, req, "manual").await?;
+    let (log, customer, current) = deliver(st, ctx, kind, id, req, "manual").await?;
     insert_log(st, ctx, kind.as_str(), id, customer, None, &log).await?;
     if let Some(e) = &log.error {
         return Err(crate::mail::not_sent(e));
+    }
+    if !current {
+        return Err(edited_while_sending());
     }
     Ok(json!(log))
 }
@@ -3268,7 +3289,7 @@ async fn run_schedule(
                 done.issued += u32::from(issued);
                 let Some(req) = send else { continue };
                 let outcome = match deliver(st, ctx, DocKind::Invoice, invoice, &req, "recurring").await {
-                    Ok((log, customer)) => {
+                    Ok((log, customer, _)) => {
                         insert_log(st, ctx, "invoice", invoice, customer, None, &log).await?;
                         log.error
                     }

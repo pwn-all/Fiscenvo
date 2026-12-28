@@ -42,9 +42,11 @@ export type Figures = {
 	draft: string;
 	expenses: string;
 	time_cost: string;
-	margin: string;
+	/** AED, goods from stock; null when there are some whose cost this member may not see (then no margin either). */
+	stock_cost: string | null;
+	margin: string | null;
 	margin_percent: string | null;
-	/** AED; null on a project in another currency when no exchange rate could be had. */
+	/** AED; null on a project in another currency when no exchange rate could be had, or with a hidden stock cost. */
 	used_amount: string | null;
 	hours_used_percent: string | null;
 	amount_used_percent: string | null;

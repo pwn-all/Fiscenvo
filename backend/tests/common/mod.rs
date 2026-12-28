@@ -303,8 +303,19 @@ pub async fn fake_smtp() -> (String, Arc<Mutex<Vec<String>>>) {
     smtp_rejecting(None).await
 }
 
+/// `fake_smtp` that answers a message it has taken only while nobody holds the gate for writing.
+pub async fn smtp_gated() -> (String, Inbox, Arc<tokio::sync::RwLock<()>>) {
+    let gate = Arc::new(tokio::sync::RwLock::new(()));
+    let (url, inbox) = smtp(None, gate.clone()).await;
+    (url, inbox, gate)
+}
+
 /// Temporary SMTP refusal of one recipient, accepting the rest.
 pub async fn smtp_rejecting(refuse: Option<String>) -> (String, Inbox) {
+    smtp(refuse, Default::default()).await
+}
+
+async fn smtp(refuse: Option<String>, gate: Arc<tokio::sync::RwLock<()>>) -> (String, Inbox) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     let inbox = Arc::new(Mutex::new(Vec::new()));
@@ -314,6 +325,7 @@ pub async fn smtp_rejecting(refuse: Option<String>) -> (String, Inbox) {
             let Ok((sock, _)) = listener.accept().await else { return };
             let store = store.clone();
             let refuse = refuse.clone();
+            let gate = gate.clone();
             tokio::spawn(async move {
                 let (r, mut w) = sock.into_split();
                 let mut lines = BufReader::new(r).lines();
@@ -324,6 +336,7 @@ pub async fn smtp_rejecting(refuse: Option<String>) -> (String, Inbox) {
                         if line == "." {
                             in_data = false;
                             store.lock().unwrap().push(std::mem::take(&mut data));
+                            drop(gate.read().await);
                             w.write_all(b"250 OK\r\n").await.unwrap();
                         } else {
                             data += &line;

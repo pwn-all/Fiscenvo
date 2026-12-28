@@ -1477,7 +1477,13 @@ for each project. If someone edits a selection, reload and check it again. A dra
 must still have the same work available. If you corrected a purchase line while the draft was
 in the trash, create a fresh draft for that project. Billed work stays billed while an invoice holds it. To correct
 billed time, credit the invoice in full: the time and costs are then unbilled again, or belong to the copy when you
-credit and re-issue. A credit for a part of the invoice frees nothing. See [Projects and time tracking](../PROJECTS.md).
+credit and re-issue. A credit for a part of the invoice frees nothing.
+
+**Costs and margin.** A project's costs are the purchases tagged to it, the cost of the time on it and the goods from stock on
+its invoices and deliveries. Goods bought for the project and tagged to it count once. Goods that come back on a credit note
+are taken off again. The cost of stock, and with it the margin, is shown to members who can see the inventory.
+**Fee not invoiced yet** goes down by what you invoice of the fixed fee. Costs you pass on to the customer do not use it up,
+and an advance counts when a later invoice deducts it. See [Projects and time tracking](../PROJECTS.md).
 
 ### 4.17 Moving CRM records
 
@@ -1708,7 +1714,8 @@ total before approving. If a claim changes, reopen it to check the resubmission.
 
 1. Open **Purchases → Purchase orders** and choose **New purchase order**. Orders are numbered
    `PO-00001` and up.
-2. Send the order to the supplier by email (with a PDF), or mark it as sent.
+2. Send the order to the supplier by email (with a PDF), or mark it as sent. If someone edits it while it is being sent, it stays
+   a draft and the app tells you: check it and send it again. Quotes and sales orders work the same way.
 3. When goods arrive, confirm the quantities delivered. Leave any goods still to come blank or set their quantities to zero.
    **Receive goods** needs at least one quantity. Stock items go into stock. For excise goods from a supplier abroad,
    choose whether you import them (you owe the excise) or their excise is already paid.
@@ -1733,7 +1740,10 @@ rest will not come, **Close order**. An order billed in full before its goods ar
 come, **Close order** there too (ask the supplier for a credit note for them). Billed orders are final.
 When the bill's price or exchange rate differs from the order's, the stock takes the bill's cost: units you still hold
 change in value, and the part of units already sold goes to cost of sales. To correct a bill, **Reverse and re-enter** it:
-the copy replaces it on the order and on its receipts, and a bill that was held is held again.
+the copy replaces it on the order and on its receipts, and a bill that was held is held again. A line you add to a bill or
+take off changes nothing about its other lines.
+A bill you delete, reverse without a copy or reject is no longer on the order: bill the order again with the right one, or
+cancel the order if nothing arrived. Restoring the bill puts it back, unless another bill has taken its quantities.
 
 **Matching.** Each bill is checked line by line. On the Documents tab of **Purchases → Approvals** an admin chooses
 whether a bill may cover what was ordered (two-way) or only what was received (three-way), and how far above the

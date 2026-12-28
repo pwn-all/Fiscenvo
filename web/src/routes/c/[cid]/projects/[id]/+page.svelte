@@ -6,6 +6,7 @@
 	import { app, canWrite, errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
+	import { sumAmounts } from '#lib/calc.ts';
 	import { date, money, num, today } from '#lib/format.ts';
 	import { formatDuration, type ProjectDetail, type TimeEntry } from '#lib/projects.ts';
 	import ProjectForm from '#lib/components/ProjectForm.svelte';
@@ -141,12 +142,12 @@
 				<span class="small muted">{t('pj.h', { n: num(p.figures.unbilled_hours, 2) })}{#if Number(p.figures.unbilled_expenses)}{' · '}{t('pj.expenses')} {money(p.figures.unbilled_expenses)}{/if}</span>
 			</div>
 			<div class="card kpi">
-				<span class="muted small">{t('pj.expenses')} + {t('pj.time_cost').toLowerCase()}</span><span class="value">{money(String(Number(p.figures.expenses) + Number(p.figures.time_cost)))}</span>
-				<span class="small muted">{money(p.figures.expenses)} + {money(p.figures.time_cost)}</span>
+				<span class="muted small">{t('pj.costs')}</span><span class="value">{p.figures.stock_cost === null ? '—' : money(sumAmounts([p.figures.expenses, p.figures.time_cost, p.figures.stock_cost]))}</span>
+				<span class="small muted">{t('pj.expenses')} {money(p.figures.expenses)} · {t('pj.time_cost')} {money(p.figures.time_cost)}{#if p.figures.stock_cost === null || Number(p.figures.stock_cost)}{' · '}{t('pj.stock_cost')} {p.figures.stock_cost === null ? '—' : money(p.figures.stock_cost)}{/if}</span>
 			</div>
 			<div class="card kpi">
-				<span class="muted small">{t('pj.margin')}</span><span class="value" class:neg={Number(p.figures.margin) < 0}>{money(p.figures.margin)}</span>
-				<span class="small muted">{p.figures.margin_percent !== null ? `${num(p.figures.margin_percent, 1)}%` : '—'}</span>
+				<span class="muted small">{t('pj.margin')}</span><span class="value" class:neg={Number(p.figures.margin) < 0}>{p.figures.margin === null ? '—' : money(p.figures.margin)}</span>
+				<span class="small muted">{p.figures.margin === null ? t('pj.stock_hidden') : p.figures.margin_percent !== null ? `${num(p.figures.margin_percent, 1)}%` : '—'}</span>
 			</div>
 		</div>
 

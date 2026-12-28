@@ -87,6 +87,9 @@ pub struct Line {
     pub item_id: Option<Uuid>,
     /// Project the line bills (project profitability).
     pub project_id: Option<Uuid>,
+    /// Bills time or a cost of its project, not its fixed fee: set on the lines `projects::invoice_project` makes for them.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub project_work: bool,
     /// The fixed asset this line sells (an id of the register: a manual asset or a capitalised purchase). Its net
     /// is the disposal's proceeds and goes to the disposal, not to sales (docs/LEDGER.md "Selling a fixed asset").
     #[serde(skip_serializing_if = "Option::is_none")]

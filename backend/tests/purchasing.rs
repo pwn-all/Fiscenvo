@@ -4,7 +4,7 @@
 mod common;
 
 use axum::http::StatusCode;
-use common::{Browser, Inbox, fake_imap, fake_smtp, test_config, verify_email, wait_mail};
+use common::{Browser, Inbox, fake_imap, fake_smtp, smtp_gated, test_config, verify_email, wait_mail};
 use fiscenvo::{AppState, app};
 use rust_decimal::Decimal;
 use serde_json::{Value, json};
@@ -567,16 +567,21 @@ const PW: &str = "correct horse battery staple";
 
 /// The app with a fake mail server, or `None` without `DATABASE_URL_TEST`.
 async fn start() -> Option<(axum::Router, Inbox, sqlx::PgPool)> {
+    let (smtp, inbox) = fake_smtp().await;
+    let (app, db) = start_with(smtp).await?;
+    Some((app, inbox, db))
+}
+
+async fn start_with(smtp: String) -> Option<(axum::Router, sqlx::PgPool)> {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
         eprintln!("DATABASE_URL_TEST not set, skipping");
         return None;
     };
     fiscenvo::db::migrate(&url).await.unwrap();
     let db = fiscenvo::db::connect(&url).await.unwrap();
-    let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
-    Some((app(AppState::new(db.clone(), cfg)), inbox, db))
+    Some((app(AppState::new(db.clone(), cfg)), db))
 }
 
 /// An owner and a VAT-registered company with quarterly returns from 2026: the owner's browser, the company's API base.
@@ -2355,17 +2360,17 @@ async fn an_unregistered_company_books_input_vat_as_cost() {
     assert_eq!(claims(&b.ok("GET", &close, None).await), 1);
 }
 
-/// A bill whose lines an edit or a corrected copy put in another order no longer says what each good cost: goods that
-/// arrive later come in at the order's prices, like those already here.
+/// A bill whose lines an edit or a corrected copy put in another order still says what each good cost, those that arrive
+/// later too.
 #[tokio::test]
-async fn a_regrouped_bill_prices_no_later_receipt() {
+async fn bill_lines_in_another_order_keep_their_prices() {
     let Some((app, inbox, _db)) = start().await else { return };
     let (mut ceo, base, _) = company(&app, &inbox, "regroup").await;
     let value = async |b: &mut Browser, item: &Value| {
         let item = b.ok("GET", &format!("{base}/items/{}", item.as_str().unwrap()), None).await;
         num(&item["stock"]["value"])
     };
-    // Ten A at 10 and ten B at 20, billed on the 3rd; `first` of each here before the bill is regrouped.
+    // Ten A at 10 and ten B at 20, billed on the 3rd with A at 12; `first` of each here before the lines change places.
     for (n, first, reenter) in [("1", "0", false), ("2", "5", false), ("3", "0", true), ("4", "5", true)] {
         let mut ids = Vec::new();
         for name in ["A", "B"] {
@@ -2387,12 +2392,12 @@ async fn a_regrouped_bill_prices_no_later_receipt() {
             ceo.ok("POST", &format!("{po}/receive"), Some(receive("2026-11-02", first))).await;
         }
         let bill = json!({ "date": "2026-11-03", "document_number": format!("G-{n}"),
-            "lines": [{ "line": 0, "quantity": "10" }, { "line": 1, "quantity": "10" }] });
+            "lines": [{ "line": 0, "quantity": "10", "unit_price": "12" }, { "line": 1, "quantity": "10" }] });
         let mut bill = ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone();
         bill["lines"].as_array_mut().unwrap().reverse();
         assert_eq!(
             (num(&bill["lines"][0]["net_amount"]), num(&bill["lines"][1]["net_amount"])),
-            (200.into(), 100.into())
+            (200.into(), 120.into())
         );
         let url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
         if reenter {
@@ -2402,10 +2407,312 @@ async fn a_regrouped_bill_prices_no_later_receipt() {
         }
         let rest = if first == "0" { "10" } else { "5" };
         ceo.ok("POST", &format!("{po}/receive"), Some(receive("2026-11-05", rest))).await;
-        assert_eq!((value(&mut ceo, &ids[0]).await, value(&mut ceo, &ids[1]).await), (100.into(), 200.into()), "{n}");
+        assert_eq!((value(&mut ceo, &ids[0]).await, value(&mut ceo, &ids[1]).await), (120.into(), 200.into()), "{n}");
     }
-    // 4 x (100 + 200) in stock and nothing in cost of sales; owed 1,200 and 5% VAT.
-    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1200", "0", "60", "-1260"]));
+    // 4 x (120 + 200) in stock and nothing in cost of sales; owed 1,280 and 5% VAT.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1280", "0", "64", "-1344"]));
+}
+
+/// A line the order does not have (the supplier's delivery charge), entered on its bill later and taken off again, changes
+/// nothing about the goods' lines: they keep the supplier's price, and only the new line is unordered.
+#[tokio::test]
+async fn a_line_added_to_a_bill_keeps_the_prices_of_the_others() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "delivery").await;
+    for (n, reenter, at) in [("1", false, 0), ("2", true, 2)] {
+        let mut ids = Vec::new();
+        for name in ["Red", "Blue"] {
+            let item = json!({ "name": format!("{name}{n}"), "item_type": "G", "unit_code": "H87", "price": "30",
+                               "track_stock": true });
+            ids.push(ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone());
+        }
+        let line = |i: usize, name: &str, quantity: &str, price: &str| {
+            json!({ "item_id": ids[i], "description": name, "quantity": quantity, "unit_code": "H87",
+                    "unit_price": price, "tax_category": "S" })
+        };
+        let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" },
+            "issue_date": "2026-11-01", "currency": "AED",
+            "lines": [line(0, "Red", "100", "10"), line(1, "Blue", "10", "20")] });
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+        let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+        ceo.ok("POST", &format!("{po}/receive"), Some(json!({ "date": "2026-11-02", "receive_all": true }))).await;
+        let bill = json!({ "date": "2026-11-03", "document_number": format!("D-{n}"),
+            "lines": [{ "line": 0, "quantity": "100", "unit_price": "12" }, { "line": 1, "quantity": "10" }] });
+        let mut bill = ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone();
+        for added in [true, false] {
+            let lines = bill["lines"].as_array_mut().unwrap();
+            if added {
+                let mut delivery = lines[1].clone();
+                delivery["description"] = json!("Delivery charge");
+                delivery["category"] = json!("other");
+                (delivery["net_amount"], delivery["vat_amount"]) = (json!("30.00"), json!("1.50"));
+                lines.insert(at, delivery);
+            } else {
+                lines.remove(at);
+            }
+            let url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+            bill = if reenter {
+                ceo.ok("POST", &format!("{url}/reverse"), Some(json!({ "replacement": bill }))).await["replacement"]
+                    .clone()
+            } else {
+                ceo.ok("PUT", &url, Some(bill)).await
+            };
+            let mut values = Vec::new();
+            for id in &ids {
+                let item = ceo.ok("GET", &format!("{base}/items/{}", id.as_str().unwrap()), None).await;
+                values.push(num(&item["stock"]["value"]));
+            }
+            assert_eq!(values, [1200.into(), 200.into()], "{n} {added}: 100 at 12 and 10 at 20");
+            let billed = ceo.ok("GET", &po, None).await["bills"][0].clone();
+            let found: Vec<_> = billed["variances"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| (v["kind"].clone(), num(&v["actual"])))
+                .collect();
+            let mut expected = vec![(json!("price"), Decimal::from(1200))];
+            if added {
+                expected.push((json!("unordered"), Decimal::from(30)));
+            }
+            assert_eq!(found, expected, "{n} {added}");
+        }
+    }
+    // Twice 1,400 in stock and nothing in cost of sales; owed 2,800 and 5% VAT.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["2800", "0", "140", "-2940"]));
+}
+
+/// A bill reversed without a corrected copy, or deleted, is not on its order any more: the order takes the right bill or is
+/// cancelled, and the goods meet the bills that are left. Restored, it claims its quantities again if they are free.
+#[tokio::test]
+async fn a_bill_out_of_the_books_leaves_its_order() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "outofbooks").await;
+    let url = |bill: &Value| format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+    let restore = |bill: &Value| format!("{base}/trash/expense/{}/restore", bill["id"].as_str().unwrap());
+    // 100 at 10, received and billed under a wrong number, which is reversed.
+    let (po, _) = received(&mut ceo, &base).await;
+    let numbered = |n: &str| json!({ "date": "2026-11-10", "document_number": n });
+    let wrong = ceo.ok("POST", &format!("{po}/bill"), Some(numbered("WRONG"))).await["expense"].clone();
+    ceo.ok("POST", &format!("{}/reverse", url(&wrong)), Some(json!({}))).await;
+    let order = ceo.ok("GET", &po, None).await;
+    assert_eq!((order["status"].as_str(), num(&order["lines"][0]["billed"])), (Some("received"), Decimal::ZERO));
+    assert_eq!((&order["expense_id"], &order["bills"][0]["out"]), (&Value::Null, &json!(true)));
+    // The goods are here and owed.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "0", "-1000"]));
+    let right = ceo.ok("POST", &format!("{po}/bill"), Some(numbered("RIGHT"))).await;
+    assert_eq!(right["purchase_order"]["status"], "billed");
+    let billed = aed(["1000", "0", "50", "-1050"]);
+    assert_eq!(stock_accounts(&mut ceo, &base).await, billed);
+    // Deleted and restored, it bills the order as before.
+    let right = right["expense"].clone();
+    ceo.ok("DELETE", &url(&right), None).await;
+    assert_eq!(ceo.ok("GET", &po, None).await["status"], "received");
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "0", "-1000"]));
+    ceo.ok("POST", &restore(&right), None).await;
+    let order = ceo.ok("GET", &po, None).await;
+    assert_eq!((order["status"].as_str(), &order["expense_id"]), (Some("billed"), &right["id"]));
+    assert_eq!(stock_accounts(&mut ceo, &base).await, billed);
+    // Not when another bill took its place meanwhile.
+    ceo.ok("DELETE", &url(&right), None).await;
+    ceo.ok("POST", &format!("{po}/bill"), Some(numbered("OTHER"))).await;
+    let (status, err) = ceo.call("POST", &restore(&right), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_billed")));
+    assert_eq!(stock_accounts(&mut ceo, &base).await, billed);
+
+    // An order whose only bill is gone can be cancelled; it stays for that bill, which stands on its own when restored.
+    let line = json!([{ "description": "Chairs", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }]);
+    let order =
+        json!({ "supplier": { "name": "Chair World" }, "issue_date": "2026-11-01", "currency": "AED", "lines": line });
+    let made = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let chairs = format!("{base}/purchase-orders/{}", made["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{chairs}/mark-sent"), None).await;
+    let bill = ceo.ok("POST", &format!("{chairs}/bill"), Some(numbered("C-1"))).await["expense"].clone();
+    ceo.ok("DELETE", &url(&bill), None).await;
+    assert_eq!(ceo.ok("POST", &format!("{chairs}/cancel"), None).await["status"], "cancelled");
+    let (status, err) = ceo.call("DELETE", &chairs, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("has_bills")));
+    ceo.ok("POST", &restore(&bill), None).await;
+    let order = ceo.ok("GET", &chairs, None).await;
+    assert_eq!((order["status"].as_str(), &order["bills"][0]["out"]), (Some("cancelled"), &json!(true)));
+
+    // Two bills of 50 on an order of 100: the first goes, then 50 arrive for the second; or they arrived for the first.
+    let item = json!({ "name": "Ink", "item_type": "G", "unit_code": "H87", "price": "30", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone();
+    let before = stock_accounts(&mut ceo, &base).await;
+    let since = async |b: &mut Browser| {
+        let now = stock_accounts(b, &base).await;
+        [0, 1, 2, 3].map(|i| now[i] - before[i])
+    };
+    let mut expected = [Decimal::ZERO; 4];
+    for (n, reverse, arrived) in [("1", true, false), ("2", false, true)] {
+        let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "trn": "100222333444003" }, "issue_date": "2026-11-01",
+            "currency": "AED", "lines": [{ "item_id": item, "description": "Ink", "quantity": "100", "unit_code": "H87",
+            "unit_price": "10", "tax_category": "S" }] });
+        let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+        let po = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+        ceo.ok("POST", &format!("{po}/mark-sent"), None).await;
+        let half = json!({ "date": "2026-11-05", "lines": [{ "line": 0, "quantity": "50" }] });
+        if arrived {
+            ceo.ok("POST", &format!("{po}/receive"), Some(half.clone())).await;
+        }
+        let mut bills = Vec::new();
+        for b in ["a", "b"] {
+            let bill = json!({ "date": "2026-11-10", "document_number": format!("H-{n}{b}"),
+                               "lines": [{ "line": 0, "quantity": "50" }] });
+            bills.push(ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone());
+        }
+        if reverse {
+            ceo.ok("POST", &format!("{}/reverse", url(&bills[0])), Some(json!({}))).await;
+        } else {
+            ceo.ok("DELETE", &url(&bills[0]), None).await;
+        }
+        let order = ceo.ok("GET", &po, None).await;
+        assert_eq!(
+            (order["status"].as_str(), &order["expense_id"]),
+            (Some("partially_billed"), &bills[1]["id"]),
+            "{n}"
+        );
+        if !arrived {
+            ceo.ok("POST", &format!("{po}/receive"), Some(half.clone())).await;
+        }
+        // 50 at 10 in stock, billed: 500 and 25 VAT.
+        for (sum, x) in expected.iter_mut().zip(aed(["500", "0", "25", "-525"])) {
+            *sum += x;
+        }
+        assert_eq!(since(&mut ceo).await, expected, "{n}");
+        if !reverse {
+            // Back: its 50 are billed ahead of the goods, and clear them when they come.
+            ceo.ok("POST", &restore(&bills[0]), None).await;
+            assert_eq!(ceo.ok("GET", &po, None).await["status"], "billed");
+            ceo.ok("POST", &format!("{po}/receive"), Some(half)).await;
+            for (sum, x) in expected.iter_mut().zip(aed(["500", "0", "25", "-525"])) {
+                *sum += x;
+            }
+            assert_eq!(since(&mut ceo).await, expected, "{n}");
+        }
+    }
+
+    // An order an earlier version left billed by a deleted bill is put right by the next visit, once. Its receipt met that
+    // bill; the books are closed over it, so its goods stay owed and nothing in them moves.
+    let (po, _) = received(&mut ceo, &base).await;
+    let mut bills = Vec::new();
+    for b in ["a", "b"] {
+        let bill = json!({ "date": "2026-11-10", "document_number": format!("S-{b}"),
+                           "lines": [{ "line": 0, "quantity": "100" }] });
+        bills.push(ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"]["id"].clone());
+        if b == "a" {
+            // The order of 100 takes the second bill of 100 as billed twice (held): the way both were entered.
+            sqlx::query("UPDATE purchase_orders SET status = 'partially_billed' WHERE id = $1::uuid")
+                .bind(po.rsplit('/').next().unwrap())
+                .execute(&db)
+                .await
+                .unwrap();
+        }
+    }
+    sqlx::query("UPDATE expenses SET deleted_at = now() WHERE id = $1::uuid")
+        .bind(bills[0].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    ceo.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-11-30" }))).await;
+    let closed = stock_accounts(&mut ceo, &base).await;
+    let run = format!("{base}/automation/run");
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["purchase_orders"], 1);
+    assert_eq!(ceo.ok("POST", &run, None).await["repaired"]["purchase_orders"], 0, "once");
+    let order = ceo.ok("GET", &po, None).await;
+    assert_eq!((num(&order["lines"][0]["billed"]), &order["expense_id"]), (100.into(), &bills[1]));
+    assert_eq!(stock_accounts(&mut ceo, &base).await, closed);
+}
+
+/// A rejected bill bills nothing of its order; submitted again or approved after all it does, unless another one took its
+/// place.
+#[tokio::test]
+async fn a_rejected_bill_leaves_its_order() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "rejected").await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let rules = json!({ "enabled": true, "threshold_aed": "1000" });
+    ceo.ok("PUT", &format!("{base}/expense-approvals/settings"), Some(rules)).await;
+    let (po, _) = received(&mut omar, &base).await;
+    let status = async |b: &mut Browser| b.ok("GET", &po, None).await["status"].as_str().unwrap().to_string();
+    let bill = json!({ "date": "2026-11-10", "document_number": "R-1" });
+    let bill = omar.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"].clone();
+    assert_eq!((bill["approval"].as_str(), status(&mut ceo).await.as_str()), (Some("pending"), "billed"));
+    let url = format!("{base}/expenses/{}", bill["id"].as_str().unwrap());
+    let no = json!({ "comment": "Not our invoice" });
+    ceo.ok("POST", &format!("{url}/reject"), Some(no.clone())).await;
+    assert_eq!(status(&mut ceo).await, "received");
+    // Corrected and submitted again, it is on the order again.
+    let mut again = omar.ok("GET", &url, None).await;
+    again["document_number"] = json!("R-2");
+    assert_eq!(omar.ok("PUT", &url, Some(again)).await["approval"], "pending");
+    assert_eq!(status(&mut ceo).await, "billed");
+    ceo.ok("POST", &format!("{url}/reject"), Some(no)).await;
+    // The right invoice takes its place; the rejected one cannot be approved beside it.
+    let right = json!({ "date": "2026-11-10", "document_number": "R-3" });
+    let right = ceo.ok("POST", &format!("{po}/bill"), Some(right)).await["expense"].clone();
+    assert_eq!(status(&mut ceo).await, "billed");
+    let approve = format!("{url}/approve");
+    let (code, err) = ceo.call("POST", &approve, Some(json!({}))).await;
+    assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("order_billed")));
+    ceo.ok("DELETE", &format!("{base}/expenses/{}", right["id"].as_str().unwrap()), None).await;
+    ceo.ok("POST", &approve, Some(json!({}))).await;
+    assert_eq!(status(&mut ceo).await, "billed");
+    // 100 at 10 in stock, billed once: 1,000 and 50 VAT.
+    assert_eq!(stock_accounts(&mut ceo, &base).await, aed(["1000", "0", "50", "-1050"]));
+}
+
+/// What is marked as sent is what the letter says: an order, a sales order and a quote edited while the mail server took their
+/// letter stay as they were and say so; sent again, they are sent.
+#[tokio::test]
+async fn an_edit_during_sending_leaves_the_document_unsent() {
+    let (smtp, inbox, gate) = smtp_gated().await;
+    let Some((app, _db)) = start_with(smtp).await else { return };
+    let (mut ceo, base, run) = company(&app, &inbox, "sending").await;
+    let mut omar = member(&app, &mut ceo, &base, &inbox, ("Omar", "accountant", &run)).await;
+    let customer = json!({ "kind": "business", "name": "Oasis", "legal_name": "Oasis LLC", "trn": "100765432100003",
+        "email": format!("ap-{run}@oasis.ae"),
+        "address": { "street": "Khalifa St", "city": "Abu Dhabi", "emirate": "AUH", "country": "AE" } });
+    let customer = ceo.ok("POST", &format!("{base}/customers"), Some(customer)).await["id"].clone();
+    let today = fiscenvo::invoices::today();
+    let order = json!({ "supplier": { "name": "Gulf Paper Trading LLC", "email": "orders@gulfpaper.ae" },
+        "issue_date": today.to_string(), "currency": "AED",
+        "lines": [{ "description": "Paper", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": today.to_string(), "currency": "AED",
+        "due_date": (today + time::Duration::days(30)).to_string(), "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": "100",
+                    "tax_category": "S" }] });
+    for (path, body) in [("purchase-orders", order), ("sales-orders", sale.clone()), ("quotes", sale)] {
+        let doc = ceo.ok("POST", &format!("{base}/{path}"), Some(body.clone())).await;
+        let url = format!("{base}/{path}/{}", doc["id"].as_str().unwrap());
+        if path == "sales-orders" {
+            ceo.ok("POST", &format!("{url}/status"), Some(json!({ "status": "confirmed" }))).await;
+        }
+        let (before, number) = (ceo.ok("GET", &url, None).await, doc["number"].as_str().unwrap().to_string());
+        let mut dearer = body;
+        dearer["lines"][0]["unit_price"] = json!("200");
+        let hold = gate.write().await;
+        let email = format!("{url}/email");
+        let ((status, err), _) = tokio::join!(ceo.call("POST", &email, Some(json!({}))), async {
+            wait_mail(&inbox, &number).await;
+            let edited = omar.call("PUT", &url, Some(dearer)).await;
+            drop(hold);
+            assert_eq!(edited.0, StatusCode::OK, "{path}: {}", edited.1);
+        });
+        assert_eq!(
+            (status, err["error"].as_str()),
+            (StatusCode::CONFLICT, Some("edited_while_sending")),
+            "{path}: {err}"
+        );
+        let after = ceo.ok("GET", &url, None).await;
+        assert_eq!((&after["status"], after["sent_at"].is_null()), (&before["status"], true), "{path}: not sent");
+        assert_eq!(num(&after["lines"][0]["unit_price"]), 200.into());
+        ceo.ok("POST", &email, Some(json!({}))).await;
+        let after = ceo.ok("GET", &url, None).await;
+        assert!(path == "sales-orders" || after["status"] == "sent", "{path}: {after}");
+        assert!(after["sent_at"].is_string(), "{path}: {after}");
+    }
 }
 
 /// Another wording of a bill's line in its place still bills the same goods: the supplier's price stays in stock, also for
