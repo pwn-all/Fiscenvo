@@ -393,14 +393,14 @@
 				<div class="card acc rise" class:on={selected === a.id} style="--i: {i}">
 					<button type="button" class="pick" aria-pressed={selected === a.id} onclick={() => filter(selected === a.id ? '' : a.id, status)}>
 						<span class="row between">
-							<span class="strong ellipsis">{a.name}</span>
+							<span class="strong ellipsis" dir="auto">{a.name}</span>
 							{#if a.archived}
 								<span class="badge">{t('bank.archived')}</span>
 							{:else}
 								<span class="badge {a.counts.unmatched ? 'warn' : 'ok'}">{a.counts.unmatched ? t('bank.to_reconcile', { n: a.counts.unmatched }) : t('bank.all_done')}</span>
 							{/if}
 						</span>
-						<span class="small muted ellipsis">{[a.kind === 'card' ? t('bank.card_badge') : a.kind === 'clearing' ? t('mny.badge_clearing') : a.kind === 'cash' ? t('tr.cash_badge') : null, a.custodian, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
+						<span class="small muted ellipsis" dir="auto">{[a.kind === 'card' ? t('bank.card_badge') : a.kind === 'clearing' ? t('mny.badge_clearing') : a.kind === 'cash' ? t('tr.cash_badge') : null, a.custodian, a.bank, a.iban ? `•••• ${a.iban.slice(-4)}` : null, t('bank.ledger_code', { code: a.ledger_code })].filter(Boolean).join(' · ')}</span>
 						{#if a.kind === 'card'}
 							<!-- A card's balance is negative while purchases are owed: shown as what is owed. -->
 							<span class="balance"><Amount value={String(-Number(now?.balance ?? a.balance))} currency={a.currency} /></span>
@@ -471,8 +471,8 @@
 							<button type="button" class="list-item line" onclick={() => open(x)}>
 								<span class="when small muted">{date(x.date)}</span>
 								<span class="grow stack tiny">
-									<span class="desc">{x.description || '—'}</span>
-									<span class="small muted ellipsis">
+									<span class="desc" dir="auto">{x.description || '—'}</span>
+									<span class="small muted ellipsis" dir="auto">
 										{[!selected && a ? a.name : null, x.counterparty, x.reference].filter(Boolean).join(' · ')}
 										{#if x.status === 'matched'}· {x.links.map((l) => l.label).join(', ')}{:else if x.status === 'categorised'}· {ledgerName(x.account)}{/if}
 									</span>

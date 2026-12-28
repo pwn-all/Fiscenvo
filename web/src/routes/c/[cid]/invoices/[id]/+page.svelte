@@ -1020,7 +1020,7 @@
 						<h2>{t('ei.embedded')}</h2>
 						<ul class="plain stack tight">
 							{#each inv.embedded ?? [] as f (f.file_id)}
-								<li class="row between small"><a href="/c/{cid}/files?open={f.file_id}" class="ellipsis">{f.filename}</a><span class="muted num">{Math.ceil(f.size / 1024)} KB</span></li>
+								<li class="row between small"><a href="/c/{cid}/files?open={f.file_id}" class="ellipsis" dir="auto">{f.filename}</a><span class="muted num">{Math.ceil(f.size / 1024)} KB</span></li>
 							{/each}
 							{#if inv.embed_pdf}<li class="small muted">{t('ei.att_pdf')}</li>{/if}
 						</ul>

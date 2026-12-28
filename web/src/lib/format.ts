@@ -29,7 +29,7 @@ export function num(value: string | number, maxDp = 4): string {
 }
 
 /** A date on its own in right-to-left text: its digits never join a Latin number before it ("INV-00036 · 17/12/2026"). */
-const isolated = (text: string) => (intlLocale().startsWith('ar') ? `\u2068${text}\u2069` : text);
+export const isolated = (text: string) => (intlLocale().startsWith('ar') ? `\u2068${text}\u2069` : text);
 
 export function date(value: string | null | undefined): string {
 	if (!value) return '';

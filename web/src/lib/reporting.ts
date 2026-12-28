@@ -34,7 +34,7 @@ export type BudgetReport = {
 	month: number;
 	from: string;
 	to: string;
-	lines: ({ code: string; name: string; group: PlGroup } & Variance)[];
+	lines: ({ code: string; name: string; role?: string; group: PlGroup } & Variance)[];
 	totals: Record<BudgetTotalKey, Variance>;
 	monthly: { month: string; revenue: Variance; net_profit: Variance }[];
 };

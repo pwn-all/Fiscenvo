@@ -1006,7 +1006,7 @@
 			<aside class="cart" class:open={cartOpen} aria-label={t('pos.cart')}>
 				<div class="row between cust">
 					<div class="stack tiny grow">
-						<span class="strong ellipsis">{customer ? customer.name : t('pos.walk_in')}</span>
+						<span class="strong ellipsis" dir="auto">{customer ? customer.name : t('pos.walk_in')}</span>
 						<span class="small muted">{customer && !customer.consumer ? t('pos.b2b_note') : t('pos.b2c_note')}</span>
 					</div>
 					<button class="btn sm" onclick={chooseCustomer}><Icon name="users" size={16} />{t('pos.change_customer')}</button>
@@ -1020,7 +1020,7 @@
 					{#each cart as c, i (i)}
 						<div class="line">
 							<div class="row between">
-								<span class="strong grow ellipsis">{c.item.name}</span>
+								<span class="strong grow ellipsis" dir="auto">{c.item.name}</span>
 								<span class="strong num">{money(lineGross(totals, i), cur)}</span>
 							</div>
 							{#if c.lots?.length}

@@ -358,7 +358,7 @@
 					{#each history as h (h.id)}
 						<li>
 							<button type="button" class="item" onclick={() => openChat(h.id)}>
-								<span class="strong ellipsis">{h.title}</span>
+								<span class="strong ellipsis" dir="auto">{h.title}</span>
 								<span class="small muted">{ago(h.updated_at)} · {t('chat.deleted_on', { date: date(h.expires_at) })}</span>
 							</button>
 							<button type="button" class="btn ghost icon sm" aria-label={t('chat.delete')} onclick={() => removeChat(h)}><Icon name="trash" size={16} /></button>

@@ -325,8 +325,8 @@
 								<button type="button" class="list-item line" onclick={() => view(c)}>
 									<span class="when small muted">{date(c.cheque_date)}</span>
 									<span class="grow stack tiny">
-										<span class="strong ellipsis">{c.party} · <span class="mono">{c.number}</span></span>
-										<span class="small muted ellipsis">{[c.bank, c.security ? t('chq.security') : c.links.map((l) => l.label).join(', ') || t('chq.unallocated')].filter(Boolean).join(' · ')}</span>
+										<span class="strong ellipsis" dir="auto">{c.party} · <span class="mono">{c.number}</span></span>
+										<span class="small muted ellipsis" dir="auto">{[c.bank, c.security ? t('chq.security') : c.links.map((l) => l.label).join(', ') || t('chq.unallocated')].filter(Boolean).join(' · ')}</span>
 									</span>
 									<span class="stack tiny end">
 										<span class="badge {tone[c.status] ?? ''}">{tc('chq.status', c.status)}</span>

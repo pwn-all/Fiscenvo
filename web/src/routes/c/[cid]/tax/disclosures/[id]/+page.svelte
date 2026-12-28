@@ -65,8 +65,8 @@
 	const donors = $derived(linesOf(d?.before ?? (filed?.ct as Record<string, unknown> | undefined)).filter((l) => l.direction === 'in'));
 	const mayRecord = $derived(d && (!d.last_submission || d.last_submission >= d.aware_on));
 	const editable = $derived(canWrite() && !d?.unsupported && (isNew || (!!d && d.status !== 'submitted')));
-	/** The form as a disclosure holds it. */
-	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r })), reason: x.reason, refund_id: x.refund_id ?? '', aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
+	/** The form as a disclosure holds it (the server leaves a box out that is not ticked; its checkbox writes `false`). */
+	const formOf = (x: Disclosure) => ({ rows: x.rows.map((r) => ({ ...r, online: !!r.online })), reason: x.reason, refund_id: x.refund_id ?? '', aware_on: x.aware_on, audit_notified: x.audit_notified, assessment_on: x.assessment_on ?? '', notes: x.notes ?? '', book_to: x.book_to ?? '' });
 	// The day the FTA's assessment was received after an audit notice: the 2021 rule's monthly penalty runs to it
 	// (disclosures.rs `penalty`), so VAT and Excise only.
 	const assessable = $derived(form.audit_notified && kind !== 'ct');

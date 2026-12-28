@@ -124,7 +124,7 @@
 			? { ...next.box7, reference: next.box7.reference ?? '' }
 			: { amount: legacy7 ? '0' : '', vat: legacy7 ?? '', reference: '', note: '' };
 		box7Dirty = false;
-		corrections = (next.corrections ?? []).map((c) => ({ ...c }));
+		corrections = (next.corrections ?? []).map((c) => ({ ...c, online: !!c.online })); // as its checkbox writes it: nothing changed yet
 		ctErrors = (next.ct_errors ?? []).map((x) => ({ ...x }));
 		notes = next.notes ?? '';
 		sbr = next.ct?.sbr_elected ?? false;
@@ -135,6 +135,7 @@
 				...i,
 				basis: i.basis ?? next.ct.basis_requested,
 				cash_basis_approved: !!i.cash_basis_approved,
+				basis_change_approved: !!i.basis_change_approved,
 				loss_continuity: i.loss_continuity ?? null,
 				turnover: i.turnover ?? '',
 				qfzp_conditions: { ...(i.qfzp_conditions ?? {}) },

@@ -557,7 +557,7 @@
 	}
 	.bars {
 		display: grid;
-		grid-template-columns: repeat(12, 1fr);
+		grid-template-columns: repeat(12, minmax(0, 1fr));
 		gap: 4px;
 	}
 	.col {
@@ -580,6 +580,11 @@
 		position: absolute;
 		inset-inline: 0;
 		margin-inline: auto;
+	}
+	@media (max-width: 639px) {
+		.col:nth-child(even) .lbl {
+			visibility: hidden;
+		}
 	}
 	.zero {
 		block-size: 1px;

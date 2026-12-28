@@ -330,7 +330,7 @@
 			{:else}
 				<ul class="list">
 					{#each expiring as f (f.id)}
-						<li class="row between wrap"><span class="ellipsis">{f.name}</span><span>{f.expires_on ? date(f.expires_on) : ''}</span></li>
+						<li class="row between wrap"><span class="ellipsis" dir="auto">{f.name}</span><span>{f.expires_on ? date(f.expires_on) : ''}</span></li>
 					{/each}
 				</ul>
 			{/if}
@@ -341,7 +341,7 @@
 				<button type="button" class="folder" aria-current={at === '' && !searching ? 'true' : undefined} onclick={() => open('')}><Icon name="home" size={18} /><span class="grow">{t('fl.all')}</span></button>
 				{#each tree(folders) as f (f.id)}
 					<button type="button" class="folder" style:padding-inline-start="{14 + f.depth * 18}px" aria-current={at === f.id && !searching ? 'true' : undefined} onclick={() => open(f.id)}>
-						<Icon name="folder" size={18} /><span class="grow ellipsis">{f.name}</span>
+						<Icon name="folder" size={18} /><span class="grow ellipsis" dir="auto">{f.name}</span>
 						{#if f.managed_archive && !f.parent_id}
 							<span class="badge info"><bdi>{t('fl.managed')}</bdi></span>
 						{:else}
@@ -399,7 +399,7 @@
 										<button type="button" class="list-item item" onclick={() => view(a)}>
 											<span class="ico" aria-hidden="true"><Icon name={sourceIcon[a.source]} /></span>
 											<span class="grow stack tight">
-												<span class="strong ellipsis">{a.source === 'employee_document' && a.kind ? `${tc('hrdoc', a.kind)} · ${a.name.split(' · ').slice(1).join(' · ')}` : a.name}</span>
+												<span class="strong ellipsis" dir="auto">{a.source === 'employee_document' && a.kind ? `${tc('hrdoc', a.kind)} · ${a.name.split(' · ').slice(1).join(' · ')}` : a.name}</span>
 												<span class="small muted">{tc('fl.source', a.source)} · {date(a.date)}</span>
 											</span>
 											<Icon name="chevron" size={18} />
@@ -468,7 +468,7 @@
 							<div class="card stack tight" aria-live="polite">
 								{#if active}<p class="small strong">{t('fl.progress', { done: jobs.length - active, total: jobs.length })}</p>{/if}
 								{#each jobs as j, i (i)}
-									<div class="row between small"><span class="ellipsis">{j.name}</span><span class={j.state === 'error' ? 'err' : 'muted'}>{j.state === 'error' ? j.error : tc('fl.job', j.state)}</span></div>
+									<div class="row between small"><span class="ellipsis" dir="auto">{j.name}</span><span class={j.state === 'error' ? 'err' : 'muted'}>{j.state === 'error' ? j.error : tc('fl.job', j.state)}</span></div>
 								{/each}
 								{#if !active}<button class="btn sm ghost" onclick={() => (jobs = [])}>{t('fl.clear')}</button>{/if}
 							</div>
@@ -491,7 +491,7 @@
 											<button type="button" class="list-item item" onclick={() => open(c.id)}>
 												<span class="ico folder-ico" aria-hidden="true"><Icon name="folder" /></span>
 												<span class="grow stack tight">
-													<span class="strong ellipsis">{c.name}</span>
+													<span class="strong ellipsis" dir="auto">{c.name}</span>
 													<span class="row badges">
 														{#if c.area || c.members.length}<span class="badge"><Icon name="lock" size={12} />{t('fl.restricted')}</span>{/if}
 														{#if c.managed_archive}<span class="badge info"><bdi>{t('fl.managed')}</bdi></span>{/if}
@@ -508,7 +508,7 @@
 										<button type="button" class="list-item item" onclick={() => show(f.id)}>
 											<span class="ico {kindOf(f.mime)}" aria-hidden="true"><Icon name={icon[kindOf(f.mime)]} /></span>
 											<span class="grow stack tight">
-												<span class="strong ellipsis">{f.name}</span>
+												<span class="strong ellipsis" dir="auto">{f.name}</span>
 												<span class="small muted">{#if searching && f.folder}<bdi>{f.folder}</bdi>{' · '}{/if}<bdi>{size(f.size)}</bdi>{' · '}<bdi>{date(f.date ?? f.updated_at)}</bdi>{#if f.versions > 1}{' · '}{t('fl.versions_n', { n: f.versions })}{/if}</span>
 												{#if f.tags.length || f.links.length || f.archived}
 													<span class="row badges">
@@ -559,7 +559,7 @@
 							<li class="list-item">
 								<span class="ico" aria-hidden="true"><Icon name="inbox" /></span>
 								<span class="grow stack tight">
-									<span class="strong ellipsis">{l.title}</span>
+									<span class="strong ellipsis" dir="auto">{l.title}</span>
 									<span class="small muted">{l.recipient}{#if l.email}{' · '}<bdi>{l.email}</bdi>{/if}{#if l.due_date}{' · '}{t('fl.due_on', { date: date(l.due_date) })}{/if}{' · '}{folderName(l.folder_id)}</span>
 									<span class="row badges">
 										<span class="badge {tone[s]}">{tc('fl.state', s)}</span>
@@ -593,7 +593,7 @@
 						<li class="list-item">
 							<span class="ico" aria-hidden="true"><Icon name={l.kind === 'signature' ? 'pen' : l.folder_id ? 'folder' : 'link'} /></span>
 							<span class="grow stack tight">
-								{#if l.file_id}<button type="button" class="linkish strong ellipsis" onclick={() => show(l.file_id!)}>{l.file_name}</button>{:else}<span class="strong ellipsis">{folderName(l.folder_id)}</span>{/if}
+								{#if l.file_id}<button type="button" class="linkish strong ellipsis" dir="auto" onclick={() => show(l.file_id!)}>{l.file_name}</button>{:else}<span class="strong ellipsis" dir="auto">{folderName(l.folder_id)}</span>{/if}
 								<span class="row badges">
 									<span class="badge">{l.kind === 'signature' ? t('fl.kind_signature') : l.folder_id ? t('fl.kind_folder') : t('fl.kind_share')}</span>
 									<span class="badge {tone[s]}">{tc('fl.state', s)}</span>

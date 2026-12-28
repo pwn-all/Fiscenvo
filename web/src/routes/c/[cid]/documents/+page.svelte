@@ -352,7 +352,7 @@
 				{#if activeJobs}<p class="small strong">{t('doc.progress', { done: jobs.length - activeJobs, total: jobs.length })}</p>{/if}
 				{#each jobs as j, i (i)}
 					<div class="row between small">
-						<span class="name">{j.name}</span>
+						<span class="name" dir="auto">{j.name}</span>
 						<span class={j.state === 'error' ? 'err' : 'muted'}>{j.state === 'error' ? j.error : tc('doc.job', j.state)}</span>
 					</div>
 				{/each}
@@ -386,7 +386,7 @@
 								{#if thumbs[d.id]}<img src={thumbs[d.id]} alt="" />{:else}<Icon name="file" size={24} />{/if}
 							</span>
 							<span class="grow stack tight">
-								<span class="strong name">{d.parsed?.suggestion.supplier_name ?? d.filename}</span>
+								<span class="strong name" dir="auto">{d.parsed?.suggestion.supplier_name ?? d.filename}</span>
 								<span class="small muted">{d.filename} · {size(d.size)} · {dateTime(d.created_at)}</span>
 								<span class="row badges">
 									<span class="badge {badge[d.status]}">{tc('doc.status', d.status)}</span>

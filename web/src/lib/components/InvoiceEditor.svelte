@@ -1283,7 +1283,7 @@
 					<ul class="att">
 						{#each inv.attachments as f, i (f)}
 							<li class="row between">
-								<span class="row"><Icon name="file" size={16} /><span class="ellipsis">{fileName(f)}</span></span>
+								<span class="row"><Icon name="file" size={16} /><span class="ellipsis" dir="auto">{fileName(f)}</span></span>
 								<button type="button" class="btn sm ghost" onclick={() => inv.attachments?.splice(i, 1)} aria-label={t('ei.remove')}><Icon name="x" size={16} /></button>
 							</li>
 						{/each}
@@ -1457,7 +1457,7 @@
 					<div class="row between small detail"><span class="muted">{t('ei.lines_total')}</span><span class="num">{money(totals.line_total, inv.currency)}</span></div>
 					{#each inv.adjustments as a, i (i)}
 						<div class="row between small detail">
-							<span class="muted ellipsis">{a.charge ? t('ei.charge') : t('ei.discount')}{a.reason?.trim() ? ` · ${a.reason.trim()}` : ''}</span>
+							<span class="muted ellipsis" dir="auto">{a.charge ? t('ei.charge') : t('ei.discount')}{a.reason?.trim() ? ` · ${a.reason.trim()}` : ''}</span>
 							<span class="num">{money(a.charge ? totals.adjustments?.[i]?.amount : `-${totals.adjustments?.[i]?.amount ?? '0'}`, inv.currency)}</span>
 						</div>
 					{/each}

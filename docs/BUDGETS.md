@@ -65,7 +65,7 @@ type BudgetReport = {
   budget: { id, name, start, is_default }; basis: 'accrual' | 'cash';
   view: 'month' | 'quarter' | 'ytd' | 'year'; month: number; // 1–12, month of the year
   from: string; to: string;
-  lines: ({ code, name, group } & Variance)[];
+  lines: ({ code, name, role?, group } & Variance)[]; // role: the role account it is, for its name in the reader's language
   totals: Record<'revenue' | 'cost_of_sales' | 'gross_profit' | 'operating_expenses' |
                  'other_income' | 'profit_before_tax' | 'tax' | 'net_profit', Variance>;
   monthly: { month: 'YYYY-MM'; revenue: Variance; net_profit: Variance }[]; // 12 entries

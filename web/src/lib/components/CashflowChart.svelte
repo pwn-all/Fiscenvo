@@ -63,7 +63,7 @@
 		<svg viewBox="0 0 {width} {H}" width={width} height={H} role="img" aria-label={t('dash.cashflow_label')}>
 			{#each ticks as v (v)}
 				<line x1={rtl ? 0 : AXIS} x2={rtl ? width - AXIS : width} y1={y(v)} y2={y(v)} class="grid" class:base={v === 0} />
-				<text x={rtl ? width - 4 : 0} y={y(v) + 4} text-anchor={rtl ? 'end' : 'start'} class="tick">{tick(v)}</text>
+				<text x={rtl ? width - 4 : 0} y={y(v) + 4} text-anchor="start" class="tick">{tick(v)}</text>
 			{/each}
 			{#each data as d, i (d.month)}
 				{@const p = pair(i)}

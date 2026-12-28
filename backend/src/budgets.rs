@@ -168,18 +168,21 @@ impl Variance {
 pub struct Line {
     pub code: String,
     pub name: String,
+    /// The role account it is, which has a name of its own in every language (`accountName` in the web app).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub role: Option<&'static str>,
     pub group: &'static str,
     #[serde(flatten)]
     pub v: Variance,
 }
 
 /// Budget against actual for the months `range` of the year, for every account with either.
-/// `account` gives an account's name, P&L group and whether it is income (`None`: not a P&L account).
+/// `account` gives an account's name, role, P&L group and whether it is income (`None`: not a P&L account).
 fn compare(
     budget: &BTreeMap<String, Vec<Decimal>>,
     actual: &[BTreeMap<String, Decimal>],
     range: Range<usize>,
-    account: impl Fn(&str) -> Option<(String, &'static str, bool)>,
+    account: impl Fn(&str) -> Option<(String, Option<&'static str>, &'static str, bool)>,
 ) -> Vec<Line> {
     let mut sums: BTreeMap<&str, (Decimal, Decimal)> = BTreeMap::new();
     for (code, months) in budget {
@@ -193,8 +196,8 @@ fn compare(
     sums.into_iter()
         .filter(|(_, (b, a))| !b.is_zero() || !a.is_zero())
         .filter_map(|(code, (b, a))| {
-            let (name, group, income) = account(code)?;
-            Some(Line { code: code.to_string(), name, group, v: Variance::new(b, a, income) })
+            let (name, role, group, income) = account(code)?;
+            Some(Line { code: code.to_string(), name, role, group, v: Variance::new(b, a, income) })
         })
         .collect()
 }
@@ -246,7 +249,7 @@ fn report(books: &Books, b: &Stored, basis: Basis, view: &str, month: Option<usi
     let account = |code: &str| {
         let a = books.account(code);
         let group = ledger::pl_group(&a)?;
-        Some((a.name, group, a.kind == AccountType::Income))
+        Some((a.name, a.role, group, a.kind == AccountType::Income))
     };
     let lines = compare(&b.data.lines, &actual, range.clone(), account);
     let monthly: Vec<Value> = (0..12)
@@ -646,9 +649,9 @@ mod tests {
             }
         }
         let account = |code: &str| match code {
-            "4000" => Some(("Sales".to_string(), "revenue", true)),
-            "6100" => Some(("Rent".to_string(), "operating_expenses", false)),
-            "6900" => Some(("Marketing".to_string(), "operating_expenses", false)),
+            "4000" => Some(("Sales".to_string(), None, "revenue", true)),
+            "6100" => Some(("Rent".to_string(), None, "operating_expenses", false)),
+            "6900" => Some(("Marketing".to_string(), None, "operating_expenses", false)),
             _ => None,
         };
         let ytd = compare(&budget, &actual, 0..3, account);
