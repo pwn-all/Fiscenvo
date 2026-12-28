@@ -256,8 +256,13 @@ test('A lost session keeps a page with unsaved work, and a background request ne
 	unsaved.noteEdit({ target: { type: 'search' } } as never);
 	assert.equal(unsaved.hasUnsaved(), false, 'a search only filters');
 	unsaved.noteEdit({ target: { type: 'text' } } as never);
-	await assert.rejects(api.post('/api/companies/c1/invoices', {}), { error: 'session_expired' });
-	assert.deepEqual([visits.length, signedOut.reason], [0, 'session_expired']);
+	const refused = await api.post('/api/companies/c1/invoices', {}).catch((e) => e);
+	assert.deepEqual([refused.error, visits.length, signedOut.reason], ['session_expired', 0, 'session_expired']);
+	assert.equal(state.errorText(refused), '', 'the dialog says it; in the form it would stay after signing in');
+	state.toastError(refused);
+	assert.deepEqual([state.toasts.length, state.fieldErrors(refused)], [0, {}]);
+	const wrong = await api.post('/api/auth/login', {}).catch((e) => e);
+	assert.notEqual(state.errorText(wrong), '', 'the dialog’s own errors are shown');
 	server(() => [403, { error: 'password_change_required' }]);
 	await assert.rejects(api.post('/api/companies/c1/invoices', {}));
 	assert.equal(visits.length, 0);

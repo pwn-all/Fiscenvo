@@ -55,6 +55,7 @@
 		{/if}
 		<div class="row end">
 			<button type="button" class="btn" onclick={() => finish(false)}>{t('common.cancel')}</button>
+			{#if cur?.other}<button type="button" class="btn" onclick={() => finish('other')}>{cur.other}</button>{/if}
 			<button type="submit" class="btn {cur?.danger ? 'danger solid' : 'primary'}">{cur?.confirm ?? t('common.confirm')}</button>
 		</div>
 	</form>

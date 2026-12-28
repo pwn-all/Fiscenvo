@@ -33,7 +33,8 @@ UI: **Sales → Marketplace settlements** (`/c/:cid/marketplaces`). Code: `backe
    - the payouts.
 
    **Book the settlement** then books it all. The mapping is remembered per marketplace by column names, so
-   the next report with the same layout maps itself.
+   the next report with the same layout maps itself. The order of day and month comes from the report's own dates when one
+   proves it, else from the remembered mapping, else you choose it.
 
 Lines in another currency than AED, or without a date or a readable amount, are listed and left out.
 Amounts are signed from the seller's side: positive is money to the seller.

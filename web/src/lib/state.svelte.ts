@@ -55,6 +55,7 @@ export const toasts = $state<Toast[]>([]);
 let seq = 0;
 
 export function toast(text: string, kind: Toast['kind'] = 'ok') {
+	if (!text) return;
 	const id = ++seq;
 	toasts.push({ id, kind, text });
 	setTimeout(() => {
@@ -63,12 +64,14 @@ export function toast(text: string, kind: Toast['kind'] = 'ok') {
 	}, kind === 'err' ? 7000 : 3500);
 }
 
-/** Human message for any thrown error, translated by API error code. */
 /** Codes too generic to say what went wrong: the server's own message says more. */
 const GENERIC = ['conflict', 'bad_request', 'payment_error', 'payment_refused', 'stripe_key_rejected'];
 
+/** Human message for any thrown error, translated by API error code. None for a lost session while the page stays: the
+ * dialog that asks to sign in says it, and here it would stay after that. */
 export function errorText(e: unknown): string {
 	if (e instanceof ApiError) {
+		if (e.data.asked) return '';
 		if (e.error === 'network' && e.data.lost) return t('err.answer_lost');
 		const msg = tc('err', e.error);
 		if (msg === e.error || (GENERIC.includes(e.error) && e.message)) return e.message || t('err.unknown');

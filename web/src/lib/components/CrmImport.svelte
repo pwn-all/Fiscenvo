@@ -8,8 +8,9 @@
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { app, errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
-	import { API_SOURCES, CRM_NAME, CRM_SOURCES, FIELDS, FILE_KINDS, PRESETS, TOO_BIG, counts, crmFile, mapColumns, readFile, toBundle, type CrmFile, type CrmSource, type FileKind, type ImportJob, type ImportOverview, type ImportReport } from '#lib/crmimport.ts';
-	import type { DateFormat } from '#lib/importers.ts';
+	import { API_SOURCES, CRM_NAME, CRM_SOURCES, FIELDS, FILE_KINDS, PRESETS, TOO_BIG, bundleDates, counts, crmFile, mapColumns, readFile, toBundle, type CrmFile, type CrmSource, type FileKind, type ImportJob, type ImportOverview, type ImportReport } from '#lib/crmimport.ts';
+	import { dateOrder, type DateFormat } from '#lib/importers.ts';
+	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
 	import Icon from './Icon.svelte';
 	import Modal from './Modal.svelte';
@@ -29,7 +30,7 @@
 	let method = $state<'files' | 'api'>('files');
 	let files = $state.raw<CrmFile[]>([]);
 	let unreadable = $state<string[]>([]);
-	let fmt = $state<DateFormat>('YMD');
+	let dateAnswer = $state<DateFormat | ''>('');
 	let overview = $state<ImportOverview | null>(null);
 	let conn = $state({ token: '', host: '', client_id: '', client_secret: '', sandbox: false });
 	let errs = $state<Record<string, string>>({});
@@ -47,11 +48,13 @@
 	const appName = (s: CrmSource) => (s === 'other' ? t('crmi.src.other') : CRM_NAME[s]);
 	const name = $derived(appName(source));
 	const api = $derived(isAdmin() ? API_SOURCES[source] : undefined);
+	const order = $derived(dateOrder(bundleDates(files)));
+	const fmt = $derived(order.proven ?? dateAnswer);
 	const bundle = $derived(method === 'files' && files.length ? toBundle(files, fmt) : null);
 	const found = $derived(bundle ? counts(bundle) : null);
 	const tooBig = $derived(!!bundle && JSON.stringify(bundle).length > TOO_BIG);
 	const prior = $derived(overview?.unscoped?.[source] ?? 0);
-	const ready = $derived((!prior || adopt !== undefined) && (method === 'files' ? !!namespace.trim() && !!found && Object.values(found).some((n) => n > 0) && !tooBig : job?.status === 'ready'));
+	const ready = $derived((!prior || adopt !== undefined) && (method === 'files' ? !!namespace.trim() && !!found && Object.values(found).some((n) => n > 0) && !tooBig && (!order.sample || !!fmt) : job?.status === 'ready'));
 
 	$effect(() => {
 		if (open) void start();
@@ -95,7 +98,7 @@
 		method = 'files';
 		namespace = '';
 		adopt = undefined;
-		fmt = PRESETS[source].date;
+		dateAnswer = '';
 		files = [];
 		unreadable = [];
 		report = null;
@@ -312,7 +315,7 @@
 					{/each}
 				</ul>
 				<div class="grid c2">
-					<Field id="crmi-date" label={t('io.date_format')} bind:value={fmt} options={(['DMY', 'MDY', 'YMD'] as const).map((d) => ({ value: d, label: tc('io.date', d) }))} oninput={() => (report = null)} />
+					<DateOrder id="crmi-date" {order} bind:value={dateAnswer} app={name} usual={source === 'other' ? undefined : PRESETS[source].date} oninput={() => (report = null)} />
 				</div>
 				{#if found}
 					<p class="small"><strong>{t('crmi.found')}:</strong> {FILE_KINDS.filter((k) => found[k]).map((k) => `${tc('crmi.kind', k)} ${found[k]}`).join(' · ')}</p>

@@ -36,7 +36,7 @@
 			edited = false;
 			problems = null;
 			el.showModal();
-			untrack(() => modals.open.push(el));
+			untrack(() => (modals.open = [...modals.open.filter((d) => d !== el), el]));
 		}
 		if (!open && el.open) el.close();
 	});
@@ -108,7 +108,8 @@
 		}
 	}}
 	onsubmit={() => ((problems = null), (hidden = []))}
-	onclose={() => {
+	onclose={(e) => {
+		if (e.currentTarget.open) return; // the event comes late: it is open again, with the next question
 		open = false;
 		modals.open = modals.open.filter((d) => d !== el);
 		onclose?.();

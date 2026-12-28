@@ -8,7 +8,8 @@ export class ApiError extends Error {
 	status: number;
 	error: string;
 	fields: Record<string, string>;
-	/** The whole error body, for errors that carry more (e.g. `summary` of `confirmation_required`). */
+	/** The whole error body, for errors that carry more (e.g. `summary` of `confirmation_required`); `asked`: the session is
+	 * lost and the page stays, someone is asked to sign in over it. */
 	data: Record<string, unknown>;
 	constructor(status: number, error: string, message: string, fields: Record<string, string> = {}, data: Record<string, unknown> = {}) {
 		super(message);
@@ -58,7 +59,7 @@ function learnClock(res: Response): boolean {
  * again with the same key once (docs/API.md "Repeating a request safely"), so an unanswered write keeps its key.
  */
 async function request<T>(method: string, path: string, body: string | undefined, read: (res: Response) => Promise<T>, background = false, retried = false): Promise<T> {
-	if (background && signedOut.reason) throw new ApiError(401, signedOut.reason, ''); // waits for the sign-in
+	if (background && signedOut.reason) throw new ApiError(401, signedOut.reason, '', {}, { asked: true }); // waits for the sign-in
 	path = wirePath(path, location.origin);
 	const text = body ?? '';
 	const ts = Math.round(Date.now() + clockOffset).toString();
@@ -121,7 +122,11 @@ async function request<T>(method: string, path: string, body: string | undefined
 		if (res.status === 403 && err.error === 'password_change_required' && location.pathname !== '/password' && !stay) {
 			await goto('/password');
 		}
-		if (res.status === 401 && SESSION_ERRORS.has(err.error) && path !== '/api/auth/logout' && !unauthorizedHook?.(err.error, background)) {
+		if (res.status === 401 && SESSION_ERRORS.has(err.error) && path !== '/api/auth/logout') {
+			if (unauthorizedHook?.(err.error, background)) {
+				if (!path.startsWith('/api/auth/')) err.data = { ...err.data, asked: true }; // the dialog shows its own errors
+				throw err;
+			}
 			const here = location.pathname;
 			if (!['/login', '/register', '/recover', '/invite', '/forgot', '/reset'].includes(here)) {
 				sessionStorage.setItem('return_to', here + location.search + location.hash); // auth.ts `afterAuth`

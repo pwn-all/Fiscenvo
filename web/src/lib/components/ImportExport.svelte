@@ -4,11 +4,12 @@
 	import { canWrite, errorText, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { seesAll } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { asTyped, decimalInput } from '#lib/calc.ts';
 	import { date, today } from '#lib/format.ts';
-	import { autoMap, INVALID_CELL, mapCustomer, mapExpense, parseCsv, readText, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
+	import { autoMap, columnCells, dateOrder, INVALID_CELL, mapCustomer, mapExpense, parseCsv, readText, SYNONYMS, type Csv, type DateFormat, type ImportKind, type Mapping } from '#lib/importers.ts';
 	import type { ImportResult } from '#lib/types.ts';
 	import { customColumns, loadFields, type FieldDef } from '#lib/custom.ts';
+	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
 	import FullBackup from './FullBackup.svelte';
 	import Icon from './Icon.svelte';
@@ -81,11 +82,11 @@
 
 	// CSV from other apps --------------------------------------------------------------------------
 	type Preset = 'zoho' | 'quickbooks' | 'xero' | 'other';
-	// Typical date layout of each app's export; the user can change it.
-	const PRESET_DATES: Record<Preset, DateFormat> = { zoho: 'YMD', quickbooks: 'MDY', xero: 'DMY', other: 'DMY' };
+	// Typical date layout of each app's export: said when the file itself does not show its own.
+	const PRESET_DATES: Partial<Record<Preset, DateFormat>> = { quickbooks: 'MDY', xero: 'DMY' };
 	let kind = $state<ImportKind>('customers');
 	let preset = $state<Preset>('zoho');
-	let dateFmt = $state<DateFormat>('DMY');
+	let dateAnswer = $state<DateFormat | ''>('');
 	let csv = $state<(Csv & { name: string }) | null>(null);
 	let mapping = $state<Mapping>({});
 	let csvResult = $state<ImportResult | null>(null);
@@ -105,10 +106,11 @@
 			return;
 		}
 		csv = { ...parsed, name: picked.name };
+		dateAnswer = '';
 		mapping = autoMap(parsed.headers, kind);
 	}
 
-	// Re-map when the data type changes; apply the source app's usual date layout when the preset changes.
+	// Re-map when the data type changes.
 	$effect(() => {
 		const k = kind;
 		untrack(() => {
@@ -116,9 +118,9 @@
 			if (csv) mapping = autoMap(csv.headers, k);
 		});
 	});
-	$effect(() => {
-		dateFmt = PRESET_DATES[preset];
-	});
+	const order = $derived(dateOrder(csv && kind === 'expenses' ? columnCells(csv.rows, [mapping.date ?? -1, mapping.supply_date ?? -1]) : []));
+	const dateFmt = $derived(order.proven ?? dateAnswer);
+	const undated = $derived(!!order.sample && !dateFmt);
 
 	const fields = $derived(Object.keys(SYNONYMS[kind]));
 	// Columns named cf_<key> or after a custom field's label fill that field (docs/CUSTOMIZATION.md).
@@ -129,7 +131,7 @@
 	});
 	const custom = $derived(csv ? customColumns(csv.headers, defs, kind === 'customers' ? 'customer' : 'purchase') : []);
 	const withCustom = <T,>(row: T, cells: string[]) => {
-		const values = Object.fromEntries(custom.filter((c) => cells[c.index]?.trim()).map((c) => [c.key, c.type === 'number' ? decimalInput(cells[c.index]!) : cells[c.index]!.trim()]));
+		const values = Object.fromEntries(custom.filter((c) => cells[c.index]?.trim()).map((c) => [c.key, c.type === 'number' ? decimalInput(asTyped(cells[c.index]!)) : cells[c.index]!.trim()]));
 		return Object.keys(values).length ? { ...row, custom_fields: values } : row;
 	};
 	const columnOpts = $derived([{ value: -1, label: '—' }, ...(csv?.headers ?? []).map((h, i) => ({ value: i, label: h || `#${i + 1}` }))]);
@@ -175,7 +177,6 @@
 
 	const presets = $derived((['zoho', 'quickbooks', 'xero', 'other'] as const).map((p) => ({ value: p, label: tc('io.preset', p) })));
 	const kinds = $derived((['customers', 'expenses'] as const).map((k) => ({ value: k, label: tc('io.kind', k) })));
-	const dateFmts = $derived((['DMY', 'MDY', 'YMD'] as const).map((f) => ({ value: f, label: tc('io.date', f) })));
 	const previewCols = $derived(
 		kind === 'customers'
 			? (['name', 'legal_name', 'trn', 'email', 'city', 'country'] as const)
@@ -268,7 +269,6 @@
 			<div class="grid c3">
 				<Field id="io-kind" label={t('io.what')} bind:value={kind} options={kinds} />
 				<Field id="io-preset" label={t('io.source')} bind:value={preset} options={presets} />
-				<Field id="io-date" label={t('io.date_format')} bind:value={dateFmt} options={dateFmts} />
 			</div>
 			<div class="row">
 				<label class="btn">
@@ -286,6 +286,8 @@
 						<Field id="io-map-{f}" label={tc('io.field', f)} bind:value={mapping[f]} options={columnOpts} oninput={() => (csvResult = null)} />
 					{/each}
 				</div>
+
+				<DateOrder id="io-date" {order} bind:value={dateAnswer} app={tc('io.preset', preset)} usual={PRESET_DATES[preset]} oninput={() => (csvResult = null)} />
 
 				<h3 class="section-title">{t('io.preview')}</h3>
 				<div class="table-wrap">
@@ -323,9 +325,9 @@
 					</fieldset>
 				{/if}
 				<div class="row end">
-					<button class="btn" onclick={() => runCsv(true)} disabled={busy}>{t('io.check')}</button>
+					<button class="btn" onclick={() => runCsv(true)} disabled={busy || undated}>{t('io.check')}</button>
 					{#if csvResult?.dry_run && toImport}
-						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy}>{t('io.confirm_n', { n: toImport })}</button>
+						<button class="btn primary" onclick={() => runCsv(false)} disabled={busy || undated}>{t('io.confirm_n', { n: toImport })}</button>
 					{/if}
 				</div>
 			{/if}

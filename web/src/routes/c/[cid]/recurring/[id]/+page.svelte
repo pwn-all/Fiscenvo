@@ -9,6 +9,7 @@
 	import { date, dateTime, money, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
 	import type { Recurring } from '#lib/sales.ts';
+	import { resumeIsRight } from '#lib/schedules.ts';
 	import Icon from '#lib/components/Icon.svelte';
 	import Field from '#lib/components/Field.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -34,6 +35,7 @@
 	});
 
 	async function pause(paused: boolean) {
+		if (!paused && r && !(await resumeIsRight(r, !r.auto_issue ? 'draft' : r.auto_send ? 'send' : 'issue'))) return;
 		busy = 'pause';
 		try {
 			r = await post<Recurring>(`${base}/pause`, { paused });

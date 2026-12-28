@@ -253,7 +253,9 @@ the company (and which an API token or an external scheduler can call). Sales au
    run (crash, closed tab) never skips a date. If the draft cannot be created, nothing is claimed and
    the schedule is paused with the reason; if issuing fails, the draft stays linked and the schedule
    is paused. Issuing and emailing follow the commit: if they are interrupted, the draft is there to
-   issue and send by hand.
+   issue and send by hand. The web app asks before it saves or resumes a schedule (invoices, bills, journals) that would
+   make two or more documents of past dates (`web/src/lib/schedules.ts`): all of them, or the next date as `start_date`;
+   the API makes no such check.
 2. **Payment reminders** for issued invoices due or overdue with email or a consented WhatsApp template.
 3. **Monthly statements** to customers, once a month each ([STATEMENTS.md](STATEMENTS.md#sending-statements)).
 

@@ -1,6 +1,6 @@
 // CSV import from other apps (Zoho Books, QuickBooks, Xero, spreadsheets): parsing, header auto-mapping
 // and value normalisation. Pure functions; the server validates every row again.
-import { decimalInput, normalizeDigits, sumAmounts } from './calc.ts';
+import { asTyped, decimalInput, normalizeDigits, sumAmounts, unclearAmount } from './calc.ts';
 import { countryCode } from './countries.ts';
 import { CURRENCIES, type CustomerInput, type Emirate, type ExpenseInput } from './types.ts';
 
@@ -182,21 +182,46 @@ export const parseSchedule = (text: string): { date: string; principal: string; 
 		.split(/\r?\n/)
 		.map((l) => l.split(/[;\t]/.test(l) ? /[;\t]/ : ',').map((c) => c.trim()))
 		.filter((c) => c[0])
-		.map(([date, principal = '', interest = '0', ...more]) => ({ date: date!, principal: more.some(Boolean) ? [principal, interest, ...more].join(',') : decimalInput(principal), interest: decimalInput(interest) }));
+		.map(([date, principal = '', interest = '0', ...more]) => ({ date: date!, principal: more.some(Boolean) ? [principal, interest, ...more].join(',') : decimalInput(asTyped(principal)), interest: decimalInput(asTyped(interest)) }));
 
 export type DateFormat = 'DMY' | 'MDY' | 'YMD';
+/** The date without its time. */
+const dayPart = (input: string) => input.trim().replace(/[T ][\s\S]*$/, ''); // not .*$: a later newline made that retry from every space
+const NUMERIC_DATE = /^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$/;
 
-/** Normalises a date to YYYY-MM-DD; `fmt` decides how ambiguous dd/mm vs mm/dd input is read. */
-export function normDate(input: string, fmt: DateFormat): string | null {
-	const s = input.trim().replace(/[T ][\s\S]*$/, ''); // not .*$: a later newline made that retry from every space
+export type DateOrder = {
+	/** The order one of the dates proves (the 25th is no month): it is that of all of them, whatever the app usually writes. */
+	proven: 'DMY' | 'MDY' | null;
+	/** The date that proves it; else one that leaves it open, so a person has to say; '' when there is no doubt. */
+	sample: string;
+};
+/** What the dates of a file say about their own order, by the rule for bank statements (`proven_date_format` in
+ * backend/src/bank/statement.rs): dates that contradict each other prove nothing. */
+export function dateOrder(cells: string[]): DateOrder {
+	const dates = cells.map(dayPart).filter((s) => NUMERIC_DATE.test(s));
+	const over = (part: 1 | 2) => dates.find((s) => Number(NUMERIC_DATE.exec(s)![part]) > 12);
+	const [day, month] = [over(1), over(2)];
+	if (day && !month) return { proven: 'DMY', sample: day };
+	if (month && !day) return { proven: 'MDY', sample: month };
+	const twoWays = dates.find((s) => normDate(s, 'DMY') !== normDate(s, 'MDY') && normDate(s, 'DMY') && normDate(s, 'MDY'));
+	return { proven: null, sample: twoWays ?? day ?? '' };
+}
+/** The cells of these columns, for `dateOrder`; -1 is no column. */
+export const columnCells = (rows: CsvRow[], columns: number[]): string[] =>
+	columns.filter((i) => i >= 0).flatMap((i) => rows.map((r) => r.cells[i] ?? ''));
+
+/** Normalises a date to YYYY-MM-DD; `fmt` decides how ambiguous dd/mm vs mm/dd input is read ('': not known, so not read). */
+export function normDate(input: string, fmt: DateFormat | ''): string | null {
+	const s = dayPart(input);
 	let y: string;
 	let mo: string;
 	let d: string;
 	const iso = s.match(/^(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})$/);
-	const other = s.match(/^(\d{1,2})[-/.](\d{1,2})[-/.](\d{2}|\d{4})$/);
+	const other = s.match(NUMERIC_DATE);
 	if (iso) [, y, mo, d] = iso;
 	else if (other) {
 		const [, a, b, c] = other;
+		if (!fmt && Number(a) !== Number(b)) return null;
 		y = c.length === 2 ? `20${c}` : c;
 		[mo, d] = fmt === 'MDY' ? [a, b] : [b, a];
 	} else return null;
@@ -229,7 +254,7 @@ export function normDecimal(input: string): string | null {
 	if (!number) return null;
 	const shift = Number(number[2] ?? 0);
 	if (Math.abs(shift) > 64) return null;
-	const mantissa = decimalInput(number[1]!.replaceAll("'", ' ')); // Swiss thousands: 1'234.50
+	const mantissa = decimalInput(asTyped(number[1]!.replaceAll("'", ' '))); // Swiss thousands: 1'234.50
 	if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(mantissa)) return null;
 	const [whole, fraction = ''] = mantissa.split('.');
 	const digits = whole + fraction;
@@ -403,6 +428,8 @@ export function* elements(src: string, tag: string): Generator<[string, string]>
 	}
 }
 
+/** A number cell is stored with a point whatever the language: 10.125 is never ten thousand, and as 10.1250 it is read so. */
+const numberCell = (v: string) => (unclearAmount(asTyped(v)) ? `${v}0` : v);
 const runs = (s: string) => [...elements(s, 't')].map(([, body]) => xmlText(body)).join('');
 
 /** The first worksheet of an XLSX file as rows of text, like `parseCsv`. */
@@ -423,7 +450,7 @@ export async function readXlsx(buf: ArrayBuffer): Promise<Csv> {
 			if (col > 16383) continue; // past Excel's last column (XFD)
 			const type = /\bt="(\w+)"/.exec(attrs)?.[1];
 			const v = elements(body, 'v').next().value?.[1];
-			const value = type === 's' ? (shared[Number(v)] ?? '') : type === 'inlineStr' ? runs(body) : xmlText(v ?? '');
+			const value = type === 's' ? (shared[Number(v)] ?? '') : type === 'inlineStr' ? runs(body) : numberCell(xmlText(v ?? ''));
 			cells[col] = value;
 		}
 		if ((budget -= cells.length) < 0) throw new Error('sheet too large');
@@ -444,7 +471,7 @@ function documentKind(raw: string): 'bill' | 'credit' | 'debit' | null {
 	return null;
 }
 
-export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | typeof INVALID_CELL } {
+export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat | ''): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | typeof INVALID_CELL } {
 	const get = cellOf(cells, map);
 	const kind = documentKind(get('credit_note'));
 	let net = normDecimal(get('net'));
@@ -516,7 +543,8 @@ export type SettlementMapping = {
 	kinds: Record<string, RowKind>;
 	/** The report shows fees (and their VAT) as positive amounts. */
 	fees_positive: boolean;
-	date_format: DateFormat;
+	/** '' while nobody has said which (`dateOrder`). */
+	date_format: DateFormat | '';
 };
 export type SettlementRow = { date: string; order?: string; emirate?: Emirate; kind: SettlementKind; amount: string };
 export type SettlementPayout = { date: string; amount: string; reference?: string };
@@ -658,7 +686,7 @@ const typeKey = (cells: string[], m: SettlementMapping) =>
 		.filter(Boolean)
 		.join(' / ');
 
-const dayOf = (s: string, fmt: DateFormat) => (s ? (excelDate(s) ?? normDate(s, fmt)) : null);
+const dayOf = (s: string, fmt: DateFormat | '') => (s ? (excelDate(s) ?? normDate(s, fmt)) : null);
 
 /** Rows and payouts of a report under a mapping; `preset` gives the kind of a type the mapping leaves open. */
 export function mapSettlement(csv: Csv, m: SettlementMapping, preset: string): MappedSettlement {
@@ -767,7 +795,7 @@ export type OpeningRow = {
 	credit: boolean | null;
 };
 
-export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): OpeningRow {
+export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat | ''): OpeningRow {
 	const get = cellOf(cells, map);
 	const amount = (s: string) => (s ? normDecimal(s) : null);
 	const balance = get('open') || get('total');
@@ -783,7 +811,7 @@ export function mapOpening(cells: string[], map: Mapping, fmt: DateFormat): Open
 		contact: get('contact'),
 		trn: opt(get('trn').replace(/\D/g, '')),
 		currency: opt(get('currency').toUpperCase()),
-		rate: opt(decimalInput(get('rate'))),
+		rate: opt(decimalInput(asTyped(get('rate')))),
 		total: get('total') && total === null ? INVALID_CELL : abs(total),
 		open: abs(open) ?? '',
 		credit

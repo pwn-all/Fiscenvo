@@ -89,6 +89,9 @@ Map a credit flag such as `IsCredit` or a document type. `TRUE`, `Yes`, `1`, `Cr
 `Credit Memo` and `Return` all reduce the balance. `FALSE`, `No`, `0`, `Invoice`, `Bill` and a blank
 cell leave a positive amount as debt. A negative open amount also denotes a credit. The preview
 flags unrecognised values by line so you can correct the file or choose the right column.
+The order of day and month comes from the file when one of its dates can only be read one way (`25/11/2026`) and then
+holds for every row; when nothing in the file shows it, the step asks. The purchase, CRM and marketplace imports read
+dates the same way (`dateOrder` in `web/src/lib/importers.ts`).
 If you change the document type, cut-over date, file, date format or column mapping, run the
 check again. The confirmation applies to the rows and opening account in the latest check.
 
