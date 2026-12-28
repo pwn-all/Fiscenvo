@@ -1104,10 +1104,36 @@ fn hand_back(a: &ledger::Asset, on: Date) -> Posting {
 
 /// Extra postings in the eliminations column only. Use the same dates and accounts for the group
 /// statements and for the Tax Group's computation and accounting schedule (CT Law Art. 42(1)).
+#[derive(Default)]
 pub(crate) struct Eliminations {
     pub links: Vec<HashMap<Uuid, (usize, bool)>>,
     pub adjustments: Vec<Vec<Posting>>,
     pub capital: Vec<HashMap<Uuid, Decimal>>,
+    /// The transfers whose profit is still left out of the group's on the last day.
+    pub held: Vec<Held>,
+}
+
+/// What the elimination of one transfer between two members still leaves out of the group's profit (a loss negative):
+/// the margin in stock not sold on, or in an asset beyond what its depreciation gave back.
+/// shortcut: goods a buyer neither received into stock nor capitalised are not in it, record their receipt.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct Held {
+    pub seller: usize,
+    pub buyer: usize,
+    /// "goods" or "asset".
+    pub kind: &'static str,
+    /// The seller's invoice, or those of one receipt.
+    pub number: String,
+    /// The day the goods were received or the asset sold.
+    pub date: Date,
+    pub amount: Decimal,
+}
+
+/// A receipt of goods from another member: who sold them, the margin and the invoices.
+struct Internal {
+    seller: usize,
+    margin: Decimal,
+    numbers: Vec<String>,
 }
 
 impl Eliminations {
@@ -1171,13 +1197,20 @@ impl Eliminations {
                         .is_some_and(|n| invoice.number.as_deref().is_some_and(|number| v::fold(n) == v::fold(number)))
             });
             let bill = bills.next().filter(|e| bills.next().is_none() && !self.capital[j].contains_key(&e.id));
+            let proceeds = sale.proceeds;
+            let number = invoice.number.clone().unwrap_or_default();
+            let returned = back.is_some_and(|d| d <= to);
+            let held = |amount| Held { seller: i, buyer: j, kind: "asset", number: number.clone(), date, amount };
             let Some(e) = bill else {
                 if back.is_some() {
                     unmatched.push((i, j, start));
                 }
+                if !returned && proceeds != carrying {
+                    // The buyer's depreciation of the price stays in the group's costs: all of the margin is left out.
+                    self.held.push(held(proceeds - carrying));
+                }
                 continue;
             };
-            let proceeds = sale.proceeds;
             let Some(buyer) = registers[j].iter_mut().find(|a| a.id == e.id) else { continue };
             self.capital[j].insert(e.id, proceeds);
             if back.is_some() {
@@ -1187,6 +1220,7 @@ impl Eliminations {
             if margin.is_zero() {
                 continue;
             }
+            let mut left = margin;
             let cost = buyer.terms.accounts().0;
             self.adjustments[j].push(Posting {
                 date: buyer.acquired,
@@ -1200,9 +1234,16 @@ impl Eliminations {
             buyer.cost -= margin;
             for p in original.into_iter().map(ledger::flipped).chain(ledger::asset_postings(buyer, Basis::Accrual)) {
                 if p.date <= to {
+                    let pl = |l: &&ledger::PostLine| {
+                        matches!(ledger::kind_by_code(&l.account), AccountType::Income | AccountType::Expense)
+                    };
+                    left -= p.lines.iter().filter(pl).map(|l| l.credit - l.debit).sum::<Decimal>();
                     // Keep the asset id for the buyer’s tax tags. Side::link excludes register activity.
                     self.adjustments[j].push(p);
                 }
+            }
+            if !returned && !left.is_zero() {
+                self.held.push(held(left));
             }
         }
         // Without a match only the buyer's credit note, naming the bill for its whole net, shows what went back.
@@ -1251,23 +1292,28 @@ impl Eliminations {
     }
 
     /// Follow the buyer's weighted average once per product, across all its internal receipts
-    /// (`margins`: receipt → seller and margin).
-    fn stock_changes(
-        &mut self,
-        i: usize,
-        history: &[crate::items::Applied],
-        margins: &HashMap<Uuid, (usize, Decimal)>,
-    ) {
+    /// (`margins`, by receipt).
+    fn stock_changes(&mut self, i: usize, history: &[crate::items::Applied], margins: &HashMap<Uuid, Internal>) {
         use crate::items::EventKind;
         // The margin still held, by the member that sold the goods inside the group.
         let (mut held, mut loss, mut seller) = (vec![Decimal::ZERO; self.adjustments.len()], Decimal::ZERO, i);
+        // The same by receipt: each keeps its part of what is left of its seller's.
+        let mut receipts: Vec<Held> = Vec::new();
         for a in history {
             let total: Decimal = held.iter().sum();
             if a.kind == EventKind::Receipt {
-                if let Some(&(j, margin)) = margins.get(&a.source_id) {
-                    held[j] += margin;
-                    seller = j;
-                    self.margin(i, a.date, -margin, DIFFERENCES);
+                if let Some(x) = margins.get(&a.source_id) {
+                    held[x.seller] += x.margin;
+                    seller = x.seller;
+                    self.margin(i, a.date, -x.margin, DIFFERENCES);
+                    receipts.push(Held {
+                        seller,
+                        buyer: i,
+                        kind: "goods",
+                        number: x.numbers.join(", "),
+                        date: a.date,
+                        amount: x.margin,
+                    });
                 }
             } else if a.kind == EventKind::Value {
                 // At net realisable value, first absorb the internal profit. On a reversal
@@ -1291,7 +1337,9 @@ impl Eliminations {
                 loss -= share(loss);
                 self.release(&mut held, seller, a.date, share(total), account);
             }
+            keep_parts(&mut receipts, &held);
         }
+        self.held.extend(receipts.into_iter().filter(|x| !x.amount.is_zero()));
     }
 
     /// The realised margin belongs to the member that sold the goods inside the group (CTGTGR1 example 29):
@@ -1328,6 +1376,31 @@ impl Eliminations {
             .filter(|l| ledger::kind_by_code(&l.account) == kind)
             .map(|l| l.credit - l.debit)
             .sum()
+    }
+}
+
+/// Leaves the receipts of each seller their parts of what is still `held` of its margins, to the fils.
+fn keep_parts(receipts: &mut [Held], held: &[Decimal]) {
+    for (seller, &left) in held.iter().enumerate() {
+        let mut of = receipts.iter_mut().filter(|x| x.seller == seller).collect::<Vec<_>>();
+        let total: Decimal = of.iter().map(|x| x.amount).sum();
+        if total == left {
+            continue;
+        }
+        if total.is_zero() {
+            // A write-down reversed: the latest receipt's.
+            if let Some(last) = of.last_mut() {
+                last.amount = left;
+            }
+            continue;
+        }
+        let (mut seen, mut given) = (Decimal::ZERO, Decimal::ZERO);
+        for x in of {
+            seen += x.amount;
+            let through = crate::calc::round2(left * seen / total);
+            x.amount = through - given;
+            given = through;
+        }
     }
 }
 
@@ -1463,6 +1536,7 @@ pub(crate) async fn eliminations(
         links: members.iter().enumerate().map(|(i, (_, b))| intercompany(b, i, trns)).collect(),
         adjustments: vec![vec![]; members.len()],
         capital: vec![HashMap::new(); members.len()],
+        held: Vec::new(),
     };
     if basis != Basis::Accrual {
         return Ok(out);
@@ -1477,11 +1551,43 @@ pub(crate) async fn eliminations(
     for (((ctx, books), ic), since) in members.iter().zip(&mut out.links).zip(since) {
         stock.push(Stock::load(st, ctx, books, ic, *since, to).await?);
     }
+    // Trading goods the buyer keeps as a fixed asset: neither a receipt nor the seller's register carries their margin, and
+    // the depreciation of the price stays in the group's costs, so all of it is left out.
+    for (i, (_, books)) in members.iter().enumerate() {
+        for e in books.expenses().iter().filter(|e| e.data.capitalize && !e.data.credit_note) {
+            let (Some(&(j, false)), Some(number)) = (out.links[i].get(&e.id), &e.data.document_number) else {
+                continue;
+            };
+            let both = since[i].max(since[j]);
+            let Some(date) = e.data.tax_point().filter(|d| *d <= to && both.is_none_or(|s| *d >= s)) else { continue };
+            let credited = books.expenses().iter().any(|c| {
+                c.data.credit_note
+                    && c.data.original_document.as_ref() == Some(number)
+                    && out.links[i].get(&c.id) == Some(&(j, false))
+                    && c.data.tax_point().is_some_and(|d| d <= to)
+            });
+            let Some(s) = members[j].1.invoices().iter().find(|s| {
+                s.issued()
+                    && s.kind == "invoice"
+                    && out.links[j].get(&s.id) == Some(&(i, true))
+                    && s.number.as_ref() == Some(number)
+                    && s.doc.input.lines.iter().all(|l| l.item_type == "G" && l.asset_id.is_none())
+            }) else {
+                continue;
+            };
+            let (Some(sold), t) = (stock[j].sold.get(&s.id), s.doc.totals()) else { continue };
+            let net = e.data.totals().net_aed;
+            let amount = net - sold.values().map(|x| x.cost).sum::<Decimal>();
+            if !credited && net == t.tax_inclusive_aed - t.tax_total_aed && !amount.is_zero() {
+                out.held.push(Held { seller: j, buyer: i, kind: "goods", number: number.clone(), date, amount });
+            }
+        }
+    }
     for (i, buyer) in stock.iter().enumerate() {
         if buyer.bills.is_empty() {
             continue;
         }
-        let mut margins = HashMap::<Uuid, HashMap<Uuid, (usize, Decimal)>>::new();
+        let mut margins = HashMap::<Uuid, HashMap<Uuid, Internal>>::new();
         for e in members[i].1.expenses().iter().filter(|e| !e.data.credit_note) {
             let Some(&(j, false)) = out.links[i].get(&e.id) else { continue };
             let Some(number) = e.data.document_number.as_deref() else { continue };
@@ -1520,8 +1626,10 @@ pub(crate) async fn eliminations(
                     let Some((units, price, exchange)) = share(a) else { continue };
                     let Some(part) = cost.take(units) else { continue };
                     out.links[i].insert(a.source_id, (j, false));
-                    let margin = margins.entry(*id).or_default().entry(a.source_id).or_insert((j, Decimal::ZERO));
-                    *margin = (j, margin.1 + price - exchange - part);
+                    let new = || Internal { seller: j, margin: Decimal::ZERO, numbers: Vec::new() };
+                    let x = margins.entry(*id).or_default().entry(a.source_id).or_insert_with(new);
+                    (x.seller, x.margin) = (j, x.margin + price - exchange - part);
+                    x.numbers.push(number.to_owned());
                 }
             }
         }
@@ -1628,6 +1736,29 @@ pub fn routes() -> Router<AppState> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Two receipts with margins of 40 and 30 from one seller, half of the goods sold on: 20 and 15 are left, to the
+    /// fils of the seller's total; a write-down given back once nothing is left is the latest one's.
+    #[test]
+    fn each_receipt_keeps_its_part_of_the_margin() {
+        let held = |seller: usize, amount: &str| Held {
+            seller,
+            buyer: 2,
+            kind: "goods",
+            number: String::new(),
+            date: time::macros::date!(2026 - 01 - 01),
+            amount: amount.parse().unwrap(),
+        };
+        let amounts = |rows: &[Held]| rows.iter().map(|x| x.amount.to_string()).collect::<Vec<_>>();
+        let mut rows = [held(0, "40.00"), held(1, "9.00"), held(0, "30.00")];
+        keep_parts(&mut rows, &["35.00".parse().unwrap(), "9.00".parse().unwrap()]);
+        assert_eq!(amounts(&rows), ["20.00", "9.00", "15.00"]);
+        keep_parts(&mut rows, &["0.01".parse().unwrap(), "9.00".parse().unwrap()]);
+        assert_eq!(rows[0].amount + rows[2].amount, "0.01".parse::<Decimal>().unwrap());
+        keep_parts(&mut rows, &[Decimal::ZERO, "9.00".parse().unwrap()]);
+        keep_parts(&mut rows, &["5.00".parse().unwrap(), "9.00".parse().unwrap()]);
+        assert_eq!(amounts(&rows)[2], "5.00");
+    }
     use crate::ledger::PostLine;
     use time::macros::date;
 

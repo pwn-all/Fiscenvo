@@ -1355,10 +1355,15 @@ impl InvoiceDoc {
     /// Split each category's own adjustments by relative selling price (IFRS 15.81), rounding
     /// running shares. PINT line amounts stay before document allowances and charges.
     pub(crate) fn line_values_aed(&self, t: &Totals) -> Vec<Decimal> {
-        let mut values: Vec<_> = t.lines.iter().map(|l| l.net_aed).collect();
         if !self.allocate_adjustments {
-            return values;
+            return t.lines.iter().map(|l| l.net_aed).collect();
         }
+        self.line_values_by_category(t)
+    }
+
+    /// The same whatever the document's books do (`allocate_adjustments`): the lines' weights in a return.
+    pub(crate) fn line_values_by_category(&self, t: &Totals) -> Vec<Decimal> {
+        let mut values: Vec<_> = t.lines.iter().map(|l| l.net_aed).collect();
         for b in &t.breakdown {
             let change: Decimal = self
                 .input

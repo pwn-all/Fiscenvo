@@ -8,10 +8,10 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { uaeToday } from '#lib/dates.ts';
-	import { decimalInput } from '#lib/calc.ts';
+	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import Modal from '#lib/components/Modal.svelte';
 	import type { Group } from '#lib/reporting.ts';
-	import { memberRow, periodLoader, trueUpNotes, trueUpShare, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
+	import { memberRow, periodLoader, reliefCompanies, trueUpNotes, trueUpShare, type GroupDisclosureView, type PreGroupingHint, type TaxGroupDef, type TaxGroupReport } from '#lib/ct.ts';
 	import { page } from '$app/state';
 	import DisclosureAssessment from '#lib/components/DisclosureAssessment.svelte';
 	import Field from '#lib/components/Field.svelte';
@@ -345,6 +345,31 @@
 		}
 	}
 
+	// --- Transfers with a company that left the group (CT Law Art. 42(9)-(10)) ----------------------------------
+	const leaving = $derived((report?.members ?? []).flatMap((m) => m.transfers ?? []));
+	const due = $derived(report?.transfers_due ?? []);
+	const dueNow = $derived(due.filter((x) => !x.kept_out));
+	const relievable = $derived(
+		report && (!report.filed || due.length) && group?.tax_group
+			? reliefCompanies([...leaving, ...due], report.members.map((m) => m.company), group.tax_group.parent, group.tax_group.effective_to === report.period.end)
+			: []
+	);
+	const reliefKept = $derived(group?.tax_group?.relief_kept ?? []);
+	async function keepRelief(id: string, kept: boolean) {
+		const g = group;
+		if (!g?.tax_group || saving) return;
+		saving = true;
+		try {
+			const relief_kept = kept ? [...reliefKept, id] : reliefKept.filter((c) => c !== id);
+			await put(`/api/groups/${g.id}/tax-group`, { ...g.tax_group, relief_kept, revision: g.revision });
+			await changed();
+		} catch (e) {
+			refused(e);
+		} finally {
+			saving = false;
+		}
+	}
+
 	// --- A voluntary disclosure of a filed group return: worked out, then recorded as submitted (TPL Art. 10) ------
 	type VdRow = { company: string; amount: string; note: string };
 	let assessment = $state<ReturnType<typeof DisclosureAssessment>>();
@@ -603,6 +628,14 @@
 					{#each report.pre_grouping_changed ?? [] as x (x.company)}
 						<div class="alert warn" role="status">{t('tg.pre_grouping_changed', { name: companyName(x.company), amount: money(x.corrected), declared: money(x.declared) })}</div>
 					{/each}
+					{#each report.pre_grouping_filed ?? [] as x (x.company)}
+						<div class="alert warn" role="status">{t('tg.pre_grouping_filed', { name: companyName(x.company), from: date(x.period_start), filed: money(x.filed), declared: money(x.declared) })}</div>
+					{/each}
+					{#if report.members.some((m) => m.transfers_unknown)}<div class="alert warn" role="status">{t('tg.transfers_unknown')}</div>{/if}
+					{#if dueNow.length}<div class="alert warn" role="status">{t('tg.transfers_due', { amount: money(sumAmounts(dueNow.map((x) => x.amount))) })}</div>{/if}
+					{#each report.participation_clawbacks ?? [] as x (x.company + x.holding)}
+						<div class="alert warn" role="status">{companyName(x.company)}, {x.holding}: {t('chk.ct_participation_clawback')}</div>
+					{/each}
 				{/if}
 
 				<section class="card flush" class:dim={loading} aria-busy={loading}>
@@ -662,6 +695,26 @@
 								</tbody>
 							</table>
 						</div>
+						{#if leaving.length || due.length}
+							<div class="pad stack tight">
+								<h3>{t('tg.transfers_title')}</h3>
+								<p class="small muted">{t('tg.transfers_hint')}</p>
+								<ul class="list">
+									{#each [...leaving, ...due] as x, i (i)}
+										<li class="row between wrap">
+											<span class="stack tight grow">
+												<span>{t('tg.transfer_line', { kind: tc('tg.transfer_kind', x.kind), seller: x.seller_name, buyer: x.buyer_name, number: x.number, date: date(x.date) })}</span>
+												{#if x.kept_out}<span class="small muted">{tc('tg.transfer_out', x.kept_out)}</span>{/if}
+											</span>
+											<span class="num" class:muted={!!x.kept_out}>{money(x.amount)}</span>
+										</li>
+									{/each}
+								</ul>
+								{#each relievable as c (c.id)}
+									<label class="check"><input type="checkbox" checked={reliefKept.includes(c.id)} disabled={saving} onchange={(e) => keepRelief(c.id, e.currentTarget.checked)} /><span>{t('tg.transfer_relief', { name: c.name })}</span></label>
+								{/each}
+							</div>
+						{/if}
 						<div class="pad stack">
 							<h3>{t('tg.result')}</h3>
 							<dl class="ct">

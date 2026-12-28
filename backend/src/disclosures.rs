@@ -576,12 +576,17 @@ pub fn route(kind: &str, difference: Decimal, rows: &[Row], return_left: bool) -
     }
 }
 
-/// No VAT return is left to correct an error of `d`'s return in (Art. 10(1)(b)(2)): the registration ended (a final
+/// No return is left to correct an error of `d`'s return in (Art. 10(1)(b)(2)). VAT: the registration ended (a final
 /// period) and its final return is filed, or was due, by the day the error was found. A VAT group's return (its
 /// representative's) has only the group's own left: none once the group ended (its last day in `Membership`), whatever
-/// the representative files on its own after.
+/// the representative files on its own after. Corporate Tax: `filings::ct_return_left`.
 async fn no_return_left(st: &AppState, ctx: &CompanyCtx, d: &Stored) -> AppResult<bool> {
-    let Some(cal) = filings::settings(&st.db, ctx.id).await?.filter(|_| d.kind == "vat") else { return Ok(false) };
+    let Some(cal) = filings::settings(&st.db, ctx.id).await? else { return Ok(false) };
+    match d.kind.as_str() {
+        "ct" => return Ok(!filings::ct_return_left(st, ctx, &cal, d.period_start, d.aware_on).await?),
+        "vat" => {}
+        _ => return Ok(false),
+    }
     let m = crate::vat_group::Membership::load(st, ctx).await?;
     let on = d.period_start;
     let group_end = match m.days.iter().find(|(a, b)| *a <= on && on <= *b) {
@@ -1451,6 +1456,9 @@ async fn submit(
         ]
         .iter()
         .any(|p| num(after.pointer(p).unwrap_or(&Value::Null)) != num(before.pointer(p).unwrap_or(&Value::Null)));
+    // What later periods start from, by the period each part arose in: a total can stay while its parts change.
+    let carried = |f: &Value| filings::ct_result(f).map(|r| (r.losses_after, r.interest_after, r.rd_after));
+    let ct_change = ct_change || (d.kind == "ct" && carried(&after) != carried(&before));
     if difference.is_zero() && !ct_change && route(&d.kind, difference, &d.data.rows, true) != "required" {
         return Err(AppError::conflict("no_difference", "This disclosure changes nothing the FTA needs to know"));
     }

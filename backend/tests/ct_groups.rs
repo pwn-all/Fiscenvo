@@ -11778,3 +11778,320 @@ async fn a_members_income_billed_later_is_raised_once() {
     b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
     assert_eq!((income(&mut b, "2025").await, income(&mut b, "2026").await), (json!("1000000.00"), json!("0.00")));
 }
+
+/// `seller` sells `buyer`, another member, one unit it keeps in stock at `cost` for `price` with `vat` on `day` (in stock since
+/// `before`); the buyer receives it the same day against its bill, or (`capital`) keeps it as a fixed asset. `trn`: the
+/// seller's; `cust`: its customer that is the buyer.
+async fn sell_goods(
+    b: &mut Browser,
+    (seller, buyer): (&str, &str),
+    trn: &str,
+    cust: &str,
+    (before, day): (&str, &str),
+    (cost, price, vat): (&str, &str, &str),
+    capital: bool,
+) {
+    let item = json!({ "name": format!("Pump {day}"), "sku": format!("PUMP-{day}"), "item_type": "G", "unit_code": "H87",
+                       "hs_code": "847130", "price": price, "track_stock": true });
+    let mut items = Vec::new();
+    for cid in [seller, buyer] {
+        let created = b.ok("POST", &format!("/api/companies/{cid}/items"), Some(item.clone())).await;
+        items.push(created["id"].as_str().unwrap().to_string());
+    }
+    let (sold, bought) = (format!("/api/companies/{seller}"), format!("/api/companies/{buyer}"));
+    let opening = json!({ "date": before, "kind": "opening", "quantity": "1", "unit_cost": cost });
+    b.ok("POST", &format!("{sold}/items/{}/movements", items[0]), Some(opening)).await;
+    let draft = json!({ "kind": "invoice", "customer_id": cust, "issue_date": day, "currency": "AED", "payment_means": "30",
+                        "transaction_flags": "00000000",
+                        "lines": [{ "item_id": items[0], "description": "Pump", "item_type": "G", "hs_code": "847130",
+                                    "quantity": "1", "unit_code": "H87", "unit_price": price, "tax_category": "S" }] });
+    let id = b.ok("POST", &format!("{sold}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+    let issued = b.ok("POST", &format!("{sold}/invoices/{id}/issue"), None).await;
+    let mut bill = json!({ "date": day, "supplier_name": "Falcon Holding LLC", "supplier_trn": trn, "supplier_country": "AE",
+                       "document_number": issued["number"], "description": "Pump", "category": "cost_of_sales",
+                       "currency": "AED", "net_amount": price, "vat_amount": vat, "treatment": "standard",
+                       "recoverable_percent": "100", "due_date": "2026-12-31" });
+    if capital {
+        (bill["category"], bill["capitalize"], bill["useful_life_months"]) = (json!("office"), json!(true), json!(40));
+    }
+    let bill = b.ok("POST", &format!("{bought}/expenses"), Some(bill)).await;
+    if capital {
+        return;
+    }
+    let receipt =
+        json!({ "date": day, "kind": "receipt", "quantity": "1", "unit_cost": price, "expense_id": bill["id"] });
+    b.ok("POST", &format!("{bought}/items/{}/movements", items[1]), Some(receipt)).await;
+}
+
+/// Falcon Holding (Parent), Falcon Services and Falcon Retail in a Tax Group from `start`; returns their ids and the group's.
+async fn three_members(b: &mut Browser, start: &str) -> ([String; 3], String) {
+    let p = company(b, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(b, "Falcon Services LLC", "100345345300003").await;
+    let x = company(b, "Falcon Retail LLC", "100456456400003").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s, x] }))).await;
+    let gid = g["id"].as_str().unwrap().to_string();
+    let tg = json!({ "parent": p, "effective_from": start, "ownership": { s.clone(): "100", x.clone(): "100" } });
+    b.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    ([p, s, x], gid)
+}
+
+/// The Parent sells goods of AED 600,000 to a Subsidiary for 1,000,000 in July 2025, unsold when the Subsidiary leaves on 1
+/// January 2026. 2025 leaves the 400,000 out; 2026, with a profit of 1,000,000, takes it in (CT Law Art. 42(9)-(10)): 9% of
+/// 1,400,000 - 375,000 is 92,250.
+#[tokio::test]
+async fn a_member_that_leaves_brings_its_deferred_margin_back() {
+    let Some((mut b, _)) = owner("ctg-leave-stock").await else { return };
+    let ([p, s, x], gid) = three_members(&mut b, "2025-01-01").await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let cust = customer(&mut b, &p, "Falcon Services LLC", "100345345300003").await;
+    let (days, amounts) = (("2025-06-30", "2025-07-15"), ("600000", "1000000", "50000"));
+    sell_goods(&mut b, (&p, &s), "100123456700003", &cust, days, amounts, false).await;
+    let r25 = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["result"]["income_before_losses"], "0.00", "{}", r25["members"]);
+    let group = b
+        .ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" })))
+        .await;
+    let held = &group["tax_group"]["filed"][0]["held_back"];
+    assert_eq!((held.as_array().map(Vec::len), &held[0]["amount"]), (Some(1), &json!("400000.00")), "{held}");
+    book_member(&mut b, &p, "2026-02-01", "1010", "4000", "1000000").await;
+    // While it stays, nothing comes back.
+    let r26 = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r26["result"]["tax"], "56250.00", "{}", r26["members"]);
+    b.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let r26 = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    let r = &r26["result"];
+    assert_eq!(
+        (&r["accounting_income"], &r["group_transfers"], &r["income_before_losses"], &r["tax"]),
+        (&json!("1000000.00"), &json!("400000.00"), &json!("1400000.00"), &json!("92250.00")),
+        "{}",
+        r26["members"]
+    );
+    let parent = r26["members"].as_array().unwrap().iter().find(|m| m["company"] == p.as_str()).unwrap();
+    let t = &parent["transfers"][0];
+    assert_eq!(
+        (t["kind"].as_str(), t["date"].as_str(), t["buyer_name"].as_str(), t["kept_out"].as_str()),
+        (Some("goods"), Some("2025-07-15"), Some("Falcon Services LLC"), None),
+        "{t}"
+    );
+    assert_eq!(parent["contribution"], "1400000.00");
+    let line = r26["tax_summary"].as_array().unwrap().iter().find(|l| l["key"] == "group_transfers").unwrap();
+    assert_eq!(line["amount"], "400000.00");
+}
+
+/// Goods of AED 60,000 of the Parent's trade sold to a Subsidiary for 100,000, which keeps them as a fixed asset: it depreciates
+/// the price, so all of the 40,000 left out comes in when it leaves, also while it stays in one Qualifying Group.
+#[tokio::test]
+async fn trading_goods_kept_as_an_asset_bring_their_margin_back() {
+    let Some((mut b, _)) = owner("ctg-leave-capital").await else { return };
+    let ([p, s, x], gid) = three_members(&mut b, "2025-01-01").await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let cust = customer(&mut b, &p, "Falcon Services LLC", "100345345300003").await;
+    let (days, amounts) = (("2025-06-30", "2025-07-15"), ("60000", "100000", "5000"));
+    sell_goods(&mut b, (&p, &s), "100123456700003", &cust, days, amounts, true).await;
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    b.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let tg =
+        json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { x.clone(): "100" }, "relief_kept": [s] });
+    b.ok("PUT", &format!("/api/groups/{gid}/tax-group"), Some(tg)).await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r["result"]["income_before_losses"], "40000.00", "{}", r["members"]);
+}
+
+/// Two years from the transfer (Art. 42(9)): goods sold on 1 January 2024 (margin 40,000) stay out when the buyer leaves on
+/// 1 January 2026, their second anniversary; those sold a day later (30,000) come back.
+#[tokio::test]
+async fn a_margin_stays_out_from_the_second_anniversary_of_the_transfer() {
+    let Some((mut b, _)) = owner("ctg-leave-years").await else { return };
+    let ([p, s, x], gid) = three_members(&mut b, "2024-01-01").await;
+    let report = format!("/api/groups/{gid}/corporate-tax");
+    let cust = customer(&mut b, &p, "Falcon Services LLC", "100345345300003").await;
+    for (days, amounts) in [
+        (("2023-12-31", "2024-01-01"), ("60000", "100000", "5000")),
+        (("2023-12-31", "2024-01-02"), ("50000", "80000", "4000")),
+    ] {
+        sell_goods(&mut b, (&p, &s), "100123456700003", &cust, days, amounts, false).await;
+    }
+    for (start, on) in [("2024-01-01", "2025-06-30"), ("2025-01-01", "2026-06-30")] {
+        b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": start, "filed_on": on }))).await;
+    }
+    b.ok("PUT", &format!("/api/groups/{gid}"), Some(json!({ "name": "Falcon", "companies": [p, x] }))).await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    let parent = r["members"].as_array().unwrap().iter().find(|m| m["company"] == p.as_str()).unwrap();
+    let mut rows: Vec<_> = parent["transfers"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| (t["date"].as_str().unwrap(), t["amount"].as_str().unwrap(), t["kept_out"].as_str()))
+        .collect();
+    rows.sort();
+    assert_eq!(rows, [("2024-01-01", "40000.00", Some("two_years")), ("2024-01-02", "30000.00", None)]);
+    assert_eq!(r["result"]["income_before_losses"], "30000.00");
+}
+
+/// A van of AED 80,000 sold to the Subsidiary for 100,000 on 31 December 2025. Ended with 2025, already filed, the group's
+/// 20,000 is due in that return (CTGTGR1 §8.3), which keeps its figures. Ended with 2026, whose 24,000 of depreciation on the
+/// group's cost gave back 6,000 of the 30,000 the buyer books, 14,000 comes in: 500,000 - 24,000 + 14,000 = 490,000; not
+/// while the Subsidiary stays in one Qualifying Group (MD 301/2024 Art. 11(1)).
+#[tokio::test]
+async fn a_group_that_ends_takes_in_the_gain_left_in_a_fixed_asset() {
+    let Some((mut b, _)) = owner("ctg-end-asset").await else { return };
+    let (p, s, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let path = format!("{}/tax-group", report.strip_suffix("/corporate-tax").unwrap());
+    book_member(&mut b, &p, "2025-01-01", "1010", "4000", "500000").await;
+    book_member(&mut b, &p, "2026-01-01", "1010", "4000", "500000").await;
+    transfer_asset(&mut b, &p, &s, "80000", ("100000", "5000"), 40, "0").await;
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let ended = |on: &str, relief: Value| {
+        json!({ "parent": p, "effective_from": "2025-01-01", "effective_to": on, "ownership": { s.clone(): "100" },
+                "relief_kept": relief })
+    };
+    b.ok("PUT", &path, Some(ended("2025-12-31", json!([])))).await;
+    let r25 = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["transfers_due"][0]["amount"], "20000.00", "{}", r25["transfers_due"]);
+    assert_eq!(r25["result"]["income_before_losses"], "500000.00");
+    for (relief, income, kept_out) in [
+        (json!([]), "490000.00", None),
+        (json!([s]), "476000.00", Some("relief")),
+        (json!(null), "476000.00", Some("relief")),
+    ] {
+        b.ok("PUT", &path, Some(ended("2026-12-31", relief))).await;
+        let r26 = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+        let parent = r26["members"].as_array().unwrap().iter().find(|m| m["company"] == p.as_str()).unwrap();
+        let t = &parent["transfers"][0];
+        assert_eq!((t["amount"].as_str(), t["kept_out"].as_str()), (Some("14000.00"), kept_out), "{t}");
+        assert_eq!(r26["result"]["income_before_losses"], income, "{}", r26["members"]);
+        assert_eq!(r26["transfers_due"], json!([]));
+    }
+}
+
+/// The Subsidiary's 500,000 of losses declared on joining, used in the filed 2025 return (1,000,000 of income, tax 11,250),
+/// were 100,000. Declared so now, the report names the filed return, and a disclosure with a row of 0 works it out again: 900,000
+/// taxed 47,250, 36,000 more (CT Law Art. 42(3), Tax Procedures Law Art. 10).
+#[tokio::test]
+async fn a_corrected_declaration_reaches_the_filed_return() {
+    let Some((mut b, _)) = owner("ctg-declared").await else { return };
+    let (p, s, report) = tax_group_pair(&mut b, "2025-01-01", "500000").await;
+    let path = format!("{}/tax-group", report.strip_suffix("/corporate-tax").unwrap());
+    book_member(&mut b, &s, "2025-02-01", "1010", "4000", "600000").await;
+    book_member(&mut b, &p, "2025-02-01", "1010", "4000", "400000").await;
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let tg = json!({ "parent": p, "effective_from": "2025-01-01", "ownership": { s.clone(): "100" },
+                     "pre_grouping_losses": { s.clone(): "100000" } });
+    b.ok("PUT", &path, Some(tg)).await;
+    let r25 = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["result"]["tax"], "11250.00");
+    assert_eq!(
+        r25["pre_grouping_filed"],
+        json!([{ "company": s, "period_start": "2025-01-01", "filed": "500000.00", "declared": "100000.00" }])
+    );
+    let vd = json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "0" }], "reason": "Losses corrected",
+                     "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-25" });
+    let vd = b.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    assert_eq!(
+        (&vd["before"]["tax_due"], &vd["after"]["tax_due"], &vd["difference"]),
+        (&json!("11250.00"), &json!("47250.00"), &json!("36000.00")),
+        "{}",
+        vd["lines"]
+    );
+    let r25 = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r25["pre_grouping_filed"], json!([]));
+}
+
+/// No profit after 28,000,000 of depreciation and 12,100,000 of interest: 30% of an EBITDA of 40,100,000 is 12,030,000, so
+/// 70,000 is carried on. 100,000 more of income takes the limit to 12,060,000: the tax stays nil and 40,000 is carried, which
+/// the disclosure records, and 2026 pays 9% of 1,000,000 - 40,000 - 375,000 = 52,650 (CT Law Art. 30; MD 126/2023).
+#[tokio::test]
+async fn a_group_disclosure_that_changes_only_carried_interest_is_recorded() {
+    let Some((mut b, _)) = owner("ctg-interest-vd").await else { return };
+    let (p, _, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    for (debit, credit, amount) in
+        [("1010", "4000", "40100000"), ("7200", "1010", "28000000"), ("7150", "1010", "12100000")]
+    {
+        book_member(&mut b, &p, "2025-06-30", debit, credit, amount).await;
+    }
+    book_member(&mut b, &p, "2026-02-01", "1010", "4000", "1000000").await;
+    let r25 = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(
+        (&r25["result"]["interest"]["disallowed"], &r25["result"]["tax"]),
+        (&json!("70000.00"), &json!("0.00")),
+        "{}",
+        r25["result"]
+    );
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let vd = json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "100000" }], "reason": "A fine left out",
+                     "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-INT" });
+    let vd = b.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
+    assert_eq!(
+        (&vd["difference"], &vd["after"]["interest_cap"]["carried_forward"]),
+        (&json!("0.00"), &json!("40000.00"))
+    );
+    let r26 = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(r26["result"]["tax"], "52650.00", "{}", r26["result"]);
+}
+
+/// A loss of 400,000 of June to December 2023 brought into a Tax Group of July 2024 to June 2025 and out of it unused stays
+/// one of 2023: a company under the same owner since 1 January 2024 cannot take it, one held since June 2023 can (CT Law Art.
+/// 38(1)(d)): 9% of 1,000,000 - 400,000 - 375,000 is 20,250. Declared as 300,000 on joining, its period is not known.
+#[tokio::test]
+async fn a_loss_keeps_its_period_through_a_tax_group() {
+    let Some((mut b, _)) = owner("ctg-loss-period").await else { return };
+    let p = company(&mut b, "Falcon Holding LLC", "100123456700003").await;
+    let s = company(&mut b, "Falcon Services LLC", "100345345300003").await;
+    let to = company(&mut b, "Falcon Retail LLC", "100456456400003").await;
+    for cid in [&p, &s, &to] {
+        june_from_2024(&mut b, cid).await;
+    }
+    book_member(&mut b, &s, "2023-09-30", "6300", "1010", "400000").await;
+    book_member(&mut b, &to, "2025-09-30", "1010", "4000", "1000000").await;
+    let g = b.ok("POST", "/api/groups", Some(json!({ "name": "Falcon", "companies": [p, s] }))).await;
+    let path = format!("/api/groups/{}/tax-group", g["id"].as_str().unwrap());
+    let declared = |amount: &str| {
+        json!({ "parent": p, "effective_from": "2024-07-01", "effective_to": "2025-06-30",
+                "ownership": { s.clone(): "100" }, "pre_grouping_losses": { s.clone(): amount } })
+    };
+    b.ok("PUT", &path, Some(declared("400000"))).await;
+    let own = format!("/api/companies/{s}/filings/ct/2025-07-01");
+    let aed = rust_decimal::Decimal::from;
+    assert_eq!(brought_in(&b.ok("GET", &own, None).await), [("2023-12-31".to_string(), aed(400_000))]);
+    let others = b.ok("POST", "/api/groups", Some(json!({ "name": "Losses", "companies": [s, to] }))).await;
+    let transfers = format!("/api/groups/{}/loss-transfers", others["id"].as_str().unwrap());
+    let body = |amount: &str, since: &str| {
+        json!({ "from": s, "to": to, "period_start": "2025-07-01", "amount": amount, "ownership": "100",
+                "owner": "Holding", "held_since": since, "confirmed": true })
+    };
+    let (status, err) = b.call("PUT", &transfers, Some(body("400000", "2024-01-01"))).await;
+    assert_eq!((status.as_u16(), err["fields"]["amount"].as_str()), (422, Some("exceeds_available")), "{err}");
+    b.ok("PUT", &transfers, Some(body("400000", "2023-06-01"))).await;
+    let received = b.ok("GET", &format!("/api/companies/{to}/filings/ct/2025-07-01"), None).await;
+    assert_eq!(received["ct"]["tax_due"], "20250.00");
+    b.ok("PUT", &transfers, Some(body("0", "2023-06-01"))).await;
+    // The group was told another amount than its own return left: which losses they are is not known.
+    b.ok("PUT", &path, Some(declared("300000"))).await;
+    assert_eq!(brought_in(&b.ok("GET", &own, None).await), [("2024-06-30".to_string(), aed(300_000))]);
+    let (status, err) = b.call("PUT", &transfers, Some(body("300000", "2024-01-01"))).await;
+    assert_eq!((status.as_u16(), err["fields"]["amount"].as_str()), (422, Some("loss_period_unknown")), "{err}");
+    b.ok("PUT", &transfers, Some(body("300000", "2023-06-01"))).await;
+}
+
+/// An error of 9,000 of tax in a Subsidiary's own 2024 return (Executive Regulation of the Tax Procedures Law, Art. 10(1)(b)).
+/// In a Tax Group from 2026: found in March 2026, its own 2025 return, due in September, takes it; found in November
+/// no return of its own is left, so it is disclosed. A company outside a group has its next return.
+#[tokio::test]
+async fn a_grouped_companys_small_error_needs_a_disclosure() {
+    let Some((mut b, _)) = owner("ctg-small-error").await else { return };
+    let (_, s, _) = tax_group_pair(&mut b, "2026-01-01", "0").await;
+    let alone = company(&mut b, "Falcon Retail LLC", "100456456400003").await;
+    for (cid, aware, route) in
+        [(&s, "2026-03-02", "next_return"), (&s, "2026-11-20", "required"), (&alone, "2026-11-20", "next_return")]
+    {
+        let ct = format!("/api/companies/{cid}/filings/ct/2024-01-01");
+        if b.ok("GET", &ct, None).await["status"] != "filed" {
+            book_member(&mut b, cid, "2024-06-30", "1010", "4000", "1000000").await;
+            file_own(&mut b, &ct, "2025-06-30").await;
+        }
+        let vd = json!({ "rows": [{ "box": "taxable_income", "amount": "100000" }], "reason": "Income left out",
+                         "aware_on": aware });
+        let vd = b.ok("POST", &format!("{ct}/disclosures"), Some(vd)).await;
+        assert_eq!((&vd["difference"], vd["route"].as_str()), (&json!("9000.00"), Some(route)), "{aware}");
+    }
+}

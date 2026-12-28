@@ -153,6 +153,8 @@
 				</div>
 				{#if result(i)}
 					<p class="small {result(i)!.exempt ? 'ok' : 'over'}">{#if result(i)!.exempt_portion}{money(result(i)!.exempt_portion)}{' · '}{/if}{result(i)!.exempt ? t('ctx.part_exempt', { basis: tc('ctx.part_basis', result(i)!.reason) }) : t('ctx.part_taxed', { reason: tc('ctx.part_fail', result(i)!.reason) })}</p>
+					{#if result(i)!.recaptured}<p class="small">{t('ctx.part_recaptured', { amount: money(result(i)!.recaptured) })}</p>{/if}
+					{#if result(i)!.election}<p class="small">{t(result(i)!.exempt ? 'ctx.part_election_exempt' : 'ctx.part_election_other')}</p>{/if}
 				{/if}
 			{/each}
 			{#if editable && held.length}

@@ -580,9 +580,24 @@ Otherwise it stays taxable and the return says which condition failed (`ct.parti
 `ct_participation_not_exempt`). Registered UAE dividends go to line 8 (`exempt_income`). Enter a reversal as a negative dividend.
 The reversal increases taxable income in both company and Tax Group returns.
 Other exempt gains less exempt losses go to line 9 (`ct_result.participation_exempt`).
-In both cases what earning exempt income cost is added back with `exempt_income_costs`. A holding
-meant for 12 months but disposed of earlier raises `ct_participation_clawback` (Art. 23(10): the income it exempted is
-taxed in that period, which your adviser works out). Not modelled: a loss on liquidation stays deductible (Art. 23(8);
+In both cases what earning exempt income cost is added back with `exempt_income_costs`.
+
+**An impairment deducted before the holding qualified** (Art. 23(6)(b)) is taken back out of its later exempt income, up to
+its amount and in the order of time (`participations::recapture`): AED 100,000 of impairment deducted in 2024, when the
+asset test failed, leaves AED 50,000 of a dividend of AED 150,000 exempt in 2025, and a profit of AED 1m pays 51,750. The
+line shows it (`recaptured`; reason `impairment_deducted` when nothing is left exempt). An impairment of a year with Small
+Business Relief, or one the realisation basis leaves out, was not deducted. An approved or filed return that exempted all of
+it is named by `ct_filed_return_impairment` until a disclosure of it or a row in a later return corrects it (test
+`an_impairment_deducted_before_is_taken_back`). Record the impairment in the return that deducts it, also while the
+holding does not qualify.
+
+**The 12 months together.** Holdings linked by `issuer_ref` that reach 5% or AED 4 million only together need the 12 months
+from the day they did, without interruption (MD302 Arts. 3, 8(6)): AED 2m bought in January 2024 and AED 2m in April 2025
+count from April 2025, so a disposal in September 2025 is taxed. Falling below the minimum within those 12 months raises
+`ct_participation_clawback` for every holding of the issuer that could exempt income (Art. 23(10): the income they
+exempted is taxed in that period, which your adviser works out); the group's report lists members' holdings the same way,
+counted together (`participation_clawbacks`). A small holding sold early while the rest still reaches the minimum raises
+nothing (test `holdings_that_qualify_together_need_the_year_together`). Not modelled: a loss on liquidation stays deductible (Art. 23(8);
 leave it untagged). Check holdings outside the Tax Group with your adviser under the
 Qualifying Group aggregation rules in Art. 3 of MD116 and MD302.
 
@@ -617,6 +632,14 @@ including `withdrawn` to end an election. It cannot change an approved or filed 
 `election_irrevocable`). Earlier decisions remain effective for earlier periods. The mapped accounts may
 still change when a later acquisition needs another one.
 
+**Once.** An impairment or exchange difference of a participation that is both a row of the return and on an account of the
+election leaves taxable income once: as exempt when the holding qualifies (line 9; the election's line leaves it out),
+else as unrealised (line 6). The row is on those accounts when they hold its amount in the period, as one entry or as the
+whole result of an account, alone or with the other rows; the line says so (`election`). Another amount of the same
+direction there raises `ct_participation_unrealised`: enter the row as booked. The user's own `exempt_income` cannot take
+out a gain the election already does. AED 900,000 of profit after an exempt impairment of 100,000 is taxed on AED 1m
+(56,250) with the row, the election or both (test `an_impairment_leaves_taxable_income_once`).
+
 Example (test
 `foreign_credit_participations_and_realisation`): an unrealised gain of 3,000 on a loan is taxed without the election
 and out with it.
@@ -641,7 +664,10 @@ of both companies, both returns open) writes the transfer into both returns (`ct
 keeps them). The transferor first uses its own losses, then the transfer leaves its pool (Art. 37(4), 38(2)(c)): out of
 the losses of the Tax Periods starting on or after the day the ownership has held (`held_since`, Art. 38(1)(d)), the oldest
 of these first. Older losses stay with the company: with 500,000 of 2024, 700,000 of 2025 and an ownership since
-1 January 2025, 700,000 can move (test `a_loss_since_the_ownership_moves_past_an_older_one`). A transfer above what is left
+1 January 2025, 700,000 can move (test `a_loss_since_the_ownership_moves_past_an_older_one`). Losses taken out of a Tax
+Group keep the periods they arose in where the company's own returns show what was declared for it
+([Tax Groups](#tax-groups)); otherwise that period is not known, so they cannot move unless the ownership has held since the
+company's first Tax Period (`422 amount: loss_period_unknown`, check `ct_loss_period_unknown`). A transfer above what is left
 of them is refused (`amount`: `exceeds_available`, CTGTXR1 17.3.4), and if the books later leave less, the transferor's return raises the error
 `ct_loss_transfer_exceeds_available`. The receiver uses its own losses
 first, then the received ones within what is left of 75% of its taxable income (Art. 38(2)(b)); what it cannot use is
@@ -844,8 +870,10 @@ Code: `backend/src/tax_group.rs`; UI: *Tax → Tax group* (`/c/:cid/tax/group`).
   inputs, not errors of earlier Tax Periods: [errors of earlier periods](#errors-of-earlier-periods)), shows the error
   check `ct_tax_group_member` and is not approved (`409 tax_group_member`): the Parent files the group's return. The member's
   later returns skip its group periods: its losses of those years stay with the group. After each stay a
-  Subsidiary carries on with only its own unused pre-grouping losses, dated the day before that stay began (Art. 42(6),
-  42(7)(b), CTGTGR1 §10.2.3), so a year between two stays starts from what the first stay left; the Parent, when the
+  Subsidiary carries on with only its own unused pre-grouping losses (Art. 42(6), 42(7)(b), CTGTGR1 §10.2.3). They keep
+  the Tax Periods they arose in when what its own returns had left on joining is the amount declared: the group used the
+  oldest first. Declared otherwise, the periods are not known, and the losses are dated the day before that stay began
+  (`carry_out_from`; test `a_loss_keeps_its_period_through_a_tax_group`). So a year between two stays starts from what the first stay left; the Parent, when the
   group ends, also with the group's losses, disallowed interest and R&D credits (Art. 42(7)(a)): from that stay's filed
   group returns with the member in them, propagating any voluntary disclosure on an earlier filed return of that stay
   through subsequent filed returns (none filed in that stay: the pre-grouping losses declared for that stay, never an
@@ -961,6 +989,28 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    carry at AED 80 while held. The AED 20 margin enters group profit on outside sale, attributed to the seller.
    Stock acquired before the Tax Group formed keeps its purchase cost. A pre-grouping sale generated
    no deferred group margin to release on resale.
+   **A company that leaves within two years** (Art. 42(9)-(10), MD301 Art. 11, CTGTGR1 §8.3). What the eliminations still
+   left out on transfers between two members is taken into the group's income in the period that starts with one of the two
+   leaving (in the group's last period when it ends): the margin in goods the buyer still holds, by receipt, or keeps as a
+   fixed asset, and in an asset sold from the register what its lower depreciation has not given back
+   (`consolidation::Held`). Goods bought for AED 600,000, sold to
+   a member for 1m in July 2025 and unsold when it leaves on 1 January 2026 add 400,000 to 2026: with a profit of 1m the tax is
+   92,250 (test `a_member_that_leaves_brings_its_deferred_margin_back`). A loss left out comes back as a loss. It is line 12 of
+   the tax summary (`result.group_transfers`), in the contribution of the member that transferred, the Parent's when that
+   one left, with each transfer behind it: `members[].transfers: { seller, buyer, seller_name, buyer_name, kind:
+   "goods"|"asset", number, date, amount, kept_out? }`. Two years are counted from the receipt of the goods or the sale of the asset: from
+   the second anniversary on it stays out (`kept_out: "two_years"`) and both companies go on from the group's value (MD301
+   Art. 13), which you adjust in their returns.
+   The gain on a **fixed asset** also stays out while the company that left is still in one Qualifying Group with the group
+   (`kept_out: "relief"`): tick it under the transfers (`relief_kept` of the Tax Group); not ticked, it comes in. Take the tick
+   back if that ends, or the asset is sold outside, within the two years (Art. 26(4)): while the return of the period the
+   company left in is open it takes the gain in, a filed one is corrected by a disclosure.
+   Marking a return filed keeps what its members' transfers still leave out (`held_back`), so a company sold later need not
+   be opened again. On a return filed before, its books are read while you own it; else the report says so
+   (`transfers_unknown`) and you enter the income in the Parent's own return of the period (`other_addbacks`). A group
+   ended with a period already filed lists what is due in that return (`transfers_due`, those kept out by the relief marked) for a disclosure.
+   Not in it: goods sold to a member but not received into its stock or assets by the last day (record the receipt), and services
+   charged to a member's stock as a landed cost, whose income the group never leaves out.
 3. The AED 375,000 0% band applies **once** for the group (CD116 Art. 2(1); CTGTGR1 §8.4.1).
    The interest limitation uses only external interest. EBITDA adds back the depreciation left in the group's costs:
    for an asset transferred between members, the depreciation on the seller's carrying amount, and only what taxable income
@@ -1026,8 +1076,8 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    longer works out so, or a group that changed since (ended meanwhile), is refused with `409 group_changed` (tests
    `a_group_disclosure_is_recorded_as_previewed`, `an_ended_tax_groups_error_needs_a_disclosure`). Every change of the
    group (`PUT /api/groups/:id`, its Tax Group, a filed mark taken back) takes the group's `revision` the same way
-   ([API.md](API.md#revisions)). Changing only R&D credit carried forward is
-   a change to record. Like the group return,
+   ([API.md](API.md#revisions)). Changing only what is carried forward (losses, disallowed interest, R&D credit) is
+   a change to record (test `a_group_disclosure_that_changes_only_carried_interest_is_recorded`). Like the group return,
    a disclosure books nothing: book its tax and
    penalty in the Parent's books. Test `a_group_return_is_corrected_by_a_voluntary_disclosure`: 2025 filed on 1,200,000
    (the Subsidiary's 200,000 using 200,000 of its 500,000 pre-grouping losses) and corrected by +400,000 for the Parent
@@ -1045,7 +1095,10 @@ tax resident elsewhere under a treaty (MD301 Art. 3).
    in each member's return. A failed test permanently removes only the affected balance. When a submitted disclosure of a member's own return from before
    it joined changes the losses it brings into the group (`filings::ct_carried_in` to its date of admission), the
    report says so against the amount declared (`pre_grouping_changed`: `{ company, declared, corrected }`): the
-   declaration is yours to update (Art. 42(3)).
+   declaration is yours to update (Art. 42(3)). When the stay's first return is already filed with another amount, the
+   report names it (`pre_grouping_filed`: `{ company, period_start, filed, declared }`): a disclosure of that return, with a row
+   of 0 when nothing else changes, works its losses out again from the amount declared now, and the later returns follow
+   (test `a_corrected_declaration_reaches_the_filed_return`: 500,000 corrected to 100,000 takes 2025 from 11,250 to 47,250).
    Group losses arising before a subsidiary joined cannot offset its income (Art. 42(4), CTGTGR1
    §10.3). After pre-grouping relief, exclude the net income attributable to the subsidiaries that
    joined after each loss arose, after eliminations and interest attribution (CTGTGR1 example 35). For example, with AED 1.6 million of income, AED 600,000 of
@@ -1144,6 +1197,10 @@ it are **upward adjustments**, added to taxable income (`add_backs.transfer_pric
 Market Value, Art. 36(1), except for a listed or regulated company, Art. 36(6): see
 [How the CT pack computes the tax](#how-the-ct-pack-computes-the-tax)). Deduct and disclose every taxpayer decrease under Art. 34(1), regardless of thresholds.
 
+**A document of several types.** A Qualifying Free Zone Person's revenue follows the value recorded for a type into the
+class of the lines of that type only: AED 960,000 of goods at market value and 40,000 of consultancy worth 60,000 on one
+invoice leave 60,000 of other revenue, as on two (test `a_market_value_moves_only_the_revenue_of_its_type`).
+
 **When a difference counts.** The schedule compares the period's documents with their market value. Taxable income changes
 as the profit and loss does: the difference is a share of each document (AED 1,000,000 booked and 600,000 of market value:
 40%), and a period adds back that share of what it deducts for the document, because Art. 36(1) and Art. 34(1) limit
@@ -1229,7 +1286,8 @@ UI: the QFZP card in the CT return.
     (goods / services) or the income account;
   - invoice revenue is split in the proportion of its lines (also when it is spread over a service
     period or counted when paid), each line at its revenue as booked (a margin-scheme line less the VAT
-    on its margin). Deductions of advances, retentions and retention releases carry no revenue weight;
+    on its margin) with the document's allowances and charges of its own VAT category (test
+    `an_allowance_lowers_the_class_of_its_own_category`). Deductions of advances, retentions and retention releases carry no revenue weight;
   - revenue nothing covers stays **unclassified**, counts as non-qualifying and is flagged until you
     classify it. Nothing is assumed.
 - **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be
@@ -1324,10 +1382,10 @@ predates MD229.
 | GET | `/api/companies/:cid/filings/ct/:start/transfer-pricing?format=csv\|xlsx\|pdf` | read | the schedule file, sealed like every return file ([TAX-FILING.md](TAX-FILING.md#return-files)) |
 | GET | `/api/companies/:cid/filings/ct/:start/local-file?format=csv\|xlsx\|pdf` | read | the local file's transactions (MD97 Art. 2(2)-(3)), sealed |
 | GET | `/api/companies/:cid/filings/ct/:start/qfzp-evidence?format=csv\|xlsx\|pdf` | read (tax, sales, purchases) | a Designated Zone distributor's evidence, sealed |
-| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED }, realisation?: { option, from, accounts, approved_ref? }, revision? }`; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; PUT `422 tax_group.pre_grouping_losses.<id>: required` for a company admitted again without its figure (0 too); DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
+| PUT / DELETE | `/api/groups/:id/tax-group` | owner of every member, session | `{ parent, effective_from, effective_to?, ownership: { <id>: "%" }, joined_on?: { <id>: YYYY-MM-DD }, pre_grouping_losses: { <id>: AED }, relief_kept?: <id>[], realisation?: { option, from, accounts, approved_ref? }, revision? }`; without `relief_kept` it stays as it is; PUT `409 group_changed` with the group's `revision` once it changed since, and without it when a group edit or filing raced with the decision (the group is written only over the version it was read at); PUT `409 tax_group_filed` when the dates leave out a return marked filed; PUT `422 tax_group.pre_grouping_losses.<id>: required` for a company admitted again without its figure (0 too); DELETE `409 tax_group_filed` while returns are marked filed (also `DELETE /api/groups/:id`) |
 | GET | `/api/groups/:id/tax-group/pre-grouping?company&joined_on?` | owner of the group and of `company`, session | `{ admitted_again, amount, source: own_return \| group_return \| null, period_start, period_end }`: whether a figure is required, and the latest unused Tax Losses the app has of the company before its joining day (default today), from its own last Corporate Tax return marked filed or the group's return of its earlier stay ([above](#tax-groups)); `422 joined_on: invalid_date` |
 | GET | `/api/companies/:cid/filings/ct/:start/export?format=json\|csv\|xlsx\|pdf` | read | the return's sealed file; XLSX and PDF in EmaraTax's layout ([The return as EmaraTax shows it](#the-return-as-emaratax-shows-it)) |
-| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[] }` or the file |
+| GET | `/api/groups/:id/corporate-tax?start=&format=csv\|xlsx\|pdf` | owner of every member, session | `{ period, periods[] (with filed), members[], result, filed, conditions[], mismatches[], no_trn[], schedule, tax_summary, audit: { required, audited }, disclosures[], losses_changed[], pre_grouping_changed[], pre_grouping_filed[], transfers_due[], participation_clawbacks: { company, holding }[] }` or the file |
 | POST / DELETE | `/api/groups/:id/corporate-tax/filed` | owner of every member, session | POST `{ start, filed_on, reference?, revision? }` → the group (409 `already_filed`; `filed_on` after the period, not in the future; 409 `group_changed` when the group changed while it was worked out, or with the report's `revision` once the group or its figures changed since); DELETE `?start=&revision=` → 204 (409 `disclosed`, `group_changed`) |
 | POST | `/api/groups/:id/corporate-tax/disclosures?preview=` | owner of every member, session | `{ start, rows: { company, amount, note? }[], reason, aware_on, audit_notified?, submitted_on, reference, revision?, tax_assessment? }` → `{ period_start, period_end, return_due, rows, before, after, lines[], difference, route, deadline, payment_due, penalty: { months, rate, rule, audit, amount }, rd_overused: { period_start, amount }[], revision }`; with the preview's `revision` the record is refused (`409 group_changed`) when the group changed or it no longer works out so (route and R&D credit used by later returns included); a row's `company` must be a member the return was filed with; `preview=true` records nothing and needs no reference or date (a valid `submitted_on` dates the penalty, else today) |
 | GET / PUT | `/api/groups/:id/loss-transfers` | owner of both companies, session | GET `?start=` → `{ period_start, transfers: { from, to, amount, ownership, owner, held_since }[] }`; PUT `{ from, to, period_start, amount, ownership, owner, held_since, confirmed }` (amount 0 takes it back) → the same |
@@ -1379,7 +1437,8 @@ minimis test, `status_lost_from`, `status_lost_reason`, `status_lost_until`, `ip
 `ip_assets`), `ct.interest` (`{ expense, income, net, excluded }`), and when they apply `ct.interest_cap` (Schedule 19),
 `ct.foreign_credits`, `ct.participations`, `ct.realisation`, `ct.loss_transfers`, `ct.qfzp_schedule` and
 `ct.tp_documentation`; the checks `ct_tp_evidence_missing`, `ct_tp_documentation_required`,
-`ct_participation_not_exempt`, `ct_participation_clawback`, `ct_loss_transfer_not_allowed`, `ct_loss_transfer_unused`,
+`ct_participation_not_exempt`, `ct_participation_clawback`, `ct_participation_unrealised`, `ct_filed_return_impairment`
+(approved or filed periods), `ct_loss_period_unknown`, `ct_loss_transfer_not_allowed`, `ct_loss_transfer_unused`,
 `ct_loss_transfer_exceeds_available`, `ct_loss_transfer_under_sbr`, `ct_filed_return_losses_changed`,
 `ct_tax_group_member` (error: a Tax Group's period, not approved), `ct_errors_tax_group_period` (errors of earlier Tax
 Periods saved before a Tax Group covered their period or this one: an error on a return of the company's own, a warning
@@ -1404,7 +1463,8 @@ Errors (422 `fields`): `parties.<i>.*`, `rules.<i>.*`, `qfzp.<id>`, `tp.<id>`, `
 `ct.foreign_tax.<i>.*`, `ct.participation_income.<i>.*`, `ct.ip_assets.<i>.*`, `ct.audit_opinion`, `ct.auditor`,
 `ct.rd.staff`, `ct.rd.projects` (`too_many`), `ct.rd.projects.<i>.project_id` (`invalid`, `duplicate`),
 `ct.rd.projects.<i>.<category>`, for projects `rd.council_ref` and `rd.approved_on` (`out_of_range` in the future),
-`tp_values.<key>[.*]`, `parties.<i>.related_parties`; for loss transfers `from`, `to`, `amount` (`exceeds_available`), `ownership`,
+`tp_values.<key>[.*]`, `parties.<i>.related_parties`; for loss transfers `from`, `to`, `amount` (`exceeds_available`,
+`loss_period_unknown`), `ownership`,
 `confirmed`, `period_start` (409 `tax_group_members`, `conflict` when a return is not open); for a filed group return
 `filed_on`, `reference`; for a group disclosure `rows` (`required`, `too_long`), `rows.<i>.company` (`invalid`: not a
 member), `rows.<i>.amount`, `rows.<i>.note`, `reason`, `aware_on`, `reference`, `submitted_on` (409 `not_filed`,

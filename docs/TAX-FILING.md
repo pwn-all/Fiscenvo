@@ -1478,7 +1478,9 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   or exempt supplies misreported (FTA Decision 8/2024), as a return's own corrections are routed; a difference in the
   company's favour makes it *optional*; up to AED 10,000 a later return may correct it instead, unless no return is
   left to take it (Art. 10(1)(b)(2): the VAT registration ended and its final return is filed, or was due, when the
-  error was found), when it is *required* too.
+  error was found; for Corporate Tax, a Tax Group's return covers the period the error was found in and no return of the
+  company's own for a period before is still to be filed and not due), when it is *required* too (test
+  `a_grouped_companys_small_error_needs_a_disclosure`).
 - **Tax Assessment.** For VAT, Excise and Corporate Tax including groups, a reduction submitted from
   10 November 2026 requires confirmation of any FTA Tax Assessment for that return and its Payable Tax.
   A reduction below that figure is refused (Federal Decree-Law 15/2026, amended Art. 10(3)).

@@ -201,24 +201,39 @@ pub struct Line {
     /// "document", "item", "customer", "item_type", "account" or "none".
     pub by: &'static str,
     pub amount: Decimal,
+    /// `amount` by transfer pricing type, for a market value recorded for one of them (`market_revenue`).
+    #[serde(skip)]
+    pub types: BTreeMap<&'static str, Decimal>,
 }
 
 fn rule(rules: &[Rule], by: &'static str, key: &str) -> Option<(Option<String>, &'static str)> {
     rules.iter().find(|r| r.by == by && r.key == key).map(|r| (Some(r.class.clone()), by))
 }
 
+/// A share of an amount: its class and what decided it, its weight, and that weight by transfer pricing type.
+type Share = ((Option<String>, &'static str), Decimal, BTreeMap<&'static str, Decimal>);
+
 /// Class of each invoice line booked to `account` (B116: each line's income account; an asset sold, other income),
-/// as shares of their net amount; all supply lines when none is (revenue of document-level charges).
-fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<String>, &'static str), Decimal)> {
+/// as shares of their net amount with the document's allowances and charges of their VAT category; all supply lines
+/// when none is (revenue of document-level charges).
+fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<Share> {
     let customer = s.doc.customer.as_ref().map(|c| c.id.to_string());
-    let mut out: Vec<((Option<String>, &'static str), Decimal)> = Vec::new();
+    let mut out: Vec<Share> = Vec::new();
     let booked = |l: &crate::invoices::Line| {
         let default = if l.asset_id.is_some() { crate::ledger::acct::OTHER_INCOME } else { crate::ledger::acct::SALES };
         l.account.as_deref().unwrap_or(default) == account
     };
     let any = s.doc.input.lines.iter().any(|l| l.is_supply() && booked(l));
-    for (l, t) in
-        s.doc.input.lines.iter().zip(s.doc.totals().lines).filter(|(l, _)| l.is_supply() && (!any || booked(l)))
+    let totals = s.doc.totals();
+    let values = s.doc.line_values_by_category(&totals);
+    for ((l, t), value) in s
+        .doc
+        .input
+        .lines
+        .iter()
+        .zip(&totals.lines)
+        .zip(values)
+        .filter(|((l, _), _)| l.is_supply() && (!any || booked(l)))
     {
         let class = l
             .item_id
@@ -228,15 +243,17 @@ fn invoice_shares(s: &Stored, rules: &[Rule], account: &str) -> Vec<((Option<Str
             .or_else(|| rule(rules, "account", account))
             .unwrap_or((None, "none"));
         // A margin-scheme line's revenue is its price less the VAT on its margin, as the ledger books it.
-        let revenue = t.net_aed - t.margin_vat_aed;
-        match out.iter_mut().find(|(c, _)| *c == class) {
-            Some((_, n)) => *n += revenue,
-            None => out.push((class, revenue)),
-        }
+        let revenue = value - t.margin_vat_aed;
+        let at = out.iter().position(|(c, ..)| *c == class).unwrap_or_else(|| {
+            out.push((class, Decimal::ZERO, BTreeMap::new()));
+            out.len() - 1
+        });
+        out[at].1 += revenue;
+        *out[at].2.entry(crate::transfer_pricing::default_sale_type(&l.item_type)).or_default() += revenue;
     }
     if out.is_empty() {
         // A release alone can still produce a cash-basis posting. Classify the account in that case.
-        out.push((rule(rules, "account", account).unwrap_or((None, "none")), Decimal::ONE));
+        out.push((rule(rules, "account", account).unwrap_or((None, "none")), Decimal::ONE, BTreeMap::new()));
     }
     out
 }
@@ -274,13 +291,22 @@ pub fn classify(
                 continue;
             }
             let shares = match (p.source_id.and_then(|id| overrides.get(&id)), invoice) {
-                (Some(class), _) => vec![((Some(class.clone()), "document"), Decimal::ONE)],
+                (Some(class), s) => {
+                    // The whole document has one class, not one type.
+                    let mut types: BTreeMap<&'static str, Decimal> = BTreeMap::new();
+                    for (kind, w) in s.into_iter().flat_map(|s| invoice_shares(s, rules, account)).flat_map(|x| x.2) {
+                        *types.entry(kind).or_default() += w;
+                    }
+                    vec![((Some(class.clone()), "document"), types.values().sum::<Decimal>(), types)]
+                }
                 (None, Some(s)) => invoice_shares(s, rules, account),
-                (None, None) => vec![(rule(rules, "account", account).unwrap_or((None, "none")), Decimal::ONE)],
+                (None, None) => {
+                    vec![(rule(rules, "account", account).unwrap_or((None, "none")), Decimal::ONE, BTreeMap::new())]
+                }
             };
             let weight: Decimal = shares.iter().map(|s| s.1).sum();
             let mut left = amount;
-            for (i, ((class, by), w)) in shares.iter().enumerate() {
+            for (i, ((class, by), w, types)) in shares.iter().enumerate() {
                 let part = if i + 1 == shares.len() || weight.is_zero() { left } else { round2(amount * w / weight) };
                 left -= part;
                 let (source, reference, customer) = match invoice {
@@ -303,8 +329,12 @@ pub fn classify(
                     class: class.clone(),
                     by,
                     amount: Decimal::ZERO,
+                    types: BTreeMap::new(),
                 });
                 line.amount += part;
+                for (kind, x) in types.iter().filter(|_| !w.is_zero()) {
+                    *line.types.entry(*kind).or_default() += part * x / w;
+                }
                 if weight.is_zero() {
                     break;
                 }
@@ -315,8 +345,8 @@ pub fn classify(
 }
 
 /// Directive 9/2026. A party/type assessment follows the documents whose revenue the period holds and each document's
-/// class mix. What no document carries stays unclassified. Each class takes its assessment to the fils, however many
-/// documents share it.
+/// class mix; in a document of several types it moves the revenue of its own type only (`Gaps::types`). What no document
+/// carries stays unclassified. Each class takes its assessment to the fils, however many documents share it.
 pub(crate) fn market_revenue(lines: &mut Vec<Line>, start: Date, gaps: &crate::transfer_pricing::Gaps) {
     if start.year() < 2026 {
         return;
@@ -325,7 +355,12 @@ pub(crate) fn market_revenue(lines: &mut Vec<Line>, start: Date, gaps: &crate::t
     for line in lines.iter_mut() {
         if let Some(share) = line.id.and_then(|id| gaps.income.get(&id)) {
             let (exact, given) = classes.entry(line.class.clone()).or_default();
-            *exact += line.amount * share.revenue;
+            *exact += match line.id.and_then(|id| gaps.types.get(&id)).filter(|_| !line.types.is_empty()) {
+                Some(by) => {
+                    line.types.iter().map(|(k, x)| x * by.get(*k).copied().unwrap_or_default()).sum::<Decimal>()
+                }
+                None => line.amount * share.revenue,
+            };
             let part = round2(*exact) - *given;
             *given += part;
             line.amount += part;
@@ -342,6 +377,7 @@ pub(crate) fn market_revenue(lines: &mut Vec<Line>, start: Date, gaps: &crate::t
             class: None,
             by: "none",
             amount: unknown,
+            types: BTreeMap::new(),
         });
     }
 }
@@ -608,6 +644,7 @@ mod tests {
             class: class.map(String::from),
             by: "account",
             amount: d(amount),
+            types: BTreeMap::new(),
         }
     }
 
@@ -642,6 +679,48 @@ mod tests {
             (result.de_minimis_revenue, result.de_minimis_limit, result.de_minimis_met),
             (d("60000"), d("50500"), false)
         );
+    }
+
+    /// One invoice of 960,000 of goods and 40,000 of consultancy worth 60,000: the 20,000 is the consultancy's, so other
+    /// revenue is 60,000 of 1,020,000 and above 5% (51,000), as on two invoices.
+    #[test]
+    fn a_market_value_moves_only_the_revenue_of_its_type() {
+        use crate::transfer_pricing::{self as tp, Party, TpValue, Txn};
+        let p = Party { id: Uuid::now_v7(), related_party: true, ..Default::default() };
+        let (one, other) = (Uuid::now_v7(), Uuid::now_v7());
+        for second in [one, other] {
+            let txn = |id: Uuid, kind: &str, amount: &str| Txn {
+                id: Some(id),
+                party: p.id,
+                source: "invoice",
+                reference: String::new(),
+                date: None,
+                kind: kind.into(),
+                income: true,
+                amount: d(amount),
+                capital: false,
+                billed: Vec::new(),
+                by: "default",
+            };
+            let txns = [txn(one, "goods", "960000"), txn(second, "services", "40000")];
+            let worth = |x: &str| TpValue { market_income: Some(d(x)), ..Default::default() };
+            let values = BTreeMap::from([
+                (tp::value_key(p.id, "goods"), worth("960000")),
+                (tp::value_key(p.id, "services"), worth("60000")),
+            ]);
+            let gaps = tp::gaps(&tp::schedule(std::slice::from_ref(&p), &txns, &values), &txns);
+            let sold = |id: Uuid, class: &str, kind: &'static str, amount: &str| Line {
+                id: Some(id),
+                types: BTreeMap::from([(kind, d(amount))]),
+                ..line(Some(class), amount)
+            };
+            let mut lines =
+                vec![sold(one, "qualifying", "goods", "960000"), sold(second, "non_qualifying", "services", "40000")];
+            market_revenue(&mut lines, date!(2026 - 01 - 01), &gaps);
+            let r = revenue(&lines, &[]);
+            assert_eq!((r.qualifying, r.de_minimis_revenue), (d("960000"), d("60000")), "{}", second == one);
+            assert_eq!((r.de_minimis_limit, r.de_minimis_met), (d("51000"), false));
+        }
     }
 
     /// AED 50,000.40 of market income on 50,000 of non-qualifying revenue beside 950,000 of qualifying: 5% of 1,000,000.40
@@ -838,6 +917,68 @@ mod tests {
         // Billed as a disclosed agent it is the principal's sale: no revenue or VAT of ours.
         inv.doc.input.transaction_flags = "00000100".into();
         assert_eq!(inv.doc.booked_aed(), (d("0.00"), d("0.00")));
+    }
+
+    /// 950,000 of zero-rated goods and 50,000 of standard-rated consultancy on one invoice and one income account. An
+    /// allowance of 100,000 on the goods leaves 850,000 and 50,000 (above 5% of 900,000, 45,000); one of 10,000 on the
+    /// consultancy leaves 950,000 and 40,000 (within 5% of 990,000, 49,500). So on a document whose books share it over
+    /// all lines (`allocate_adjustments`).
+    #[test]
+    fn an_allowance_lowers_the_class_of_its_own_category() {
+        use crate::invoices::{InvoiceDoc, InvoiceInput, Line as InvLine};
+        let (a, b) = (Uuid::now_v7(), Uuid::now_v7());
+        let line = |item: Uuid, item_type: &str, price: &str, category: &str| InvLine {
+            item_type: item_type.into(),
+            quantity: Decimal::ONE,
+            unit_price: d(price),
+            tax_category: category.into(),
+            item_id: Some(item),
+            ..Default::default()
+        };
+        let day = date!(2026 - 03 - 01);
+        let rules = [
+            Rule { by: "item".into(), key: a.to_string(), class: "qualifying".into() },
+            Rule { by: "item".into(), key: b.to_string(), class: "non_qualifying".into() },
+        ];
+        for allocate_adjustments in [true, false] {
+            for (category, amount, qualifying, other, met) in
+                [("Z", "100000", "850000", "50000", false), ("S", "10000", "950000", "40000", true)]
+            {
+                let allowance = crate::calc::Adjustment {
+                    amount: Some(d(amount)),
+                    reason: Some("Discount".into()),
+                    tax_category: category.into(),
+                    ..Default::default()
+                };
+                let inv = Stored {
+                    id: Uuid::now_v7(),
+                    kind: "invoice".into(),
+                    status: "issued".into(),
+                    number: Some("INV-4".into()),
+                    doc: InvoiceDoc {
+                        input: InvoiceInput {
+                            issue_date: "2026-03-01".into(),
+                            lines: vec![line(a, "G", "950000", "Z"), line(b, "S", "50000", "S")],
+                            adjustments: vec![allowance],
+                            ..Default::default()
+                        },
+                        allocate_adjustments,
+                        ..Default::default()
+                    },
+                    imported: None,
+                    created_at: time::OffsetDateTime::UNIX_EPOCH,
+                    updated_at: time::OffsetDateTime::UNIX_EPOCH,
+                };
+                let postings = crate::ledger::invoice_postings(&inv, crate::ledger::Basis::Accrual);
+                let ls = classify(&postings, &[inv], |a| a.starts_with('4'), day, day, &rules, &BTreeMap::new());
+                let r = revenue(&ls, &[]);
+                assert_eq!(
+                    (r.qualifying, r.de_minimis_revenue, r.de_minimis_met),
+                    (d(qualifying), d(other), met),
+                    "{category} {allocate_adjustments}"
+                );
+            }
+        }
     }
 
     #[test]

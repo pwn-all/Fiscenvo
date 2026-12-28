@@ -213,7 +213,7 @@ pub struct SummaryLine {
 /// connected persons and transfer pricing 16; other add-backs, errors of earlier periods and other deductions 18. A loss
 /// period shows lines 19 and 23 negative, as EmaraTax does; under Small Business Relief line 23 is nil. Lines the app
 /// does not compute (equity method, partnerships, transitional rules, foreign permanent establishments, aircraft and
-/// shipping, group transfers, restructuring, investment funds) are nil.
+/// shipping, restructuring, investment funds) are nil; group transfers (12) are a Tax Group's when a member leaves it.
 pub fn summary(r: &CtResult, ab: &AddBacks) -> Vec<SummaryLine> {
     let zero = Decimal::ZERO;
     let cap = r.interest.as_ref().map_or(zero, |c| c.adjustment);
@@ -237,7 +237,7 @@ pub fn summary(r: &CtResult, ab: &AddBacks) -> Vec<SummaryLine> {
         (9, "participations", -r.participation_exempt),
         (10, "foreign_pe", zero),
         (11, "aircraft_shipping", zero),
-        (12, "group_transfers", zero),
+        (12, "group_transfers", r.group_transfers),
         (13, "restructuring", zero),
         (14, "non_deductible", r.add_backs - specific - connected - upward - other),
         (15, "interest", specific + cap),

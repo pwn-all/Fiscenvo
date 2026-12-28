@@ -243,6 +243,8 @@ export type TaxGroupDef = {
 	pre_grouping_losses: Record<string, string>;
 	realisation?: { option: string; from: string; accounts: string[]; approved_ref?: string } | null;
 	joined_on?: Record<string, string>;
+	/** Companies that left and stay in one Qualifying Group with it: the gains on assets moved with them stay out. */
+	relief_kept?: string[] | null;
 	/** The group returns marked filed (read only): the group keeps covering them and is not removed while they are. */
 	filed?: { start: string; end: string }[];
 };
@@ -279,7 +281,36 @@ export type TaxGroupMember = {
 	pre_grouping_continuity?: boolean;
 	pre_grouping_available: string;
 	pre_grouping_used: string;
+	/** Transfers with a company that left the group with this period: those not kept out are in `contribution`. */
+	transfers?: GroupTransfer[];
+	/** The Parent's: what transfers with a company that left had left out is not known. */
+	transfers_unknown?: boolean;
 };
+/** What the elimination of a transfer between two members had left out of the group's income (backend `Transfer`). */
+export type GroupTransfer = {
+	seller: string;
+	buyer: string;
+	seller_name: string;
+	buyer_name: string;
+	kind: 'goods' | 'asset';
+	number: string;
+	date: string;
+	amount: string;
+	/** Why it stays out: "two_years" or "relief". */
+	kept_out?: string;
+};
+/** The companies other than the Parent whose answer decides whether the assets of `transfers` keep the relief
+ * (Art. 26): those no longer among the `members`, or, when the group ended, every one but the Parent. */
+export function reliefCompanies(transfers: GroupTransfer[], members: string[], parent: string, ended: boolean): { id: string; name: string }[] {
+	const out = new Map<string, string>();
+	for (const x of transfers) {
+		if (x.kind !== 'asset' || x.kept_out === 'two_years') continue;
+		for (const [id, name] of [[x.seller, x.seller_name], [x.buyer, x.buyer_name]] as const) {
+			if (id !== parent && (ended || !members.includes(id))) out.set(id, name);
+		}
+	}
+	return [...out].map(([id, name]) => ({ id, name }));
+}
 /** The Corporate Tax result (backend corporate_tax::Result) of a Tax Group. */
 export type CtResult = {
 	taxable_person: boolean;
@@ -334,6 +365,12 @@ export type TaxGroupReport = {
 	pre_grouping_changed?: { company: string; declared: string; corrected: string }[];
 	/** Members' loans settled in the period that trued up interest of earlier Tax Periods (docs/FACILITIES.md). */
 	interest_trued_up?: (import('./types.ts').TrueUp & { company: string })[];
+	/** Members whose first group return, filed, brought in other pre-grouping losses than are declared now. */
+	pre_grouping_filed?: { company: string; period_start: string; filed: string; declared: string }[];
+	/** Transfers due in this filed return since the group ended with it. */
+	transfers_due?: GroupTransfer[];
+	/** Members' holdings that fell below the minimum interest within a year (Art. 23(10)). */
+	participation_clawbacks?: { company: string; holding: string }[];
 };
 
 /** A group return's figures before or after a voluntary disclosure (backend `disclosures::shown`). */

@@ -1260,7 +1260,7 @@ export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXE
  * sales, each in the company holding it (`company`: a VAT group member's own). Up to 10, each once: a bank line split
  * across income accounts, or a document with several lines, is listed once per part. */
 /** Corporate Tax checks whose refs are the first days of other Tax Periods: links to their returns. */
-export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
+export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_filed_return_impairment', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
 export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
 	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'deferred_input_tax_expired'];
 	const to = (id: string, c = company(id)) =>
@@ -1472,7 +1472,7 @@ export type CtFigures = {
 	/** Schedule 19, when the limitation applies or interest was carried. */
 	interest_cap?: InterestCap;
 	foreign_credits?: { country: string; income: string; tax_paid: string; attributable: string; credit: string; unused?: string }[];
-	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; exempt_portion?: string; reason: string }[]; exempt: string };
+	participations?: { lines: { participation: string; name: string; kind: string; date: string; amount: string; exempt: boolean; exempt_portion?: string; reason: string; recaptured?: string; election?: boolean }[]; exempt: string };
 	realisation?: { option: string; from: string; unrealised: string };
 	loss_transfers?: { lines: LossTransfer[]; received_used: string; received_unused: string; transferred: string };
 	/** Master file and local file required (MD 97/2023 Art. 2(1)): why. */
