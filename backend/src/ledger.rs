@@ -8432,11 +8432,8 @@ mod tests {
                 (x.vat_amount, x.currency, x.exchange_rate) = (Decimal::ZERO, "USD".into(), Some(d("4")));
                 x.deductibility = Some("client_entertainment".into());
                 x.due_date = Some("2026-06-30".into());
-                x.payments = vec![
-                    serde_json::from_value(json!({ "id": Uuid::now_v7(), "date": "2026-06-30",
-                    "amount": "100000", "method": "30", "rate": rate }))
-                    .unwrap(),
-                ];
+                let payment = json!({ "id": Uuid::now_v7(), "date": "2026-06-30", "amount": "100000", "method": "30", "rate": rate });
+                x.payments = Some(vec![serde_json::from_value(payment).unwrap()]);
             });
             let gaps = Gaps {
                 cost: HashMap::from([(e.id, Gap { up: d("0.25"), ..Default::default() })]),
