@@ -287,14 +287,14 @@ pub struct BudgetIn {
 /// Checks the input and returns the year start and the lines to store (all-zero lines dropped).
 async fn validate(st: &AppState, ctx: &CompanyCtx, req: &mut BudgetIn) -> AppResult<Date> {
     let chart = chart(st, ctx).await?;
-    let year_end = ledger::year_end_month(st, ctx).await?;
+    let years = ledger::years(st, ctx).await?;
     let mut e = Errors::default();
     req.name = req.name.trim().to_string();
     e.text("name", &req.name, 1, 100);
     let start = match req.start.as_deref() {
-        None => ledger::year_start(invoices::today(), year_end),
+        None => years.start(invoices::today()),
         Some(s) => match v::parse_date(s) {
-            Some(d) if ledger::year_start(d, year_end) == d => d,
+            Some(d) if years.starts_on(d) => d,
             Some(_) => {
                 e.add("start", "not_year_start");
                 invoices::today()
@@ -566,7 +566,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
             "get_budget_vs_actual" => {
                 let all = load_all(st, ctx).await?;
                 let id = input["budget_id"].as_str().and_then(|s| s.parse::<Uuid>().ok());
-                let start = ledger::year_start(invoices::today(), ledger::year_end_month(st, ctx).await?);
+                let start = ledger::years(st, ctx).await?.start(invoices::today());
                 let b = match id {
                     Some(id) => all.iter().find(|b| b.id == id),
                     None => all.iter().find(|b| b.is_default && b.start == start).or(all.first()),

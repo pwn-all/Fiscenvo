@@ -1211,6 +1211,10 @@ pub struct RunData {
     /// Include cheques marked cleared by hand only in runs saved with this rule.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub cheques: bool,
+    /// Include money moved to a bank account before its own line is entered, and payments on it of documents in another
+    /// currency, only in runs saved with this rule.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub moved: bool,
     pub rates: BTreeMap<String, Decimal>,
     pub sources: BTreeMap<String, Option<Source>>,
     pub by: Option<Uuid>,
@@ -1288,6 +1292,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
         bill_bank: true,
         receipts: true,
         cheques: true,
+        moved: true,
         by: Some(ctx.auth.user_id),
         ..Default::default()
     };

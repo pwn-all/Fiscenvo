@@ -14,7 +14,7 @@ use sqlx::Row;
 use time::Date;
 use uuid::Uuid;
 
-use super::{AED, Tx, load_account, load_txs, opens};
+use super::{AED, Tx, load_account, load_txs, openers};
 use crate::AppState;
 use crate::calc::round2;
 use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
@@ -192,23 +192,29 @@ async fn compute(
             }
         }
     }
-    let (mut outstanding, mut opened) = (Vec::new(), false);
-    for ((p, amount), linked) in entries.into_iter().zip(linked) {
-        if start.is_some_and(|s| p.date < s) || linked {
-            continue;
+    let item = |p: &ledger::Posting, amount: Decimal| Item {
+        date: p.date.to_string(),
+        kind: p.source.into(),
+        reference: p.reference.clone(),
+        description: p.memo.clone(),
+        amount,
+        id: p.source_id,
+    };
+    let openers = openers(&a, &entries, start);
+    // What the books began with, and the last journal that brought it in on the opening day or after.
+    let (mut outstanding, mut began, mut opener) = (Vec::new(), Decimal::ZERO, None);
+    for (((p, amount), linked), opens) in entries.into_iter().zip(linked).zip(openers) {
+        let before = start.is_some_and(|s| p.date < s);
+        if before || opens {
+            began += amount;
+            opener = if before { opener } else { Some(p) };
+        } else if !linked {
+            outstanding.push(item(p, amount));
         }
-        if !opened && opens(&a, p, amount, start) {
-            opened = true;
-            continue;
-        }
-        outstanding.push(Item {
-            date: p.date.to_string(),
-            kind: p.source.into(),
-            reference: p.reference.clone(),
-            description: p.memo.clone(),
-            amount,
-            id: p.source_id,
-        });
+    }
+    // The ledger began with another amount than the bank (a cheque not presented yet): that much is outstanding.
+    if let Some(p) = opener.filter(|_| began != a.opening_balance) {
+        outstanding.push(item(p, began - a.opening_balance));
     }
     let unmatched: Vec<Item> = lines
         .iter()

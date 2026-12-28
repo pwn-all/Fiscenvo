@@ -64,7 +64,12 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   ([FX-RATES.md](FX-RATES.md)), or, when none was published in the last week, at the rate of the first account in that
   currency (IAS 21.23(a)). A cash float holds what the books say. An account no statement was imported into (entries by
   hand are none) shows its opening balance plus what the books moved on it since: in another currency the receipts, bill
-  payments, cheques marked cleared by hand and entries in it, as a [revaluation](LEDGER.md) counts them. A member who does not see payroll totals gets
+  payments, purchases, cheques marked cleared by hand and entries in it, as a [revaluation](LEDGER.md) counts them.
+  Money the line of another own account moved to it counts from that line on, at the rate the account had then, until its
+  own line is entered; a payment of a document in another currency counts at the rate the account was opened with, and
+  what else the books have on it in dirhams (a journal, salaries) at today's rate. A journal called *Opening balances*
+  (or *Opening balance*), and its reversal, brings the opening balance whatever its amount; another journal of the opening
+  day does when the amount is the same. A member who does not see payroll totals gets
   their own books' figure, salaries left out, as the notice above the figures says.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
@@ -295,7 +300,8 @@ against the **ledger balance** of the account's code, with what lies between:
   date that no reconciled line of the account stands for, e.g. a cheque handed over and not cleared, a payment
   recorded by hand (a line stands for one payment of a document: of two transfers on one invoice on the same day, the
   one no line reconciled stays outstanding); entries before the statement's start (the account's opening date, else its first line) are in the
-  balance it starts from;
+  balance it starts from. What the opening journal has more or less than the account's opening balance (a cheque not
+  presented when the books began) is one of them;
 - **statement lines not in the books**: lines up to the date still to reconcile, or ignored.
 
 The statement lists ledger entries of any document, so it needs the accounting area (view) besides the bank's. It

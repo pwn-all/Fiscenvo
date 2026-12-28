@@ -1768,7 +1768,7 @@ type TaxSettings = {
                                   // period or closed books) | vat_group_history (a member: the representative records
                                   // it, 403 vat_group_owner unless an owner of every member); .months: invalid;
                                   // .end: required | out_of_range | not_month_end
-  ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month
+  ct_year_end_month: number;      // 1..12, financial year ends on the last day of this month (LEDGER.md "Financial years")
   ct_first_period_start?: string | null; // first CT period (both dates, 6–18 months, omit to keep, empty strings to clear)
   ct_first_period_end?: string | null;
   ct_uae_formation?: boolean; // FTA Decision 7/2024 Art. 2 confirmation for an eligible first period

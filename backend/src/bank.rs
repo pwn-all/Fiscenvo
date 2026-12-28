@@ -120,6 +120,16 @@ impl AccountData {
     fn rate(&self) -> Decimal {
         if self.currency == AED { Decimal::ONE } else { self.exchange_rate.unwrap_or(Decimal::ONE) }
     }
+
+    /// The rate it was opened with, which a later change of its rate leaves alone.
+    fn first_rate(&self) -> Decimal {
+        self.opening_rate.unwrap_or_else(|| self.rate())
+    }
+
+    /// Its opening balance in AED.
+    fn opening_aed(&self) -> Decimal {
+        round2(self.opening_balance * self.first_rate())
+    }
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -161,6 +171,10 @@ pub(crate) struct TxData {
     /// when the account's rate is changed later.
     #[serde(skip_serializing_if = "Option::is_none")]
     rate: Option<Decimal>,
+    /// Of a transfer to (or from) an own account in another currency, AED per unit of that currency when it was entered:
+    /// what counts there until that account's own line is.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    to_rate: Option<Decimal>,
     /// The VAT treatment of income categorised to an income account (`INCOME_TREATMENTS`); `None`: exempt because nobody
     /// chose (`Income::unchosen`).
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -993,6 +1007,10 @@ enum Direct {
     Bill,
     /// A cheque of the register marked cleared by hand.
     Cheque,
+    /// Money the books have on the account from elsewhere: moved there by the line of another own account, its own line
+    /// still to come, or a payment of a document in another currency, a purchase paid at once, a payment recorded
+    /// without an account.
+    Moved,
 }
 
 impl FxAccount {
@@ -1024,6 +1042,7 @@ impl FxAccount {
                 Some(Direct::Receipt) => complete_bank,
                 Some(Direct::Bill) => rules.is_none_or(|r| r.bill_bank),
                 Some(Direct::Cheque) => rules.is_none_or(|r| r.cheques),
+                Some(Direct::Moved) => rules.is_none_or(|r| r.moved),
             }) && m.day <= day
                 && self.since.is_none_or(|s| m.day >= s)
         });
@@ -1051,6 +1070,11 @@ impl FxAccount {
     /// In its currency.
     pub fn balance(&self, day: Date) -> Decimal {
         self.at(day, None).0
+    }
+
+    /// What moved on it by `day` beside its opening balance, in AED as posted.
+    fn moved(&self, day: Date) -> Decimal {
+        if self.since.is_some_and(|s| s > day) { Decimal::ZERO } else { self.at(day, None).1 - self.opening.1 }
     }
 }
 
@@ -1109,6 +1133,42 @@ async fn ensure_runs_kept(
     crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await
 }
 
+/// A line moving money to or from another own account whose own line is not entered yet, signed as it moves that account:
+/// in the line's currency and in AED as posted.
+struct Transfer {
+    day: Date,
+    currency: String,
+    amount: Decimal,
+    aed: Decimal,
+    to_rate: Option<Decimal>,
+}
+
+/// Those transfers, each with the ledger code of the account still without its line.
+async fn one_sided_transfers(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(String, Transfer)>> {
+    let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
+    Ok(one_sided(&accounts, &load_txs(st, ctx, None, Some("categorised")).await?))
+}
+
+fn one_sided(accounts: &HashMap<Uuid, AccountData>, txs: &[Tx]) -> Vec<(String, Transfer)> {
+    let pairs = transfer_pairs(accounts, txs);
+    let codes: HashSet<&str> = accounts.values().map(|a| a.ledger_code.as_str()).collect();
+    txs.iter()
+        .filter(|t| !pairs.contains_key(&t.id))
+        .filter_map(|t| {
+            let code = t.data.account.as_deref().filter(|c| codes.contains(c))?;
+            let from = accounts.get(&t.account_id)?;
+            let transfer = Transfer {
+                day: t.date,
+                currency: from.currency.clone(),
+                amount: -t.data.amount,
+                aed: -round2(t.data.amount * t.rate(from)),
+                to_rate: t.data.to_rate,
+            };
+            Some((code.to_string(), transfer))
+        })
+        .collect()
+}
+
 async fn fx_accounts_of(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -1117,9 +1177,13 @@ async fn fx_accounts_of(
 ) -> AppResult<Vec<FxAccount>> {
     let mut out = Vec::new();
     let mut amounts = None;
+    let mut transfers: Option<Vec<(String, Transfer)>> = None;
     for (id, a) in accounts.into_iter().filter(|(_, a)| a.currency != AED) {
         if let Some(s) = src {
             amounts.get_or_insert_with(|| s.bank_amounts());
+            if transfers.is_none() {
+                transfers = Some(one_sided_transfers(st, ctx).await?);
+            }
         }
         let values = amounts.as_ref();
         let mut matched = HashSet::new();
@@ -1151,28 +1215,41 @@ async fn fx_accounts_of(
             .collect();
         // A matched receipt or bill payment contributes through its bank line exactly once.
         if let Some(v) = values {
-            for (direct, amounts) in
-                [(Direct::Receipt, &v.receipts), (Direct::Bill, &v.bill_payments), (Direct::Cheque, &v.by_hand)]
-            {
+            let direct = |direct, day, amount, posted| FxMovement {
+                day,
+                amount,
+                posted,
+                direct: Some(direct),
+                at_account_rate: Decimal::ZERO,
+                legacy_posted: Decimal::ZERO,
+            };
+            for (kind, amounts) in [
+                (Direct::Receipt, &v.receipts),
+                (Direct::Bill, &v.bill_payments),
+                (Direct::Cheque, &v.by_hand),
+                (Direct::Moved, &v.moved),
+            ] {
                 let Some(payments) = amounts.get(&a.ledger_code) else { continue };
                 for &(pid, by, ref currency, day, amount, posted) in payments {
-                    if currency == &a.currency
-                        && !matched.contains(&pid)
-                        && by.is_none_or(|line| !matched.contains(&line))
-                    {
-                        lines.push(FxMovement {
-                            day,
-                            amount,
-                            posted,
-                            direct: Some(direct),
-                            at_account_rate: Decimal::ZERO,
-                            legacy_posted: Decimal::ZERO,
-                        });
+                    if matched.contains(&pid) || by.is_some_and(|line| matched.contains(&line)) {
+                        continue;
                     }
+                    lines.push(if currency == &a.currency {
+                        direct(kind, day, amount, posted)
+                    } else {
+                        // shortcut: at the rate the account was opened with, as the payment keeps none in its currency;
+                        // keep one on the payment when accounts with a changed rate take documents in others.
+                        direct(Direct::Moved, day, posted / a.first_rate(), posted)
+                    });
                 }
             }
+            for (_, t) in transfers.iter().flatten().filter(|(code, _)| *code == a.ledger_code) {
+                let native = (t.currency == a.currency).then_some(t.amount);
+                let amount = native.unwrap_or_else(|| t.aed / t.to_rate.unwrap_or_else(|| a.first_rate()));
+                lines.push(direct(Direct::Moved, t.day, amount, t.aed));
+            }
         }
-        let opening = (a.opening_balance, round2(a.opening_balance * a.opening_rate.unwrap_or_else(|| a.rate())));
+        let opening = (a.opening_balance, a.opening_aed());
         out.push(FxAccount {
             since: a.opening_date.as_deref().and_then(v::parse_date),
             opening,
@@ -1629,27 +1706,51 @@ fn code_balances(postings: &[Posting], codes: &[String], day: Date) -> HashMap<S
     out
 }
 
-/// What the books moved on an account up to `to` on top of its opening balance: from its opening day on, without the
-/// journal that brought the opening balance itself. An account opened with nothing holds all the books have on it.
+/// What the books moved on an account up to `to` on top of its opening balance, in AED: from its opening day on, without
+/// the journals that brought the opening balance itself. An account opened with nothing holds all the books have on it. Of
+/// one in another currency, not what only restates its dirhams: revaluation runs and journals of exchange differences.
 fn moved_in_books(postings: &[Posting], a: &AccountData, to: Date) -> Decimal {
     let since = a.opening_date.as_deref().and_then(v::parse_date).filter(|_| !a.opening_balance.is_zero());
-    let (mut sum, mut opened) = (Decimal::ZERO, false);
-    for p in postings.iter().filter(|p| p.date <= to) {
-        let x: Decimal = p.lines.iter().filter(|l| l.account == a.ledger_code).map(|l| l.debit - l.credit).sum();
-        if !opened && opens(a, p, x, since) {
-            opened = true;
-        } else if since.is_none_or(|s| p.date >= s) {
-            sum += x;
-        }
-    }
-    sum
+    let restates = |p: &Posting| {
+        let fx = |l: &PostLine| [acct::FX_DIFFERENCES, acct::FX_UNREALISED].contains(&l.account.as_str());
+        a.currency != AED && (p.source == "fx_revaluation" || p.source == "journal" && p.lines.iter().any(fx))
+    };
+    let entries: Vec<(&Posting, Decimal)> = postings
+        .iter()
+        .filter(|p| p.date <= to && !restates(p))
+        .map(|p| (p, p.lines.iter().filter(|l| l.account == a.ledger_code).map(|l| l.debit - l.credit).sum()))
+        .filter(|(_, x): &(_, Decimal)| !x.is_zero())
+        .collect();
+    let opened = openers(a, &entries, since);
+    let moved = entries.iter().zip(opened).filter(|((p, _), opened)| !opened && since.is_none_or(|s| p.date >= s));
+    moved.map(|((_, x), _)| x).sum()
 }
 
-/// Whether `p` is the journal that brought the account's opening balance into the books (`x` on its code): called the opening
-/// balances, or dated the opening day, when it stands for the balance the day began with, or before it. In the week after
-/// (the bank's closing balance of 31 December is entered in books that begin on 1 January) one that opens several accounts
-/// of the balance sheet against equity: the bank alone against equity is money the owner put in.
+/// Which of `entries` (each with its amount on the account's code, in AED) brought the account's opening balance into the
+/// books: the journals called the opening balances, with their reversals, whatever their amount (a cheque the bank had not
+/// paid yet makes the ledger's differ from the bank's); without any, the first journal that `opens` it.
+fn openers(a: &AccountData, entries: &[(&Posting, Decimal)], since: Option<Date>) -> Vec<bool> {
+    let called = |p: &Posting| {
+        let undone = p.memo.strip_prefix("Reversal: ").map(|memo| Posting { memo: memo.into(), ..p.clone() });
+        undone.as_ref().unwrap_or(p).opening_by_name()
+    };
+    let named: Vec<bool> =
+        entries.iter().map(|(p, x)| !a.opening_balance.is_zero() && !x.is_zero() && called(p)).collect();
+    if named.contains(&true) {
+        return named;
+    }
+    let first = entries.iter().position(|(p, x)| opens(a, p, *x, since));
+    (0..entries.len()).map(|i| Some(i) == first).collect()
+}
+
+/// Whether `p`, a journal not called so, is the one that brought the account's opening balance into the books (`x` on its
+/// code, the same amount; in another currency within 1%, at another rate): dated the opening day, when it stands for the
+/// balance the day began with, or before it. In the week after (the bank's closing balance of 31 December is entered in
+/// books that begin on 1 January) one that opens several accounts of the balance sheet against equity: the bank alone
+/// against equity is money the owner put in.
 fn opens(a: &AccountData, p: &Posting, x: Decimal, since: Option<Date>) -> bool {
+    let opening = a.opening_aed();
+    let same = x == opening || a.currency != AED && (x - opening).abs() * Decimal::ONE_HUNDRED <= opening.abs();
     let sheet = || {
         use ledger::AccountType::{Asset, Equity, Liability};
         let kinds: Vec<_> = p.lines.iter().map(|l| (ledger::kind_by_code(&l.account), &l.account)).collect();
@@ -1660,8 +1761,8 @@ fn opens(a: &AccountData, p: &Posting, x: Decimal, since: Option<Date>) -> bool 
     };
     p.source == "journal"
         && !x.is_zero()
-        && x == a.opening_balance
-        && since.is_none_or(|s| p.date <= s || p.opening_by_name() || (p.date - s).whole_days() <= 7 && sheet())
+        && same
+        && since.is_none_or(|s| p.date <= s || (p.date - s).whole_days() <= 7 && sheet())
 }
 
 /// Compare only the same account, currency and Dubai day. An absent observation
@@ -1782,22 +1883,24 @@ async fn balances(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
         let lines: Vec<&Tx> = txs.iter().filter(|t| t.account_id == *id).collect();
         let booked = books.get(&a.ledger_code).copied();
         // Nothing imported yet: what the books moved since the account was opened, once something is booked on it; in
-        // another currency the receipts and payments recorded in it, as a revaluation counts them.
+        // another currency what was paid in it, as a revaluation counts it, and the rest of the books in dirhams.
         let native = foreign.iter().find(|f| f.code == a.ledger_code);
         let unseen = moved.contains(a.ledger_code.as_str()) && (a.currency == AED || native.is_some());
+        let rate = rates.get(a.currency.as_str()).copied().unwrap_or(Decimal::ONE);
         let held = match (booked, native) {
             (Some(b), _) if a.cash() => b,
-            (_, Some(f)) if unseen => f.balance(today),
+            // What else the books have on it (a journal, salaries) is in dirhams only: worth today's rate.
+            (_, Some(f)) if unseen => f.balance(today) + (moved_in_books(entries, a, today) - f.moved(today)) / rate,
             _ if unseen => balance(a, &[], today) + moved_in_books(entries, a, today),
             _ => balance(a, &lines, today),
         };
-        let aed = round2(held * rates.get(a.currency.as_str()).copied().unwrap_or(Decimal::ONE));
+        let aed = round2(held * rate);
         let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
         *totals.entry(kind).or_default() += aed;
         *in_books.entry(kind).or_default() += booked.unwrap_or_default();
         rows.push(json!({
             "id": id, "name": a.name, "kind": kind, "bank": a.bank, "iban": a.iban, "currency": a.currency,
-            "balance": held, "balance_aed": aed, "books": booked.filter(|_| whole),
+            "balance": round2(held), "balance_aed": aed, "books": booked.filter(|_| whole),
             "from_books": a.cash() || unseen, "last_date": last_date(&lines, today),
             "unmatched": lines.iter().filter(|t| t.data.status() == "unmatched").count(),
         }));
@@ -2664,7 +2767,7 @@ pub(crate) async fn feed_import(
         .await?;
         same.retain(|l| until.max(no_ref).is_none_or(|u| l.line.date > u));
     }
-    let key = |s: &str| crypto::sha256(format!("{}|feed|{source}|{s}", a.salt).as_bytes()).to_vec();
+    let key = |s: &str| feed_key(&a.salt, source, s);
     let keys: Vec<Vec<u8>> = same.iter().map(|l| key(&l.id)).collect();
     let refkeys: Vec<Option<Vec<u8>>> =
         same.iter().map(|l| l.bank_reference.as_ref().map(|r| key(&format!("ref|{r}|{:.2}", l.line.amount)))).collect();
@@ -2868,15 +2971,40 @@ pub(crate) async fn book_balance(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> A
     Ok((balance(&a, &txs.iter().collect::<Vec<_>>(), crate::filings::today()), a.currency))
 }
 
-/// The date of the newest line on a bank account, if any: where a live feed takes over. A notified line does not
-/// count: its statement still has to bring it, and the postings the bank did not notify.
+/// A feed line's key on its account: the same line of the same account at the bank always has it.
+fn feed_key(salt: &str, source: &str, id: &str) -> Vec<u8> {
+    crypto::sha256(format!("{salt}|feed|{source}|{id}").as_bytes()).to_vec()
+}
+
+/// The date of the newest statement line on a bank account up to today, if any: where a live feed takes over. A notified
+/// line does not count (its statement still has to bring it, and the postings the bank did not notify), nor does one
+/// entered by hand or dated ahead: the statement brings those days whole.
 pub(crate) async fn last_line_date(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Date>> {
+    let today = crate::filings::today();
+    let txs = load_txs(st, ctx, Some(id), None).await?;
+    Ok(txs.iter().filter(|t| !t.provisional && !t.data.manual && t.date <= today).map(|t| t.date).max())
+}
+
+/// Whether one of the feed's `lines` is a line the account already has on `day`: the feed that brought it, read again
+/// after its bank was connected anew.
+pub(crate) async fn fed_on(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    source: &str,
+    lines: &[FeedLine],
+    day: Date,
+) -> AppResult<bool> {
+    let a = load_account(st, ctx, id).await?;
+    let keys: Vec<Vec<u8>> = lines.iter().map(|l| feed_key(&a.salt, source, &l.id)).collect();
     Ok(sqlx::query_scalar(
-        "SELECT max(date) FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND voided_at IS NULL \
-         AND NOT provisional",
+        "SELECT EXISTS (SELECT 1 FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND date = $3 \
+         AND dedupe = ANY($4) AND NOT provisional AND voided_at IS NULL)",
     )
     .bind(id)
     .bind(ctx.id)
+    .bind(day)
+    .bind(keys)
     .fetch_one(&st.db)
     .await?)
 }
@@ -5198,6 +5326,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: Option<Cr
             note: None,
             payout: None,
             rate: None,
+            to_rate: None,
             vat: None,
             splits: Vec::new(),
             difference: None,
@@ -5367,9 +5496,11 @@ async fn match_transfer(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, a: &Account
     }
     t.data.account = Some(oa.ledger_code.clone());
     t.data.rate = (a.currency != AED).then(|| a.rate());
+    t.data.to_rate = (oa.currency != AED).then(|| oa.rate());
     if waits {
         o.data.account = Some(a.ledger_code.clone());
         o.data.rate = (oa.currency != AED).then(|| oa.rate());
+        o.data.to_rate = (a.currency != AED).then(|| a.rate());
     }
     (t.data.transfer_peer, o.data.transfer_peer) = (Some(o.id), Some(t.id));
     (t.data.fixed_transfer, o.data.fixed_transfer) = (true, true);
@@ -5671,6 +5802,8 @@ async fn categorise_tx(
         }
         None => None,
     };
+    let target = accounts.iter().find(|(_, a)| single && a.ledger_code == code);
+    t.data.to_rate = target.filter(|(_, a)| a.currency != AED).map(|(_, a)| a.rate());
     if !single || code != acct::MARKETPLACE {
         t.data.payout = None; // no longer the marketplace's payout
     }
@@ -5687,7 +5820,6 @@ async fn categorise_tx(
         _ => return Err(AppError::field("tax_period", "invalid")),
     };
     let mut tx = ctx.begin(&st.db).await?;
-    let target = accounts.iter().find(|(_, a)| single && a.ledger_code == code);
     let mut peer = None;
     if previous_transfer || target.is_some() {
         // Serialize reciprocal categorisations before looking for the other leg.
@@ -7570,6 +7702,53 @@ mod tests {
         assert_eq!((at("2026-11-09", None).0, at("2026-11-10", None).0), (d("0"), d("1000")));
     }
 
+    /// AED 36,725 sent to a dollar account at 3.6725, its own line not entered: 10,000 there, in runs saved so only; with
+    /// the dollar line entered, none on the way. EUR 1,000 sent at 4.00 to it are 4,000 dirhams.
+    #[test]
+    fn a_transfer_with_one_side_counts_on_the_other_account() {
+        let (aed, usd, eur) = (Uuid::from_u128(1), Uuid::from_u128(2), Uuid::from_u128(3));
+        let account = |code: &str, currency: &str, rate: Option<&str>| AccountData {
+            ledger_code: code.into(),
+            currency: currency.into(),
+            exchange_rate: rate.map(d),
+            ..Default::default()
+        };
+        let accounts = HashMap::from([
+            (aed, account("1010", "AED", None)),
+            (usd, account("1011", "USD", Some("3.6725"))),
+            (eur, account("1012", "EUR", Some("4"))),
+        ]);
+        let tx = |id: u128, account_id, amount: &str, to: &str, to_rate: Option<&str>| Tx {
+            id: Uuid::from_u128(id),
+            account_id,
+            import_id: None,
+            date: day("2026-12-20"),
+            data: TxData { account: Some(to.into()), to_rate: to_rate.map(d), ..line(amount, "x") },
+            provisional: false,
+            updated_at: time::OffsetDateTime::UNIX_EPOCH,
+        };
+        let sent = || tx(10, aed, "-36725", "1011", Some("3.6725"));
+        let way = |txs: &[Tx]| {
+            let list = one_sided(&accounts, txs).into_iter();
+            list.map(|(code, t)| (code, t.currency, t.amount, t.aed, t.to_rate)).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            way(&[sent(), tx(11, eur, "-1000", "1011", None)]),
+            [
+                ("1011".into(), "AED".into(), d("36725"), d("36725"), Some(d("3.6725"))),
+                ("1011".into(), "EUR".into(), d("1000"), d("4000"), None),
+            ]
+        );
+        assert_eq!(way(&[sent(), tx(12, usd, "10000", "1010", None)]), []);
+        let mut held =
+            FxAccount::of("1011", "USD", Default::default(), vec![(day("2026-12-20"), d("10000"), d("36725"))]);
+        held.lines[0].direct = Some(Direct::Moved);
+        let run = |moved| crate::fx::RunData { complete_bank: true, moved, ..Default::default() };
+        assert_eq!(held.at(day("2026-12-31"), Some(&run(false))), (d("0"), d("0")));
+        assert_eq!(held.at(day("2026-12-31"), Some(&run(true))), (d("10000"), d("36725")));
+        assert_eq!((held.balance(day("2026-12-31")), held.moved(day("2026-12-31"))), (d("10000"), d("36725")));
+    }
+
     #[test]
     fn payouts_wait_for_their_settlement_day() {
         let paid = |reference: &str, amount: &str, day: &str, net: &str, batch: Option<&str>| invoices::Payment {
@@ -8142,6 +8321,22 @@ mod tests {
             assert_eq!(moved(std::slice::from_ref(&p)), hundred, "{} {}", p.date, p.memo);
         }
         assert_eq!(moved(&[named("2026-01-01", "Opening balances"), journal("2026-01-03", "3000")]), hundred);
+        // 5,000 of cheques the bank had not paid yet: the ledger's 95,000 bring the same opening balance. Entered wrong,
+        // reversed and entered again, they still do. Without the name another amount is money.
+        let less = |mut p: Posting| {
+            p.lines = vec![PostLine::debit("1010", d("95000")), PostLine::credit("3000", d("95000"))];
+            p
+        };
+        for date in ["2025-12-30", "2025-12-31", "2026-01-01"] {
+            assert_eq!(moved(&[less(named(date, "Opening balances"))]), Decimal::ZERO, "{date}");
+        }
+        let mut undone = less(named("2026-01-02", "Reversal: Opening balances"));
+        for l in &mut undone.lines {
+            (l.debit, l.credit) = (l.credit, l.debit);
+        }
+        let again = [less(named("2026-01-01", "Opening balances")), undone, named("2026-01-02", "Opening balances")];
+        assert_eq!(moved(&again), Decimal::ZERO);
+        assert_eq!(moved(&[less(journal("2025-12-31", "3000"))]), d("95000"));
     }
 
     /// B077: a split line posts one balanced entry, each account its share (the last taking the rounding); a match's

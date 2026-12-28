@@ -991,9 +991,16 @@ pub async fn plan(
                 // Out of what accrued unpaid by this day, or by the due date of the instalment it pays (paid early);
                 // beyond it the period's interest expense.
                 let on = next.as_ref().and_then(|(r, ..)| day(&r.date)).map_or(date, |d| d.max(date));
-                let owed =
-                    (accruals(&f.data, Some(on)).iter().map(|x| x.1).sum::<Decimal>() - m.interest).max(Decimal::ZERO);
-                let accrued = interest.min(owed);
+                let owed = |on: Date| {
+                    (accruals(&f.data, Some(on)).iter().map(|x| x.1).sum::<Decimal>() - m.interest).max(Decimal::ZERO)
+                };
+                let mut accrued = interest.min(owed(on));
+                // A variable rate's schedule only estimates: the bank's interest settles all that accrued by the day it
+                // is paid (or by the due date a few days later), and what it charged less comes off interest expense.
+                if variable && !interest.is_zero() {
+                    let by = if on <= date.saturating_add(Duration::days(PAYOFF_DAYS)) { on } else { date };
+                    accrued = accrued.max(owed(by));
+                }
                 parts.push(post(&roles.borrowings, principal));
                 parts.push(post(&roles.accrued, accrued));
                 parts.push(post(&roles.interest, interest - accrued));

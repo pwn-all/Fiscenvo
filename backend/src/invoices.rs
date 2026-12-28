@@ -5553,7 +5553,7 @@ pub async fn dashboard_data(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value>
         months.push(first(*d - Duration::days(1)));
     }
     months.reverse();
-    let year = ledger::year_start(today, ledger::year_end_month(st, ctx).await?);
+    let year = ledger::years(st, ctx).await?.start(today);
     let (mut sales, mut vat, mut costs) = (Vec::new(), Vec::new(), Vec::new());
     let mut by_customer: HashMap<Uuid, Decimal> = HashMap::new();
     let group = crate::vat_group::load(st, ctx).await?;

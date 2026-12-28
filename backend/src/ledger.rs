@@ -472,6 +472,10 @@ pub struct LedgerSettings {
     /// Tracking dimensions (B115, `dimensions`).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub dimensions: Vec<crate::dimensions::Dimension>,
+    /// The financial years in force when the books were closed to each day, where the tax settings changed them since
+    /// (`Years`), in date order.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    closed_years: Vec<(Date, crate::filings::CtCalendar)>,
 }
 
 #[derive(Serialize, Clone, Debug)]
@@ -734,7 +738,83 @@ pub fn spread(amount: Decimal, start: Date, end: Date) -> Vec<(Date, Decimal)> {
     out
 }
 
-/// First day of the financial year containing `d`, for a year ending in `end_month`.
+/// A company's financial years, from its tax settings (docs/LEDGER.md "Financial years"): the first Tax Period as entered,
+/// of 6 to 18 months, a recorded change of the year end, else twelve months to the year-end month
+/// (`filings::ct_bounds`). The days of closed books keep the years they were closed with.
+#[derive(Clone, Debug)]
+pub struct Years {
+    calendar: crate::filings::CtCalendar,
+    /// `LedgerSettings::closed_years`.
+    closed: Vec<(Date, crate::filings::CtCalendar)>,
+    /// `Rules::credited`: before it the books read the year-end month without the first Tax Period.
+    first_from: Option<Date>,
+}
+
+impl Years {
+    /// Years of twelve months ending in `month`.
+    #[cfg(test)]
+    pub fn ending(month: u8) -> Self {
+        Self::with(month.into(), None, &[])
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with(month: i32, first: Option<(Date, Date)>, changes: &[(Date, Date)]) -> Self {
+        let changes = changes.iter().map(|&(start, end)| crate::filings::CtTransition { start, end }).collect();
+        Self { calendar: (month, first, changes), closed: Vec::new(), first_from: None }
+    }
+
+    /// First and last day of the financial year containing `d`.
+    pub fn of(&self, d: Date) -> (Date, Date) {
+        let (month, first, changes) =
+            self.closed.iter().find(|(until, _)| d <= *until).map_or(&self.calendar, |(_, kept)| kept);
+        let first = first.filter(|_| self.first_from.is_none_or(|from| d >= from));
+        crate::filings::ct_bounds(*month, first, changes, d)
+    }
+
+    pub fn start(&self, d: Date) -> Date {
+        self.of(d).0
+    }
+
+    /// Whether `d` starts a financial year, or in one longer than twelve months a year to the year-end month.
+    pub fn starts_on(&self, d: Date) -> bool {
+        self.start(d) == d || u8::try_from(self.calendar.0).is_ok_and(|month| year_start(d, month) == d)
+    }
+}
+
+pub async fn years(st: &AppState, ctx: &CompanyCtx) -> AppResult<Years> {
+    let row = sqlx::query(
+        "SELECT ct_year_end_month, ct_first_period_start, ct_first_period_end, ct_transitions, ledger_rules2_from \
+         FROM companies WHERE id = $1",
+    )
+    .bind(ctx.id)
+    .fetch_one(&st.db)
+    .await?;
+    Ok(Years {
+        calendar: crate::filings::ct_calendar(&row)?,
+        closed: settings(st, ctx).await?.closed_years,
+        first_from: row.get("ledger_rules2_from"),
+    })
+}
+
+/// Before the tax settings change the financial years (`old`): the days closed already keep them (`Years`).
+pub(crate) async fn keep_closed_years(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    tx: &mut sqlx::PgConnection,
+    old: crate::filings::CtCalendar,
+) -> AppResult<()> {
+    let Some(until) = crate::filings::books_closed_until(&mut *tx, ctx.id).await? else { return Ok(()) };
+    // Not over an account `add_account` saves meanwhile: the settings hold both.
+    lock_chart(tx, ctx).await?;
+    let mut s = settings(st, ctx).await?;
+    if s.closed_years.last().is_none_or(|(kept, _)| *kept < until) {
+        s.closed_years.push((until, old));
+        save_settings(tx, ctx, &s).await?;
+    }
+    Ok(())
+}
+
+/// First day of the financial year containing `d`, for a year ending in `end_month` (`Years` is a company's own).
 pub fn year_start(d: Date, end_month: u8) -> Date {
     let start_month = end_month % 12 + 1;
     let year = if u8::from(d.month()) >= start_month { d.year() } else { d.year() - 1 };
@@ -4097,6 +4177,9 @@ pub(crate) struct BankAmounts {
     pub cheques: HashMap<Uuid, Decimal>,
     /// Cheques marked cleared by hand, by the account they cleared to, on that day: a bank line matched later takes over.
     pub by_hand: HashMap<String, Vec<BankReceipt>>,
+    /// The other payments a bank account's code holds: of documents in dirhams, recorded without an account (on 1010),
+    /// and purchases paid at once.
+    pub moved: HashMap<String, Vec<BankReceipt>>,
 }
 
 impl Sources {
@@ -4109,15 +4192,12 @@ impl Sources {
             for m in payments_aed(s, &invoice_values(s, self.rules.settled)) {
                 let money = if s.kind == "invoice" { m.money } else { -m.money };
                 out.payments.insert((s.id, Some(m.id)), money);
-                if s.doc.input.currency != "AED"
-                    && !s.doc.deemed
-                    && !m.cheque
-                    && m.deposit.is_none()
-                    && s.imported.is_none_or(|cut| m.date > cut)
-                    && s.doc.payments.iter().any(|p| p.id == m.id && p.account.is_some())
-                {
+                if !s.doc.deemed && !m.cheque && m.deposit.is_none() && s.imported.is_none_or(|cut| m.date > cut) {
                     let amount = if s.kind == "invoice" { m.amount } else { -m.amount };
-                    out.receipts.entry(m.account.to_owned()).or_default().push((
+                    let named = s.doc.input.currency != "AED"
+                        && s.doc.payments.iter().any(|p| p.id == m.id && p.account.is_some());
+                    let list = if named { &mut out.receipts } else { &mut out.moved };
+                    list.entry(m.account.to_owned()).or_default().push((
                         m.id,
                         None,
                         s.doc.input.currency.clone(),
@@ -4146,17 +4226,16 @@ impl Sources {
                 let total = if e.imported.is_some() { t.net_aed + t.vat_aed } else { t.total_aed };
                 for m in bill_payments_aed(e, &bill_values(e, total, self.rules.settled)) {
                     out.payments.insert((e.id, Some(m.id)), sign * m.money);
-                    if e.data.currency != "AED"
-                        && !m.cheque
+                    if !m.cheque
                         && !m.retention
                         && e.imported.is_none_or(|cut| m.day > cut)
-                        && let Some(p) = e.data.paid().iter().find(|p| {
-                            p.id == m.id
-                                && p.account.is_some()
-                                && crate::expenses::MONEY_METHODS.contains(&p.method.as_str())
-                        })
+                        && let Some(p) = e.data.paid().iter().find(|p| p.id == m.id)
                     {
-                        out.bill_payments.entry(m.account).or_default().push((
+                        let named = e.data.currency != "AED"
+                            && p.account.is_some()
+                            && crate::expenses::MONEY_METHODS.contains(&p.method.as_str());
+                        let list = if named { &mut out.bill_payments } else { &mut out.moved };
+                        list.entry(m.account).or_default().push((
                             m.id,
                             p.by,
                             e.data.currency.clone(),
@@ -4181,6 +4260,11 @@ impl Sources {
                 out.payments.insert((e.id, None), -t.total_aed);
                 if e.data.credit_note {
                     out.legacy_credits.insert(e.id, t.total_aed);
+                }
+                if let Some(day) = e.data.paid_date() {
+                    let (amount, money) = (sign * e.payable_amount(), sign * t.total_aed.abs());
+                    let movement = (e.id, None, e.data.currency.clone(), day, amount, money);
+                    out.moved.entry(paid_from(&e.data).to_string()).or_default().push(movement);
                 }
             }
         }
@@ -5320,14 +5404,6 @@ fn opt_date(field: &'static str, s: &Option<String>) -> AppResult<Option<Date>> 
     s.as_deref().map(|d| v::parse_date(d).ok_or_else(|| AppError::field(field, "invalid_date"))).transpose()
 }
 
-pub async fn year_end_month(st: &AppState, ctx: &CompanyCtx) -> AppResult<u8> {
-    let m: Option<i32> = sqlx::query_scalar("SELECT ct_year_end_month FROM companies WHERE id = $1")
-        .bind(ctx.id)
-        .fetch_one(&st.db)
-        .await?;
-    Ok(m.and_then(|m| u8::try_from(m).ok()).filter(|m| (1..=12).contains(m)).unwrap_or(12))
-}
-
 /// Everything a report needs, with defaults: `to`/`as_of` today, `from` the start of that financial year.
 struct ReportCtx {
     chart: Chart,
@@ -5345,7 +5421,7 @@ async fn report_ctx(st: &AppState, ctx: &CompanyCtx, q: &ReportQuery) -> AppResu
     let s = settings(st, ctx).await?;
     let basis = q.basis.unwrap_or(s.basis);
     let to = opt_date("to", &q.to)?.or(opt_date("as_of", &q.as_of)?).unwrap_or_else(invoices::today);
-    let year_start = year_start(to, year_end_month(st, ctx).await?);
+    let year_start = years(st, ctx).await?.start(to);
     let from = opt_date("from", &q.from)?.unwrap_or(year_start);
     if from > to {
         return Err(AppError::field("from", "out_of_range"));
@@ -5479,7 +5555,7 @@ async fn change_settings(
         // Not over an account `add_account` saves meanwhile: the settings hold both.
         lock_chart(tx, ctx).await?;
         let mut s = settings(st, ctx).await?;
-        let previous = s.closed_capital_vat.clone();
+        let previous = (s.closed_capital_vat.clone(), s.closed_years.clone());
         if closed.is_some() {
             if let Some(until) = close.flatten() {
                 let purchases = expenses::load_range(st, ctx, None, Some(until)).await?;
@@ -5498,6 +5574,12 @@ async fn change_settings(
             } else {
                 s.closed_capital_vat.clear();
             }
+            // Days open again take the financial years as they are now.
+            match close.flatten() {
+                Some(until) => s.closed_years.iter_mut().for_each(|kept| kept.0 = kept.0.min(until)),
+                None => s.closed_years.clear(),
+            }
+            s.closed_years.dedup_by_key(|kept| kept.0);
         }
         if let Some(basis) = body.basis {
             s.basis = basis;
@@ -5511,7 +5593,10 @@ async fn change_settings(
             }
             s.framework = Some(f.clone());
         }
-        if body.basis.is_some() || body.framework.is_some() || previous != s.closed_capital_vat {
+        if body.basis.is_some()
+            || body.framework.is_some()
+            || previous != (s.closed_capital_vat.clone(), s.closed_years.clone())
+        {
             save_settings(tx, ctx, &s).await?;
         }
     }
@@ -5561,7 +5646,7 @@ async fn put_settings(
         if let (Some(until), "ledger.books_closed") = (until, action) {
             let before = details["from"].as_str().and_then(v::parse_date);
             let fresh = ctx.refreshed(&st.db).await?;
-            let from = crate::closing::closed_from(before, until, year_end_month(&st, &ctx).await?);
+            let from = crate::closing::closed_from(before, until, &years(&st, &ctx).await?);
             crate::return_file::archive_books_or_log(&st, &fresh, from, until).await;
         }
     }
@@ -8112,7 +8197,7 @@ mod tests {
             extra: statements::Extra::None,
             ifrs18: false,
             framework: None,
-            end_month: 12,
+            years: Years::ending(12),
         };
         let s = books.statement(&books.postings(basis), &spec);
         move |key: &str| {
@@ -9587,6 +9672,43 @@ mod tests {
         assert_eq!(year_start(day("2026-12-10"), 12), day("2026-01-01"));
         assert_eq!(year_start(day("2026-03-10"), 3), day("2025-04-01"));
         assert_eq!(year_start(day("2026-04-01"), 3), day("2026-04-01"));
+    }
+
+    /// The first Tax Period of 1 September 2026 to 31 December 2027 is one financial year; a change of the year end to
+    /// June with a period of six months leaves the years before it alone, and one without leaves the closed ones.
+    #[test]
+    fn financial_years_follow_the_tax_settings() {
+        let start = |y: &Years, d: &str| y.start(day(d)).to_string();
+        let mut first = Years::with(12, Some((day("2026-09-01"), day("2027-12-31"))), &[]);
+        for (d, want) in [
+            ("2026-08-15", "2026-01-01"),
+            ("2026-09-01", "2026-09-01"),
+            ("2026-12-31", "2026-09-01"),
+            ("2027-12-31", "2026-09-01"),
+            ("2028-01-01", "2028-01-01"),
+        ] {
+            assert_eq!(start(&first, d), want, "{d}");
+        }
+        assert_eq!(first.of(day("2027-03-31")).1, day("2027-12-31"));
+        assert!(first.starts_on(day("2026-09-01")) && first.starts_on(day("2027-01-01")));
+        assert!(!first.starts_on(day("2027-09-01")));
+        // Closed or filed to January 2027 before the books read the first Tax Period: those days stay as they were.
+        first.first_from = Some(day("2027-02-01"));
+        assert_eq!(
+            (start(&first, "2027-01-31"), start(&first, "2027-02-01")),
+            ("2027-01-01".into(), "2026-09-01".into())
+        );
+
+        let recorded = Years::with(6, None, &[(day("2026-01-01"), day("2026-06-30"))]);
+        let kept = Years { closed: vec![(day("2025-12-31"), (12, None, Vec::new()))], ..Years::ending(6) };
+        for (d, with, without) in [
+            ("2024-12-31", "2024-01-01", "2024-01-01"),
+            ("2025-12-31", "2025-01-01", "2025-01-01"),
+            ("2026-06-30", "2026-01-01", "2025-07-01"),
+            ("2026-07-01", "2026-07-01", "2026-07-01"),
+        ] {
+            assert_eq!((start(&recorded, d), start(&kept, d)), (with.into(), without.into()), "{d}");
+        }
     }
 
     #[test]

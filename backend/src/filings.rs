@@ -391,7 +391,12 @@ fn postponable(start: Date, end: Date) -> bool {
     start >= time::macros::date!(2023 - 06 - 01) && end <= time::macros::date!(2024 - 02 - 29)
 }
 
-fn ct_bounds(year_end: i32, first: Option<(Date, Date)>, changes: &[CtTransition], day: Date) -> (Date, Date) {
+pub(crate) fn ct_bounds(
+    year_end: i32,
+    first: Option<(Date, Date)>,
+    changes: &[CtTransition],
+    day: Date,
+) -> (Date, Date) {
     if let Some(dates) = first.filter(|(a, b)| *a <= day && day <= *b) {
         return dates;
     }
@@ -6525,6 +6530,10 @@ async fn put_settings(
         for m in members.into_iter().filter(|m| day.is_some_and(|d| m.current(d))) {
             crate::vat_group::follow_calendar(&st, &mut tx, &ctx, m, &new).await?;
         }
+    }
+    let calendar = calendar_in(&mut tx, ctx.id).await?;
+    if calendar != (new.ct_year_end_month, new.ct_first, new.ct_transitions.clone()) {
+        crate::ledger::keep_closed_years(&st, &ctx, &mut tx, calendar).await?;
     }
     let before = old.map(|s| settings_json(Some(s)));
     crate::revisions::record(&mut tx, &ctx, "tax_settings", ctx.id, before.as_ref(), &settings_json(Some(new))).await?;

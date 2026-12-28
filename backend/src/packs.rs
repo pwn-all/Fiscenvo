@@ -112,13 +112,13 @@ pub fn last_on_or_before(s: &Schedule, d: Date) -> Date {
 }
 
 /// What a pack sent on `on` covers: the last full calendar month or quarter before that day, or the
-/// financial year (ending in month `year_end`) up to the day before.
-pub fn period(key: &str, on: Date, year_end: u8) -> (Date, Date) {
+/// financial year up to the day before.
+pub fn period(key: &str, on: Date, years: &ledger::Years) -> (Date, Date) {
     if key == "year_to_date" {
         let end = on - Duration::days(1);
-        return (ledger::year_start(end, year_end), end);
+        return (years.start(end), end);
     }
-    reports::period_range(key, on, year_end).expect("a validated period")
+    reports::period_range(key, on, years).expect("a validated period")
 }
 
 // ---------------------------------------------------------------------------
@@ -183,7 +183,7 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
     }
     let books = Books::load(st, ctx).await?;
     let settings = ledger::settings(st, ctx).await?;
-    let (basis, end_month) = (settings.basis, ledger::year_end_month(st, ctx).await?);
+    let (basis, years) = (settings.basis, ledger::years(st, ctx).await?);
     let postings = books.postings(basis);
     let basis_name = if basis == ledger::Basis::Cash { "cash" } else { "accrual" };
     // Each statement beside the period before it (B113; IAS 1.38): the month, quarter or year before, the same days a
@@ -199,9 +199,9 @@ async fn build(st: &AppState, ctx: &CompanyCtx, p: &PackDef, from: Date, to: Dat
             basis,
             periods: periods.clone(),
             extra: statements::Extra::Change,
-            ifrs18: settings.framework.as_deref() == Some("ifrs") && statements::ifrs18_applies(to, end_month),
+            ifrs18: settings.framework.as_deref() == Some("ifrs") && statements::ifrs18_applies(to, &years),
             framework: settings.framework.clone(),
-            end_month,
+            years: years.clone(),
         };
         // Its columns are the parts of equity: one period.
         let beside = if kind == "changes_in_equity" { "" } else { &beside };
@@ -458,7 +458,7 @@ async fn render(
 /// recipients never see each other's addresses). Records the delivery: status, period and recipient
 /// count, never figures or addresses.
 async fn deliver(st: &AppState, ctx: &CompanyCtx, id: Uuid, p: &PackDef, on: Date, trigger: &str) -> AppResult<Value> {
-    let (from, to) = period(&p.period, on, ledger::year_end_month(st, ctx).await?);
+    let (from, to) = period(&p.period, on, &ledger::years(st, ctx).await?);
     let addresses = recipients(st, ctx, p).await?;
     let profile = ctx.profile(&st.db).await?;
     let company = profile.display_name().to_string();
@@ -721,7 +721,10 @@ mod tests {
         assert_eq!(last_on_or_before(&yearly, fri), date!(2026 - 01 - 15));
         assert_eq!(next_after(&yearly, date!(2027 - 01 - 15)), date!(2028 - 01 - 15));
         assert_eq!(last_on_or_before(&yearly, date!(2027 - 01 - 14)), date!(2026 - 01 - 15));
-        assert_eq!(period("last_year", date!(2027 - 01 - 15), 12), (date!(2026 - 01 - 01), date!(2026 - 12 - 31)));
+        assert_eq!(
+            period("last_year", date!(2027 - 01 - 15), &ledger::Years::ending(12)),
+            (date!(2026 - 01 - 01), date!(2026 - 12 - 31))
+        );
     }
 
     #[test]
@@ -742,14 +745,26 @@ mod tests {
     #[test]
     fn pack_periods() {
         let jan1 = date!(2027 - 01 - 01);
-        assert_eq!(period("last_month", jan1, 12), (date!(2026 - 12 - 01), date!(2026 - 12 - 31)));
-        assert_eq!(period("last_quarter", jan1, 12), (date!(2026 - 10 - 01), date!(2026 - 12 - 31)));
         assert_eq!(
-            period("year_to_date", jan1, 12),
+            period("last_month", jan1, &ledger::Years::ending(12)),
+            (date!(2026 - 12 - 01), date!(2026 - 12 - 31))
+        );
+        assert_eq!(
+            period("last_quarter", jan1, &ledger::Years::ending(12)),
+            (date!(2026 - 10 - 01), date!(2026 - 12 - 31))
+        );
+        assert_eq!(
+            period("year_to_date", jan1, &ledger::Years::ending(12)),
             (date!(2026 - 01 - 01), date!(2026 - 12 - 31)),
             "the whole year just ended"
         );
-        assert_eq!(period("year_to_date", date!(2026 - 12 - 11), 3), (date!(2026 - 04 - 01), date!(2026 - 12 - 10)));
-        assert_eq!(period("last_month", date!(2026 - 03 - 15), 12), (date!(2026 - 02 - 01), date!(2026 - 02 - 28)));
+        assert_eq!(
+            period("year_to_date", date!(2026 - 12 - 11), &ledger::Years::ending(3)),
+            (date!(2026 - 04 - 01), date!(2026 - 12 - 10))
+        );
+        assert_eq!(
+            period("last_month", date!(2026 - 03 - 15), &ledger::Years::ending(12)),
+            (date!(2026 - 02 - 01), date!(2026 - 02 - 28))
+        );
     }
 }

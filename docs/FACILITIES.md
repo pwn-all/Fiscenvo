@@ -65,7 +65,11 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     on the line's day, money drawn later not counted
     (`exceeds_balance`; `not_drawn` before the first drawdown; `out_of_range` for an interest below 0 or above the line, `facility_part` on anything but an
     instalment). The interest pays what accrued and is unpaid by the repayment's date, or by the due date of the
-    instalment it pays (Dr 2620); what the bank charged beyond that is the period's interest expense (Dr 7150).
+    instalment it pays (Dr 2620); what the bank charged beyond that is the period's interest expense (Dr 7150). On a
+    **variable rate** the bank's interest settles all that accrued by that day, or by a due date up to 7 days later: when
+    the rate fell, what the schedule accrued beyond the bank's interest comes off interest expense (Cr 7150), so 2620 is
+    zero after it (test `a_variable_rate_that_fell_leaves_no_interest_accrued`). A repayment of principal alone
+    (interest 0) settles no interest.
   - A repayment **repays the loan** only when the principal it leaves is AED 0.01 or less, or when it is marked as the
     bank's **final settlement** (`payoff: true`, with its `interest`; `interest_required` without it). 2610 and 2620
     then clear, and what the line leaves beyond them goes to 7150: what the bank charged beyond or short of what

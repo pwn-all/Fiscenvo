@@ -1,4 +1,4 @@
-import { filingDeadlines, type FilingsOverview, type PaymentTerms } from './types.ts';
+import { filingDeadlines, type FilingsOverview, type PaymentTerms, type TaxSettings } from './types.ts';
 
 /** Filing a return can leave tax outstanding. It stays on the deadline card (the earliest of VAT, Corporate Tax and
  * Excise) while the estimate follows only the VAT period the tax calendar marks current. */
@@ -36,6 +36,30 @@ export function unlikelyDate(ymd: string, today = uaeToday()): boolean {
 
 /** The last UAE day of something that ends at this moment: a membership's `valid_until` is the midnight after it. */
 export const lastDay = (until: string) => uaeToday(new Date(Date.parse(until) - 1));
+
+type YearCalendar = Pick<TaxSettings, 'ct_year_end_month' | 'ct_first_period_start' | 'ct_first_period_end' | 'ct_transitions'>;
+/** First and last day of the financial year `ymd` is in, as `ledger::Years` has it: the first Tax Period as entered, a
+ * recorded change of the year end, else twelve months to the year-end month. */
+export function financialYear(ymd: string, tax: YearCalendar): [string, string] {
+	const { ct_first_period_start: from, ct_first_period_end: to } = tax;
+	if (from && to && from <= ymd && ymd <= to) return [from, to];
+	const change = tax.ct_transitions?.find((c) => ymd <= c.end);
+	if (change && ymd >= change.start) return [change.start, change.end];
+	const month = change ? Number(addDays(change.start, -1).slice(5, 7)) : tax.ct_year_end_month;
+	const year = Number(ymd.slice(0, 4)) + (Number(ymd.slice(5, 7)) > month ? 1 : 0);
+	const last = (y: number) => new Date(Date.UTC(y, month, 0)).toISOString().slice(0, 10);
+	const start = addDays(last(year - 1), 1);
+	return [to && start <= to && to < ymd ? addDays(to, 1) : start, last(year)];
+}
+
+/** The days a budget of twelve months may start on around `today`: the previous, this and the next financial year, and in
+ * one longer than twelve months the year to the year-end month. */
+export function budgetStarts(today: string, tax: YearCalendar): string[] {
+	const [start, end] = financialYear(today, tax);
+	const next = addDays(end, 1);
+	const within = `${Number(next.slice(0, 4)) - 1}${next.slice(4)}`;
+	return [financialYear(addDays(start, -1), tax)[0], start, ...(within > start ? [within] : []), next];
+}
 
 /** The first day of the calendar quarter `ymd` (YYYY-MM-DD) falls in: of `uaeToday()`, the UAE VAT quarter running now. */
 export function quarterStart(ymd: string): string {

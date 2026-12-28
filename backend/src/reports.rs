@@ -348,11 +348,11 @@ pub const PERIODS: &[&str] =
     &["all", "this_month", "last_month", "this_quarter", "last_quarter", "year_to_date", "last_year", "custom"];
 
 /// First and last day of a relative period around `today`. Months and quarters are calendar ones;
-/// years are financial years ending in month `year_end` (Tax settings), as in Budgets.
-pub fn period_range(key: &str, today: Date, year_end: u8) -> Option<(Date, Date)> {
+/// years are financial years (`ledger::Years`), as in Budgets.
+pub fn period_range(key: &str, today: Date, years: &ledger::Years) -> Option<(Date, Date)> {
     let month = today.replace_day(1).expect("day 1 exists");
     let quarter = add_months(month, -((i32::from(u8::from(today.month())) - 1) % 3));
-    let year = ledger::year_start(today, year_end);
+    let year = years.start(today);
     let span = |start: Date, months: i32| (start, add_months(start, months) - Duration::days(1));
     match key {
         "this_month" => Some(span(month, 1)),
@@ -360,7 +360,10 @@ pub fn period_range(key: &str, today: Date, year_end: u8) -> Option<(Date, Date)
         "this_quarter" => Some(span(quarter, 3)),
         "last_quarter" => Some(span(add_months(quarter, -3), 3)),
         "year_to_date" => Some((year, today)),
-        "last_year" => Some(span(add_months(year, -12), 12)),
+        "last_year" => {
+            let end = year - Duration::days(1);
+            Some((years.start(end), end))
+        }
         _ => None,
     }
 }
@@ -397,10 +400,10 @@ impl Filters {
         ]
     }
 
-    fn range(&self, today: Date, year_end: u8) -> Option<(Date, Date)> {
+    fn range(&self, today: Date, years: &ledger::Years) -> Option<(Date, Date)> {
         match self.period.as_deref() {
             Some("custom") => Some((v::parse_date(self.from.as_deref()?)?, v::parse_date(self.to.as_deref()?)?)),
-            Some(p) => period_range(p, today, year_end),
+            Some(p) => period_range(p, today, years),
             None => None,
         }
     }
@@ -1146,7 +1149,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
 pub async fn execute(st: &AppState, ctx: &CompanyCtx, def: &Def, limit: usize) -> AppResult<Output> {
     let dims = crate::dimensions::load(st, ctx).await?;
     let src = check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?, &dims)?;
-    let range = def.filters.range(invoices::today(), ledger::year_end_month(st, ctx).await?);
+    let range = def.filters.range(invoices::today(), &ledger::years(st, ctx).await?);
     Ok(query(&src, def, &records(st, ctx, &src).await?, range, limit))
 }
 
@@ -1443,32 +1446,50 @@ mod tests {
     #[test]
     fn relative_periods() {
         let today = date!(2026 - 12 - 11);
-        assert_eq!(period_range("this_month", today, 12), Some((date!(2026 - 12 - 01), date!(2026 - 12 - 31))));
         assert_eq!(
-            period_range("last_month", date!(2027 - 01 - 01), 12),
+            period_range("this_month", today, &ledger::Years::ending(12)),
             Some((date!(2026 - 12 - 01), date!(2026 - 12 - 31)))
         );
-        assert_eq!(period_range("this_quarter", today, 12), Some((date!(2026 - 10 - 01), date!(2026 - 12 - 31))));
         assert_eq!(
-            period_range("last_quarter", date!(2027 - 02 - 10), 12),
+            period_range("last_month", date!(2027 - 01 - 01), &ledger::Years::ending(12)),
+            Some((date!(2026 - 12 - 01), date!(2026 - 12 - 31)))
+        );
+        assert_eq!(
+            period_range("this_quarter", today, &ledger::Years::ending(12)),
             Some((date!(2026 - 10 - 01), date!(2026 - 12 - 31)))
         );
         assert_eq!(
-            period_range("last_quarter", date!(2026 - 06 - 30), 12),
+            period_range("last_quarter", date!(2027 - 02 - 10), &ledger::Years::ending(12)),
+            Some((date!(2026 - 10 - 01), date!(2026 - 12 - 31)))
+        );
+        assert_eq!(
+            period_range("last_quarter", date!(2026 - 06 - 30), &ledger::Years::ending(12)),
             Some((date!(2026 - 01 - 01), date!(2026 - 03 - 31)))
         );
-        assert_eq!(period_range("year_to_date", today, 12), Some((date!(2026 - 01 - 01), today)));
+        assert_eq!(
+            period_range("year_to_date", today, &ledger::Years::ending(12)),
+            Some((date!(2026 - 01 - 01), today))
+        );
         // A financial year ending in March: the year to date starts in April.
-        assert_eq!(period_range("year_to_date", today, 3), Some((date!(2026 - 04 - 01), today)));
-        assert_eq!(period_range("last_year", today, 3), Some((date!(2025 - 04 - 01), date!(2026 - 03 - 31))));
-        assert_eq!(period_range("all", today, 12), None);
+        assert_eq!(
+            period_range("year_to_date", today, &ledger::Years::ending(3)),
+            Some((date!(2026 - 04 - 01), today))
+        );
+        assert_eq!(
+            period_range("last_year", today, &ledger::Years::ending(3)),
+            Some((date!(2025 - 04 - 01), date!(2026 - 03 - 31)))
+        );
+        assert_eq!(period_range("all", today, &ledger::Years::ending(12)), None);
         let custom = Filters {
             period: Some("custom".into()),
             from: Some("2026-02-01".into()),
             to: Some("2026-02-28".into()),
             ..Default::default()
         };
-        assert_eq!(custom.range(today, 12), Some((date!(2026 - 02 - 01), date!(2026 - 02 - 28))));
+        assert_eq!(
+            custom.range(today, &ledger::Years::ending(12)),
+            Some((date!(2026 - 02 - 01), date!(2026 - 02 - 28)))
+        );
     }
 
     #[test]
