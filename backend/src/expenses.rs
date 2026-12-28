@@ -369,7 +369,7 @@ impl BillPayment {
     fn in_cash(&self) -> bool {
         self.method == "cash"
             || (self.method == "advance" && self.cash_funded)
-            || self.ledger_account().is_some_and(|c| c == crate::ledger::acct::CASH || crate::bank::cash_code(c))
+            || self.ledger_account().is_some_and(crate::bank::cash_account)
     }
 }
 
@@ -536,6 +536,9 @@ pub struct ExpenseData {
     /// A bill: owed from its tax point until its payments settle it, due on this day (docs/PURCHASING.md "Bills").
     #[serde(skip_serializing_if = "Option::is_none")]
     pub due_date: Option<String>,
+    /// An expected bill's due date was worked out from the supplier's terms: worked out again when it is confirmed.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) due_by_terms: bool,
     /// What paid the bill (set by the server only). `None` only in a purchase stored before bills had payments,
     /// read as one by `decode`.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -641,6 +644,7 @@ impl Default for ExpenseData {
             vat_date: None,
             supply_date: None,
             due_date: None,
+            due_by_terms: false,
             payments: None,
             stock_by_payment: false,
             supplier_office: None,
@@ -886,6 +890,7 @@ impl ExpenseData {
     pub(crate) fn drop_marks(&mut self) {
         (self.supply_check, self.bad_debt_notice, self.late_recovery, self.voucher) = (None, None, None, None);
         (self.document_fx, self.stock_by_payment, self.capitalize_residual) = (false, true, self.capitalize);
+        self.due_by_terms = false;
     }
 
     fn vat_precision(&self) -> u32 {
@@ -2793,7 +2798,10 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
     if e.imported.is_some() {
         data.paid_at = e.data.paid_at.clone();
     }
+    let undated = body.pay_later && data.due_date.is_none() && data.paid_at.is_none();
     plan_bill(&st, &ctx, &mut data, body.pay_later).await?;
+    data.due_by_terms = e.approval.as_deref() == Some("expected")
+        && (undated || (e.data.due_by_terms && data.due_date == e.data.due_date));
     if !same_invoice_fields(&e.data, &data)
         || data.supplier_name != e.data.supplier_name
         || data.supplier_trn != e.data.supplier_trn
@@ -3068,24 +3076,25 @@ async fn confirm(
     }
     data.received_on = req.received_on.filter(|d| !d.is_empty());
     let moved = req.date.filter(|d| !d.is_empty() && *d != data.date);
+    // A due date worked out from the supplier's terms follows them as they are now. An expected bill made before that was
+    // kept has one when it is what the terms give.
+    let mut by_terms = std::mem::take(&mut data.due_by_terms);
     if let Some(d) = &moved {
-        // Its rate and its due date were the expected day's: looked up again as for a purchase of the invoice's, but for
-        // what a person typed (a rate no publication gives, a due date the supplier's terms do not).
+        // Its rate was the expected day's: looked up again as for a purchase of the invoice's, but for one a person typed
+        // (a rate no publication gives).
         if data.supply_date.as_ref().is_none_or(|s| *s == data.date) {
             data.supply_date = None;
             if data.fx_source.is_some() {
                 data.exchange_rate = None;
             }
         }
-        if data.due_date.is_some() && data.due_date == crate::suppliers::due_date(&st, &ctx, &data).await.ok() {
-            data.due_date = None;
-        }
+        by_terms |= data.due_date.is_none() || data.due_date == crate::suppliers::due_date(&st, &ctx, &data).await.ok();
         data.date.clone_from(d);
     }
-    data.due_date = req.due_date.filter(|d| !d.is_empty()).or(data.due_date);
+    data.due_date = req.due_date.filter(|d| !d.is_empty()).or(data.due_date.filter(|_| !by_terms));
     data.normalize();
     data.rate_unchecked = false; // confirming it is the check
-    if moved.is_some() && data.due_date.is_none() && v::parse_date(&data.date).is_some() {
+    if by_terms && data.due_date.is_none() && v::parse_date(&data.date).is_some() {
         data.due_date = Some(crate::suppliers::due_date(&st, &ctx, &data).await?);
     }
     data.vat_rate(&st, &ctx).await?;
@@ -3569,7 +3578,7 @@ pub(crate) async fn bill_payment_movement(
     let ev = crate::aml::Event {
         contact_id: e.data.supplier_id,
         amount: round2(p.amount * p.rate.unwrap_or_else(|| e.data.fx())),
-        method: crate::aml::money_method(&p.method),
+        method: if p.in_cash() { "cash".into() } else { crate::aml::money_method(&p.method) },
         source_kind: "expense_payment".into(),
         source_id: pid,
         on,
@@ -3589,7 +3598,7 @@ pub(crate) async fn purchase_movement(
 ) -> AppResult<()> {
     let e = load_locked(&mut *tx, ctx, id, true).await?;
     crate::aml::forget(&mut *tx, ctx, id).await?;
-    let (Some(m), Some(on)) = (e.data.payment_method.as_deref(), v::parse_date(&e.data.date)) else { return Ok(()) };
+    let (Some(m), Some(on)) = (e.data.payment_method.as_deref(), e.data.paid_date()) else { return Ok(()) };
     let ev = crate::aml::Event {
         contact_id: e.data.supplier_id,
         amount: round2(e.data.gross() * e.data.fx()),
@@ -3639,6 +3648,7 @@ pub(crate) async fn checked_payment(
     }
     e.finish()?;
     let date = date.expect("validated");
+    let cash = p.account.as_deref().is_some_and(crate::bank::cash_account);
     let (rate, rate_missing) = match (p.rate, currency) {
         (Some(r), c) if c != "AED" => (Some(r), None),
         (_, c) => crate::fx::payment_rate(st, ctx, c, date).await,
@@ -3647,7 +3657,7 @@ pub(crate) async fn checked_payment(
         id: Uuid::now_v7(),
         date: date.to_string(),
         amount: p.amount,
-        method: p.method,
+        method: if cash { "cash".into() } else { p.method }, // out of a float: cash (MD 256/2026 Art. 4(1))
         reference: p.reference.map(|r| r.trim().to_string()).filter(|r| !r.is_empty()),
         account: p.account,
         rate: rate.filter(|r| *r != fx),
@@ -3843,6 +3853,7 @@ async fn delete_payment(
                 "A cheque of the register is this payment: change it there",
             ));
         }
+        crate::marketplaces::ensure_not_settled(&p.method, p.reference.as_deref())?;
         if p.by.is_some() {
             return Err(AppError::conflict(
                 "payment_linked",

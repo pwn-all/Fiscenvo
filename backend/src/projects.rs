@@ -1336,15 +1336,12 @@ async fn project_stock(
     invoices: &[invoices::Stored],
     purchases: &[expenses::StoredExpense],
 ) -> AppResult<HashMap<Uuid, Decimal>> {
-    let (mut taken, mut billed) = (Taken::new(), HashMap::new());
+    let mut taken = Taken::new();
     for s in invoices.iter().filter(|s| s.issued()) {
         for l in &s.doc.input.lines {
             let Some(item) = l.item_id else { continue };
-            if let Some(key) = l.order_line {
-                billed.extend(l.project_id.map(|p| (key, p)));
-                if s.kind != "credit_note" {
-                    continue; // its delivery note took the goods out
-                }
+            if l.order_line.is_some() && s.kind != "credit_note" {
+                continue; // its delivery note took the goods out
             }
             for (quantity, components) in l.kit_units() {
                 for c in components {
@@ -1354,7 +1351,7 @@ async fn project_stock(
             taken.entry((s.id, item)).or_default().push((l.project_id, l.quantity));
         }
     }
-    for (note, item, project, units) in crate::orders::delivered_projects(st, ctx, &billed).await? {
+    for (note, item, project, units) in crate::orders::delivered_projects(st, ctx, invoices).await? {
         taken.entry((note, item)).or_default().push((project, units));
     }
     if taken.values().flatten().all(|(project, _)| project.is_none()) {

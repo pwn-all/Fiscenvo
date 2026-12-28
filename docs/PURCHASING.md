@@ -240,8 +240,8 @@ when two runs meet (`recurring_runs`).
 - **Expected bills** (default): each run makes an *expected bill* (`approval: "expected"`), out of the books like one
   waiting for approval: no cost, no input VAT, nothing owed. The supplier's invoice confirms it (`POST
   /expenses/:id/confirm { document_number, date?, due_date?, received_on?, updated_at? }`: booked, or waiting for approval
-  as any purchase of that member; with another date it takes the Central Bank's rate and the due date by the supplier's
-  terms of that date, unless a person typed them) or its e-invoice replaces it: an incoming e-invoice suggests the expected bill it most likely
+  as any purchase of that member. It is due by the supplier's payment terms as they are then, from the invoice's date, and
+  with another date it takes the Central Bank's rate of that date, unless a person typed them) or its e-invoice replaces it: an incoming e-invoice suggests the expected bill it most likely
   is (`expected_bill`: same supplier, currency, net within 1%), and converting it with `replaces` moves the expected
   bill to the trash in the same transaction, so cost and VAT are there once (Decree-Law Art. 55(1): input tax needs the
   tax invoice).

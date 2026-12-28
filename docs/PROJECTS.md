@@ -137,9 +137,9 @@ of 1,000 with 200 in advance, the final invoice of 1,000 less 200 bills all of i
 
 Goods a project's documents take out of stock are a cost of the project at the value the books post for them
 ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)): on the invoice, or on the delivery note of a sales order when it is
-delivered; a credit note for returned goods takes it back. The line's project decides: of the invoice line, for a delivery
-of the invoice line that bills it, else of its order line. A kit counts its components. 100 tiles in stock at 40 sold at 50
-bring 5,000 of revenue, 4,000 of cost and a margin of 1,000.
+delivered; a credit note for returned goods takes it back. The line's project decides. Of
+a delivery, the units an invoice bills belong to the project of the invoice line, those not invoiced to their order line's. A
+kit counts its components. 100 tiles in stock at 40 sold at 50 bring 5,000 of revenue, 4,000 of cost and a margin of 1,000.
 
 A purchase tagged to the project is its cost already. Units received on it (the purchase order's bill, or a stock receipt
 linked to the purchase) are not counted again when the project's documents take them out: with 10 units bought for the

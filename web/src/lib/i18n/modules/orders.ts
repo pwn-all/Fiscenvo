@@ -193,6 +193,7 @@ export const en = {
 	'notice.to_invoice': '{n} deliveries have goods not invoiced yet.',
 	'notice.to_invoice_late': '{n} deliveries are past the 14-day deadline for their tax invoice (Decree-Law Art. 67(1)).',
 	'v.exceeds_order': 'More than the order has left for advances (its other advances count, drafts too)',
+	'v.order_currency': 'An advance is in the currency of its sales order: set it back, or delete this draft and ask for the advance from the order',
 } as const;
 
 export const ar: Record<keyof typeof en, string> = {
@@ -383,4 +384,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'notice.to_invoice': 'توجد بضائع لم تُفوتر بعد في {n} من عمليات التسليم.',
 	'notice.to_invoice_late': '{n} تتجاوز عمليات التسليم الموعد النهائي البالغ 14 يومًا لإصدار فاتورة ضريبية (المادة 67(1) من المرسوم القانوني).',
 	'v.exceeds_order': 'أكثر من المتبقي في الطلب للدفعات المقدمة (تُحتسب دفعاته المقدمة الأخرى، ومنها المسودات)',
+	'v.order_currency': 'الدفعة المقدمة تكون بعملة أمر البيع: أعد العملة كما كانت، أو احذف هذه المسودة واطلب الدفعة المقدمة من الأمر',
 };

@@ -1355,6 +1355,23 @@ async fn advances_of_an_order_stay_within_its_value() {
     }
     assert_eq!(nets, [d("50.01"), d("50.00")]);
     assert_eq!(room, [d("100.01"), d("50.00")], "what a preview of the next advance has to stay within");
+
+    // An advance is in its order's currency: USD 1,000 would be AED 3,672.50 on an order of 1,000.
+    let whole = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "description": "Installation", "item_type": "S", "quantity": "1",
+        "unit_code": "C62", "unit_price": "1000", "tax_category": "S" }] });
+    let whole = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(whole)).await);
+    let asked = b.ok("POST", &format!("{base}/sales-orders/{whole}/deposit"), Some(json!({ "amount": "1000" }))).await;
+    let path = format!("{base}/invoices/{}", id(&asked));
+    let mut draft = b.ok("GET", &path, None).await;
+    (draft["currency"], draft["exchange_rate"]) = (json!("USD"), json!("3.6725"));
+    let mut draft = b.ok("PUT", &path, Some(draft)).await;
+    let (status, err) = b.call("POST", &format!("{path}/issue"), None).await;
+    let got = (status, err["fields"]["currency"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("order_currency")), "{err}");
+    (draft["currency"], draft["exchange_rate"]) = (json!("AED"), Value::Null);
+    b.ok("PUT", &path, Some(draft)).await;
+    assert_eq!(dec(&b.ok("POST", &format!("{path}/issue"), None).await["totals"]["tax_exclusive"]), d("1000"));
 }
 
 /// An invoice bills the deliveries that waited for it when it was issued. One recorded afterwards with an earlier date is

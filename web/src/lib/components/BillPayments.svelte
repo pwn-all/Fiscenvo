@@ -211,7 +211,7 @@
 						{#if MONEY.includes(p.method) && Number(p.amount) > 0 && (p.voucher || canWrite())}
 							<button type="button" class="btn sm ghost icon" aria-label={expense.credit_note ? t('vch.receipt') : t('vch.payment')} title={expense.credit_note ? t('vch.receipt') : t('vch.payment')} onclick={() => voucher(p)}><Icon name="receipt" size={16} /></button>
 						{/if}
-						{#if canWrite() && !p.by}
+						{#if canWrite() && !p.by && p.method !== 'marketplace'}
 							<button type="button" class="btn sm ghost icon" aria-label={t('pay.delete')} title={t('pay.delete')} onclick={() => remove(p)}><Icon name="trash" size={16} /></button>
 						{/if}
 					</span>

@@ -717,27 +717,47 @@ pub async fn delivery_events(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(
     Ok(out)
 }
 
-/// The units [`delivery_events`] takes out for each project, as `(note, item, project, units)`: the project of the invoice
-/// line that bills them (`billed`), else of their order's line.
+/// The units [`delivery_events`] takes out for each project, as `(note, item, project, units)`: those an invoice bills
+/// belong to the project of its line, the others (and those of a line without one) to their order's.
 pub(crate) async fn delivered_projects(
     st: &AppState,
     ctx: &CompanyCtx,
-    billed: &HashMap<OrderLine, Uuid>,
+    invoices: &[Stored],
 ) -> AppResult<Vec<(Uuid, Uuid, Option<Uuid>, Decimal)>> {
     let notes: Vec<Note> = load_notes(st, ctx).await?.into_iter().filter(|n| n.status == "delivered").collect();
     if notes.is_empty() {
         return Ok(Vec::new());
     }
     let orders: HashMap<Uuid, Order> = load_orders(st, ctx).await?.into_iter().map(|o| (o.id, o)).collect();
+    let sales: HashMap<Uuid, &Stored> = invoices.iter().map(|s| (s.id, s)).collect();
+    // Per delivered line: the billed units with the project they were billed for.
+    let mut projects: HashMap<(Uuid, u32), Vec<(Option<Uuid>, Decimal)>> = HashMap::new();
+    // An invoice can bill an order line on several of its own, each its own part of the deliveries, in their order.
+    let mut placed: HashMap<(Uuid, OrderLine), Decimal> = HashMap::new();
+    for (sale, b) in billed(&notes, invoices) {
+        let at = placed.entry((sale, b.order_line)).or_default();
+        let mut end = Decimal::ZERO;
+        let line = sales[&sale].doc.input.lines.iter().filter(|l| l.order_line == Some(b.order_line)).find(|l| {
+            end += l.quantity;
+            *at < end
+        });
+        *at += b.quantity;
+        projects.entry((b.note, b.line)).or_default().push((line.and_then(|l| l.project_id), b.quantity));
+    }
     let mut out = Vec::new();
     for n in &notes {
         for (i, l) in n.doc.lines.iter().enumerate() {
             let Some(item) = l.item_id else { continue };
             let key = n.key(i, l);
-            let ordered = || orders.get(&key.id)?.doc.input.lines.get(key.line as usize)?.project_id;
-            let project = billed.get(&key).copied().or_else(ordered);
-            out.extend(l.components.iter().map(|c| (n.id, c.item_id, project, l.quantity * c.quantity)));
-            out.push((n.id, item, project, l.quantity));
+            let ordered = (|| orders.get(&key.id)?.doc.input.lines.get(key.line as usize)?.project_id)();
+            let mut parts = projects.remove(&(n.id, i as u32)).unwrap_or_default();
+            let rest = l.quantity - parts.iter().map(|p| p.1).sum::<Decimal>();
+            parts.push((None, rest));
+            for (project, units) in parts.into_iter().filter(|p| p.1 > Decimal::ZERO) {
+                let project = project.or(ordered);
+                out.extend(l.components.iter().map(|c| (n.id, c.item_id, project, units * c.quantity)));
+                out.push((n.id, item, project, units));
+            }
         }
     }
     Ok(out)
@@ -1053,7 +1073,10 @@ pub async fn check_invoice(
         if order.is_some_and(|o| o.status == "cancelled") {
             return Err(AppError::conflict("order_cancelled", "Its sales order is cancelled: delete this draft"));
         }
-        if let Some(o) = order.filter(|o| o.doc.input.currency == s.doc.input.currency) {
+        if let Some(o) = order {
+            if o.doc.input.currency != s.doc.input.currency {
+                return Err(AppError::field("currency", "order_currency"));
+            }
             let net = |t: &Totals| t.breakdown.iter().map(|b| b.taxable).sum::<Decimal>();
             let others = advanced(&invoices::load_all(st, ctx).await?, o, false, Some(s.id));
             if others + net(&s.doc.totals()) > net(&o.totals()) {

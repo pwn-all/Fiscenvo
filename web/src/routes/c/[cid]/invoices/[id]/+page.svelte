@@ -984,7 +984,7 @@
 													<Icon name="file" size={16} />
 												</a>
 											{/if}
-											{#if canWrite() && !p.online && !p.cheque}
+											{#if canWrite() && !p.online && !p.cheque && p.method !== 'marketplace'}
 												<button class="btn ghost icon sm" aria-label={t('pay.remove')} onclick={() => removePayment(p.id)} disabled={!!busy}>
 													<Icon name="trash" size={16} />
 												</button>

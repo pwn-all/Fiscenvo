@@ -224,7 +224,7 @@ the network keeps the rate its receipt was printed with, for the change given on
 currency, so the drawer agrees with the books; the difference to the day's rate is listed with the sale's other
 differences. Only a rate the till can have had is kept (entered since the last one before the session opened, and dated
 the sale's day or earlier; for a receipt in that currency, the sale's day or the day before): any other is replaced by the
-day's.
+day's. The chosen currency always sells at the rate the settings have now: a new one reprices the cart.
 
 - **A sale in another currency** is an invoice in that currency at that rate, as the engine already allows
   (`currency`, `exchange_rate`). AED catalogue prices are converted to 4 decimals (`40 / 3.6725 = 10.8918`);
@@ -271,6 +271,10 @@ sales. Sync the register before clearing any data.
   one: quantities of at most 4 decimals, 200 lines, a rate published on the day or the day before, the tax-free tag's
   scheme and minimum, and AED 55,000 of cash from nobody named where the company's AML profile looks at cash
   ([COMPLIANCE.md](COMPLIANCE.md)).
+- **Prices of this register only.** The till sells from the catalogue it read for the open session. When that could not be
+  read as the register opened, there is nothing to sell until the network is back; the till asks again by itself.
+- **Always a price.** A quantity can reach a price of the price list in another currency than the sale's. The line then says
+  that the item has no price in the sale's currency, and the sale cannot be paid until the quantity changes.
 - **Stock.** The number on a tile is the server's stock less the sales waiting on the device, also after a reload; once
   they are sent the till reads the stock again.
 - **Another session starts empty**: closing the register clears the cart, its price, customer and tag.

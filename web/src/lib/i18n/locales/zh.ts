@@ -12615,4 +12615,7 @@ export const zh: Record<string, string> = {
   "mkt.fee_recorded": "此费用发票已入账（{date}），无法用本报告支付：其未付金额为 {open}。它已付清、正在等待审批，或未付金额小于平台扣留的金额。",
   "mkt.fee_other_document": "这是另一份编号相同的单据：也将其入账",
   "v.not_posted": "采购获批前无法进行",
+  "pos.no_catalogue": "尚未读取此收银台的价格：网络恢复后即可开始销售。",
+  "err.settlement_payment": "此付款由电商平台结算单记录，并随其保留。请用贷项通知单更正单据。",
+  "v.order_currency": "预付款须使用销售订单的币种：请改回原币种，或删除此草稿并从订单重新申请预付款",
 };

@@ -4870,6 +4870,21 @@ pub(crate) fn check_receipt_date(s: &Stored, day: Date) -> AppResult<()> {
     Ok(())
 }
 
+/// What payment `p` of `s` moved, at its AED value (docs/COMPLIANCE.md "AML").
+pub(crate) fn payment_movement(s: &Stored, p: &Payment) -> crate::aml::Event {
+    crate::aml::Event {
+        contact_id: s.doc.input.customer_id,
+        // The AED threshold, at the rate the money is worth.
+        amount: round2(p.amount * p.rate.unwrap_or_else(|| s.doc.fx())),
+        method: crate::aml::money_method(&p.method),
+        source_kind: "invoice_payment".into(),
+        source_id: p.id,
+        on: v::parse_date(&p.date).unwrap_or_else(today),
+        entity: false,
+        foreign: false,
+    }
+}
+
 /// Checks payment `req` on the version `s` the caller loaded, in place of `replacing` (one an interrupted bank match
 /// left with another amount). Writes nothing.
 pub(crate) async fn check_payment(
@@ -4936,22 +4951,13 @@ pub(crate) async fn check_payment(
         }
     }
     let pid = Uuid::now_v7();
-    let movement = crate::aml::Event {
-        contact_id: s.doc.input.customer_id,
-        // The AED threshold, at the rate the money is worth.
-        amount: round2(req.amount * rate.unwrap_or_else(|| s.doc.fx())),
-        method: crate::aml::money_method(&req.method),
-        source_kind: "invoice_payment".into(),
-        source_id: pid,
-        on: v::parse_date(&req.date).unwrap_or_else(crate::invoices::today),
-        entity: false,
-        foreign: false,
-    };
+    let cash = req.account.as_deref().is_some_and(crate::bank::cash_account);
     s.doc.payments.push(Payment {
         id: pid,
         date: req.date,
         amount: round2(req.amount),
-        method: req.method,
+        // Into a cash float it is cash, whatever it was entered as.
+        method: if cash && crate::aml::money_method(&req.method) != "cash" { "10".into() } else { req.method },
         reference: req.reference,
         online: false,
         provider: None,
@@ -4974,6 +4980,7 @@ pub(crate) async fn check_payment(
         return Err(AppError::field("date", "before_write_off"));
     }
     let stale = crate::payments::retire_stale_link(&mut s);
+    let movement = payment_movement(&s, s.doc.payments.last().expect("just entered"));
     crate::aml::before_save(st, ctx, &movement).await?;
     Ok(NewPayment { s, id: pid, replaced, was_paid, stale, movement })
 }
@@ -5242,6 +5249,7 @@ pub(crate) async fn remove_payment_in(
     if payment.cheque.is_some() {
         return Err(AppError::conflict("cheque_payment", "A cheque of the register is this payment: change it there"));
     }
+    crate::marketplaces::ensure_not_settled(&payment.method, payment.reference.as_deref())?;
     // Moved transfers have no deposit. The sealed bank link owns them, including older matches.
     if payment.deposit.is_some() || (!undo && crate::bank::reconciled_payments(st, ctx).await?.contains(id, payment)) {
         return Err(AppError::conflict("payment_linked", "A bank line reconciled this payment: undo it there"));

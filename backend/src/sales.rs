@@ -3222,6 +3222,7 @@ async fn run_bill(
     } else {
         Some("expected".to_string())
     };
+    b.due_by_terms = approval.as_deref() == Some("expected");
     let e = crate::expenses::insert_row(&mut *tx, ctx, b, day, None, approval, Some(ctx.maker().0)).await?;
     crate::review::consider_in(tx, ctx, "expense", e.id, Some("rule")).await?;
     Ok(e)

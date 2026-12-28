@@ -246,6 +246,8 @@ export function compound(line: string, order: string): string {
 /** The sale's currency and its rate (AED per unit); AED has none. */
 export type SaleCurrency = { code: string; rate?: string };
 export const AED: SaleCurrency = { code: 'AED' };
+/** The chosen currency at the rate of the settings as they are now; AED once they no longer have it. */
+export const saleCurrency = (currencies: PosCurrency[], code: string): SaleCurrency => currencies.find((c) => c.code === code) ?? AED;
 
 /** What `quantity` of an item sells at on `day`, as the server prices it (`pricing::price_for`): the price list's price with
  * the largest quantity reached, on the list's days, else the catalogue's. */
@@ -263,6 +265,9 @@ export function priceIn(item: Pick<PosItem, 'price' | 'currency'>, sale: SaleCur
 	if (item.currency === sale.code) return item.price;
 	return item.currency === 'AED' && sale.rate ? divRound4(item.price, sale.rate) : '';
 }
+
+/** Whether a cart line has a price in the sale's currency for its quantity: a break of the price list can be in another. */
+export const hasPrice = (c: CartLine, sale: SaleCurrency = AED): boolean => priceIn(priceOf(c.item, c.quantity), sale) !== '';
 
 /** `amount × rate` to fils, as the server values foreign cash. */
 export const valueIn = (amount: string, rate: string): string => {

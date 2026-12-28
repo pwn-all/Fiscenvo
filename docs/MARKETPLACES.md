@@ -166,6 +166,10 @@ or has less open than was kept is refused (`409 duplicate`; `fee_document` in th
 that this is another document with the same number (`allow_duplicate`). An invoice received after the settlement is
 refused as a duplicate of the settlement's purchase, as any repeated document is.
 
+**A payment a settlement recorded stays with it**, on a customer's invoice and on the marketplace's bill alike: it cannot be
+removed on its own (`409 settlement_payment`), since the report imported again would not bring it back. Correct the
+document with a credit note.
+
 A **fee credit** reverses the input VAT attributable to the original fee in the period the credit is
 received (VAT Decree-Law Art. 63(2)). Select the original fee expense. A single exact match for that
 marketplace and supplier can be linked automatically. The supplier must agree by TRN where both
@@ -177,7 +181,8 @@ and deducts the amount already reversed by earlier credits. If necessary the cre
 recovery percentage uses up to 12 decimal places so the remaining tax is exact to the fil.
 The original return and expense remain unchanged. While the fee's input VAT is
 [deferred until verified](TAX-FILING.md#deferring-unverified-input-vat), the credit takes back its share in full and as much
-of what is held is no longer deferred: over all returns a fee given back in full recovers nothing, whichever comes first,
+of what is held is no longer deferred. A supplier credit note recorded already that several settlements pay back lowers it
+once, by its whole input VAT; one for several fees, by each fee's part of what they paid back. Over all returns a fee given back in full recovers nothing, whichever comes first,
 the return, the credit or the release.
 
 A report without any VAT on its fees gets a warning: the expense is then *out of scope*,

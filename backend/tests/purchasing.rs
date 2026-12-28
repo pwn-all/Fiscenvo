@@ -2736,6 +2736,30 @@ async fn a_bill_out_of_the_books_leaves_its_order() {
     assert_eq!(stock_accounts(&mut ceo, &base).await, closed);
 }
 
+/// A bill restored while the visit that repairs its order waits for it keeps its 100 ordered units.
+#[tokio::test]
+async fn a_repair_leaves_a_bill_restored_meanwhile() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut ceo, base, _) = company(&app, &inbox, "repairrace").await;
+    let (po, _) = received(&mut ceo, &base).await;
+    let bill = json!({ "date": "2026-11-10", "document_number": "B-1" });
+    let bill = ceo.ok("POST", &format!("{po}/bill"), Some(bill)).await["expense"]["id"].as_str().unwrap().to_string();
+    // As an earlier version left it: in the trash, and still on its order.
+    let trash = "UPDATE expenses SET deleted_at = now() WHERE id = $1::uuid";
+    sqlx::query(trash).bind(&bill).execute(&db).await.unwrap();
+    let mut hold = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
+    let restore = "UPDATE expenses SET deleted_at = NULL WHERE id = $1::uuid";
+    sqlx::query(restore).bind(&bill).execute(&mut *hold).await.unwrap();
+    let (mut visitor, run) = (ceo.clone(), format!("{base}/automation/run"));
+    let visit = tokio::spawn(async move { visitor.ok("POST", &run, None).await });
+    common::wait_behind(&db, holder, 1).await;
+    hold.commit().await.unwrap();
+    assert_eq!(visit.await.unwrap()["repaired"]["purchase_orders"], 0);
+    let order = ceo.ok("GET", &po, None).await;
+    assert_eq!((order["status"].as_str(), num(&order["lines"][0]["billed"])), (Some("billed"), 100.into()));
+}
+
 /// A rejected bill bills nothing of its order; submitted again or approved after all it does, unless another one took its
 /// place.
 #[tokio::test]

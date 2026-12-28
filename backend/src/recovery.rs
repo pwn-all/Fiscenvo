@@ -2161,6 +2161,7 @@ mod tests {
             rc_goods_type: None,
             gtin: None,
             project_id: None,
+            project_work: false,
             asset_id: None,
             would_be_taxable: false,
             summary: false,

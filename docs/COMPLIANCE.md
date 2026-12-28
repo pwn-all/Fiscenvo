@@ -373,7 +373,9 @@ Optional (`backend/src/aml.rs`): `none` until an owner or admin chooses `dpms` (
 the rate the money was worth (the payment's rate, else the document's). AED 55,000 is the threshold (MoE Circular
 08/AML/2021, Circular 05/2022, Cabinet Resolution 134/2025 Art. 3); 54,999 is under it. A card never counts; a cheque
 counts as cash. The means of an invoice's payment count by their code (10 cash, 20 and 21 cheque, 30 credit transfer, 48, 54
-and 55 card), and a payment recorded by matching a bank line or a cash float's entry counts as one entered by hand. A dealer counts cash from individuals, and cash or a wire from businesses; a broker counts cash and the
+and 55 card), and a payment recorded by matching a bank line or a cash float's entry counts as one entered by hand: at a cash float it is cash, on the
+float's day, and needs the customer's identification, also when a receipt recorded before is moved there. A purchase
+counts on the day it was paid. A dealer counts cash from individuals, and cash or a wire from businesses; a broker counts cash and the
 virtual-asset part of a property deal (the deal's `property_cash` and `property_virtual_asset`, in AED).
 
 A sale (an invoice payment, a point-of-sale sale, a broker's deal) of AED 55,000 or more is refused until the
