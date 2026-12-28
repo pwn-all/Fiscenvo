@@ -5008,11 +5008,13 @@ pub(crate) async fn check_payment(
         }
     }
     let pid = Uuid::now_v7();
+    let cash = req.account.as_deref().is_some_and(crate::bank::cash_account);
     let payment = Payment {
         id: pid,
         date: req.date,
         amount: round2(req.amount),
-        method: req.method,
+        // Into a cash float it is cash, whatever it was entered as.
+        method: if cash && crate::aml::money_method(&req.method) != "cash" { "10".into() } else { req.method },
         reference: req.reference,
         online: false,
         provider: None,
@@ -5319,6 +5321,7 @@ pub(crate) async fn remove_payment_in(
     if payment.cheque.is_some() {
         return Err(AppError::conflict("cheque_payment", "A cheque of the register is this payment: change it there"));
     }
+    crate::marketplaces::ensure_not_settled(&payment.method, payment.reference.as_deref())?;
     // Moved transfers have no deposit. The sealed bank link owns them, including older matches.
     if payment.deposit.is_some() || (!undo && crate::bank::reconciled_payments(st, ctx).await?.contains(id, payment)) {
         return Err(AppError::conflict("payment_linked", "A bank line reconciled this payment: undo it there"));

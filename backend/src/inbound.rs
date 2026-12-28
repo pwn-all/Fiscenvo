@@ -524,27 +524,45 @@ pub struct TaxBaseGap {
     pub lines: Decimal,
 }
 
+/// The VAT category and rate of a line or charge: what it leaves out is that of the only row of the document's VAT
+/// breakdown it can belong to. With several it stays open (`tax_base_gaps`).
+fn vat_of(p: &Parsed, category: Option<&str>, percent: Option<Decimal>) -> (Option<String>, Option<Decimal>) {
+    if category.is_some() && percent.is_some() {
+        return (category.map(str::to_string), percent);
+    }
+    let fits = |t: &&TaxLine| {
+        category.is_none_or(|c| c == t.category) && percent.is_none_or(|r| t.percent.is_none_or(|x| x == r))
+    };
+    let mut rows = p.taxes.iter().filter(fits).map(|t| (t.category.as_str(), t.percent));
+    let only = rows.next().filter(|first| rows.all(|t| t == *first));
+    let named = only.map(|t| t.0).filter(|c| !c.is_empty());
+    (category.or(named).map(str::to_string), percent.or(only.and_then(|t| t.1)))
+}
+
 /// Reconciles the VAT breakdown with the lines, category by category: swapped bases can add up in every total, yet the VAT
-/// would be booked on the wrong lines. The rate counts where every amount of the category states one: reverse charge and
-/// the margin scheme state a rate that is not charged. Without a category somewhere, only the whole can be compared.
+/// would be booked on the wrong lines. The rate counts where the breakdown states one for every amount of the category:
+/// reverse charge and the margin scheme state a rate that is not charged. A line whose category or rate stays open
+/// (`vat_of`) is a gap of its own. A breakdown without categories can only be compared as a whole.
 pub fn tax_base_gaps(p: &Parsed) -> Vec<TaxBaseGap> {
     if p.taxes.is_empty() {
         return Vec::new();
     }
-    let lines = p.lines.iter().map(|l| (l.tax_category.as_deref(), l.tax_percent, l.net));
+    let of = |category: Option<&str>, percent, net| {
+        let (category, percent) = vat_of(p, category, percent);
+        (category.unwrap_or_else(|| "?".into()), percent, net)
+    };
+    let lines = p.lines.iter().map(|l| of(l.tax_category.as_deref(), l.tax_percent, l.net));
     let adjustments = p
         .allowance_charges
         .iter()
-        .map(|a| (a.tax_category.as_deref(), a.tax_percent, if a.charge { a.amount } else { -a.amount }));
+        .map(|a| of(a.tax_category.as_deref(), a.tax_percent, if a.charge { a.amount } else { -a.amount }));
     let priced: Vec<_> = lines.chain(adjustments).collect();
-    let stated: Vec<_> =
-        p.taxes.iter().map(|t| (Some(t.category.as_str()).filter(|c| !c.is_empty()), t.percent, t.taxable)).collect();
-    let all = || priced.iter().chain(&stated);
-    let named = all().all(|x| x.0.is_some());
-    let key = |x: &(Option<&str>, Option<Decimal>, Decimal)| {
-        let category = x.0.filter(|_| named).unwrap_or_default();
-        let rated = named && !matches!(category, "AE" | "N") && all().all(|y| y.0 != x.0 || y.1.is_some());
-        (category.to_string(), x.1.filter(|_| rated).map(|r| r.normalize()))
+    let stated: Vec<_> = p.taxes.iter().map(|t| (t.category.clone(), t.percent, t.taxable)).collect();
+    let named = stated.iter().all(|x| !x.0.is_empty());
+    let key = |x: &(String, Option<Decimal>, Decimal)| {
+        let rated = !matches!(x.0.as_str(), "AE" | "N") && stated.iter().all(|y| y.0 != x.0 || y.1.is_some());
+        let category = if named { x.0.clone() } else { String::new() };
+        (category, x.1.filter(|_| named && rated).map(|r| r.normalize()))
     };
     let mut sums: std::collections::BTreeMap<_, (Decimal, Decimal)> = std::collections::BTreeMap::new();
     for x in &stated {
@@ -795,15 +813,18 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
         .lines
         .iter()
         .enumerate()
-        .map(|(i, l)| Part {
-            category: category_of(&l.description),
-            description: Some(l.description.trim())
-                .filter(|d| !d.is_empty())
-                .map_or(format!("Line {}", i + 1), str::to_string),
-            net: round2(l.net),
-            cat: l.tax_category.clone(),
-            percent: l.tax_percent,
-            rounding: false,
+        .map(|(i, l)| {
+            let (cat, percent) = vat_of(p, l.tax_category.as_deref(), l.tax_percent);
+            Part {
+                category: category_of(&l.description),
+                description: Some(l.description.trim())
+                    .filter(|d| !d.is_empty())
+                    .map_or(format!("Line {}", i + 1), str::to_string),
+                net: round2(l.net),
+                cat,
+                percent,
+                rounding: false,
+            }
         })
         .collect();
     let mut sources: Vec<_> = (0..p.lines.len()).collect();
@@ -817,22 +838,20 @@ fn purchase_parts(p: &Parsed) -> (Vec<Part>, Vec<usize>) {
         for a in &p.allowance_charges {
             let description = a.reason.clone().unwrap_or_else(|| if a.charge { "Charge" } else { "Allowance" }.into());
             let total = round2(if a.charge { a.amount } else { -a.amount });
+            let (cat, percent) = vat_of(p, a.tax_category.as_deref(), a.tax_percent);
             if a.charge && total > Decimal::ZERO {
                 sources.push(parts.len());
             }
-            let weights = bases
-                .get(&(a.tax_category.clone(), a.tax_percent))
-                .into_iter()
-                .flatten()
-                .filter(|(_, net)| **net > Decimal::ZERO);
+            let weights =
+                bases.get(&(cat.clone(), percent)).into_iter().flatten().filter(|(_, net)| **net > Decimal::ZERO);
             let whole: Decimal = weights.clone().map(|(_, net)| *net).sum();
             let mut add = |category, net| {
                 parts.push(Part {
                     category,
                     description: description.clone(),
                     net,
-                    cat: a.tax_category.clone(),
-                    percent: a.tax_percent,
+                    cat: cat.clone(),
+                    percent,
                     rounding: false,
                 })
             };
@@ -3039,9 +3058,12 @@ mod tests {
         );
         let AppError::Api { message, .. } = blocking_error(&p, &p.checks) else { panic!() };
         assert!(message.contains("900.00 in category S at 5%, the lines and charges come to 100.00"), "{message}");
-        // A line without its category: only the whole is compared, and it adds up. Without a breakdown nothing is.
+        // A line without its category and rate could be of either row. Without a breakdown nothing is compared.
         let mut unnamed = p.clone();
-        unnamed.lines[0].tax_category = None;
+        (unnamed.lines[0].tax_category, unnamed.lines[0].tax_percent) = (None, None);
+        assert_eq!(tax_base_gaps(&unnamed)[0].category, "?");
+        // A breakdown without categories is compared as a whole, and it adds up.
+        unnamed.taxes[0].category.clear();
         assert_eq!(tax_base_gaps(&unnamed), []);
         unnamed.taxes.clear();
         assert_eq!(tax_base_gaps(&unnamed), []);
@@ -3051,6 +3073,30 @@ mod tests {
         assert_eq!(tax_base_gaps(&same), []);
         same.lines[0].net = dec("100.02");
         assert_eq!(tax_base_gaps(&same)[0].lines, dec("100.02"));
+    }
+
+    /// Office supplies of 100 and a passenger car of 900 (blocked: Executive Regulation Art. 53) at 5% carry 5 and 45 of
+    /// VAT, also when the car's line leaves its rate, or its category too, to the breakdown: 5 is recovered.
+    #[test]
+    fn a_line_without_its_rate_takes_the_only_one_of_the_breakdown() {
+        let mut p = parse_ubl(&invoice_of(&[("100.00", "S", "5"), ("900.00", "S", "5")], "")).unwrap();
+        (p.lines[0].description, p.lines[1].description) = ("Office supplies".into(), "Passenger vehicle".into());
+        let vat = |p: &Parsed| {
+            let bill = expense_from(p, None, None, None, None);
+            let parts: Vec<_> = bill.parts().iter().map(|l| l.vat_amount).collect();
+            (parts, bill.totals().recoverable_vat_aed)
+        };
+        let right = (vec![dec("5.00"), dec("45.00")], dec("5.00"));
+        p.lines[1].tax_percent = None;
+        assert_eq!((tax_base_gaps(&p), vat(&p)), (vec![], right.clone()));
+        p.lines[1].tax_category = None;
+        assert_eq!((tax_base_gaps(&p), vat(&p)), (vec![], right));
+        // Two rows of its category: not for the app to choose. A zero rate there takes 900 off the taxed row.
+        let mut p =
+            parse_ubl(&invoice_of(&[("100.00", "S", "5"), ("900.00", "S", "5"), ("50.00", "S", "0")], "")).unwrap();
+        p.lines[1].tax_percent = None;
+        let gaps: Vec<_> = tax_base_gaps(&p).into_iter().map(|g| (g.percent, g.stated, g.lines)).collect();
+        assert_eq!(gaps, [(None, dec("0"), dec("900.00")), (Some(dec("5")), dec("1000.00"), dec("100.00"))]);
     }
 
     #[test]

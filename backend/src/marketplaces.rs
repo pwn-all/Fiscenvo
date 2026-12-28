@@ -1041,12 +1041,23 @@ fn fee_recorded(e: &expenses::StoredExpense) -> AppError {
     )
 }
 
-/// The fee credits that lower what is still deferred of the fee they correct (`Step::undefers`): the fee and the credit,
-/// for `filings::deferrals`.
-pub(crate) async fn fee_credits(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid)>> {
+/// The fee credits that lower what is still deferred of the fee they correct (`Step::undefers`): the fee, the credit and
+/// the fee's part of it, for `filings::deferrals`. One credit note paid by several settlements counts once.
+pub(crate) async fn fee_credits(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Uuid, Uuid, Decimal)>> {
     let all = load_all(st, ctx).await?;
     let steps = all.iter().flat_map(|s| &s.data.steps).filter(|x| x.undefers);
-    Ok(steps.filter_map(|x| Some((x.original?, x.id?))).collect())
+    Ok(credit_shares(steps.filter_map(|x| Some((x.original?, x.id?, x.vat)))))
+}
+
+/// Each credit document once per fee, with the part of its VAT the settlements took back of that fee.
+fn credit_shares(steps: impl Iterator<Item = (Uuid, Uuid, Decimal)>) -> Vec<(Uuid, Uuid, Decimal)> {
+    let (mut taken, mut whole) = (BTreeMap::new(), BTreeMap::new());
+    for (fee, credit, vat) in steps {
+        *taken.entry((fee, credit)).or_insert(Decimal::ZERO) += vat;
+        *whole.entry(credit).or_insert(Decimal::ZERO) += vat;
+    }
+    let share = |credit, vat: Decimal| vat.checked_div(whole[&credit]).unwrap_or_default();
+    taken.into_iter().map(|((fee, credit), vat)| (fee, credit, share(credit, vat))).collect()
 }
 
 /// Match only this marketplace's original charges. Earlier credits and interrupted imports reserve
@@ -1214,6 +1225,19 @@ fn payment_reference(s: &Settlement, id: Uuid) -> String {
         r.chars().take(60).collect::<String>(),
         &short[short.len() - 8..]
     )
+}
+
+/// `409` for a payment an import recorded (`payment_reference`): the settlement is booked with it, and importing the report
+/// again would not bring it back.
+pub(crate) fn ensure_not_settled(method: &str, reference: Option<&str>) -> AppResult<()> {
+    let named = reference.and_then(|r| r.rsplit_once(" #")).filter(|(r, _)| r.contains(" settlement "));
+    if method == METHOD && named.is_some_and(|(_, id)| id.len() == 8 && id.bytes().all(|b| b.is_ascii_hexdigit())) {
+        return Err(AppError::conflict(
+            "settlement_payment",
+            "A marketplace settlement recorded this payment and keeps it: correct the document with a credit note",
+        ));
+    }
+    Ok(())
 }
 
 /// `net`: what its line charges before VAT.
@@ -1922,6 +1946,28 @@ mod tests {
         assert_eq!(seen, [(d("105"), ids[0], 0), (d("315"), ids[1], 1)]);
         assert_eq!(rooms.map(|r| r.left.0), [d("0"), d("0"), d("100")]);
         assert!(refund_notes(&mut [room("DXB", "200", "10")], "2027-01-30", d("50"), true).is_empty(), "sold later");
+    }
+
+    #[test]
+    fn a_settlement_keeps_its_payments() {
+        let s = Settlement { marketplace: "noon".into(), reference: Some("W #1".into()), ..Default::default() };
+        let ours = payment_reference(&s, Uuid::from_u128(0x1234));
+        assert!(ensure_not_settled(METHOD, Some(&ours)).is_err(), "{ours}");
+        for (method, reference) in [(METHOD, None), (METHOD, Some("Order #12345678")), ("30", Some(ours.as_str()))] {
+            assert!(ensure_not_settled(method, reference).is_ok(), "{method} {reference:?}");
+        }
+    }
+
+    #[test]
+    fn a_fee_credit_paid_twice_counts_once() {
+        let [fee, other, credit, second] = [1, 2, 3, 4].map(Uuid::from_u128);
+        let shares = |steps: &[(Uuid, Uuid, &str)]| credit_shares(steps.iter().map(|x| (x.0, x.1, d(x.2))));
+        assert_eq!(shares(&[(fee, credit, "200"), (fee, credit, "200")]), [(fee, credit, d("1"))]);
+        // One credit note for two fees, and another one: 100 and 300 of 400.
+        assert_eq!(
+            shares(&[(fee, credit, "100"), (other, credit, "300"), (fee, second, "50")]),
+            [(fee, credit, d("0.25")), (fee, second, d("1")), (other, credit, d("0.75"))]
+        );
     }
 
     #[test]

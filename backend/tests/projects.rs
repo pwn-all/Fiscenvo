@@ -845,3 +845,45 @@ async fn goods_from_stock_cost_the_project() {
     ceo.ok("POST", &format!("{base}/invoices/{}/issue", bill.as_str().unwrap()), None).await;
     assert_eq!(sum(&mut ceo).await, is([1450, 500, 450, 500]));
 }
+
+/// Ten tiles at 40 ordered for project A. Four are delivered and invoiced at 50 to project B: they cost B 160 of its 200.
+/// The six delivered afterwards and not invoiced cost A 240, as everything delivered did before the invoice.
+#[tokio::test]
+async fn delivered_goods_belong_to_the_project_of_the_invoice_that_bills_them() {
+    let Some((_, _db, mut ceo, base, customer)) = setup().await else { return };
+    let a = hourly(&mut ceo, &base, &customer, "Bathroom", "200").await;
+    let b = hourly(&mut ceo, &base, &customer, "Kitchen", "200").await;
+    let costs = async |ceo: &mut Browser| {
+        let mut out = Vec::new();
+        for p in [&a, &b] {
+            let f = ceo.ok("GET", &format!("{base}/projects/{p}"), None).await["figures"].clone();
+            out.push((dec(&f["stock_cost"]), dec(&f["margin"])));
+        }
+        out
+    };
+    let is = |x: [(i64, i64); 2]| x.map(|(cost, margin)| (cost.into(), margin.into())).to_vec();
+    let item = json!({ "name": "Tiles", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "690721",
+                       "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await["id"].clone();
+    let receipt = json!({ "kind": "receipt", "date": "2026-10-01", "quantity": "100", "unit_cost": "40" });
+    ceo.ok("POST", &format!("{base}/items/{}/movements", item.as_str().unwrap()), Some(receipt)).await;
+    let order = json!({ "customer_id": customer, "issue_date": fiscenvo::invoices::today().to_string(), "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000",
+        "lines": [{ "project_id": a, "item_id": item, "description": "Tiles", "item_type": "G", "hs_code": "690721",
+                    "quantity": "10", "unit_code": "H87", "unit_price": "50", "tax_category": "S" }] });
+    let order = ceo.ok("POST", &format!("{base}/sales-orders"), Some(order)).await["id"].clone();
+    let order = format!("{base}/sales-orders/{}", order.as_str().unwrap());
+    ceo.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let deliver = |quantity: &str| Some(json!({ "deliver": true, "lines": [{ "line": 0, "quantity": quantity }] }));
+    ceo.ok("POST", &format!("{order}/deliver"), deliver("4")).await;
+    assert_eq!(costs(&mut ceo).await, is([(160, -160), (0, 0)]));
+    let bill = ceo.ok("POST", &format!("{order}/invoice"), None).await["invoice_id"].clone();
+    let bill = format!("{base}/invoices/{}", bill.as_str().unwrap());
+    let mut draft = ceo.ok("GET", &bill, None).await;
+    draft["lines"][0]["project_id"] = json!(b);
+    ceo.ok("PUT", &bill, Some(draft)).await;
+    ceo.ok("POST", &format!("{bill}/issue"), None).await;
+    assert_eq!(costs(&mut ceo).await, is([(0, 0), (160, 40)]));
+    ceo.ok("POST", &format!("{order}/deliver"), deliver("6")).await;
+    assert_eq!(costs(&mut ceo).await, is([(240, -240), (160, 40)]));
+}

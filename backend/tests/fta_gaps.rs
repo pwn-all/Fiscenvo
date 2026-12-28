@@ -3779,7 +3779,7 @@ async fn a_marketplace_fee_given_back_is_no_longer_deferred() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
     let (import, settings) = (format!("{base}/marketplaces/import"), format!("{base}/tax-settings"));
     let [first, second] = [&q, &next].map(|start| format!("{base}/filings/vat/{start}"));
-    b.ok("POST", &format!("{base}/suppliers"), Some(echo)).await;
+    b.ok("POST", &format!("{base}/suppliers"), Some(echo.clone())).await;
     b.ok("PUT", &settings, Some(calendar(true))).await;
     let done = b.ok("POST", &import, Some(fees("F-1", day(&q, "05"), "-20000", "-1000", Some("MF-1"), None))).await;
     let fee = document(&done);
@@ -3796,6 +3796,27 @@ async fn a_marketplace_fee_given_back_is_no_longer_deferred() {
     assert_eq!(box9(&r), is("0.00", "600.00"), "{}", r["vat"]["input_vat"]);
     assert_eq!(balance(&mut b, &base, &next_end, "1310").await, "0.00");
     assert_eq!(balance(&mut b, &base, &next_end, "1300").await, "600.00");
+
+    // The supplier's credit note of 8,000 + 400 is recorded already and two settlements pay it back, 4,000 + 200 each: it
+    // takes 400 off what is held once, 600 of the 1,000 stay.
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let (import, first) = (format!("{base}/marketplaces/import"), format!("{base}/filings/vat/{q}"));
+    b.ok("POST", &format!("{base}/suppliers"), Some(echo)).await;
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar(true))).await;
+    let done = b.ok("POST", &import, Some(fees("F-1", day(&q, "05"), "-20000", "-1000", Some("MF-1"), None))).await;
+    let fee = document(&done);
+    let note = json!({ "date": day(&q, "20"), "due_date": day(&q, "20"), "supplier_name": "Echo Trading",
+                       "supplier_trn": "100000000005003", "document_number": "MC-1", "original_document": "MF-1",
+                       "description": "Fees given back", "category": "other", "currency": "AED", "net_amount": "8000",
+                       "vat_amount": "400", "treatment": "standard", "credit_note": true });
+    let note = b.ok("POST", &format!("{base}/expenses"), Some(note)).await["id"].as_str().unwrap().to_string();
+    for (reference, on) in [("F-2", "21"), ("F-3", "25")] {
+        let part = fees(reference, day(&q, on), "4000", "200", Some("MC-1"), Some(&fee));
+        assert_eq!(document(&b.ok("POST", &import, Some(part)).await), note);
+        let r = b.ok("GET", &first, None).await;
+        assert_eq!(box9(&r), is("600.00", "-600.00"), "{reference}: {}", r["vat"]["input_vat"]);
+        assert_eq!(balance(&mut b, &base, &q_end, "1310").await, "600.00", "{reference}");
+    }
 }
 
 /// A row of a purchase file says what a person can type on the form: the checks that let input tax be deducted, a write-off

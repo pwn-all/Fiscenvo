@@ -13253,4 +13253,7 @@ export const es: Record<string, string> = {
   "ob.due_by_terms": "{n} facturas de proveedor no tienen vencimiento en el archivo: vencen {days} días después de su fecha, según las condiciones de pago de su empresa. Si un proveedor le da otras condiciones, introdúzcalas en su ficha y compruebe de nuevo, porque el IVA soportado se devuelve seis meses después del vencimiento.",
   "mig.problem.bill_due_by_terms": "{n} facturas de proveedor no tienen vencimiento ni condiciones de pago en la aplicación anterior: vencen {days} días después de su fecha, según las condiciones de pago de su empresa. Si un proveedor le da otras condiciones, introdúzcalas en su ficha y compruebe de nuevo, porque el IVA soportado se devuelve seis meses después del vencimiento.",
   "err.reverse_charge_books_closed": "Sus libros están cerrados en la fecha de suministro, pero la declaración del IVA de esa fecha aún no se ha presentado. El IVA que usted mismo liquida por esta compra corresponde a esa declaración: retrase la fecha de cierre de los libros a un día anterior a la de suministro, registre la compra y vuelva a cerrar los libros.",
+  "pos.no_catalogue": "Aún no se han leído los precios de esta caja: la venta empezará cuando vuelva la red.",
+  "err.settlement_payment": "Este pago lo registró una liquidación del marketplace y permanece con ella. Corrija el documento con una nota de crédito.",
+  "v.order_currency": "Un anticipo se emite en la moneda de su pedido de venta: restablézcala, o elimine este borrador y solicite el anticipo desde el pedido",
 };

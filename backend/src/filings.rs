@@ -1510,12 +1510,12 @@ async fn deferrals_with(
     if !out.is_empty() {
         // Either may have been corrected since by a copy of it (`expenses::reverse`).
         let now = |id: Uuid| purchases.iter().find(|e| e.id == id || e.data.corrects == Some(id));
-        for (fee, credit) in crate::marketplaces::fee_credits(st, ctx).await? {
+        for (fee, credit, share) in crate::marketplaces::fee_credits(st, ctx).await? {
             if let Some((fee, credit)) = now(fee).zip(now(credit))
                 && let Some(w) = out.get_mut(&fee.id)
                 && let Some(day) = credit.data.tax_point()
             {
-                w.credits.push((day, -credit.data.totals().recoverable_vat_aed));
+                w.credits.push((day, -credit.data.totals().recoverable_vat_aed * share));
             }
         }
     }

@@ -1012,6 +1012,14 @@ async fn a_marketplace_fee_invoice_is_one_purchase() {
     let paid = ceo.ok("GET", &format!("{base}/expenses/{}", bill.as_str().unwrap()), None).await;
     let methods: Vec<_> = paid["payments"].as_array().unwrap().iter().map(|p| p["method"].clone()).collect();
     assert_eq!((methods, num(&paid["open_balance"])), (vec![json!("marketplace"); 2], Decimal::ZERO));
+    // A payment stays with its settlement: taken off alone, the report imported again would not bring it back.
+    let payment =
+        format!("{base}/expenses/{}/payments/{}", bill.as_str().unwrap(), paid["payments"][0]["id"].as_str().unwrap());
+    let (status, err) = ceo.call("DELETE", &payment, None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("settlement_payment")), "{err}");
+    let again = ceo.ok("POST", &import, Some(fees("W-1", "GP-2026-0412", "-600", "-30"))).await;
+    assert_eq!(again["duplicate"], true);
+    assert_eq!(books(&mut ceo, &base).await, once);
     let more = fees("W-3", "GP-2026-0412", "-100", "-5");
     let (status, err) = ceo.call("POST", &import, Some(more.clone())).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("duplicate")), "{err}");

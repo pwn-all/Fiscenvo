@@ -45,6 +45,8 @@ A bank corrects a line it sent before with a new one that names it (`CORRECTFITI
   The line's earlier version stays in its history. The preview marks these lines (`correction`), and the result counts
   them (`corrected`). A correction may name a line of its own file.
 - Each counts once: the same file again changes nothing, nor does the original line or the replacement sent again.
+- A line imported before without the bank's ID (from its CSV file) takes the ID of the OFX line recognised as the same, so
+  a later correction finds it.
 - The line must not be reconciled: a matched or categorised one refuses the file with that line (`409
   correction_reconciled`), before anything is imported. Undo it and import the file again. A replacement of a line the
   account does not have is refused too (`409 correction_unknown`): import the statement with the line first. A day
@@ -272,7 +274,10 @@ journal, or comes as a top-up.
 - **Matched to a float**: what a float's entry pays or receives is cash. A purchase typed as paid otherwise becomes paid in
   cash from the float when it is matched, with the cash limit of its input tax (a purchase of 120,000 + 6,000 recovers
   nothing), as if it had been entered on the float; its return must be open (`409 period_locked`). A bill's payment and an
-  invoice's receipt are recorded in cash. Undoing the match puts the purchase back. A cheque never clears into a float.
+  invoice's receipt are recorded in cash, and so is a receipt recorded before as a transfer or a card that the match moves
+  to the float. Undoing the match puts the purchase or the receipt back. A cheque never clears into a float.
+- **Typed into or out of a float**: a payment of an invoice or a bill whose account is a float (or 1000 cash) is in cash,
+  whatever method it is sent with.
 - **Cash count** (`POST /accounts/:id/count { date, counted }`, floats only): the books' balance on the date against
   what was counted; a difference is posted over or short to 7350 Cash over and short by an entry on the float (1,480
   counted against 1,500 in the books posts 20 short). Counting again posts nothing more.

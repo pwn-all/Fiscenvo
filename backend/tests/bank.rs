@@ -4246,3 +4246,118 @@ async fn ofx_corrections_change_the_line_they_name() {
     let (status, err) = b.call("POST", &path, Some(stray)).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("correction_unknown")), "{err}");
 }
+
+/// A receipt recorded as a transfer and then matched to what a float took is cash, as the same money matched to the invoice:
+/// AED 63,000 from an individual nobody identified is refused, and 1,050 is a cash movement of the float's day until the
+/// match is undone.
+#[tokio::test]
+async fn a_receipt_moved_into_a_float_is_cash() {
+    let Some((db, mut b, base, _, _)) = bank_fixture("float-moved").await else { return };
+    b.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": "2026-12-01" }))).await;
+    let float = b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Till", "kind": "cash" }))).await;
+    let entries = format!("{base}/bank/accounts/{}/entries", float["id"].as_str().unwrap());
+    let buyer = json!({ "kind": "individual", "name": "Huda",
+                        "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = b.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    // The match of a transfer of 3 December to the float's line of the 5th.
+    let moved = async |b: &mut Browser, net: &str, amount: &str| {
+        let inv = sale(b, &base, &buyer, "2026-12-01", net).await;
+        let url = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+        let paid = json!({ "date": "2026-12-03", "amount": amount, "method": "30" });
+        let paid = b.ok("POST", &format!("{url}/payments"), Some(paid)).await["payments"][0].clone();
+        let line = json!({ "date": "2026-12-05", "amount": amount, "description": "Cash" });
+        let line = b.ok("POST", &entries, Some(line)).await;
+        let line = format!("{base}/bank/transactions/{}", line["id"].as_str().unwrap());
+        let link = json!({ "links": [{ "kind": "payment", "id": inv["id"], "payment_id": paid["id"] }] });
+        let result = b.call("POST", &format!("{line}/match"), Some(link)).await;
+        (url, line, paid["id"].as_str().unwrap().to_string(), result)
+    };
+    let how = async |b: &mut Browser, url: &str| {
+        let p = b.ok("GET", url, None).await["payments"][0].clone();
+        ["method", "account", "date"].map(|k| p[k].as_str().unwrap_or_default().to_string())
+    };
+    let seen = async |id: &str| -> Vec<(String, String)> {
+        let events = "SELECT method, occurred_on::text FROM aml_events WHERE source_id = $1::uuid";
+        sqlx::query_as(events).bind(id).fetch_all(&db).await.unwrap()
+    };
+    let (url, _, _, (status, err)) = moved(&mut b, "60000", "63000").await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("cdd_required")), "{err}");
+    assert_eq!(how(&mut b, &url).await, ["30", "", "2026-12-03"]);
+
+    let (url, line, id, (status, err)) = moved(&mut b, "1000", "1050").await;
+    assert_eq!(status, StatusCode::OK, "{err}");
+    assert_eq!(how(&mut b, &url).await, ["10", "1001", "2026-12-05"]);
+    assert_eq!(seen(&id).await, [("cash".to_string(), "2026-12-05".to_string())]);
+    b.ok("POST", &format!("{line}/reset"), None).await;
+    assert_eq!(how(&mut b, &url).await, ["30", "", "2026-12-03"]);
+    assert!(seen(&id).await.is_empty(), "a transfer from an individual does not count");
+    // Entered into the float by hand, it is cash too.
+    let more = sale(&mut b, &base, &buyer, "2026-12-01", "1000").await;
+    let payments = format!("{base}/invoices/{}/payments", more["id"].as_str().unwrap());
+    let typed = json!({ "date": "2026-12-05", "amount": "1050", "method": "30", "account": "1001" });
+    let typed = b.ok("POST", &payments, Some(typed)).await["payments"][0].clone();
+    assert_eq!(typed["method"], "10");
+    assert_eq!(seen(typed["id"].as_str().unwrap()).await.len(), 1);
+}
+
+/// What a float pays a supplier is cash for the limit of its input tax and for the dealer's records alike, on the day it
+/// was paid: a bill of 120,000 + 6,000 paid from it without a word on how, and a purchase dated before the profile was
+/// turned on that the float paid after.
+#[tokio::test]
+async fn what_a_float_pays_is_recorded_as_cash_on_its_day() {
+    let Some((_, mut b, base, _, _)) = bank_fixture("float-pays").await else { return };
+    b.ok("PUT", &format!("{base}/aml/settings"), Some(json!({ "profile": "dpms", "enabled_on": "2026-12-15" }))).await;
+    let float = b.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Till", "kind": "cash" }))).await;
+    let cases = async |b: &mut Browser| b.ok("GET", &format!("{base}/aml/cases"), None).await.as_array().unwrap().len();
+    let entry = json!({ "date": "2026-12-20", "amount": "-55000", "description": "Scrap gold" });
+    let entries = format!("{base}/bank/accounts/{}/entries", float["id"].as_str().unwrap());
+    let line = b.ok("POST", &entries, Some(entry)).await["id"].as_str().unwrap().to_string();
+    let bought = json!({ "date": "2026-12-10", "supplier_name": "Scrap Souk", "description": "Scrap gold", "category": "cost_of_sales",
+                         "currency": "AED", "net_amount": "55000", "vat_amount": "0", "treatment": "out_of_scope" });
+    b.ok("POST", &format!("{base}/bank/transactions/{line}/expense"), Some(bought)).await;
+    assert_eq!(cases(&mut b).await, 1);
+
+    let bill = json!({ "date": "2027-01-10", "due_date": "2027-02-10", "supplier_name": "Gold Refinery", "description": "Bars",
+                       "supplier_trn": "100222333444003", "document_number": "GR-1", "category": "cost_of_sales", "currency": "AED",
+                       "net_amount": "120000", "vat_amount": "6000", "treatment": "standard" });
+    let bill = b.ok("POST", &format!("{base}/expenses"), Some(bill)).await["id"].as_str().unwrap().to_string();
+    let paid = json!({ "date": "2027-01-20", "amount": "126000", "account": "1001" });
+    let paid = b.ok("POST", &format!("{base}/expenses/{bill}/payments"), Some(paid)).await;
+    assert_eq!((&paid["payments"][0]["method"], &paid["cash_blocked"]), (&json!("cash"), &json!(true)), "{paid}");
+    assert_eq!(paid["totals"]["recoverable_vat_aed"], "0.00");
+    assert_eq!(cases(&mut b).await, 2);
+}
+
+/// Lines of -100 and -40 imported from a CSV file, then the bank's OFX file of the same days, which adds nothing. Later files
+/// delete the first by its id and replace the second with -45: 1,000 - 45 = 955.
+#[tokio::test]
+async fn a_correction_finds_a_line_first_imported_without_an_id() {
+    let Some((_, mut b, base, _, _)) = bank_fixture("csv-then-ofx").await else { return };
+    let acc = json!({ "name": "Mixed", "opening_balance": "1000" });
+    let acc = b.ok("POST", &format!("{base}/bank/accounts"), Some(acc)).await["id"].as_str().unwrap().to_string();
+    let import = async |b: &mut Browser, content: &str| {
+        let path = format!("{base}/bank/accounts/{acc}/import");
+        let r = b.ok("POST", &path, Some(json!({ "content": content }))).await;
+        let rows = b.ok("GET", &format!("{base}/bank/transactions?account_id={acc}"), None).await;
+        let all = rows["items"].as_array().unwrap().iter().map(|t| dec(t["amount"].as_str().unwrap()));
+        (r["imported"].as_u64().unwrap(), dec("1000") + all.sum::<rust_decimal::Decimal>())
+    };
+    let line = |id: &str, amount: &str, name: &str, more: &str| {
+        format!("<STMTTRN><DTPOSTED>20261205<TRNAMT>{amount}<FITID>{id}{more}<NAME>{name}</STMTTRN>")
+    };
+    let file = |lines: String| format!("<OFX><STMTRS><CURDEF>AED{lines}</STMTRS></OFX>");
+    let fix = |of: &str, action: &str| format!("<CORRECTFITID>{of}<CORRECTACTION>{action}");
+    let csv = "Date,Description,Amount\n05/12/2026,Shop,-100\n05/12/2026,Cafe,-40\n";
+    assert_eq!(import(&mut b, csv).await, (2, dec("860")));
+    let ofx = file(line("A", "-100", "Shop", "") + &line("C", "-40", "Cafe", ""));
+    for _ in 0..2 {
+        assert_eq!(import(&mut b, &ofx).await, (0, dec("860")));
+    }
+    let deleted = file(line("B", "-100", "Shop", &fix("A", "DELETE")));
+    assert_eq!(import(&mut b, &deleted).await, (0, dec("960")));
+    let replaced = file(line("D", "-45", "Cafe", &fix("C", "REPLACE")));
+    assert_eq!(import(&mut b, &replaced).await, (0, dec("955")));
+    for again in [csv, &ofx, &deleted, &replaced] {
+        assert_eq!(import(&mut b, again).await, (0, dec("955")), "{again}");
+    }
+}

@@ -12,9 +12,9 @@
 	import { fmtCents, parseDec, sumAmounts } from '#lib/calc.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
 	import {
-		AED, byCode, cardDue, cardRefund, cartTotals, compound, isNetwork, lineGross, offlineReceipt, percentOk, priceIn, priceOf, quantityOk, queuedUnits, quickCash, rateIsFresh,
-		receiptNumber, refused, reportFile, saleRefused, sameAmount, shelfPrice, signedOff, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
-		type CartLine, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
+		AED, byCode, cardDue, cardRefund, cartTotals, compound, hasPrice, isNetwork, lineGross, offlineReceipt, percentOk, priceIn, priceOf, quantityOk, queuedUnits, quickCash, rateIsFresh,
+		receiptNumber, refused, reportFile, saleCurrency, saleRefused, sameAmount, shelfPrice, signedOff, tenderLabel, tenderState, tenders, toLine, valueIn, zNumber,
+		type CartLine, type PosCurrency, type PosCustomer, type PosItem, type PosState, type Receipt, type SaleCurrency, type Session,
 		type Tender, type Terminal, type TerminalOp, type TerminalTx
 	} from '#lib/pos.ts';
 	import { deviceId, idbStore, memoryStore, Till, type LogEntry, type Queued, type Reservation } from '#lib/offline.ts';
@@ -101,15 +101,17 @@
 		const id = cid;
 		untrack(() => load(id));
 	});
-	/** `stock`: with the catalogue too, once sales the server had not counted reached it. */
-	const refresh = (stock = false) =>
-		Promise.all([get<PosState>(base), stock ? get<PosItem[]>(`${base}/items`) : items]).then(
-			async ([p, list]) => {
-				[pos, items, offline] = [p, list, false];
-				await keep(p, list);
-			},
-			(e) => void (offline = isNetwork(e))
-		);
+	/** `stock`: with the catalogue too, once sales the server had not counted reached it. Another session has its own. */
+	const refresh = async (stock = false) => {
+		try {
+			const p = await get<PosState>(base);
+			const list = stock || p.session?.id !== session?.id ? await get<PosItem[]>(`${base}/items`) : items;
+			[pos, items, offline] = [p, list, false];
+			await keep(p, list);
+		} catch (e) {
+			offline = isNetwork(e);
+		}
+	};
 
 	/** Sends waiting offline sales in order; online sales wait until they are through. A lost session refuses no sale. */
 	async function sync(background = false) {
@@ -132,7 +134,10 @@
 		}
 	}
 	$effect(() => {
-		const retry = () => sync(true);
+		const retry = () => {
+			if (session && !items.length) refresh(true); // opened without its catalogue
+			return sync(true);
+		};
 		addEventListener('online', retry);
 		const timer = setInterval(retry, 30_000);
 		return () => (removeEventListener('online', retry), clearInterval(timer));
@@ -185,8 +190,13 @@
 		try {
 			const s = await post<Session>(`${base}/sessions`, { float: float.trim() || '0', register: register.trim() || undefined, device });
 			pos = { ...pos!, session: s };
-			// The till's catalogue as of the opening: offline prices are checked against the prices since then.
-			items = await get<PosItem[]>(`${base}/items`).catch(() => items);
+			// The till's catalogue as of the opening: offline prices are checked against the prices since then, and the one
+			// read before has another register's prices. Without it there is nothing to sell until it is read.
+			items = await get<PosItem[]>(`${base}/items`).catch((e) => {
+				offline = isNetwork(e);
+				toastError(e);
+				return [];
+			});
 			await keep(pos, items);
 			searchEl?.focus();
 		} catch (err) {
@@ -209,8 +219,9 @@
 		)
 	);
 	// The sale's currency: AED, or one the admin set up with the day's Central Bank rate.
-	let saleCur = $state<SaleCurrency>(AED);
+	let saleCode = $state(AED.code);
 	const currencies = $derived(pos?.settings.currencies ?? []);
+	const saleCur = $derived(saleCurrency(currencies, saleCode));
 	const shelf = $derived(new Map(items.map((i) => [i.id, priceIn(priceOf(i), saleCur) ? shelfPrice(i, saleCur) : ''])));
 
 	function scan(code: string) {
@@ -278,7 +289,9 @@
 	const cur = $derived(saleCur.code);
 	const limit = $derived(pos?.max_discount ?? '0');
 	const overLimit = $derived(cart.some((c) => Number(compound(c.discount, orderDiscount) || 0) > Number(limit)));
-	const badInput = $derived(cart.length > 200 || cart.some((c) => !quantityOk(c.quantity) || !percentOk(c.discount)) || !percentOk(orderDiscount));
+	// A quantity can reach a price in a currency that is not the sale's. A customer's own price list only the server knows.
+	const noPrice = (c: CartLine) => !customer && !hasPrice(c, saleCur);
+	const badInput = $derived(cart.length > 200 || cart.some((c) => !quantityOk(c.quantity) || !percentOk(c.discount) || noPrice(c)) || !percentOk(orderDiscount));
 
 	const round4 = (n: number) => String(Math.round(n * 10000) / 10000);
 	function add(item: PosItem, lot?: string) {
@@ -416,7 +429,7 @@
 	let saleSession = $state<string | undefined>();
 	// Another cart is another sale: the id kept to retry a sale whose answer was lost never records a different one.
 	$effect(() => {
-		void [cart.map((c) => [c.item.id, c.quantity, c.discount, c.lots?.map((l) => `${l.lot}:${l.quantity}`).join()]), orderDiscount, customer?.id, saleCur.code];
+		void [cart.map((c) => [c.item.id, c.quantity, c.discount, c.lots?.map((l) => `${l.lot}:${l.quantity}`).join()]), orderDiscount, customer?.id, cur];
 		saleId = null;
 		saleSession = undefined;
 		quote = null;
@@ -516,10 +529,14 @@
 		if (pos?.vat && cart.some((c) => !['E', 'O'].includes(c.item.tax_category)) && !registeredForPurchase(pos.vat.registered, pos.vat, today())) {
 			return void (payError = t('pos.vat_outside'));
 		}
-		// What else the server would refuse the sale for, before a card is charged or a receipt printed.
+		if (!quote && cart.some(noPrice)) return void (payError = t('pos.not_in_currency', { currency: cur }));
+		// What the receipt will say, from one reading of the settings: they can be read again while this waits.
+		const lines = quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur));
 		const currency = { code: cur, rate: quote?.exchange_rate ?? saleCur.rate };
+		const [rates, change] = [currencies, foreign];
+		// What else the server would refuse the sale for, before a card is charged or a receipt printed.
 		const refusal = pos && saleRefused(pos, {
-			lines: quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur)), items, currency, tag: taxFree,
+			lines, items, currency, tag: taxFree,
 			cash: sumAmounts([owed, `-${card || '0'}`]), named: !!customer
 		});
 		if (refusal) return void (payError = tc(refusal === 'cdd_required' ? 'err' : 'v', refusal));
@@ -537,7 +554,7 @@
 			busy = false;
 			return void (payError = t('pos.storage_needed'));
 		}
-		let given = tenders(card, cash, foreign);
+		let given = tenders(card, cash, change);
 		if (customer && Number(usePoints) > 0) given = [{ method: 'loyalty', amount: usePoints.trim() }, ...given];
 		// A card on a terminal: paid there first; the sale is recorded only once the terminal approves. What a
 		// terminal already approved for this sale stays its card payment; only the rest is charged.
@@ -592,10 +609,10 @@
 			const online = !!quote && !queued;
 			if (!online && !queueable) throw new ApiError(0, 'network', t('pos.needs_network'));
 			// Without the network the receipt is printed first: a rate the server would refuse is refused now.
-			const used = [foreign && Number(fxAmount) > 0 ? foreign.currency : '', cur];
-			if (!online && currencies.some((c) => used.includes(c.code) && !rateIsFresh(c))) throw new ApiError(409, 'rate_outdated', '');
+			const used = [...given.map((g) => g.currency), currency.code];
+			if (!online && rates.some((c) => used.includes(c.code) && !rateIsFresh(c))) throw new ApiError(409, 'rate_outdated', '');
 			if (!till || !session || session.id !== saleSession) throw new ApiError(0, 'network', t('pos.needs_network'));
-			const entry = await reserve(till, session, body, given, online);
+			const entry = await reserve(till, session, body, { lines, sale: currency, given, rates }, online);
 			if (online) return await sendReserved({ till, entry, given, printable: queueable });
 			await countQueue().catch(() => void queued++); // stored already: its receipt is printed whatever counting says
 			done(entry.receipt, given);
@@ -607,9 +624,9 @@
 	}
 
 	/** One counter for both paths. A reload before the reply can resend this exact numbered sale. */
-	async function reserve(till: Till, session: Session, body: SaleBody, given: Tender[], online: boolean) {
+	async function reserve(till: Till, session: Session, body: SaleBody, printed: { lines: Line[]; sale: SaleCurrency; given: Tender[]; rates: PosCurrency[] }, online: boolean) {
 		const soldAt = new Date().toISOString();
-		const lines = quote?.lines ?? cart.map((c) => toLine(c, orderDiscount, saleCur));
+		const { lines, sale: currency, given } = printed;
 		body.lines = body.lines.map((l, i) => ({
 			...l, unit_price: lines[i]!.unit_price, tax_category: lines[i]!.tax_category, exemption_code: lines[i]!.exemption_code
 		}));
@@ -617,12 +634,15 @@
 		const profile = (await till.cache<{ profile?: CompanyProfile }>('state'))?.profile ?? app.company?.profile;
 		const { series, next_receipt } = session;
 		// What the receipt values other currencies at: the server books the same, or asks for the price again.
-		const rates = Object.fromEntries([...(foreign && given.some((g) => g.currency === foreign.currency) ? [[foreign.currency, foreign.rate]] : []), ...(cur !== 'AED' && !quote ? [[cur, saleCur.rate]] : [])]);
+		const rates = Object.fromEntries([
+			...printed.rates.filter((c) => given.some((g) => g.currency === c.code)).map((c) => [c.code, c.rate]),
+			...(currency.code !== 'AED' && !body.quote ? [[currency.code, currency.rate]] : [])
+		]);
 		return till.enqueue<SaleBody, Receipt>(next_receipt, async (seq) => {
 			const sale: SaleBody = { ...body, receipt_seq: seq };
 			if (queueable) sale.offline = { seq, sold_at: soldAt };
 			sale.rates = rates;
-			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, lines, sale: { code: cur, rate: quote?.exchange_rate ?? saleCur.rate }, given, rates: currencies });
+			const r = offlineReceipt({ number: receiptNumber(series, seq), soldAt, seller: profile!, ...printed });
 			return { entry: { seq, body: sale, receipt: r }, number: r.document.number ?? '' };
 		}, online);
 	}
@@ -1008,8 +1028,8 @@
 				</div>
 				{#if currencies.length}
 					<div class="tabs cats" role="tablist" aria-label={t('pos.currency')}>
-						{#each [AED, ...currencies.map((c) => ({ code: c.code, rate: c.rate }))] as c (c.code)}
-							<button role="tab" aria-selected={cur === c.code} disabled={cart.length > 0 && cur !== c.code} onclick={() => (saleCur = c)}>{c.code}</button>
+						{#each [AED, ...currencies] as c (c.code)}
+							<button role="tab" aria-selected={cur === c.code} disabled={cart.length > 0 && cur !== c.code} onclick={() => (saleCode = c.code)}>{c.code}</button>
 						{/each}
 					</div>
 				{/if}
@@ -1022,7 +1042,7 @@
 					</div>
 				{/if}
 				{#if !items.length}
-					<p class="empty">{t('pos.no_items')}</p>
+					<p class="empty">{t(noNetwork ? 'pos.no_catalogue' : 'pos.no_items')}</p>
 				{:else if !shown.length}
 					<p class="empty">{t('items.none_found')}</p>
 				{:else}
@@ -1073,7 +1093,8 @@
 								{/if}
 								<button class="btn ghost sm icon" onclick={() => cart.splice(i, 1)} aria-label={t('pos.remove')}><Icon name="trash" size={16} /></button>
 							</div>
-							{#if !quantityOk(c.quantity)}<span class="err small" role="alert">{t('pos.qty_invalid')}</span>{/if}
+							{#if !quantityOk(c.quantity)}<span class="err small" role="alert">{t('pos.qty_invalid')}</span>
+							{:else if noPrice(c)}<span class="err small" role="alert">{t('pos.not_in_currency', { currency: cur })}</span>{/if}
 						</div>
 					{/each}
 				</div>

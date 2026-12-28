@@ -194,7 +194,8 @@ pub(crate) struct TxData {
     /// moves to it once undone (`to_booked_day`).
     #[serde(skip_serializing_if = "Option::is_none")]
     booked_on: Option<String>,
-    /// The bank's ids of the OFX corrections applied to this line, the latest last: each counts once, and stands for it.
+    /// The bank's ids of this line beside its key, the latest last: an OFX line recognised as this one (imported from a
+    /// file without ids), and the corrections applied to it. Each counts once, and stands for it.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     corrected: Vec<String>,
 }
@@ -366,6 +367,9 @@ struct Link {
 struct Moved {
     date: String,
     account: Option<String>,
+    /// How it was paid, when the move into a cash float made it cash.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    method: Option<String>,
 }
 
 impl TxData {
@@ -888,6 +892,11 @@ pub(crate) fn module_code(code: &str, custom: &[ledger::CustomAccount]) -> bool 
 /// A cash float's code (B080): its money is cash, never a bank's.
 pub(crate) fn cash_code(code: &str) -> bool {
     code.len() == 4 && ("1001".."1010").contains(&code)
+}
+
+/// 1000 cash or a cash float: money paid into or out of it is cash, whatever the payment says it was made by.
+pub(crate) fn cash_account(code: &str) -> bool {
+    code == acct::CASH || cash_code(code)
 }
 
 /// A code belongs to its account for the life of its records (Cabinet Decision 74/2023, Arts. 2–3).
@@ -2121,6 +2130,8 @@ struct Prepared {
     warnings: Vec<&'static str>,
     /// The keys each line of the file may be stored under, by the bank's id (OFX).
     ids: HashMap<String, Vec<Vec<u8>>>,
+    /// Lines of the account the file has under the bank's id, which they did not know (OFX): `name_lines`.
+    named: Vec<(Uuid, String)>,
     /// What a file mixes (several accounts, or currencies): nothing of it is imported.
     mixed: Option<String>,
 }
@@ -2241,6 +2252,7 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData, req
     existing.extend(known.iter().flat_map(|k| &k.t.data.corrected).map(|id| ofx_key(&a.salt, id)));
     let mut seen = HashSet::new();
     let mut ids: HashMap<String, Vec<Vec<u8>>> = HashMap::new();
+    let mut named: Vec<(Uuid, String)> = Vec::new();
     let mut duplicate = Vec::with_capacity(keys.len());
     for ((key, line), plain) in keys.iter_mut().zip(&parsed.lines).zip(plain) {
         let content = [key.clone(), plain];
@@ -2248,6 +2260,15 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData, req
         let legacy = line.corrects.is_none() && content.iter().any(|k| existing.contains(k));
         if let Some(id) = &line.fitid {
             *key = ofx_key(&a.salt, id);
+            // Only a line without an id takes one: another id for it is not certain to be the same movement.
+            let same = |k: &&Known| !k.voided && k.t.data.corrected.is_empty() && content.contains(&k.key);
+            if legacy
+                && !existing.contains(key)
+                && let Some(k) = known.iter().find(same)
+                && named.iter().all(|(line, _)| *line != k.t.id)
+            {
+                named.push((k.t.id, id.clone()));
+            }
             ids.entry(id.clone()).or_default().extend(content.into_iter().chain([key.clone()]));
         }
         duplicate.push(!seen.insert(key.clone()) || legacy || existing.contains(key));
@@ -2278,7 +2299,7 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, id: Uuid, a: &AccountData, req
         }
         warnings.push("other_currency");
     }
-    Ok(Prepared { parsed, keys, duplicate, warnings, ids, mixed: None })
+    Ok(Prepared { parsed, keys, duplicate, warnings, ids, named, mixed: None })
 }
 
 fn line_json(l: &Line) -> Value {
@@ -2336,6 +2357,7 @@ async fn import(
     if p.parsed.lines.is_empty() {
         return Err(AppError::field("content", "no_lines"));
     }
+    name_lines(&st, &ctx, &p.named).await?;
     let new = p.parsed.lines.iter().zip(&p.keys).zip(&p.duplicate).filter(|(_, d)| !**d).map(|(lk, _)| lk);
     let fresh: Vec<(&Line, &Vec<u8>)> = new.filter(|(l, _)| l.corrects.is_none()).collect();
     let corrections = p.corrections();
@@ -2376,6 +2398,35 @@ async fn import(
         })),
     )
         .into_response())
+}
+
+/// Keeps the bank's id on lines imported without one, so that a later correction finds them (`known_line`). Neither the
+/// version nor anything a sign-off or a match stands on changes, so reconciled lines take it too.
+async fn name_lines(st: &AppState, ctx: &CompanyCtx, named: &[(Uuid, String)]) -> AppResult<()> {
+    if named.is_empty() {
+        return Ok(());
+    }
+    let mut tx = ctx.begin(&st.db).await?;
+    for (line, id) in named {
+        let sealed: Vec<u8> =
+            sqlx::query_scalar("SELECT data FROM bank_transactions WHERE id = $1 AND company_id = $2 FOR UPDATE")
+                .bind(line)
+                .bind(ctx.id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let mut data: TxData = open_doc(&ctx.dek, "bank_transactions", *line, sealed.as_slice())?;
+        if data.corrected.is_empty() {
+            data.corrected.push(id.clone());
+            sqlx::query("UPDATE bank_transactions SET data = $3 WHERE id = $1 AND company_id = $2")
+                .bind(line)
+                .bind(ctx.id)
+                .bind(seal_doc(&ctx.dek, "bank_transactions", *line, &data))
+                .execute(&mut *tx)
+                .await?;
+        }
+    }
+    tx.commit().await?;
+    Ok(())
 }
 
 /// A correction of a statement and the keys the line it names may have in the same file.
@@ -4220,14 +4271,21 @@ async fn receipt_link(
     if in_hand && kind == "credit_note" {
         return Err(AppError::field("links", "payment_not_matchable")); // a refund paid in cash never was on a bank
     }
-    let moved = (!in_hand).then(|| Moved { date: p.date.clone(), account: p.account.clone() });
+    let cash = a.cash() && crate::aml::money_method(&p.method) != "cash";
+    let method = cash.then(|| p.method.clone());
+    let moved = (!in_hand).then(|| Moved { date: p.date.clone(), account: p.account.clone(), method });
     if moved.is_some() {
         // Its entries leave the day they were recorded on.
         crate::filings::ensure_unlocked_all(&st.db, ctx.id, v::parse_date(&p.date)).await?;
         if v::parse_date(&p.date) != Some(t.date) {
             invoices::check_receipt_date(&doc, t.date)?; // as if it were entered on the line's day
         }
-        move_receipt(st, ctx, &mut doc, pid, Some(a.ledger_code.clone()), t.date.to_string()).await?;
+        let to = (Some(a.ledger_code.clone()), t.date.to_string(), cash.then(|| CASH_MEANS.into()));
+        move_receipt(st, ctx, &mut doc, pid, to).await?;
+        // The customer is identified as for the same money entered on the line's day.
+        if let Some(p) = doc.doc.payments.iter().find(|p| p.id == pid) {
+            crate::aml::before_save(st, ctx, &invoices::payment_movement(&doc.doc, p)).await?;
+        }
     }
     Ok(Link {
         kind: "payment".into(),
@@ -4240,19 +4298,25 @@ async fn receipt_link(
     })
 }
 
-/// Puts payment `pid` of `doc` on another day and account, where the bad debts of the invoice allow it: a receipt recovers
-/// only what was written off before it, and a recovery in a closed or filed period stays as it is.
+/// UNTDID 4461: in cash.
+const CASH_MEANS: &str = "10";
+
+/// Puts payment `pid` of `doc` on another account and day, paid another way when one is given, where the bad debts of the
+/// invoice allow it: a receipt recovers only what was written off before it, and a recovery in a closed or filed period
+/// stays as it is.
 async fn move_receipt(
     st: &AppState,
     ctx: &CompanyCtx,
     doc: &mut invoices::Stored,
     pid: Uuid,
-    account: Option<String>,
-    date: String,
+    (account, date, method): (Option<String>, String, Option<String>),
 ) -> AppResult<()> {
     let before = doc.doc.bad_debts().events;
     if let Some(p) = doc.doc.payments.iter_mut().find(|p| p.id == pid) {
         (p.account, p.date) = (account, date);
+        if let Some(method) = method {
+            p.method = method;
+        }
     }
     let after = doc.doc.bad_debts();
     if !after.consistent {
@@ -4518,7 +4582,7 @@ async fn match_locked(
                     let payment = PaymentIn {
                         date: t.date.to_string(),
                         amount,
-                        method: if a.cash() { "10" } else { "30" }.into(), // into a float: cash
+                        method: if a.cash() { CASH_MEANS } else { "30" }.into(), // into a float: cash
                         reference: Some(payment_reference(t)),
                         account: Some(a.ledger_code.clone()),
                         rate,
@@ -4825,18 +4889,24 @@ async fn reconcile_payment(
         {
             return Err(invoices::changed());
         }
-        (Some((_, code, date)), Some(_)) => {
-            move_receipt(st, ctx, &mut doc, pid, Some(code.into()), date.into()).await?;
+        (Some((_, code, date)), Some(m)) => {
+            let to = (Some(code.into()), date.into(), m.method.as_ref().map(|_| CASH_MEANS.into()));
+            move_receipt(st, ctx, &mut doc, pid, to).await?;
         }
         (Some((id, code, date)), None) => {
             p.deposit = Some(invoices::Deposit { line: id, account: code.into(), date: date.into() })
         }
         (None, Some(m)) => {
-            move_receipt(st, ctx, &mut doc, pid, m.account.clone(), m.date.clone()).await?;
+            move_receipt(st, ctx, &mut doc, pid, (m.account.clone(), m.date.clone(), m.method.clone())).await?;
         }
         (None, None) => p.deposit = None,
     }
-    invoices::save_in(tx, ctx, &mut [&mut doc]).await?;
+    invoices::save_in(&mut *tx, ctx, &mut [&mut doc]).await?;
+    if l.moved.is_some()
+        && let Some(p) = doc.doc.payments.iter().find(|p| p.id == pid)
+    {
+        crate::aml::after_save(tx, ctx, &invoices::payment_movement(&doc.doc, p)).await?;
+    }
     Ok(Some(doc))
 }
 

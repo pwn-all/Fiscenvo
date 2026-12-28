@@ -1289,7 +1289,7 @@ read-only REST API key and the customer to bill in the plugin's settings
    inventory show them as *reserved* next to *available*.
 2. **Request deposit** asks for an advance (a percentage, or an amount excluding VAT). Fiscenvo drafts a
    **tax invoice for the advance**: issuing it makes the VAT on the advance due in that period (Federal
-   Decree-Law No. 8 of 2017, Art. 25(7)). All the advances of an order together cannot exceed it. The amount is held as a customer advance (account 2400) until it is
+   Decree-Law No. 8 of 2017, Art. 25(7)). All the advances of an order together cannot exceed it, and they are in its currency. The amount is held as a customer advance (account 2400) until it is
    deducted.
 3. **Deliver** makes a delivery note (`DN-00001`) with what is still to deliver; adjust the quantities, name
    the batches, serial numbers or bins to take if you want (serial-numbered goods must name each unit;
@@ -1502,7 +1502,9 @@ contact never lifts a hold.
   closes only once its terminal answered every payment and refund (**Check status**); an admin can close anyway with
   a reason, and a card refund left that way keeps holding its sale.
 - **Without the network** the till charges the same prices and keeps the exchange rate printed on the receipt; a
-  difference to the rate entered for the day is listed with the sale. Closing the register empties the cart.
+  difference to the rate entered for the day is listed with the sale. Closing the register empties the cart. A register
+  opened as the connection dropped sells once it has read its prices; an item without a price in the sale's currency for
+  the quantity typed cannot be sold.
 - **Price lists** at the till are described in 4.1.1. Check the calculated total before charging a card.
   If the connection drops after payment, retry the same sale or refund. A queued receipt keeps its number and
   tax treatment. Check the sync log before closing. Offline selling requires working local storage.
@@ -1513,7 +1515,7 @@ Details: [POS.md](../POS.md#loyalty-points).
 
 Start a fresh import for each report. Check the currency, the marketplace’s fee invoice and any overlap
 before booking. If the fee invoice is recorded already, the settlement pays it instead of booking it again; the preview
-says so. Select the original fee expense for a partial credit or when more than one matches. In orders
+says so. A payment a settlement recorded stays with it: correct the document with a credit note. Select the original fee expense for a partial credit or when more than one matches. In orders
 mode, use a unique reference such as `Amazon.ae order ABC-123` on the invoice. Refunds correct your earlier
 summary invoices of the same emirate, up to what is left on them; anything more stays in the clearing account and the
 preview warns you. After a retry, check the amount
@@ -1815,8 +1817,8 @@ put in a payment batch until an admin (not the one who recorded it) releases it 
 
 **Recurring bills.** **Purchases → Recurring bills** repeats rent, subscriptions and utilities: one bill a period,
 covering it, due on the supplier's terms. Each one waits as an **expected bill** (out of the books) until you open it
-under **Expenses** and **Record the supplier's invoice** (an invoice of another day takes that day's exchange rate and
-due date, which you can change), or until the supplier's e-invoice arrives and you convert it
+under **Expenses** and **Record the supplier's invoice** (an invoice of another day takes that day's exchange rate; it
+is due by the supplier's payment terms as they are now, unless you change the date), or until the supplier's e-invoice arrives and you convert it
 in its place (5.6). Tick **Book each bill as it is made** for bills that need no invoice to wait for.
 
 **Bills by email.** Under **Settings → Email server → Mailbox for bills**, connect a mailbox (or folder) where
@@ -2025,7 +2027,8 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
   receives (**New entry**), top it up from the bank (a transfer, posted once), pay purchases from it (**Paid from** in
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
-  A purchase you match to a float's entry is paid in cash, with the cash limit of its input VAT.
+  What a float pays or receives is cash, also a purchase or a receipt you match to its entry: the cash limit of input VAT and
+  the identification of customers under your anti-money-laundering profile apply.
 - **Reconciliation statement.** Select a bank account → **Reconciliation statement**: enter the statement's closing
   balance for a date. The ledger balance is reconciled to it through the entries not on the statement yet and the lines
   not in the books. If you edit the date or balance, or the statement changes, choose **Reconcile** and check it again.

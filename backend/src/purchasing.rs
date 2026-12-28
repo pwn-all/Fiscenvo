@@ -2155,25 +2155,34 @@ pub(crate) async fn free_orders(st: &AppState, ctx: &CompanyCtx) -> AppResult<us
     let legacy = |po: &Po| po.expense_id.filter(|_| po.doc.bills.is_empty());
     let ids: Vec<Uuid> =
         billed.iter().flat_map(|po| po.doc.live_bills().map(|b| b.expense_id).chain(legacy(po))).collect();
+    // One reversed with a corrected copy bills through it: the copy may stand off this order, never the goods twice.
+    let stands = |(id, live, sealed): &(Uuid, bool, Vec<u8>)| -> AppResult<bool> {
+        if !live {
+            return Ok(false);
+        }
+        let reversal = open_doc::<ExpenseData>(&ctx.dek, "expenses", *id, sealed)?.reversal;
+        Ok(reversal.is_none_or(|r| r.replaced_by.is_some()))
+    };
+    let query = "SELECT id, deleted_at IS NULL AND approval IS DISTINCT FROM 'rejected', data FROM expenses \
+                 WHERE company_id = $1 AND id = ANY($2)";
+    let rows: Vec<(Uuid, bool, Vec<u8>)> = sqlx::query_as(query).bind(ctx.id).bind(&ids).fetch_all(&st.db).await?;
     let mut standing = BTreeSet::new();
-    let rows: Vec<(Uuid, Vec<u8>)> = sqlx::query_as(
-        "SELECT id, data FROM expenses WHERE company_id = $1 AND id = ANY($2) AND deleted_at IS NULL \
-         AND approval IS DISTINCT FROM 'rejected'",
-    )
-    .bind(ctx.id)
-    .bind(&ids)
-    .fetch_all(&st.db)
-    .await?;
-    for (id, sealed) in rows {
-        // One reversed with a corrected copy bills through it: the copy may stand off this order, never the goods twice.
-        let reversal = open_doc::<ExpenseData>(&ctx.dek, "expenses", id, &sealed)?.reversal;
-        if reversal.is_none_or(|r| r.replaced_by.is_some()) {
-            standing.insert(id);
+    for row in &rows {
+        if stands(row)? {
+            standing.insert(row.0);
         }
     }
+    let locked = "SELECT id, deleted_at IS NULL AND approval IS DISTINCT FROM 'rejected', data FROM expenses \
+                  WHERE company_id = $1 AND id = $2 FOR UPDATE";
     let mut freed = 0;
     for id in ids.into_iter().filter(|id| !standing.contains(id)) {
         let mut tx = ctx.begin(&st.db).await?;
+        // Restored or approved meanwhile: looked at again under the lock those take first.
+        let now: Option<(Uuid, bool, Vec<u8>)> =
+            sqlx::query_as(locked).bind(ctx.id).bind(id).fetch_optional(&mut *tx).await?;
+        if now.as_ref().map(stands).transpose()? == Some(true) {
+            continue;
+        }
         match take_off(st, &mut tx, ctx, id).await {
             Ok(()) => {
                 tx.commit().await?;

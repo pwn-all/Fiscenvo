@@ -777,7 +777,13 @@ async fn an_expected_bill_takes_the_rate_and_due_date_of_its_invoice() {
     let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
     let supplier = json!({ "name": "Cloud Terms Inc", "country": "US", "payment_terms": { "days": 30 } });
     owner.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await;
-    for name in ["Cloud Terms Inc", "Cloud Now Inc", "Cloud Typed Inc"] {
+    let later = |name: &str, days: u32| json!({ "name": name, "country": "US", "payment_terms": { "days": days } });
+    let mut changed = Vec::new();
+    for name in ["Cloud Later Inc", "Cloud Longer Inc"] {
+        let made = owner.ok("POST", &format!("{base}/suppliers"), Some(later(name, 30))).await;
+        changed.push((name, format!("{base}/suppliers/{}", made["id"].as_str().unwrap())));
+    }
+    for name in ["Cloud Terms Inc", "Cloud Now Inc", "Cloud Typed Inc", "Cloud Later Inc", "Cloud Longer Inc"] {
         let schedule = json!({ "frequency": "monthly", "start_date": "2018-02-05", "max_runs": 1,
             "bill": { "supplier_name": name, "supplier_country": "US", "description": "Hosting", "category": "software",
                       "currency": "EUR", "exchange_rate": "3.9", "net_amount": "1000", "treatment": "reverse_charge" } });
@@ -816,6 +822,16 @@ async fn an_expected_bill_takes_the_rate_and_due_date_of_its_invoice() {
     let edited = owner.ok("PUT", &path(&edited), Some(edited.clone())).await;
     let booked = owner.ok("POST", &format!("{}/confirm", path(&edited)), Some(invoice("Y-1"))).await;
     assert_eq!(shown(&booked), ["4.25", "2018-04-01"]);
+    // Terms of 30 days changed to 60 since: 60 days from the invoice's date, or from the expected one when it is that.
+    for (name, url) in &changed {
+        assert_eq!(shown(&bill(name)), ["4", "2018-03-07"]);
+        owner.ok("PUT", url, Some(later(name, 60))).await;
+    }
+    let booked = owner.ok("POST", &format!("{}/confirm", path(&bill("Cloud Later Inc"))), Some(invoice("L-1"))).await;
+    assert_eq!(shown(&booked), ["4.1", "2018-04-10"]);
+    let same_day = json!({ "document_number": "L-2" });
+    let booked = owner.ok("POST", &format!("{}/confirm", path(&bill("Cloud Longer Inc"))), Some(same_day)).await;
+    assert_eq!(shown(&booked), ["4", "2018-04-06"]);
 }
 
 /// Payments recorded while the rates did not answer: they say so, the period-end checklist counts them, and the

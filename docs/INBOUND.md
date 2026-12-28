@@ -96,9 +96,10 @@ Transmission](E-INVOICING.md#transmission)).
     behalf by agreement (MoF e-invoicing guidelines §10.3): the buyer is then the customer, not checked against the company,
     and that customer's agreement must cover it (`self_billing_agreement_missing`; [E-INVOICING.md](E-INVOICING.md#self-billed-by-your-customers)).
 - **Blocking checks.** Totals that do not add up (`lines_total`, `tax_exclusive`, `tax_subtotals`, `tax_rate`,
-  `tax_inclusive`, `payable`), a currency left open (above), a taxable amount of the VAT breakdown that is not what the lines, charges and allowances of
-  its category and rate come to (`tax_base`: both figures are in the message and in `tax_base_gaps`; without a category on
-  some line only the whole is compared), another buyer (`buyer_not_us`), `type_unknown` and `self_billing_agreement_missing`
+  `tax_inclusive`, `payable`), a currency left open (above), a taxable amount of the VAT breakdown that is not what the
+  lines, charges and allowances of its category and rate come to (`tax_base`: both figures are in the message and in
+  `tax_base_gaps`; a line without its category or rate takes that of the only row of the breakdown it can belong to, and
+  with several it is a gap of its own), another buyer (`buyer_not_us`), `type_unknown` and `self_billing_agreement_missing`
   stop the conversion: it needs a
   person's reason (`confirm`), kept in the expense's notes, and the audit entry names the checks overridden
   (`409 blocking_checks` without one). The supplier TRN, exchange rate and `not_pint_ae` checks are for review

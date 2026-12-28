@@ -93,7 +93,7 @@ import { classificationVersion, sameCtVersion, ctExemptionAdjustment, ctAdjustme
 import { nextActions, punchesFrom, shiftMonth, timesOf, uaeTime, workedSoFar, type Punch } from './attendance.ts';
 import { niceTicks } from './chart.ts';
 import { comboLive, concreteGrant, consentList, describe, GROUPS, groupPerms, initialGrant, labelOf, loc, missingRequired, namedLabel, widgetKind, type Perm } from './plugins.ts';
-import { AED, byCode, cardDue, cardRefund, cartTotals, compound, divRound4, lineGross, offlineReceipt, priceIn, priceOf, quantityOk, queuedUnits, quickCash, rateIsFresh, receiptNumber, sameAmount, saleRefused, shelfPrice, toLine, tenderLabel, tenderState, tenders, valueIn } from './pos.ts';
+import { AED, byCode, cardDue, cardRefund, cartTotals, compound, divRound4, hasPrice, lineGross, offlineReceipt, priceIn, priceOf, quantityOk, queuedUnits, quickCash, rateIsFresh, receiptNumber, saleCurrency, sameAmount, saleRefused, shelfPrice, toLine, tenderLabel, tenderState, tenders, valueIn } from './pos.ts';
 import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } from './offline.ts';
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
@@ -1281,6 +1281,21 @@ test('point of sale: the till prices by quantity and day as the server does, and
 	assert.deepEqual([...held], [['oil', 3], ['tea', 0.5]]);
 	const rate = (date: string) => rateIsFresh({ code: 'EUR', rate: '4', date }, '2026-12-28');
 	assert.deepEqual(['2026-12-28', '2026-12-27', '2026-12-26', '2026-12-29'].map(rate), [true, true, false, false]);
+});
+
+test('point of sale: a quantity break in another currency has no price, and a sale takes the rates as they are now', () => {
+	// 100 in AED; from ten on, the register's list has USD 20: nothing an AED sale could charge.
+	const item: PosItem = { id: 'oil', name: 'Oil', item_type: 'G', unit_code: 'H87', price: '100', catalogue_price: '100', currency: 'AED', tax_category: 'S', on_hand: null,
+		list: { currency: 'USD', prices: [{ min_quantity: '10', price: '20' }] } };
+	const usd = { code: 'USD', rate: '3.6725' };
+	const line = (quantity: string) => ({ item, quantity, discount: '' });
+	assert.deepEqual([hasPrice(line('9')), hasPrice(line('10')), hasPrice(line('10'), usd)], [true, false, true]);
+	assert.equal(hasPrice({ ...line('1'), item: { ...item, catalogue_price: '0' } }), true, 'free is a price');
+	// AED 400 at 4 is EUR 100; at the 5 published since, EUR 80 and 4 of VAT.
+	const net = [{ item: { ...item, catalogue_price: '400' }, quantity: '1', discount: '' }];
+	const at = (rate: string) => cartTotals(net, '', saleCurrency([{ code: 'USD', rate: '3.6725', date: '2026-12-28' }, { code: 'EUR', rate, date: '2026-12-28' }], 'EUR'));
+	assert.deepEqual([at('4').tax_exclusive, at('5').tax_exclusive, at('5').tax_total, at('5').tax_total_aed], ['100.00', '80.00', '4.00', '20.00']);
+	assert.deepEqual([saleCurrency([], 'EUR'), saleCurrency([], 'AED')], [AED, AED]);
 });
 
 test('point of sale: a tag or cash the server would refuse is refused before the receipt', () => {
