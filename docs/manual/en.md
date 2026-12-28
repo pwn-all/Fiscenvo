@@ -1235,7 +1235,7 @@ on the date of supply (Federal Decree-Law 8/2017, Article 69), and the tax invoi
   exchange gain or loss (account 7300). A credit note at one rate can be applied to an invoice at another; the
   difference is booked the same way.
 - At a period end, **Accounting → Settings → Exchange revaluation** restates open invoices, bills, goods received and
-  not billed yet, and foreign-currency account balances at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
+  not billed yet, and foreign-currency account balances (with cheques you marked cleared by hand) at the closing rate (the Central Bank's unless you type one). The difference is booked to 7310 and
   reversed the next day. **Accounting → Reports → Exchange differences** shows realised and unrealised differences per
   currency, and the general ledger shows each line's amount in its own currency.
   The closing checklist counts currencies still missing a rate. If a backdated entry adds a

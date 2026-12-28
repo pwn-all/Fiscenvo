@@ -450,10 +450,72 @@ pub(crate) struct CashDocuments {
     advances_from: Option<Date>,
     // A correcting journal has a new id. Reversed purchases keep theirs.
     reverses: HashMap<Uuid, Uuid>,
-    // Asset consideration including its VAT, invoice total and asset VAT share.
-    sales: HashMap<Uuid, (Decimal, Decimal, Decimal)>,
+    /// Invoices that sell a fixed asset.
+    sales: HashMap<Uuid, AssetSale>,
+    /// On the accrual basis credit applied posts nothing: an entry without lines on the day of each application to one of
+    /// `sales`, which moves what was received before.
+    applied: Vec<Posting>,
     // Expense id to lease, liability account, net and gross.
     leases: HashMap<Uuid, (Uuid, String, Decimal, Decimal)>,
+}
+
+/// What the money received on a sale is for.
+struct AssetSale {
+    /// The fixed assets' price including its VAT, the invoice's total and the assets' share of its VAT.
+    part: Decimal,
+    total: Decimal,
+    vat_share: Decimal,
+    /// What credit notes applied leave from a day on: the same two and, on the cash basis, the VAT in the first (an accrual
+    /// receipt has none: it clears the receivable).
+    left: Vec<(Date, Decimal, Decimal, Option<Decimal>)>,
+}
+
+impl AssetSale {
+    fn of(s: &Stored) -> Option<Self> {
+        let t = s.doc.totals();
+        let gross = t.tax_inclusive_aed;
+        if gross <= Decimal::ZERO {
+            return None;
+        }
+        // Only standard-rated asset lines participate in the invoice VAT.
+        let (mut asset, mut standard) = (Decimal::ZERO, Decimal::ZERO);
+        for (l, value) in s.doc.input.lines.iter().zip(s.doc.line_values_aed(&t)) {
+            if l.tax_category == "S" {
+                standard += value;
+                if l.asset_id.is_some() {
+                    asset += value
+                }
+            }
+        }
+        let vat_share = if standard > Decimal::ZERO {
+            (asset / standard).clamp(Decimal::ZERO, Decimal::ONE)
+        } else {
+            Decimal::ZERO
+        };
+        let part = (s.doc.asset_net_aed(&t) + round2(t.tax_total_aed * vat_share)).clamp(Decimal::ZERO, gross);
+        Some(Self { part, total: gross, vat_share, left: Vec::new() })
+    }
+
+    /// The VAT in `part`.
+    fn vat(&self, s: &Stored) -> Decimal {
+        round2(s.doc.totals().tax_total_aed * self.vat_share).min(self.part)
+    }
+
+    /// Takes the notes applied off, as the cash basis does (`Mix::less`): those before `from`, the day the rule starts,
+    /// count from it on.
+    fn credited(mut self, s: &Stored, notes: &[(Date, Decimal, &Stored)], from: Option<Date>, basis: Basis) -> Self {
+        let (mut part, mut total, mut vat) = (self.part, self.total, self.vat(s));
+        for (day, aed, note) in notes {
+            let Some(n) = Self::of(note) else { continue };
+            let used = |x: Decimal| round2(x * *aed / n.total);
+            total = (total - *aed).max(Decimal::ZERO);
+            part = (part - used(n.part)).clamp(Decimal::ZERO, total);
+            vat = (vat - used(n.vat(note))).clamp(Decimal::ZERO, part);
+            let on = from.map_or(*day, |from| from.max(*day));
+            self.left.push((on, part, total, (basis == Basis::Cash).then_some(vat)));
+        }
+        self
+    }
 }
 
 // The last instalment absorbs the rounding of earlier ones. Include settlements
@@ -545,7 +607,9 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
     let mut declared: HashMap<String, (Decimal, Decimal, String)> = HashMap::new();
     let owed = |a: &Account| a.kind == AccountType::Liability && !financed(a) && !tax(a) && !accrued_interest(a);
     let mut settled = HashMap::<Uuid, Decimal>::new();
-    let mut ordered: Vec<&Posting> = postings.iter().filter(|p| p.date <= to).collect();
+    // Of each asset sale: the money received, the assets' part of it, and the VAT in that (`AssetSale`).
+    let mut sold = HashMap::<Uuid, (Decimal, Decimal, Decimal)>::new();
+    let mut ordered: Vec<&Posting> = docs.applied.iter().chain(postings).filter(|p| p.date <= to).collect();
     // Month-end interest is accrued before any settlement on the same day.
     ordered.sort_by_key(|p| (p.date, p.source != "lease"));
     let mut unpaid = Vec::<(Option<Uuid>, Decimal)>::new();
@@ -629,11 +693,29 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             Decimal::ZERO
         };
         let sale = p.source_id.and_then(|id| docs.sales.get(&id));
-        let proceeds = if let (Some(id), Some((part, total, _))) = (p.source_id, sale) {
-            cash_share(settled.entry(id).or_default(), money, *part, *total)
-        } else {
-            Decimal::ZERO
-        };
+        // What is received is split by what credit leaves of the invoice that day; the split of what came before follows
+        // on the same day, as in the cash books.
+        let left = sale.and_then(|s| s.left.iter().rfind(|l| l.0 <= p.date));
+        let (mut proceeds, mut proceeds_vat) = (Decimal::ZERO, Decimal::ZERO);
+        if let (Some(id), Some(sale)) = (p.source_id, sale) {
+            let (received, assets, taxed) = sold.entry(id).or_default();
+            *received += money;
+            let of = |x: Decimal, total: Decimal| round2(*received * x / total);
+            match left {
+                None => {
+                    proceeds = of(sale.part, sale.total) - *assets;
+                    let vat = p.lines.iter().filter(|l| l.account == acct::VAT_OUTPUT && !proceeds.is_zero());
+                    proceeds_vat = vat.map(|l| round2((l.credit - l.debit) * sale.vat_share)).sum();
+                }
+                // Settled by credit alone, nothing is received for it.
+                Some((_, _, total, _)) if total.is_zero() => {}
+                Some((_, part, total, vat)) => {
+                    proceeds = of(*part, *total) - *assets;
+                    proceeds_vat = vat.map_or(Decimal::ZERO, |vat| of(vat, *total) - *taxed);
+                }
+            }
+            (*assets, *taxed) = (*assets + proceeds, *taxed + proceeds_vat);
+        }
         let lease_debt = |a: &Account| matches!(a.role, Some("2630" | "2640"));
         if p.source == "lease" {
             let charge: Decimal = p
@@ -745,20 +827,21 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
         // IAS 7.16(b),25: the asset share of actual cash, including its realised FX.
         // Remove the balance-sheet component from working capital and the rest from profit.
         if !proceeds.is_zero()
-            && let Some((part, total, vat_share)) = sale
+            && let Some(sale) = sale
         {
+            let (part, total) = left.map_or((sale.part, sale.total), |l| (l.1, l.2));
             let mut result = proceeds;
-            for (l, a) in p.lines.iter().zip(&accounts) {
-                let fraction = if a.kind == AccountType::Asset && !cash(a) {
-                    *part / *total
-                } else if a.code == acct::VAT_OUTPUT {
-                    *vat_share
-                } else {
-                    continue;
-                };
-                let amount = round2((l.credit - l.debit) * fraction);
-                *f.working.entry(a.code.clone()).or_default() -= amount;
+            let mut moved = |code: &str, amount: Decimal| {
+                *f.working.entry(code.into()).or_default() -= amount;
                 result -= amount;
+            };
+            moved(acct::VAT_OUTPUT, proceeds_vat);
+            for (l, a) in p.lines.iter().zip(&accounts).filter(|(_, a)| a.kind == AccountType::Asset && !cash(a)) {
+                moved(&a.code, round2((l.credit - l.debit) * (part / total)));
+            }
+            if let Some((.., None)) = left {
+                // What earlier receipts, which cleared the receivable, turn out to be for.
+                moved(acct::RECEIVABLES, proceeds - round2(money * part / total));
             }
             f.disposals += proceeds;
             f.disposal_gains -= result;
@@ -1038,9 +1121,21 @@ impl Books {
     }
 
     fn cash_documents(&self, basis: Basis) -> CashDocuments {
+        let rules = self.src.rules;
+        let invoices: HashMap<Uuid, &Stored> = self.src.invoices.iter().map(|s| (s.id, s)).collect();
+        let (mut sales, mut applied) = (HashMap::new(), Vec::new());
+        for s in self.src.invoices.iter().filter(|s| s.doc.input.lines.iter().any(|l| l.asset_id.is_some())) {
+            let Some(sale) = AssetSale::of(s) else { continue };
+            let notes = notes_applied(s, &invoice_values(s, rules.settled), &invoices);
+            if basis == Basis::Accrual {
+                let days = notes.iter().map(|n| n.0).filter(|day| rules.credited.is_none_or(|from| *day >= from));
+                applied.extend(days.map(|day| entry(day, "payment", s.id, "", "", Vec::new())));
+            }
+            sales.insert(s.id, sale.credited(s, &notes, rules.credited, basis));
+        }
         CashDocuments {
             reverses: self.src.journals.iter().filter_map(|j| Some((j.id, j.data.reverses?))).collect(),
-            advances_from: self.src.rules.credited,
+            advances_from: rules.credited,
             leases: self
                 .src
                 .expenses
@@ -1060,36 +1155,8 @@ impl Books {
                 .filter(|e| basis == Basis::Accrual && e.data.capitalize)
                 .map(|e| e.id)
                 .collect(),
-            sales: self
-                .src
-                .invoices
-                .iter()
-                .filter(|s| s.doc.input.lines.iter().any(|l| l.asset_id.is_some()))
-                .filter_map(|s| {
-                    let t = s.doc.totals();
-                    let gross = t.tax_inclusive_aed;
-                    if gross <= Decimal::ZERO {
-                        return None;
-                    }
-                    // Only standard-rated asset lines participate in the invoice VAT.
-                    let (mut asset, mut standard) = (Decimal::ZERO, Decimal::ZERO);
-                    for (l, value) in s.doc.input.lines.iter().zip(s.doc.line_values_aed(&t)) {
-                        if l.tax_category == "S" {
-                            standard += value;
-                            if l.asset_id.is_some() {
-                                asset += value
-                            }
-                        }
-                    }
-                    let share = if standard > Decimal::ZERO {
-                        (asset / standard).clamp(Decimal::ZERO, Decimal::ONE)
-                    } else {
-                        Decimal::ZERO
-                    };
-                    let part = (s.doc.asset_net_aed(&t) + round2(t.tax_total_aed * share)).clamp(Decimal::ZERO, gross);
-                    Some((s.id, (part, gross, share)))
-                })
-                .collect(),
+            sales,
+            applied,
         }
     }
 }

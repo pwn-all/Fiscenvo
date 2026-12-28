@@ -122,7 +122,13 @@ invoice of 1,000 standard-rated and 1,000 zero-rated (2,050) with the zero-rated
 sales of 1,000 and VAT of 50. Credit applied after a receipt or a payment moves the difference on the day it is applied;
 credit that settles a document alone books only what its accounts and VAT differ by. In a company with
 `ledger_rules2_from`, entries before that day keep the split in the whole document's proportion; the first entry from
-that day on takes the difference. A note brought over from another app counts in the document's own proportion.
+that day on takes the difference.
+
+Credit applied between a document brought over from another app and one made here crosses the opening balance: its journal
+holds the first in 1100 or 2000, sold or bought before the cut-over, while the cash books have nothing of the second yet. So
+the one made here is settled out of 1100 or 2000 on the day the credit is applied, in its own proportion. Example: a new sale of
+1,000 and 50 VAT is collected and credited, and the credit settles an old invoice of 1,050: Dr 4000 1,000, Dr 2100 50 / Cr 1100
+1,050. Applied before `ledger_rules2_from`, it posted nothing.
 
 When one journal clears several provisions, the cash books allocate the net payment once, in
 order of gratuity, pension, savings contributions and accrued interest. A balance transferred to
@@ -244,7 +250,7 @@ between an invoice and a credit note at different rates is accepted: the invoice
 applied (its receivable at its rate against the credit at the credit note's), so 1100 nets to zero once both are
 settled; a supplier credit note applied to a bill (by hand or set off in a payment batch) the same on the bill's side
 (2000), and an advance applied leaves 1450 at the advance's rate, the difference in the bill's entry. On the cash basis
-applied credit books no exchange difference. Payments recorded before rates were kept have none and post at
+applied credit books no exchange difference, unless one side was brought over (its opening balance is in 1100 or 2000). Payments recorded before rates were kept have none and post at
 the document's rate.
 
 The payment or credit application that clears the balance takes the remaining fils. A later
@@ -261,7 +267,8 @@ employee paid (runs from `ledger_rules2_from` on), and goods received at their o
 in `receipts` that it includes them, saved runs without it stay as they are). Example: EUR 1,000 received at 4.00 is owed as
 4,000; a run at 4.10 restates it to 4,100 and the goods stay at 4,000. The carrying value is the posted AED amount less the actual settlement
 entries, including rounding. The run also restates foreign-currency bank, card and clearing accounts (their opening balance and the
-lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation) at the rates they were posted at: a line categorised or matched
+lines matched or posted, including receipts explicitly entered in that bank currency before reconciliation and, in runs that
+keep `cheques`, cheques marked cleared by hand from that day until a bank line takes the marking over) at the rates they were posted at: a line categorised or matched
 before the account's rate changed keeps the rate it had, and so does the opening balance. All at the run's closing
 rate (typed, else the Central Bank of the UAE's for that day); the first run, and the period-end checklist, find
 currencies held only in bank accounts too. The difference posts to **7310 Unrealised exchange differences** (source
@@ -276,7 +283,7 @@ receivable, payable and payment line's amount in the document's currency (`fcy`)
 settlements of imported invoices and bills from the company's ledger rules date. The FX report includes
 realised differences on retention release invoices and on their credit notes under `retention_release`. On the cash
 basis it follows the cash books: a cheque counts on the day it clears, and retention releases and credit applied
-are left out except credit applied to an imported document.
+are left out except credit applied between an imported document and one made here.
 
 ## Fixed assets
 
@@ -433,7 +440,8 @@ Deferred revenue and customer advances, where the points earned wait as a liabil
   longer cover its refunded or pending overpayment refunds (`409 overpayment_refunded`).
 - **Applied credit** (a credit note set against an open invoice of the same customer) moves no money:
   it is skipped on both sides, so the receivable nets to zero (accrual) and neither the credited part
-  of the invoice nor the credit note ever reaches revenue (cash).
+  of the invoice nor the credit note ever reaches revenue (cash), unless one of them was brought over
+  ([above](#credit-applied-on-the-cash-basis)).
 - A **supplier credit note** expense posts the entries of the same purchase with debits and credits
   swapped; its totals are negative, so it lowers costs, input VAT (VAT 201 box 9) and Corporate Tax
   figures. It cannot be a capital purchase.
@@ -891,7 +899,10 @@ change in cash to the fils (`ledger::statements::flows`):
   (a payment recorded on it, a matched bank line or a payment batch all post under the bill; test
   `bank_payment_of_a_capitalised_bill_is_investing`), its VAT and realised exchange difference included, so neither is
   working capital or an operating flow (IAS 7.16(a); on the cash basis the purchase is a cost, operating), and each receipt's gross fixed-asset share including attributable VAT and realised FX.
-  Mixed invoices allocate actual cash proportionally on both bases (IAS 7.16(b), 25). An advance to the supplier is operating
+  Mixed invoices allocate actual cash proportionally on both bases (IAS 7.16(b), 25), to what credit notes applied leave of
+  them that day: an asset and a service at 10,000 each and 5% VAT with the service credited, the 10,500 received is all
+  investing. Credit applied after a receipt moves the difference on the day it is applied (from `ledger_rules2_from` on), as
+  the cash books do. Money paid on a capitalised bill is investing whatever credit settled the rest. An advance to the supplier is operating
   when paid (1450) and moves to investing on the day it is applied to a capitalised purchase: the period it was paid in stays
   as reported. AED 40,000 paid in December and applied in January to an asset of 105,000, 65,000 of it paid then: December has
   -40,000 in operating, January -105,000 in investing and 40,000 back in operating; within one period all 105,000 is
@@ -932,7 +943,8 @@ cost of the period per tag (business share only), the private share and the conn
 (depreciation of a capitalised expense counts against that expense's tags). A normal purchase and a fine on
 account 7900 retain separate tags. Each tag receives its share of each payment on the cash basis or of each month
 of service on the accrual basis. The largest cost absorbs any rounding difference within the account. Credit notes
-reverse the same allocations (test `lines_sharing_an_account_keep_their_own_tags`). So a cost that is 50%
+reverse the same allocations (test `lines_sharing_an_account_keep_their_own_tags`), also when one settles a bill of
+another tag on the cash basis (test `credit_keeps_the_tax_tags_of_both_sides`). So a cost that is 50%
 private is never added back beyond its amount: the private half, plus the business half by its tag.
 
 ## API

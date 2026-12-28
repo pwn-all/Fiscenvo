@@ -1123,13 +1123,14 @@ pub fn invoice_postings(s: &Stored, basis: Basis) -> Vec<Posting> {
     invoice_postings_since(s, basis, Rules::default(), &HashMap::new())
 }
 
-/// `notes`: the credit notes by id, whose credit applied to `s` leaves less of it to receive (`Mix`).
-fn invoice_postings_since(s: &Stored, basis: Basis, rules: Rules, notes: &HashMap<Uuid, &Stored>) -> Vec<Posting> {
+/// `docs`: the invoices and credit notes by id: credit applied to `s` leaves less of it to receive (`Mix`), or settles it
+/// against the opening balance (`opening_credit`).
+fn invoice_postings_since(s: &Stored, basis: Basis, rules: Rules, docs: &HashMap<Uuid, &Stored>) -> Vec<Posting> {
     if s.doc.deemed {
         return deemed_postings(s);
     }
     let values = invoice_values(s, rules.settled);
-    let mut out = document_postings(s, basis, rules, &values, notes);
+    let mut out = document_postings(s, basis, rules, &values, docs);
     if basis == Basis::Accrual || s.imported.is_some() {
         out.extend(applied_fx(s, &values));
     }
@@ -1148,6 +1149,60 @@ fn cash_receipt(m: Money<'_>) -> Option<Money<'_>> {
     }
     let d = m.deposit.filter(|_| m.amount > Decimal::ZERO)?;
     Some(Money { date: v::parse_date(&d.date)?, account: &d.account, ..m })
+}
+
+/// The credit notes applied to `s`, by day, each with what it settles in AED. An opening journal holds what a note brought
+/// over from another app credits.
+fn notes_applied<'a>(
+    s: &Stored,
+    values: &[AmountsAed],
+    docs: &HashMap<Uuid, &'a Stored>,
+) -> Vec<(Date, Decimal, &'a Stored)> {
+    let mut out: Vec<(Date, Decimal, &Stored)> = s
+        .doc
+        .payments
+        .iter()
+        .zip(values)
+        .filter_map(|(p, x)| Some((v::parse_date(&p.date)?, x.0, *docs.get(&p.applied_with?)?)))
+        .filter(|(_, _, n)| {
+            n.kind == "credit_note" && n.imported.is_none() && !n.doc.totals().tax_inclusive_aed.is_zero()
+        })
+        .collect();
+    out.sort_by_key(|c| c.0);
+    out
+}
+
+/// Credit applied across the opening balance. Its journal holds the document brought over in 1100, sold and taxed before the
+/// cut-over; the one made here is in the cash books only once settled, so what is applied settles it out of 1100: an invoice
+/// received, a credit note paid back. Applied before the rule (`Rules::credited`), it posted nothing.
+fn opening_credit<'a>(
+    s: &'a Stored,
+    values: &[AmountsAed],
+    docs: &HashMap<Uuid, &Stored>,
+    rules: Rules,
+) -> Vec<Money<'a>> {
+    if s.imported.is_some() {
+        return Vec::new();
+    }
+    let fx = s.doc.fx();
+    // The opening balance is at the other document's rate, which an invoice's entry keeps (`applied_fx`).
+    let rate = |p: &crate::invoices::Payment| if s.kind == "invoice" { p.rate.unwrap_or(fx) } else { fx };
+    (s.doc.payments.iter().zip(values))
+        .filter_map(|(p, (aed, _))| {
+            let date = v::parse_date(&p.date)?;
+            let cut = docs.get(&p.applied_with?)?.imported?;
+            (date > cut && rules.credited.is_none_or(|from| date >= from)).then(|| Money {
+                id: p.id,
+                date,
+                aed: *aed,
+                money: round2(p.amount * rate(p)),
+                account: acct::RECEIVABLES,
+                amount: p.amount,
+                deposit: None,
+                cheque: false,
+            })
+        })
+        .collect()
 }
 
 /// Bad debts (docs/LEDGER.md "Bad debts"): a write-off takes the unpaid part out of receivables, its VAT out of 2100
@@ -1312,7 +1367,7 @@ fn document_postings(
     basis: Basis,
     rules: Rules,
     values: &[AmountsAed],
-    notes: &HashMap<Uuid, &Stored>,
+    docs: &HashMap<Uuid, &Stored>,
 ) -> Vec<Posting> {
     if let Some(cutover) = s.imported {
         return imported_invoice_postings(s, cutover, values, rules.credited);
@@ -1457,12 +1512,15 @@ fn document_postings(
             let (kind, memo) = if credit_note { ("refund", "Refund paid") } else { ("payment", "Payment received") };
             // Money beyond what the document still asks for (e.g. two payment links both paid) is no
             // more sales or VAT: it stays a credit on the customer (receivables), as on the accrual basis.
+            let opening = opening_credit(s, values, docs, rules);
             let applied: Decimal =
                 s.doc.payments.iter().zip(values).filter(|(p, _)| p.applied_with.is_some()).map(|(_, x)| x.0).sum();
+            let applied = applied - opening.iter().map(|m| m.aed).sum::<Decimal>();
             let limit = (gross - applied).max(Decimal::ZERO);
             let mut collected = Decimal::ZERO;
             // The earliest receipt is the sale, whatever order the receipts were recorded in (e.g. a Stripe sync).
             let mut receipts: Vec<Money> = payments_aed(s, values).into_iter().filter_map(cash_receipt).collect();
+            receipts.extend(opening);
             receipts.sort_by_key(|r| r.date);
             // Sales follow the running total received, so each receipt's part stays within it and the parts add
             // up to the sales of the whole.
@@ -1470,16 +1528,7 @@ fn document_postings(
             let mut held_booked = Decimal::ZERO;
             let current = |day: Date| rules.credited.is_none_or(|from| day >= from);
             // A credit note applied took its own lines, accounts and VAT off the invoice: what is received pays for the rest.
-            // An opening journal holds what a note brought over from another app credits.
-            let mut credits: Vec<(Date, Decimal, &Stored)> = s
-                .doc
-                .payments
-                .iter()
-                .zip(values)
-                .filter_map(|(p, x)| Some((v::parse_date(&p.date)?, x.0, *notes.get(&p.applied_with?)?)))
-                .filter(|(_, _, n)| !credit_note && n.imported.is_none() && !n.doc.totals().tax_inclusive_aed.is_zero())
-                .collect();
-            credits.sort_by_key(|c| c.0);
+            let credits = notes_applied(s, values, docs);
             // Applied after receipts, it moves what they booked on its own day.
             let mut events: Vec<(Date, Option<Money>)> = receipts.into_iter().map(|m| (m.date, Some(m))).collect();
             events.extend(credits.iter().filter(|c| current(c.0)).map(|c| (c.0, None)));
@@ -1538,6 +1587,7 @@ fn document_postings(
                 }
                 lines.insert(0, receipt);
                 lines.push(m.fx_line(true));
+                let memo = if m.account == acct::RECEIVABLES { "Credit applied" } else { memo };
                 let p = entry(day, kind, s.id, &reference, &format!("{memo}: {who}"), lines);
                 out.push(if credit_note { flipped(p) } else { p });
             }
@@ -1843,8 +1893,9 @@ impl CashEvents {
             })
             .collect();
         notes.sort_by_key(|n| n.day);
-        let mut events: Vec<(Date, Option<BillMoney>)> =
-            bill_cash_money(e, values).into_iter().map(|m| (m.day, Some(m))).collect();
+        let mut money = bill_cash_money(e, values);
+        money.extend(opening_bill_credit(e, values, credits));
+        let mut events: Vec<(Date, Option<BillMoney>)> = money.into_iter().map(|m| (m.day, Some(m))).collect();
         events.extend(notes.iter().filter(|n| credits.current(n.day)).map(|n| (n.day, None)));
         events.sort_by_key(|x| x.0);
         Self { events, notes }
@@ -1910,12 +1961,12 @@ impl Cost {
         self.lines(self.total, Decimal::ZERO, Decimal::ONE, Decimal::ONE)
     }
 
-    /// Without what `note` took back of `c`, by its tax tags when this keeps them apart (`tagged`).
-    fn less(&mut self, c: &Cost, note: &AppliedNote, tagged: bool) {
-        self.total -= note.used(c.total);
-        if !tagged {
-            return;
+    /// Without what `note` took back of `c`, by its tax tags; a cost that names none is all of `own`.
+    fn less(&mut self, c: &Cost, note: &AppliedNote, own: &str) {
+        if self.tags.is_empty() && !self.total.is_zero() {
+            self.tags.push((own.into(), self.total));
         }
+        self.total -= note.used(c.total);
         let whole = [(note.data.deductibility().to_string(), c.total)];
         for (tag, cost) in if c.tags.is_empty() { &whole[..] } else { &c.tags } {
             match self.tags.iter_mut().find(|(t, _)| t == tag) {
@@ -2035,6 +2086,34 @@ fn bill_cash_money(e: &StoredExpense, values: &[AmountsAed]) -> Vec<BillMoney> {
         .collect();
     out.sort_by_key(|x| x.day);
     out
+}
+
+/// `opening_credit` of a purchase: a supplier's credit applied between a bill and a credit note, one of them in the opening
+/// balance (2000).
+fn opening_bill_credit(e: &StoredExpense, values: &[AmountsAed], credits: &Credits) -> Vec<BillMoney> {
+    if e.imported.is_some() {
+        return Vec::new();
+    }
+    let fx = e.data.fx();
+    (e.data.paid().iter().zip(values))
+        .filter(|(p, _)| p.ledger_account().is_none())
+        .filter_map(|(p, (aed, _))| {
+            let day = v::parse_date(&p.date)?;
+            let cut = (credits.purchase)(p.applied_with?)?.imported?;
+            (day > cut && credits.current(day)).then(|| BillMoney {
+                id: p.id,
+                day,
+                aed: *aed,
+                account: acct::PAYABLES.into(),
+                // At the other document's rate (`applied_bill_fx`).
+                money: round2(p.amount * p.rate.unwrap_or(fx)),
+                amount: p.amount,
+                cheque: false,
+                cleared: None,
+                retention: false,
+            })
+        })
+        .collect()
 }
 
 /// Cash timing of a purchase's share of a VAT adjustment. Use the same cleared payments,
@@ -2282,6 +2361,8 @@ type Step = (Date, Decimal, Decimal);
 pub(crate) struct CashStock {
     remaining: Decimal,
     payments: Vec<(Date, Decimal)>,
+    /// What settles the bill, by day.
+    settled: Vec<(Date, Decimal)>,
     /// With a credit note applied to the bill since the rule (`Credits`): the day it starts, then after each payment and
     /// note what is paid and what the notes leave to pay.
     credited: Option<(Option<Date>, Vec<Step>)>,
@@ -2308,6 +2389,7 @@ impl CashStock {
             .collect();
         let total = e.data.totals().total_aed;
         let cash = CashEvents::of(e, &bill_values(e, total, None), credits);
+        let settled = cash.events.iter().filter_map(|(day, m)| Some((*day, m.as_ref()?.aed))).collect();
         let mut paid = Decimal::ZERO;
         let credited = (!cash.notes.is_empty()).then(|| {
             let steps = cash.events.iter().map(|(day, m)| {
@@ -2316,7 +2398,7 @@ impl CashStock {
             });
             (credits.from, steps.filter(|s| credits.current(s.0)).collect())
         });
-        Self { remaining, payments, credited }
+        Self { remaining, payments, settled, credited }
     }
 
     pub fn take(&mut self, e: &StoredExpense, cost: Decimal) -> Vec<(Date, Decimal)> {
@@ -2326,8 +2408,7 @@ impl CashStock {
             // A supplier price below the order price leaves a purchase price
             // variance. Recognise that difference with the bill's payments.
             let total = e.data.totals().total_aed;
-            let payments =
-                bill_cash_money(e, &bill_values(e, total, None)).into_iter().map(|m| (m.day, m.aed)).collect();
+            let payments = self.settled.clone();
             out.extend(Self { remaining: total, payments, ..Default::default() }.allocate(cost - covered));
         }
         if let Some((from, steps)) = &self.credited {
@@ -2413,14 +2494,14 @@ fn cash_bill(
             for c in part_costs(&n.data) {
                 let same = |x: &&mut Cost| x.account == c.account && x.dims == c.dims;
                 if let Some(x) = parts.iter_mut().find(same) {
-                    x.less(&c, n, !d.lines.is_empty());
+                    x.less(&c, n, d.deductibility());
                     continue;
                 }
                 let at = others.iter().position(|x| x.account == c.account && x.dims == c.dims).unwrap_or_else(|| {
                     others.push(Cost::new(c.account.clone(), c.dims.clone(), Decimal::ZERO));
                     others.len() - 1
                 });
-                others[at].less(&c, n, true);
+                others[at].less(&c, n, d.deductibility());
             }
         }
         let largest = (0..parts.len()).max_by_key(|&i| parts[i].total.abs()).unwrap_or(0);
@@ -2435,6 +2516,10 @@ fn cash_bill(
         let mut lines = Vec::new();
         for (i, (c, share)) in parts.iter().zip(shares).enumerate() {
             for mut line in c.lines(share, Decimal::ZERO, part, whole) {
+                // A purchase without lines names no tag on its own cost, so what it books is one line before and after.
+                if d.lines.is_empty() && line.deductibility.as_deref() == Some(d.deductibility()) {
+                    line.deductibility = None;
+                }
                 let target = line.debit - line.credit;
                 let before = booked.insert((i, line.deductibility.clone()), target).unwrap_or_default();
                 let delta = target - before;
@@ -3383,7 +3468,8 @@ pub(crate) async fn insert_journal_in(
 pub(crate) struct Rules {
     /// Migration 0540: settlements, chargebacks, provisions paid and leases.
     pub settled: Option<Date>,
-    /// Migration 0990: credit notes and advances on the cash basis, the currency of documents brought over, purchases paid
+    /// Migration 0990: credit notes and advances on the cash basis, credit applied to or from a document brought over and
+    /// asset sales in the cash flows with it, the currency of documents brought over, purchases paid
     /// on a later day, input VAT deferred by a VAT group's periods.
     pub credited: Option<Date>,
 }
@@ -3597,9 +3683,9 @@ pub fn derive(src: &Sources, basis: Basis) -> Vec<Posting> {
 }
 
 fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
-    let notes = src.invoices.iter().filter(|s| s.kind == "credit_note").map(|s| (s.id, s)).collect();
+    let docs = src.invoices.iter().map(|s| (s.id, s)).collect();
     let mut out: Vec<Posting> =
-        src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules, &notes)).collect();
+        src.invoices.iter().flat_map(|s| invoice_postings_since(s, basis, src.rules, &docs)).collect();
     let suspended = role_code(&src.custom, acct::VAT_SUSPENDED).unwrap_or_else(|| acct::VAT_SUSPENDED.into());
     let purchases: HashMap<Uuid, &StoredExpense> = src.expenses.iter().map(|e| (e.id, e)).collect();
     let credits = Credits { from: src.rules.credited, purchase: &|id| purchases.get(&id).copied() };
@@ -3660,7 +3746,7 @@ fn derive_postings(src: &Sources, basis: Basis, group: bool) -> Vec<Posting> {
             src.filing_day,
             match basis {
                 Basis::Accrual => crate::recovery::PostingBasis::Accrual(&capitalised),
-                Basis::Cash => crate::recovery::PostingBasis::Cash(src.rules.settled.unwrap_or(Date::MIN)),
+                Basis::Cash => crate::recovery::PostingBasis::Cash(src.rules),
             },
             &src.residual,
             src.group,
@@ -3900,6 +3986,8 @@ pub(crate) struct BankAmounts {
     pub receipts: HashMap<String, Vec<BankReceipt>>,
     pub bill_payments: HashMap<String, Vec<BankReceipt>>,
     pub cheques: HashMap<Uuid, Decimal>,
+    /// Cheques marked cleared by hand, by the account they cleared to, on that day: a bank line matched later takes over.
+    pub by_hand: HashMap<String, Vec<BankReceipt>>,
 }
 
 impl Sources {
@@ -3933,6 +4021,12 @@ impl Sources {
                     && let Some(d) = m.deposit
                 {
                     *out.cheques.entry(d.line).or_default() += money;
+                    if d.line.is_nil()
+                        && let Some(day) = v::parse_date(&d.date)
+                    {
+                        let movement = (m.id, None, s.doc.input.currency.clone(), day, m.amount, money);
+                        out.by_hand.entry(d.account.clone()).or_default().push(movement);
+                    }
                 }
             }
         }
@@ -3963,9 +4057,14 @@ impl Sources {
                         ));
                     }
                     if m.cheque
-                        && let Some((_, _, line)) = m.cleared
+                        && let Some((day, account, line)) = m.cleared
                     {
                         *out.cheques.entry(line).or_default() += sign * m.money;
+                        if line.is_nil() {
+                            let currency = e.data.currency.clone();
+                            let movement = (m.id, None, currency, day, sign * m.amount, sign * m.money);
+                            out.by_hand.entry(account).or_default().push(movement);
+                        }
                     }
                 }
             } else {
@@ -4169,6 +4268,7 @@ type FxItem = (Date, String, &'static str, Uuid, String, Decimal, Decimal);
 
 fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
     let mut out = Vec::new();
+    let docs: HashMap<Uuid, &Stored> = src.invoices.iter().map(|s| (s.id, s)).collect();
     for s in
         src.invoices.iter().filter(|s| s.doc.input.currency != "AED" || s.doc.payments.iter().any(|p| p.rate.is_some()))
     {
@@ -4217,6 +4317,10 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
             out.push((m.date, currency.clone(), "refund", s.id, number.clone(), m.amount, m.aed - m.money));
         }
         if cash {
+            for m in opening_credit(s, &values, &docs, src.rules) {
+                let gain = if invoice { m.money - m.aed } else { m.aed - m.money };
+                out.push((m.date, currency.clone(), "credit_applied", s.id, number.clone(), Decimal::ZERO, gain));
+            }
             continue;
         }
         for p in applied_fx(s, &values) {
@@ -4225,6 +4329,8 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
             out.push((p.date, currency.clone(), "credit_applied", s.id, number.clone(), Decimal::ZERO, gain));
         }
     }
+    let purchases: HashMap<Uuid, &StoredExpense> = src.expenses.iter().map(|e| (e.id, e)).collect();
+    let credits = Credits { from: src.rules.credited, purchase: &|id| purchases.get(&id).copied() };
     for e in src.expenses.iter().filter(|e| e.is_bill()) {
         let cash = basis == Basis::Cash && e.imported.is_none();
         let (currency, number) = (e.data.currency.clone(), e.data.document_number.clone().unwrap_or_default());
@@ -4237,6 +4343,10 @@ fn realised_fx(src: &Sources, basis: Basis) -> Vec<FxItem> {
             out.push((m.day, currency.clone(), "bill_payment", e.id, number.clone(), m.amount, gain));
         }
         if cash {
+            for m in opening_bill_credit(e, &values, &credits) {
+                let gain = if e.data.credit_note { m.money - m.aed } else { m.aed - m.money };
+                out.push((m.day, currency.clone(), "credit_applied", e.id, number.clone(), Decimal::ZERO, gain));
+            }
             continue;
         }
         for p in applied_bill_fx(e, &values) {
@@ -7481,6 +7591,197 @@ mod tests {
         assert_eq!(shares(&Credits { from: Some(day("2027-03-01")), purchase: &lookup }), d("10.24"));
     }
 
+    /// Office 1,000 with 50 of residual VAT and travel 1,000 without: the travel is credited and the 1,050 left is paid. The
+    /// period recovers 30 of the 50 (60%), so 20 is a cost. Books closed before credit counted keep 20 x 1,050 / 2,050,
+    /// whatever day the payment timing starts on.
+    #[test]
+    fn a_closed_vat_adjustment_keeps_the_credit_rule_it_was_booked_with() {
+        let calendar = || crate::filings::Settings {
+            vat_months: 3,
+            vat_anchor: day("2026-01-01"),
+            vat_first_end: None,
+            vat_changes: vec![],
+            vat_final: None,
+            ct_year_end_month: 12,
+            reminders: false,
+            ct_first: None,
+            ct_uae_formation: false,
+            ct_transitions: vec![],
+            tourist_refunds: false,
+            rc_declarations: "refuse".into(),
+            holidays: Default::default(),
+        };
+        for (settled, credited, lost) in [
+            (None, None, "20"),
+            (None, Some("2027-04-01"), "10.24"),
+            (Some("2027-01-01"), Some("2027-04-01"), "10.24"),
+            (Some("2027-01-01"), Some("2027-01-01"), "20"),
+        ] {
+            let mut src = office_and_travel("2027-02-10", "2027-01-20");
+            src.expenses[0].data.lines[0].attribution = "residual".into();
+            let bill = src.expenses[0].id;
+            src.residual.recovered.insert(bill, (d("30"), Decimal::ZERO));
+            let settings = crate::recovery::Settings { exempt_supplies: true, ..Default::default() };
+            src.recovery = Some(Box::new((calendar(), settings, vec![])));
+            src.filing_day = day("2027-03-31");
+            src.rules = Rules { settled: settled.map(day), credited: credited.map(day) };
+            let ps = derive(&src, Basis::Cash);
+            all_balanced(&ps);
+            assert_eq!(by_account(&ps, "2027-03-31")[acct::VAT_NOT_RECOVERED], d(lost), "{settled:?} {credited:?}");
+        }
+    }
+
+    /// 1,000 of client entertainment is paid, cancelled and credited; the credit settles part of a 1,500 training bill on the
+    /// same account, paid 300 before and 200 after. Nothing of the entertainment is left to add back, and training is 1,500, on
+    /// both bases. When the credit is applied, 300 of the 500 it leaves is paid: 900 of the training and 600 of the credit.
+    #[test]
+    fn credit_keeps_the_tax_tags_of_both_sides() {
+        let zero = |e: &mut ExpenseData| (e.vat_amount, e.treatment) = (d("0"), "zero".into());
+        let party = expense("2027-01-05", "1000", "office", |e| {
+            zero(e);
+            e.deductibility = Some("client_entertainment".into());
+        });
+        let mut note = expense("2027-01-10", "1000", "office", |e| {
+            zero(e);
+            (e.credit_note, e.due_date) = (true, Some("2027-02-28".into()));
+            e.deductibility = Some("client_entertainment".into());
+        });
+        let mut training = expense("2027-01-12", "1500", "office", |e| {
+            zero(e);
+            e.due_date = Some("2027-02-28".into());
+            e.payments = Some(vec![payment("2027-01-15", "300"), payment("2027-01-25", "200")]);
+        });
+        apply_bill(&mut training, &mut note, "2027-01-20", "1000");
+        let src = sources_of(vec![], vec![party, note, training]);
+        let tax = |ps: &[Posting], to: &str| {
+            let (none, codes) = ((&Gaps::default(), &HashMap::new()), Default::default());
+            let by = tax_summary(ps, &chart0(), &tags(&src), none, &codes, |_| true, day("2027-01-01"), day(to))
+                .by_deductibility;
+            ["client_entertainment", "normal"].map(|t| by.get(t).copied().unwrap_or_default())
+        };
+        for basis in [Basis::Cash, Basis::Accrual] {
+            let ps = derive(&src, basis);
+            all_balanced(&ps);
+            assert_eq!(tax(&ps, "2027-01-31"), [d("0"), d("1500")], "{basis:?}");
+            assert_eq!(by_account(&ps, "2027-01-31")["7000"], d("1500"), "{basis:?}");
+        }
+        let ps = derive(&src, Basis::Cash);
+        assert_eq!(tax(&ps, "2027-01-15"), [d("1000"), d("300")]);
+        assert_eq!(tax(&ps, "2027-01-20"), [d("400"), d("900")]);
+    }
+
+    /// Credit between a document of the opening balance (1,050 with VAT, in its journal) and one made here. A new sale of
+    /// 1,000, collected and then credited, whose credit settles the old invoice: no sale and no VAT is left, and 1100 loses
+    /// the old 1,050. An old credit note settling half of a new sale of 2,000: all of it is sold, and 1100 loses what the
+    /// journal owed the customer. Applied before the rule, the cash books keep what they had.
+    #[test]
+    fn credit_across_the_opening_balance_settles_both_sides() {
+        let brought = |mut s: Stored| {
+            s.imported = Some(day("2026-12-31"));
+            s
+        };
+        let onto_old = || {
+            let mut old = brought(invoice("invoice", "2026-12-01", "1000", None, &[]));
+            let sale = invoice("invoice", "2027-01-05", "1000", None, &[("2027-01-06", "1050")]);
+            let mut note = invoice("credit_note", "2027-01-08", "1000", None, &[]);
+            apply_note(&mut old, &mut note, "2027-01-10", "1050");
+            sources_of(vec![old, sale, note], vec![])
+        };
+        let onto_new = || {
+            let mut old = brought(invoice("credit_note", "2026-12-01", "1000", None, &[]));
+            let mut new = invoice("invoice", "2027-01-05", "2000", None, &[("2027-01-20", "1050")]);
+            apply_note(&mut new, &mut old, "2027-01-10", "1050");
+            sources_of(vec![old, new], vec![])
+        };
+        let at = |src: &Sources, basis: Basis, to: &str| {
+            let ps = derive(src, basis);
+            all_balanced(&ps);
+            let b = by_account(&ps, to);
+            [acct::SALES, acct::VAT_OUTPUT, acct::RECEIVABLES, acct::BANK]
+                .map(|c| b.get(c).copied().unwrap_or_default())
+        };
+        for basis in [Basis::Cash, Basis::Accrual] {
+            let end = "2027-01-31";
+            assert_eq!(at(&onto_old(), basis, end), ["0", "0", "-1050", "1050"].map(d), "{basis:?}");
+            assert_eq!(at(&onto_new(), basis, end), ["-2000", "-100", "1050", "1050"].map(d), "{basis:?}");
+        }
+        assert_eq!(at(&onto_new(), Basis::Cash, "2027-01-10"), ["-1000", "-50", "1050", "0"].map(d));
+        let closed = |mut src: Sources| {
+            src.rules.credited = Some(day("2027-02-01"));
+            at(&src, Basis::Cash, "2027-02-28")
+        };
+        assert_eq!(closed(onto_old()), ["-1000", "-50", "0", "1050"].map(d));
+        assert_eq!(closed(onto_new()), ["-1000", "-50", "0", "1050"].map(d));
+    }
+
+    /// The same at two rates: an old credit note of USD 100 at 3.60, in the opening balance at 360, settles a new zero-rated
+    /// sale of USD 100 at 3.70: 370 sold, 360 out of 1100 and a loss of 10 on both bases, which the exchange report names.
+    #[test]
+    fn credit_across_the_opening_balance_at_another_rate() {
+        let zero_rated = |mut s: Stored, rate: &str| {
+            s.doc.input.lines[0].tax_category = "Z".into();
+            usd(s, rate)
+        };
+        let mut old = zero_rated(invoice("credit_note", "2026-12-01", "100", None, &[]), "3.60");
+        old.imported = Some(day("2026-12-31"));
+        let mut new = zero_rated(invoice("invoice", "2027-01-05", "100", None, &[]), "3.70");
+        apply_note(&mut new, &mut old, "2027-01-10", "100");
+        new.doc.payments[0].rate = Some(d("3.60"));
+        old.doc.payments[0].rate = Some(d("3.70"));
+        let src = sources_of(vec![old, new], vec![]);
+        for basis in [Basis::Cash, Basis::Accrual] {
+            let ps = derive(&src, basis);
+            all_balanced(&ps);
+            let b = by_account(&ps, "2027-01-31");
+            let got = (b[acct::SALES], b[acct::RECEIVABLES], b[acct::FX_DIFFERENCES]);
+            assert_eq!(got, (d("-370"), d("360"), d("10")), "{basis:?}");
+            let fx: Vec<_> = realised_fx(&src, basis).into_iter().map(|x| (x.2, x.6)).collect();
+            assert_eq!(fx, [("credit_applied", d("-10"))], "{basis:?}");
+        }
+    }
+
+    /// The purchase side: a new purchase of 1,000 and 50 VAT, paid and credited, whose credit settles an old bill of 1,050;
+    /// and an old supplier credit of 1,050 settling half of a new bill of 2,100. 2000 loses what the opening journal holds.
+    #[test]
+    fn supplier_credit_across_the_opening_balance_settles_both_sides() {
+        let bill = |date: &str, net: &str, credit: bool| {
+            expense(date, net, "office", |e| {
+                (e.credit_note, e.due_date) = (credit, Some("2027-02-28".into()));
+            })
+        };
+        let brought = |mut e: StoredExpense| {
+            e.imported = Some(day("2026-12-31"));
+            e
+        };
+        let mut old = brought(bill("2026-12-01", "1000", false));
+        let paid = expense("2027-01-05", "1000", "office", |_| {});
+        let mut note = bill("2027-01-08", "1000", true);
+        apply_bill(&mut old, &mut note, "2027-01-10", "1050");
+        let onto_old = || sources_of(vec![], vec![old.clone(), paid.clone(), note.clone()]);
+
+        let mut old_note = brought(bill("2026-12-01", "1000", true));
+        let mut new = bill("2027-01-05", "2000", false);
+        new.data.payments = Some(vec![payment("2027-01-20", "1050")]);
+        apply_bill(&mut new, &mut old_note, "2027-01-10", "1050");
+        let onto_new = || sources_of(vec![], vec![old_note.clone(), new.clone()]);
+
+        let at = |src: &Sources, basis: Basis, to: &str| {
+            let ps = derive(src, basis);
+            all_balanced(&ps);
+            let b = by_account(&ps, to);
+            ["7000", acct::VAT_INPUT, acct::PAYABLES, acct::BANK].map(|c| b.get(c).copied().unwrap_or_default())
+        };
+        for basis in [Basis::Cash, Basis::Accrual] {
+            let end = "2027-01-31";
+            assert_eq!(at(&onto_old(), basis, end), ["0", "0", "1050", "-1050"].map(d), "{basis:?}");
+            assert_eq!(at(&onto_new(), basis, end), ["2000", "100", "-1050", "-1050"].map(d), "{basis:?}");
+        }
+        assert_eq!(at(&onto_new(), Basis::Cash, "2027-01-10"), ["1000", "50", "-1050", "0"].map(d));
+        let mut closed = onto_old();
+        closed.rules.credited = Some(day("2027-02-01"));
+        assert_eq!(at(&closed, Basis::Cash, "2027-02-28"), ["1000", "50", "0", "-1050"].map(d));
+    }
+
     /// Goods 1,000 and freight 1,000, no VAT; 1,500 paid in January clears 750 of the goods' receipt. 500 of the goods is
     /// credited in February: nothing is left to pay, so all 1,000 received is cleared.
     #[test]
@@ -7678,6 +7979,63 @@ mod tests {
             assert_eq!(got, (d(invested), d(operating), d(moved)), "{applied} {year} {rules:?}");
             assert_eq!(of("net_change"), d(invested) + d(operating), "{applied} {year}");
         }
+    }
+
+    /// IAS 7.16(b): a fixed asset and a service at 10,000 each and 5% VAT, 21,000 in all; the service is credited and the
+    /// 10,500 received is the asset's price. Received first, half of it was for the service until the credit was applied: that
+    /// day moves the other 5,250, as the cash books move it to 4100. Applied before the rule, the split stays.
+    #[test]
+    fn a_receipt_is_split_by_what_credit_leaves_of_an_asset_sale() {
+        let books = |received: &str, applied: &str, rules: Option<&str>| {
+            let mut inv = invoice("invoice", "2026-11-01", "10000", None, &[(received, "10500")]);
+            let service = inv.doc.input.lines[0].clone();
+            inv.doc.input.lines[0].asset_id = Some(Uuid::now_v7());
+            inv.doc.input.lines.push(service);
+            let mut note = invoice("credit_note", applied, "10000", None, &[]);
+            apply_note(&mut inv, &mut note, applied, "10500");
+            let mut src = sources_of(vec![inv, note], vec![]);
+            src.rules.credited = rules.map(day);
+            src
+        };
+        for basis in [Basis::Accrual, Basis::Cash] {
+            for (received, applied, rules, month, investing, operating) in [
+                ("2026-12-20", "2026-11-05", None, "12", "10500", "0"),
+                ("2026-11-20", "2026-12-10", None, "11", "5250", "5250"),
+                ("2026-11-20", "2026-12-10", None, "12", "5250", "-5250"),
+                ("2026-12-20", "2026-11-05", Some("2027-01-01"), "12", "5250", "5250"),
+                ("2026-11-20", "2026-12-10", Some("2027-01-01"), "12", "0", "0"),
+            ] {
+                let (from, to) = (format!("2026-{month}-01"), format!("2026-{month}-30"));
+                let of = shown(books(received, applied, rules), "cash_flow", basis, &from, &to);
+                let got = (of("disposals"), of("operating_activities"));
+                let name = format!("{basis:?} {received} {applied} {rules:?} {month}");
+                assert_eq!(got, (d(investing), d(operating)), "{name}");
+                assert_eq!(of("net_change"), d(investing) + d(operating), "{name}");
+            }
+        }
+        // The cash books' 5,000 of asset income leaves operating with its 250 of VAT.
+        let of = shown(books("2026-11-20", "2026-12-10", None), "cash_flow", Basis::Cash, "2026-12-01", "2026-12-31");
+        assert_eq!((of("disposal_gains"), of("2100")), (d("-5000"), d("-250")));
+    }
+
+    /// IAS 7.16(a), 7.43: a machine of 105,000 settled by 1,050 of a supplier's credit for another purchase and 103,950 of
+    /// money: what is left of the bill is all the machine, so the money paid is investing and the credit is no cash flow.
+    #[test]
+    fn credit_applied_to_an_asset_bill_leaves_its_payment_investing() {
+        let mut bill = expense("2026-12-05", "100000", "office", |e| {
+            (e.capitalize, e.useful_life_months) = (true, Some(60));
+            e.due_date = Some("2026-12-20".into());
+            e.payments = Some(vec![payment("2026-12-15", "103950")]);
+        });
+        let mut note = expense("2026-12-06", "1000", "office", |e| {
+            (e.credit_note, e.due_date) = (true, Some("2026-12-20".into()));
+        });
+        apply_bill(&mut bill, &mut note, "2026-12-10", "1050");
+        let of = shown(sources_of(vec![], vec![bill, note]), "cash_flow", Basis::Accrual, "2026-12-01", "2026-12-20");
+        assert_eq!(
+            (of("purchases"), of("operating_activities"), of("net_change")),
+            (d("-103950"), d("0"), d("-103950"))
+        );
     }
 
     /// IAS 21.23(a): EUR 1,000 of goods received on 20 December at 4.00 and billed on 5 January at 4.12. A run on 31 December
