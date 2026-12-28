@@ -80,8 +80,11 @@ pub(super) async fn lines(
     for l in &mut lines {
         // The instalments due, suggested: an admin removes one to skip the month, which extends the schedule.
         l.deduction_items = loans::due(&loans, runs, l.employee_id, start);
-        let settled = settled(runs, l.employee_id).and_then(|r| r.data.settlement.as_ref());
-        l.deduction_items.extend(settled.and_then(|s| settled_half_pay(s, l)));
+        if let Some(s) = settled(runs, l.employee_id).and_then(|r| r.data.settlement.as_ref()) {
+            let (from, to) = l.period();
+            l.settled_on = s.unpaid_dates(from, to);
+            l.deduction_items.extend(settled_half_pay(s, l));
+        }
         l.allocate(pension_owed(runs, l.employee_id, end), Decimal::ZERO);
     }
     Ok((lines, employees, terms))
@@ -116,7 +119,11 @@ fn differs(run: &Run, runs: &[Run], e: &Employee, terms: &provisions::Terms) -> 
         Some(s) => to <= s.booked_on() && e.data.active_in(from, to) == Some((from, to)),
         None => due.is_some_and(|(a, b, _)| (a, b) == (from, to)),
     };
-    if !fits {
+    // Days a settlement left to this run, taken back since: they are on their timesheet again.
+    let s = settled(runs, e.id).and_then(|r| r.data.settlement.as_ref());
+    let left = s.map_or_else(Vec::new, |s| s.unpaid_dates(from, to));
+    let half_pay = l.deduction_items.iter().any(left_half_pay) && s.and_then(|s| settled_half_pay(s, l)).is_none();
+    if !fits || half_pay || l.settled_on.iter().any(|d| !left.contains(d)) {
         return Some("left");
     }
     let mut now = l.clone();
@@ -129,6 +136,11 @@ fn differs(run: &Run, runs: &[Run], e: &Employee, terms: &provisions::Terms) -> 
     ((made.basic, made.fixed, &made.pay_parts) != (l.basic, l.fixed, &l.pay_parts)).then_some("pay")
 }
 
+/// Half-pay days a settlement left to the run: worked out, not typed.
+fn left_half_pay(d: &Deduction) -> bool {
+    d.note.as_deref() == Some(settlement::HALF_PAY_NOTE)
+}
+
 /// Takes what was typed on `was` into the line made again: variable pay, deductions (instalments skipped included),
 /// unpaid days, encashed leave and the ticket. Its timesheets are added again by the caller.
 fn keep_typed(l: &mut RunLine, was: &RunLine) {
@@ -136,11 +148,13 @@ fn keep_typed(l: &mut RunLine, was: &RunLine) {
     was.itemise();
     was.take_attendance();
     l.variable = was.variable;
-    // Half-pay days a settlement left to this run are worked out, not typed.
-    let half_pay = |d: &Deduction| d.note.as_deref() == Some(settlement::HALF_PAY_NOTE);
-    let left = l.deduction_items.iter().find(|d| half_pay(d)).cloned();
-    l.deduction_items = was.deduction_items.into_iter().filter(|d| !half_pay(d)).chain(left).collect();
-    l.leave_days = l.leave_days.max(was.leave_days);
+    let left = l.deduction_items.iter().find(|d| left_half_pay(d)).cloned();
+    l.deduction_items = was.deduction_items.into_iter().filter(|d| !left_half_pay(d)).chain(left).collect();
+    // Nor are the unpaid days a settlement had left to it; without them, days typed before it can be the ones it dates.
+    l.leave_days = match was.settled_on.len() as u32 {
+        0 => l.leave_days.max(was.leave_days),
+        n => l.leave_days + was.leave_days.saturating_sub(n),
+    };
     l.air_ticket = was.air_ticket;
     // At the wage of now, as saving the days would.
     l.leave_encashment = was
@@ -310,5 +324,24 @@ mod tests {
         assert_eq!((&l.deduction_items, l.air_ticket), (&was.deduction_items, hundred));
         assert_eq!(l.leave_encashment.map(|x| (x.days, x.amount)), Some((Decimal::TWO, Decimal::from(1000))));
         assert!(l.attendance.is_none(), "its timesheets are added again");
+    }
+
+    /// Two unpaid days a settlement had left to the run and one typed beside them: with the settlement there are three
+    /// again, without it only the one.
+    #[test]
+    fn days_a_settlement_left_go_with_it() {
+        let terms = provisions::Terms::default();
+        let e = staff(1, "2024-01-01");
+        let left = vec!["2026-11-19".to_string(), "2026-11-20".to_string()];
+        let line = |leave_days: u32, settled_on: Vec<String>| RunLine {
+            leave_days,
+            settled_on,
+            ..new_line(&e, date!(2026 - 11 - 01), date!(2026 - 11 - 30), &terms)
+        };
+        let was = line(3, left.clone());
+        for (mut now, days) in [(line(2, left), 3), (line(0, Vec::new()), 1)] {
+            keep_typed(&mut now, &was);
+            assert_eq!(now.leave_days, days);
+        }
     }
 }

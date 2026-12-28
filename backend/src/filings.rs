@@ -3769,13 +3769,16 @@ fn pass_impairments(
 }
 
 /// The impairments of a Tax Group member's holdings deducted before the period starting `before` and not yet taken back
-/// (`pass_impairments`): on its own until its stay began on `since`, with the holdings of the `others` from then on.
+/// (`pass_impairments`): on its own until its stay began on `since`, from then on with the election of the group and the
+/// holdings of the other members in each of its periods (`group`).
+/// shortcut: a member that left since and is out of the user's reach is left out, keep the balances with the filed return
+/// if holdings that qualify only together with one appear in practice.
 pub(crate) async fn impairments_into(
     st: &AppState,
     ctx: &CompanyCtx,
     books: &ledger::Books,
     profile: &corporate_tax::Profile,
-    others: &[&crate::participations::Participation],
+    group: impl Fn(&Period) -> (corporate_tax::Profile, Vec<crate::participations::Participation>),
     since: Date,
     before: Date,
 ) -> AppResult<crate::participations::Deducted> {
@@ -3788,7 +3791,8 @@ pub(crate) async fn impairments_into(
     for q in earlier_periods(&s, profile, before) {
         let past = load(st, ctx, "ct", q).await?;
         if q.start >= since {
-            pass_impairments(books, profile, others, &past, None, &mut out);
+            let (profile, others) = group(&q);
+            pass_impairments(books, &profile, &others.iter().collect::<Vec<_>>(), &past, None, &mut out);
             continue;
         }
         let kept = corrected.get(&q.start).or(carried_from(&past));
@@ -4276,12 +4280,7 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     check(&mut checks, "ct_participation_not_exempt", "warning", not_exempt);
     // An impairment or exchange difference that may also be among those the election's accounts leave out, under another
     // amount: only the user knows.
-    let unclear = |l: &&crate::participations::Line| {
-        let left = input.accrual.unrealised;
-        let unrealised = l.exempt && !l.election && matches!(l.kind.as_str(), "impairment" | "fx");
-        unrealised && left.is_sign_negative() == l.amount.is_sign_negative() && left.abs() >= l.amount.abs()
-    };
-    let unclear: Vec<String> = participation_lines.iter().filter(unclear).map(|l| l.name.clone()).collect();
+    let unclear = participation_lines.iter().filter(|l| l.exempt && l.unmatched).map(|l| l.name.clone()).collect();
     if r.basis == corporate_tax::Basis::Accrual {
         check(&mut checks, "ct_participation_unrealised", "warning", unclear);
     }

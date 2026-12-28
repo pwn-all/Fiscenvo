@@ -5489,6 +5489,57 @@ async fn participation_thresholds_use_the_group_holdings_on_the_income_date() {
     assert_eq!(r["result"]["tax"], "47250.00");
 }
 
+/// The Parent and a company that joins in 2026 hold 2% of one foreign issuer each since 2022, for 2,000,000 each: together
+/// they reach 4,000,000 (CT Law Art. 23(11)), from 2026. The group's filed 2025 return, without that company, deducted an
+/// impairment of 100,000. So 100,000 of the 150,000 dividend of 2026 stay taxed (Art. 23(6)(b)): 9% of 950,000 - 375,000.
+#[tokio::test]
+async fn an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_member_joins() {
+    let Some((mut b, _)) = owner("group-impair-join").await else { return };
+    let (parent, sub, report) = tax_group_pair(&mut b, "2025-01-01", "0").await;
+    let joining = company(&mut b, "Falcon Retail LLC", "100456456400003").await;
+    let account = json!({ "code": "7410", "name": "Impairment of investments", "type": "expense" });
+    b.ok("POST", &format!("/api/companies/{parent}/ledger/accounts"), Some(account)).await;
+    let mut held = Vec::new();
+    for id in [&parent, &joining] {
+        let holding = json!({ "name": "North Ltd", "country": "GB", "issuer_ref": "GB-100", "percent": "2",
+                              "acquisition_cost": "2000000", "acquired_on": "2022-01-01", "tax_rate": "25",
+                              "rights_5": true, "asset_test": true });
+        let register = json!({ "participations": [holding] });
+        let p = b.ok("PUT", &format!("/api/companies/{id}/ct-profile/participations"), Some(register)).await;
+        held.push(p["participations"][0]["id"].clone());
+    }
+    for (day, debit, credit, amount) in [
+        ("2025-03-01", "1010", "4000", "1000000"),
+        ("2025-12-31", "7410", "2610", "100000"),
+        ("2026-03-01", "1010", "4000", "850000"),
+        ("2026-06-30", "1010", "4100", "150000"),
+    ] {
+        book_member(&mut b, &parent, day, debit, credit, amount).await;
+    }
+    for (year, kind, day, amount) in
+        [("2025", "impairment", "2025-12-31", "-100000"), ("2026", "dividend", "2026-06-30", "150000")]
+    {
+        let row = json!({ "participation": held[0], "kind": kind, "date": day, "amount": amount });
+        let ct = format!("/api/companies/{parent}/filings/ct/{year}-01-01");
+        b.ok("PUT", &ct, Some(json!({ "ct": { "participation_income": [row] } }))).await;
+    }
+    let r = b.ok("GET", &format!("{report}?start=2025-01-01"), None).await;
+    assert_eq!(r["result"]["income_before_losses"], "900000.00", "{}", r["members"]);
+    b.ok("POST", &format!("{report}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
+    let tg = json!({ "parent": parent, "effective_from": "2025-01-01",
+                     "ownership": { sub.clone(): "100", joining.clone(): "100" },
+                     "joined_on": { joining.clone(): "2026-01-01" },
+                     "pre_grouping_losses": { sub.clone(): "0", joining.clone(): "0" } });
+    b.ok("PUT", &report.replace("corporate-tax", "tax-group"), Some(tg)).await;
+    let r = b.ok("GET", &format!("{report}?start=2026-01-01"), None).await;
+    assert_eq!(
+        (&r["result"]["income_before_losses"], &r["result"]["tax"]),
+        (&json!("950000.00"), &json!("51750.00")),
+        "{}",
+        r["members"]
+    );
+}
+
 #[tokio::test]
 async fn shared_arrangement_workers_count_once_for_group_credit() {
     let Some((mut b, _)) = owner("group-research").await else { return };

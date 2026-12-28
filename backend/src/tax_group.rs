@@ -3449,7 +3449,8 @@ fn before_open(all: &[Period], tg: &TaxGroup, open: &[Period]) -> Vec<Period> {
     all.windows(2).filter(|w| open.contains(&w[1]) && unsaid(&w[0])).map(|w| w[0]).collect()
 }
 
-/// `loaded` with the members of `before_open` within the user's reach.
+/// `loaded` with the members of `before_open` within the user's reach, and those that left whose holdings can count with
+/// another member's in the periods before (`filings::impairments_into`).
 async fn with_leavers(
     st: &AppState,
     auth: &Auth,
@@ -3459,7 +3460,14 @@ async fn with_leavers(
     open: &[Period],
     mut loaded: Vec<Member>,
 ) -> Vec<Member> {
-    let mut ids = tg.historical_members(&l.g.companies, &before_open(all, tg, open));
+    let mut periods = before_open(all, tg, open);
+    let linked = |m: &Member| m.profile.participations.iter().any(|x| x.issuer_ref.is_some());
+    if let Some(last) = open.last()
+        && l.ms.iter().chain(&loaded).any(linked)
+    {
+        periods.extend(all.iter().filter(|p| p.start < last.start));
+    }
+    let mut ids = tg.historical_members(&l.g.companies, &periods);
     ids.retain(|id| !loaded.iter().any(|m| m.id == *id));
     loaded.extend(load_historical_split(st, auth, &ids).await.0);
     loaded
@@ -3623,13 +3631,11 @@ impl<'a> OpenEnv<'a> {
         let active = |i: usize| stays_now[i].is_some();
         let ic = &group.links;
         let sides: Vec<Side> = self.postings.iter().enumerate().map(|(i, p)| group.side(i, p)).collect();
-        let election = self
-            .tg
-            .realisation_history
-            .iter()
-            .chain(self.tg.realisation.as_ref())
-            .rev()
-            .find(|r| v::parse_date(&r.from).is_some_and(|from| from <= p.start));
+        let election_on = |day: Date| {
+            let all = self.tg.realisation_history.iter().chain(self.tg.realisation.as_ref()).rev();
+            all.into_iter().find(|r| v::parse_date(&r.from).is_some_and(|from| from <= day))
+        };
+        let election = election_on(p.start);
         if election.is_some_and(|r| r.option == "fair_value")
             && self.all_ms.iter().enumerate().any(|(i, x)| active(i) && x.profile.bank_or_insurer)
         {
@@ -3682,20 +3688,21 @@ impl<'a> OpenEnv<'a> {
                 continuity = choices.loss_continuity.unwrap_or(true);
             }
             // CTGTGR1 §8.4.5. Even the decision not to elect binds every joining member.
-            let mut profile = m.profile.clone();
-            profile.realisation = election.cloned();
-            profile.realisation_history.clear();
-            let other_holdings: Vec<_> = self
-                .all_ms
-                .iter()
-                .enumerate()
-                .filter(|(k, other)| active(*k) && other.id != m.id)
-                .flat_map(|(_, other)| &other.profile.participations)
-                .filter(|x| x.issuer_ref.is_some())
-                .collect();
+            let in_group = |q: &Period| {
+                let mut profile = m.profile.clone();
+                profile.realisation = election_on(q.start).cloned();
+                profile.realisation_history.clear();
+                let others = self.all_ms.iter().filter(|other| {
+                    other.id != m.id && self.tg.stay_of(other.id, self.companies, q.start, q.end).is_some()
+                });
+                let holdings = others.flat_map(|other| &other.profile.participations);
+                (profile, holdings.filter(|x| x.issuer_ref.is_some()).cloned().collect::<Vec<_>>())
+            };
             let deducted =
-                filings::impairments_into(st, &m.ctx, &self.books[i], &profile, &other_holdings, stay_start, p.start)
+                filings::impairments_into(st, &m.ctx, &self.books[i], &m.profile, in_group, stay_start, p.start)
                     .await?;
+            let (profile, other_holdings) = in_group(&p);
+            let other_holdings: Vec<_> = other_holdings.iter().collect();
             let (mut input, _) = corporate_tax::period_input(
                 &self.books[i],
                 &profile,

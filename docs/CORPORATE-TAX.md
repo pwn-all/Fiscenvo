@@ -588,7 +588,9 @@ asset test failed, leaves AED 50,000 of a dividend of AED 150,000 exempt in 2025
 line shows it (`recaptured`; reason `impairment_deducted` when nothing is left exempt). An impairment of a year with Small
 Business Relief, or one the realisation basis leaves out, was not deducted. An approved or filed return that exempted all of
 it is named by `ct_filed_return_impairment` until a disclosure of it or a row in a later return corrects it (test
-`an_impairment_deducted_before_is_taken_back`). Record the impairment in the return that deducts it, also while the
+`an_impairment_deducted_before_is_taken_back`). In a Tax Group each earlier period is worked out with the members and the
+realisation basis it had: a member that joins later does not make an impairment of a filed year exempt (test
+`an_impairment_a_filed_group_return_deducted_is_taken_back_after_a_member_joins`). Record the impairment in the return that deducts it, also while the
 holding does not qualify.
 
 **The 12 months together.** Holdings linked by `issuer_ref` that reach 5% or AED 4 million only together need the 12 months
@@ -634,9 +636,10 @@ still change when a later acquisition needs another one.
 
 **Once.** An impairment or exchange difference of a participation that is both a row of the return and on an account of the
 election leaves taxable income once: as exempt when the holding qualifies (line 9; the election's line leaves it out),
-else as unrealised (line 6). The row is on those accounts when they hold its amount in the period, as one entry or as the
-whole result of an account, alone or with the other rows; the line says so (`election`). Another amount of the same
-direction there raises `ct_participation_unrealised`: enter the row as booked. The user's own `exempt_income` cannot take
+else as unrealised (line 6). The row is on those accounts when they hold its amount in the period, as one entry (whatever
+else nets the account; entries reversed in the period aside) or as the whole result of an account, alone or with the other
+rows; the line says so (`election`). Other entries there that can hold it raise `ct_participation_unrealised`: enter the row as
+booked. The user's own `exempt_income` cannot take
 out a gain the election already does. AED 900,000 of profit after an exempt impairment of 100,000 is taxed on AED 1m
 (56,250) with the row, the election or both (test `an_impairment_leaves_taxable_income_once`).
 
@@ -1151,7 +1154,9 @@ Code: `backend/src/transfer_pricing.rs`; UI: *Tax → Related parties*.
   - Include transactions between members of a VAT group in each member's own Corporate Tax schedule.
     Only a Corporate Tax Group consolidates its members for Corporate Tax (Art. 40).
   - The booked amount includes whole-document discounts and charges (Art. 34). Each is shared over the positive
-    supplies of its VAT category in proportion to their net prices. A separate delivery charge defaults to services.
+    supplies of its VAT category in proportion to their net prices. A delivery charge in a VAT category no line has
+    is a service of its own, here and in the revenue of a [Free Zone company](#qualifying-free-zone-persons)
+    (`transfer_pricing::standalone_charges`).
     Amounts collected for others and releases of retention stay out. Credit notes reverse the adjusted amount.
   - Types (CTGTXR1 field 16.1.2): goods, services, intellectual property, interest, assets,
     liabilities, other. Dividends are kept apart: neither disclosed nor counted, for Related Parties
@@ -1287,7 +1292,8 @@ UI: the QFZP card in the CT return.
   - invoice revenue is split in the proportion of its lines (also when it is spread over a service
     period or counted when paid), each line at its revenue as booked (a margin-scheme line less the VAT
     on its margin) with the document's allowances and charges of its own VAT category (test
-    `an_allowance_lowers_the_class_of_its_own_category`). Deductions of advances, retentions and retention releases carry no revenue weight;
+    `an_allowance_lowers_the_class_of_its_own_category`); a market value moves the revenue of its transaction type only, of which
+    a charge in a VAT category of no line is services (test `a_charge_of_no_line_is_a_service_in_both_calculations`). Deductions of advances, retentions and retention releases carry no revenue weight;
   - revenue nothing covers stays **unclassified**, counts as non-qualifying and is flagged until you
     classify it. Nothing is assumed.
 - **De minimis** (CD100 Art. 4; MD229 Art. 3). Non-qualifying revenue (unclassified included) must be

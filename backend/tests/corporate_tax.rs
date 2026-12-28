@@ -3496,6 +3496,18 @@ async fn an_impairment_leaves_taxable_income_once() {
         let line = &r["participations"]["lines"][0];
         assert_eq!(line["election"].as_bool(), (elected && exempt != 0.0).then_some(true), "{line}");
     }
+    // Unrealised gains of 40,000 on another investment net the account to 60,000: the impairment is still its entry, and the
+    // gain is taken out as unrealised.
+    b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-12-31", "2610", "7410", "40000"))).await;
+    let body = json!({ "adjustments": {}, "ct": { "participation_income": row } });
+    let f = b.ok("PUT", &ct, Some(body)).await;
+    let r = &f["ct"];
+    assert_eq!((&r["income_before_losses"], &r["tax_due"]), (&json!("1000000.00"), &json!("56250.00")), "{r}");
+    assert_eq!(
+        (number(&r["participations"]["exempt"]), number(&r["realisation"]["unrealised"])),
+        (-100_000.0, 40_000.0)
+    );
+    assert!(!has_check(&f, "ct_participation_unrealised"), "{}", f["checks"]);
     // A gain of 50,000 on the election's account: of the 1,050,000 of income, the user's row can take out 1,000,000.
     b.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-12-31", "2610", "4910", "50000"))).await;
     let body = json!({ "adjustments": { "exempt_income": "5000000" }, "ct": {} });
