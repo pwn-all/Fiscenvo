@@ -63,6 +63,13 @@ impl Eos {
     }
 }
 
+impl EmployeeData {
+    /// In DEWS, which only employers of the DIFC have: the DIFC Employment Law values their unused leave.
+    pub(super) fn in_difc(&self) -> bool {
+        self.eos.as_ref().is_some_and(|s| s.scheme == "dews")
+    }
+}
+
 /// A contractual air ticket: `amount` every `every_months` months (the Labour Law owes only the ticket home at the
 /// end of the service, Art. 13(12)).
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
@@ -78,6 +85,21 @@ impl AirTicket {
         if !(1..=60).contains(&self.every_months) {
             e.add("air_ticket.every_months", "out_of_range");
         }
+    }
+
+    /// What the ticket of the current cycle has earned at the end of `until`, by the completed months since `joining`: all of
+    /// it when a cycle just ended. The runs know nothing of the tickets paid before them.
+    fn earned(&self, joining: Date, until: Date) -> Decimal {
+        let end = until.next_day().expect("a day");
+        let mut months = 0;
+        while crate::sales::add_months(joining, months + 1).is_some_and(|d| d <= end) {
+            months += 1;
+        }
+        let into = match months % self.every_months {
+            0 if months > 0 => self.every_months,
+            into => into,
+        };
+        round2(self.amount * Decimal::from(into) / Decimal::from(self.every_months))
     }
 
     /// What `days` of a month of `month_days` accrue.
@@ -119,6 +141,34 @@ pub struct Provision {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leave: Option<Decimal>,
     pub ticket: Decimal,
+    /// The leave days cannot be taken yet: the first six months of service are not over.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub waiting: bool,
+}
+
+/// An amount of each provision: end-of-service gratuity (2300), leave salary (2330) and air tickets (2340).
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, Default, PartialEq)]
+#[serde(default)]
+pub struct Amounts {
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub gratuity: Decimal,
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub leave: Decimal,
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    pub ticket: Decimal,
+}
+
+impl Amounts {
+    pub fn some(self) -> Option<Self> {
+        (self != Self::default()).then_some(self)
+    }
+}
+
+impl std::ops::Add for Amounts {
+    type Output = Self;
+    fn add(self, o: Self) -> Self {
+        Self { gratuity: self.gratuity + o.gratuity, leave: self.leave + o.leave, ticket: self.ticket + o.ticket }
+    }
 }
 
 /// A part-time worker's contracted hours as a share of the full-time week (`None`: full time), rounded: kept on the run
@@ -179,28 +229,64 @@ pub(crate) struct Terms {
     pub temporary: HashSet<Uuid>,
     /// GPSSA contribution salaries kept from January, or from the month of joining (`pension::bases`).
     pub bases: HashMap<Uuid, Decimal>,
+    /// Hired again within the month they left, whose contribution is counted already (`pension::rehired`).
+    pub rehired: HashSet<Uuid>,
+    /// The work days of each employee's week.
+    pub weeks: crate::attendance::Weeks,
 }
 
 impl Default for Terms {
     fn default() -> Self {
-        Self { full_time: Decimal::from(48), temporary: HashSet::new(), bases: HashMap::new() }
+        Self {
+            full_time: Decimal::from(48),
+            temporary: HashSet::new(),
+            bases: HashMap::new(),
+            rehired: HashSet::new(),
+            weeks: Default::default(),
+        }
     }
 }
 
 impl Terms {
     pub(super) async fn load(st: &AppState, ctx: &CompanyCtx) -> AppResult<Self> {
         let full_time = super::load_settings(st, ctx).await?.full_time();
-        Ok(Self { full_time, temporary: crate::people::short_temporary(st, ctx).await?, ..Default::default() })
+        Ok(Self {
+            full_time,
+            temporary: crate::people::short_temporary(st, ctx).await?,
+            rehired: super::pension::rehired(&super::load_employees(st, ctx).await?),
+            weeks: crate::attendance::weeks(st, ctx).await?,
+            ..Default::default()
+        })
     }
 
-    /// The employee's pension with the contribution salary this run counts.
-    pub(super) fn pension(&self, e: &super::Employee) -> Option<super::pension::Pension> {
+    /// The employee's pension with the contribution salary this run counts, for a line from `start`.
+    pub(super) fn pension(&self, e: &super::Employee, start: Date) -> Option<super::pension::Pension> {
+        let joined = v::parse_date(&e.data.joining_date).map(super::month_bounds);
+        if self.rehired.contains(&e.id) && joined == Some(super::month_bounds(start)) {
+            return None;
+        }
         let p = e.data.pension.clone()?;
         Some(super::pension::Pension { salary: p.salary.or_else(|| self.bases.get(&e.id).copied()), ..p })
     }
 
     pub(super) fn ratio(&self, e: &EmployeeData) -> Option<Decimal> {
         ratio(e.hours_per_week, self.full_time)
+    }
+
+    /// The unit unused leave is paid in, of `days` of an Attendance balance: for a member of DEWS, a scheme of DIFC
+    /// employers, the work days in them (DIFC Employment Law Art. 27(1)).
+    pub(super) fn leave_days(&self, e: &super::Employee, days: Decimal) -> Decimal {
+        if e.data.in_difc() { self.weeks.in_work_days(e.id, days) } else { days }
+    }
+
+    /// What `days` of unused leave are worth on a monthly `basic` and `fixed` pay: a day of the basic wage / 30 (Decree-Law
+    /// 33/2021 Art. 29(9)); in the DIFC the Daily Wage, the annual wage with its allowances over 260 for five work days a
+    /// week, else over the week's work days × 52 (Employment Law Arts. 19(1)(c), 28(3), Schedule 1).
+    pub(super) fn leave_value(&self, e: &super::Employee, basic: Decimal, fixed: Decimal, days: Decimal) -> Decimal {
+        if e.data.in_difc() {
+            return round2(fixed * Decimal::from(12) * days / Decimal::from(self.weeks.work_days(e.id) * 52));
+        }
+        super::settlement::days_of(basic, days)
     }
 }
 
@@ -223,6 +309,100 @@ pub(super) struct Held {
     pub leave: HashMap<Uuid, Decimal>,
     pub days: HashMap<Uuid, Decimal>,
     pub ticket: HashMap<Uuid, Decimal>,
+    /// What the runs charged to cost for gratuity and leave, and released from it, before what they took over from the
+    /// books (`RunLine.taken_over`): no approval takes over more.
+    pub charged: Amounts,
+}
+
+/// Splits `total` by `weights`, to the fils: the parts add up to it. Without any weight the first one takes it.
+fn split(total: Decimal, weights: &[Decimal]) -> Vec<Decimal> {
+    let all: Decimal = weights.iter().sum();
+    let (mut seen, mut given) = (Decimal::ZERO, Decimal::ZERO);
+    let part = |w: &Decimal| {
+        seen += *w;
+        let upto = if all.is_zero() { total } else { round2(total * seen / all) };
+        upto - std::mem::replace(&mut given, upto)
+    };
+    weights.iter().map(part).collect()
+}
+
+/// Entries on the three provisions that payroll did not make: the day, whether they are the opening balances by name, and
+/// what they credit.
+pub(super) type Outside = (Date, bool, Amounts);
+
+/// The provisions the company made before payroll ran here, brought in by its opening entry or the books of another app,
+/// are provisions already made: the approval of `run` counts them as held. They are what entries other than payroll's
+/// put on the accounts up to the first day of the first approved run's month, and what opening balances put there by the day
+/// the run is booked, less what later entries took off again (someone corrected or used them), less what approvals took
+/// over or named as left before. Of these the run takes over:
+/// - gratuity and leave: up to all that payroll charged to cost so far, this run included. The runs work the whole of
+///   both out for each employee, so what was brought in is then in the books twice;
+/// - tickets: what each employee's ticket has earned beyond what the runs hold for them, as the runs add the month's share
+///   only; in a settlement, what the ticket paid costs beyond that.
+///
+/// What a regular run leaves of an account it measured is nobody's: kept in `left_over` and never released by itself.
+/// `runs`: the others. Every amount stands on the run's lines (`RunLine.taken_over`), so that an entry by tracking
+/// dimension and each employee's share follow.
+pub(super) fn take_over(run: &mut super::Run, runs: &[super::Run], employees: &[super::Employee], outside: &[Outside]) {
+    let approved = || runs.iter().filter(|r| r.status != "draft" && r.id != run.id);
+    let (booked_on, regular) = (run.booked_on(), run.data.settlement.is_none());
+    let first = approved().map(|r| r.month).min().map_or(run.month, |m| m.min(run.month));
+    let taken =
+        |r: &super::Run| r.data.lines.iter().filter_map(|l| l.taken_over).fold(Amounts::default(), |a, b| a + b);
+    let before = approved().map(taken).fold(Amounts::default(), |a, b| a + b);
+    let named = |of: fn(&Amounts) -> Decimal| -> Decimal {
+        let all = approved().filter(|r| !of(&taken(r)).is_zero());
+        all.filter_map(|r| r.data.left_over.as_ref().map(of)).sum()
+    };
+    // What the entries still give, of one account.
+    let open = |of: fn(&Amounts) -> Decimal| -> Decimal {
+        let brought = |(day, named, _): &&Outside| *day <= first || (*named && *day <= booked_on);
+        let opening: Decimal = outside.iter().filter(brought).map(|x| of(&x.2)).sum();
+        let later: Decimal = outside.iter().filter(|x| !brought(x)).map(|x| of(&x.2)).sum();
+        (opening + later.min(Decimal::ZERO) - of(&before) - named(of)).max(Decimal::ZERO)
+    };
+    let brought = Amounts { gratuity: open(|a| a.gratuity), leave: open(|a| a.leave), ticket: open(|a| a.ticket) };
+    if brought == Amounts::default() {
+        return;
+    }
+    let mut all: Vec<super::Run> = approved().cloned().collect();
+    let held_before = super::held_at(&all, employees, booked_on);
+    all.push(super::Run { status: "approved".into(), ..run.clone() });
+    let held = super::held_at(&all, employees, booked_on);
+    let within = |brought: Decimal, most: Decimal| brought.min(most).max(Decimal::ZERO);
+    let lines = &run.data.lines;
+    let of = |m: &HashMap<Uuid, Decimal>, l: &RunLine| m.get(&l.employee_id).copied().unwrap_or_default();
+    let rooms: Vec<Decimal> = match &run.data.settlement {
+        Some(s) => vec![(s.ticket - of(&held_before.ticket, &lines[0])).max(Decimal::ZERO)],
+        None => {
+            let room = |l: &RunLine| {
+                let d = &employees.iter().find(|e| e.id == l.employee_id)?.data;
+                let earned = d.air_ticket.as_ref()?.earned(v::parse_date(&d.joining_date)?, l.period().1);
+                Some((earned - of(&held.ticket, l)).max(Decimal::ZERO)).filter(|_| !held.settled(&l.employee_id))
+            };
+            lines.iter().map(|l| room(l).unwrap_or_default()).collect()
+        }
+    };
+    let take = Amounts {
+        gratuity: within(brought.gratuity, held.charged.gratuity - before.gratuity),
+        leave: within(brought.leave, held.charged.leave - before.leave),
+        ticket: within(brought.ticket, rooms.iter().sum()),
+    };
+    let gratuities: Vec<Decimal> = lines.iter().map(|l| held.gratuity(l.employee_id)).collect();
+    let leaves: Vec<Decimal> = lines.iter().map(|l| of(&held.leave, l).max(Decimal::ZERO)).collect();
+    let measured = lines.iter().any(|l| l.provision.as_ref().is_some_and(|p| p.leave.is_some()));
+    let parts = [split(take.gratuity, &gratuities), split(take.leave, &leaves), split(take.ticket, &rooms)];
+    for (i, l) in run.data.lines.iter_mut().enumerate() {
+        l.taken_over = Amounts { gratuity: parts[0][i], leave: parts[1][i], ticket: parts[2][i] }.some();
+    }
+    if regular {
+        run.data.left_over = Amounts {
+            gratuity: brought.gratuity - take.gratuity,
+            leave: if measured { brought.leave - take.leave } else { Decimal::ZERO },
+            ticket: brought.ticket - take.ticket,
+        }
+        .some();
+    }
 }
 
 /// What a run line's extras book to: [leave from 2330, leave as a cost, ticket from 2340, ticket as a cost].
@@ -273,6 +453,7 @@ impl Held {
         } else {
             super::gratuity(basic, l.fixed, dates.joining, until, g.unpaid).1
         };
+        self.charged.gratuity += g.balance - before;
         g.balance - before
     }
 
@@ -282,6 +463,7 @@ impl Held {
         // A later regular payday can still include leave or a ticket. The settlement has already
         // released the employee's provisions, so the entire amount is now an expense.
         if self.settled(&l.employee_id) {
+            self.charged.leave += encashed;
             return [Decimal::ZERO, encashed, Decimal::ZERO, l.air_ticket];
         }
         let measured = l.provision.as_ref();
@@ -291,6 +473,7 @@ impl Held {
             out[0] = encashed;
         } else {
             out[1] = encashed;
+            self.charged.leave += encashed;
         }
         if self.ticket.contains_key(&l.employee_id) || measured.is_some_and(|p| !p.ticket.is_zero()) {
             *self.ticket.entry(l.employee_id).or_default() -= l.air_ticket;
@@ -301,14 +484,18 @@ impl Held {
         out
     }
 
-    /// The month end: the leave provision becomes what the approval measured, the ticket accrual is added. Returns
-    /// the changes of 2330 and 2340.
+    /// The month end: the leave provision becomes what the approval measured, the ticket accrual is added, and what the
+    /// line took over of the tickets provided for before. Returns the changes of 2330 and 2340 the month costs.
     pub fn measure(&mut self, l: &RunLine) -> (Decimal, Decimal) {
+        if let Some(t) = l.taken_over.filter(|t| !t.ticket.is_zero()) {
+            *self.ticket.entry(l.employee_id).or_default() += t.ticket;
+        }
         let Some(p) = &l.provision else { return (Decimal::ZERO, Decimal::ZERO) };
         let mut leave = Decimal::ZERO;
         if let Some(target) = p.leave {
             leave = target - self.leave.insert(l.employee_id, target).unwrap_or_default();
             self.days.insert(l.employee_id, p.leave_days.unwrap_or_default());
+            self.charged.leave += leave;
         }
         if !p.ticket.is_zero() {
             *self.ticket.entry(l.employee_id).or_default() += p.ticket;
@@ -318,11 +505,15 @@ impl Held {
 
     /// A final settlement pays the unused leave and the ticket: what each provision holds for the employee, which is
     /// then 0 (`None` where no approval measured it: the settlement books as before provisions).
-    pub fn settle(&mut self, employee: Uuid) -> (Option<Decimal>, Option<Decimal>) {
+    pub fn settle(&mut self, s: &super::settlement::Settlement) -> (Option<Decimal>, Option<Decimal>) {
+        let employee = s.employee_id;
         self.settled.insert(employee);
+        self.charged.gratuity += s.gratuity - self.gratuity(employee);
         self.gratuities.remove(&employee);
         self.days.remove(&employee);
-        (self.leave.get_mut(&employee).map(std::mem::take), self.ticket.get_mut(&employee).map(std::mem::take))
+        let leave = self.leave.get_mut(&employee).map(std::mem::take);
+        self.charged.leave += s.leave_pay - leave.unwrap_or_default();
+        (leave, self.ticket.get_mut(&employee).map(std::mem::take))
     }
 }
 
@@ -429,5 +620,12 @@ mod tests {
         assert_eq!(ratio(None, d("48")), None);
         let t = AirTicket { amount: d("2400"), every_months: 12 };
         assert_eq!((t.accrual(30, 30), t.accrual(15, 30)), (d("200.00"), d("100.00")));
+        // Of the current cycle: eleven months, a whole one on its last day, one month of the next.
+        let earned = |until| t.earned(date!(2021 - 12 - 01), until);
+        assert_eq!((earned(date!(2026 - 10 - 31)), earned(date!(2026 - 11 - 30))), (d("2200.00"), d("2400.00")));
+        assert_eq!((earned(date!(2026 - 12 - 31)), earned(date!(2021 - 12 - 30))), (d("200.00"), d("0")));
+        // Shares add up to the fils: a third of 100 each.
+        assert_eq!(split(d("100"), &[d("1"); 3]), [d("33.33"), d("33.34"), d("33.33")]);
+        assert_eq!(split(d("5"), &[d("0"); 2]), [d("5"), d("0")]);
     }
 }

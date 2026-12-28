@@ -522,7 +522,10 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    out on each run: the employee's share is deducted, the employer's booked, the government's shown. For GPSSA the pay of
    January counts all year. A share above half the pay is paid by the company and taken back in the next runs. HR details
    stay in **People**. One labour card number or Emirates ID is one current employee: a second record with it is refused, so
-   nobody is paid twice; someone hired again after leaving is entered anew. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
+   nobody is paid twice; someone hired again after leaving is entered anew. After an approved final settlement the person's dates
+   stay: if they stay or come back, add them as a new employee. When you change the pay, **This pay applies from** asks its first
+   day (the month being prepared unless you change it): a month the change falls in is paid by the days of each pay, and a change
+   still to come shows in the list. Tick **Not on payroll** for a partner or a contractor. **Pay runs** lists who a run for the
    chosen month would leave out because their pay or bank details are missing; complete them first.
 2. **Loans and advances**: record a salary advance or loan with the employee's signed consent. Pay runs suggest
    the instalments; remove one from a run to skip a month.
@@ -531,7 +534,10 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    reopen it and review the new figures. Deductions above the Labour Law's limits (half the wage in all) and UAE nationals paid below
    AED 6,000 stop the approval; for the minimum wage you can approve anyway with a reason, which is kept.
    Download the WPS file (kept as downloaded in **Files → Tax archive → Bank files → Payroll**; if your bank or exchange house
-   asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first) and the **Pension contributions**
+   asks for EVP lines, turn on **Add EVP records** in Payroll → Settings first). If an IBAN, routing code or labour card number
+   turns out wrong after approval, correct it on the employee and choose **Use the new details** on the run, as long as nothing
+   of it is paid or with the bank. If your opening balances hold provisions for gratuity, leave or air tickets, the first
+   approval takes them over and says so. Download also the **Pension contributions**
    schedule, then mark the run paid, or match the WPS
    transfer on the bank statement to the run in **Bank**. With a bank connection that verifies IBANs, check each
    employee's salary IBAN on their page (**Verify with your bank**); the run, from its draft on, warns about
@@ -563,7 +569,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
 7. **Leave salary and air tickets**: with leave kept in **Time**, each approved run measures the unused leave and
    books the leave salary provision; a contractual air ticket (on the employee) accrues monthly. In a draft run,
    open an employee's line to pay **Leave encashed (days)** or an **Air ticket paid** out of these provisions.
-   **Gratuity and provisions** shows them per employee. Leave is provided for from the first month, though it can be taken
+   **Gratuity and provisions** shows them per employee. For a member of DEWS (DIFC) unused leave is worth the annual wage / 260
+   for each work day. Leave is provided for from the first month, though it can be taken
    only after six.
 8. **Part-time and savings schemes**: on the employee, set the contracted hours a week of a part-time worker
    and the salary paid for them (the gratuity and the days of leave are then the share of a full-timer's, and a day of

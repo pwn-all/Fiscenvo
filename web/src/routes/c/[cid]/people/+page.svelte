@@ -391,6 +391,7 @@
 									</span>
 									<span class="row end">
 										{#if p.certificate_requests}<span class="badge info">{t('hx.cert_requests', { n: p.certificate_requests })}</span>{/if}
+										{#if p.pay_changes_on}<span class="badge info">{t('hr.pay_changes_badge', { date: date(p.pay_changes_on) })}</span>{/if}
 										{#if p.user_id}<span class="badge" title={t('hr.login_linked')}><Icon name="user" size={14} /></span>{/if}
 										{#if p.off_payroll}<span class="badge">{t('hx.pay_off')}</span>{:else if !p.payroll_ready && !left(p)}<span class="badge {seesPay ? 'warn' : 'info'}">{t('hr.pay_missing')}</span>{/if}
 										<span class="badge {left(p) ? '' : 'ok'}">{left(p) ? t('hr.left') : t('hr.active')}</span>
@@ -609,6 +610,9 @@
 					{:else}
 						<div class="alert" role="status">{t('hx.pay_by_payroll')}</div>
 					{/if}
+				{/if}
+				{#if person.pay_changes_on}
+					<div class="alert row between wrap" role="status"><span>{t('hr.pay_changes', { date: date(person.pay_changes_on) })}</span><a class="btn sm" href="/c/{cid}/payroll?tab=employees&employee={person.id}">{t('hr.pay_open')}</a></div>
 				{/if}
 				{#if adding && step === 2}
 				<PayTerms bind:terms={pay} {errors} partTime={person.contract_type === 'part_time'} idp="hr-pay" />

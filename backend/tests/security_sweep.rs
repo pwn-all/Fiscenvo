@@ -1773,6 +1773,8 @@ async fn api_token_scopes() {
                     || t == "pos"
                     || t == "inbox"
                     || t == "hooks"
+                    // An approved run takes new bank details: they decide where its salaries go.
+                    || (t.starts_with("payroll/") && last == "bank-details")
                     // Payroll through the bank calls the bank (docs/PAYROLL.md "Through the bank").
                     || (t.starts_with("payroll/") && t.split('/').any(|s| s == "bank"))))
             // Direct debits register mandates with banks and collect money (docs/DIRECT-DEBITS.md).

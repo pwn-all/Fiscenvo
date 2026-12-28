@@ -28,6 +28,16 @@ up to the source total and the balance cannot exceed it. Check the source and ma
 preview blocks a mismatch. A document without lines carries the source total as a single line.
 The only prior payment recorded is the difference between the source total and the amount open.
 
+### Provisions for employees
+
+End-of-service gratuity, leave salary and air tickets provided for in the old books go to the accounts payroll measures: 2300, 2330
+and 2340 (or the code the chart shows for a role account). The wizard suggests them by name, also for accounts the old app
+calls "payable". The first pay run approved here takes these amounts over as provisions already made and posts only the
+difference to what the employees have earned, and the final settlements empty them
+([PAYROLL.md](PAYROLL.md#provisions-made-before-payroll-ran-here)). With an opening journal of your own, credit the same
+accounts and let its memo begin with "Opening balances". Enter each employee with their real joining
+date. An amount kept on an account of its own instead is not taken over: payroll would provide for the past service again.
+
 ### How imported documents behave
 
 Imported invoices, credit notes and purchases carry `imported_cutover` (the cut-over date). This is a

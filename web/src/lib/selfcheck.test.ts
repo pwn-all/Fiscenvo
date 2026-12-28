@@ -1851,7 +1851,7 @@ test('people: document urgency, reminder days, stage ids and the pipeline column
 });
 
 import { blankPay, payBody } from './people.ts';
-import { fixedDeductions, needsPay, type Employee } from './payroll.ts';
+import { fixedDeductions, needsPay, payFirstDay, type Employee } from './payroll.ts';
 
 test('a new employee\'s pay terms and who a pay run would refuse', () => {
 	const pay = { ...blankPay(), basic: '12,500.50', housing: '٣٠٠٠', iban: ' AE07 0331 ' };
@@ -3130,4 +3130,16 @@ test('A refund the provider sent back is offered for reversal once', () => {
 	const sent = refund('a', { returned_at: '2026-12-01T10:00:00Z' });
 	assert.deepEqual(sales.returnedRefunds([sent, refund('b')]), [sent]);
 	assert.deepEqual(sales.returnedRefunds([sent, refund('c', { amount: '-10.00', reverses: 'a' })]), []);
+});
+
+test('A change of pay is offered from the month being prepared, or on the day it was to come', () => {
+	const saved = { basic: '10000', housing: '0', transport: '0', other_allowances: '0', next_pay_from: '2026-12-01' } as Employee;
+	const pay = (basic: string) => ({ basic, housing: '0.00', transport: '', other_allowances: '0' });
+	assert.equal(payFirstDay(undefined, pay('16000')), '', 'a new employee: from the joining date');
+	assert.equal(payFirstDay({ ...saved, basic: '0' }, pay('9000')), '', 'the first pay of someone People added');
+	assert.equal(payFirstDay(saved, pay('10000.00')), '');
+	assert.equal(payFirstDay(saved, pay('16000')), '2026-12-01');
+	const coming = { ...saved, basic: '16000', pay_from: '2026-12-16', coming_pay: { from: '2026-12-16', fixed_monthly: '16000' } };
+	assert.deepEqual([payFirstDay(coming, pay('16000')), payFirstDay(coming, pay('15000'))], ['2026-12-16', '2026-12-16']);
+	assert.equal(payFirstDay({ ...coming, coming_pay: null }, pay('18000')), '2026-12-01');
 });

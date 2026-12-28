@@ -744,6 +744,12 @@ async fn iloe_and_emiratisation() {
         Some(json!({ "name": "Gone", "nationality": "IN", "joining_date": "2024-01-01", "end_date": "2026-06-30", "skilled": true })),
     )
     .await;
+    // Two people not on payroll, a contractor in a skilled job among them, are none of its employees.
+    for (i, skilled) in [(0, true), (1, false)] {
+        let body = json!({ "name": format!("Contractor {i}"), "nationality": "IN", "joining_date": "2025-01-01",
+                           "skilled": skilled, "off_payroll": true });
+        ceo.ok("POST", &p("people"), Some(body)).await;
+    }
     let path = p("people/emiratisation?as_of=2026-12-31");
     let r = ceo.ok("GET", &path, None).await;
     assert_eq!(

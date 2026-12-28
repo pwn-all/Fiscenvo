@@ -829,7 +829,8 @@ impl Book {
         let settlement = available + Decimal::from(ahead);
         // What is earned in the first six months cannot be taken yet, but is owed all the same.
         let earned = calc::annual_earned(joining, until, unpaid, a_year);
-        let annual = AnnualBalance { available, settlement, unused: settlement + later + earned - accrued };
+        let unused = settlement + later + earned - accrued;
+        let annual = AnnualBalance { available, settlement, unused, waiting: earned > accrued };
         let report = json!({
             "annual": { "accrued": accrued, "adjustment": person.annual_adjustment, "taken": taken, "encashed": encashed,
                         "pending": sum("annual", "pending"), "ahead": ahead,
@@ -846,6 +847,8 @@ impl Book {
 pub(crate) struct AnnualBalance {
     pub available: Decimal,
     pub unused: Decimal,
+    /// The first six months of service, whose days cannot be taken yet, are not over (unpaid days are no service).
+    pub waiting: bool,
     // A leaver will never take future leave. Still reserve every approved payout.
     settlement: Decimal,
 }
@@ -884,6 +887,31 @@ pub(crate) async fn annual_balances(
     let one = (employees.len() == 1).then(|| employees[0].id);
     let book = Book::load(st, ctx, one, first).await?.with_absences(st, ctx, one, approving).await?;
     Ok(Some(employees.iter().map(|e| (e.id, book.leave_balances(e, as_of).1)).collect()))
+}
+
+/// The days of a week each employee's schedule has work on, which the Daily Wage of the DIFC Employment Law divides by.
+#[derive(Default)]
+pub(crate) struct Weeks(Settings);
+
+impl Weeks {
+    /// Five where no schedule says otherwise.
+    pub fn work_days(&self, employee: Uuid) -> u32 {
+        let days = self.0.schedule_of(employee).map(|s| s.days.iter().flatten().filter(|h| h.normal() > 0).count());
+        days.filter(|n| *n > 0).map_or(5, |n| n as u32)
+    }
+
+    /// The work days in `days` of an annual leave balance, which holds calendar days unless the company counts working
+    /// ones (`Policy.annual_leave_days`).
+    pub fn in_work_days(&self, employee: Uuid, days: Decimal) -> Decimal {
+        match self.0.policy.annual_leave_days.as_deref() {
+            Some("working") => days,
+            _ => days * Decimal::from(self.work_days(employee)) / Decimal::from(7),
+        }
+    }
+}
+
+pub(crate) async fn weeks(st: &AppState, ctx: &CompanyCtx) -> AppResult<Weeks> {
+    Ok(Weeks(load_settings(st, ctx).await?.0))
 }
 
 async fn employees(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Employee>> {
@@ -2073,8 +2101,10 @@ async fn get_report(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
     let mut first = from;
     while first <= to {
         for (e, m) in month_rows(&st, &ctx, first).await? {
-            // shortcut: costs use the employee's pay today; price past months from their payroll runs if pay changes matter.
-            let cost = costs.then(|| calc::overtime_pay(&m.totals, &rates, e.data.basic, e.data.fixed(), m.exempt));
+            // shortcut: changes of pay saved without a first day count for every month; price past months from their payroll
+            // runs if those matter.
+            let pay = e.data.over(first, month_bounds(first).1);
+            let cost = costs.then(|| calc::overtime_pay(&m.totals, &rates, pay.basic, pay.fixed(), m.exempt));
             rows.push((month_key(first), e, m, cost));
         }
         first = month_bounds(first).1.next_day().expect("a day");

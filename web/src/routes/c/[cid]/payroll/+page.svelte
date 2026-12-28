@@ -6,7 +6,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, num, today } from '#lib/format.ts';
-	import { fixedDeductions, needsPay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type PayrollSettings, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
+	import { fixedDeductions, fixedPay, needsPay, payFirstDay, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type Pay, type PayrollSettings, type Provisions, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -252,6 +252,24 @@
 	}
 	const nameOf = (id: string) => run?.lines.find((l) => l.employee_id === id)?.name ?? '';
 
+	/** "AED 10,000.00, AED 16,000.00 from 16 Dec 2026" */
+	const payList = (pays: Pay[]) => pays.map((p) => (p.from ? t('prl.pay_from_day', { amount: money(fixedPay(p)), date: date(p.from) }) : money(fixedPay(p)))).join(', ');
+	const provisions = (a: Provisions) => (['gratuity', 'leave', 'ticket'] as const).filter((k) => Number(a[k] ?? 0)).map((k) => t(`prl.prov_${k}`, { amount: money(a[k]!) })).join(', ');
+
+	// Bank details corrected after approval: the run takes them, the pay and the entries stay.
+	async function renewDetails() {
+		if (!run || !(await ask({ title: t('prl.renew_title'), body: t('prl.renew_body'), confirm: t('prl.renew') }))) return;
+		busy = 'renew';
+		try {
+			showRun(await post<Run>(`${base}/payroll/runs/${run.id}/bank-details`, { updated_at: run.updated_at }));
+			toast(t('prl.renewed'));
+		} catch (e) {
+			toastError(e);
+		} finally {
+			busy = '';
+		}
+	}
+
 	// Payslips (docs/PAYROLL.md "Payslips"): downloaded here, or emailed to each employee as an encrypted link.
 	let skipped = $state<{ employee_id: string; name: string }[]>([]);
 	async function sendPayslips() {
@@ -325,13 +343,19 @@
 	});
 	let empErrors = $state<Record<string, string>>({});
 	// Pay given for someone not on payroll is still checked: a refusal shows the section again, so it can be fixed.
-	const payRefused = $derived(Object.keys(empErrors).some((k) => /^(basic|housing|transport|other_allowances|routing_code|iban|pension|hours_per_week|eos|air_ticket)\b/.test(k)));
+	const payRefused = $derived(Object.keys(empErrors).some((k) => /^(basic|housing|transport|other_allowances|pay_from|routing_code|iban|pension|hours_per_week|eos|air_ticket)\b/.test(k)));
 	// A contractual air ticket, kept as two plain fields while editing.
 	let ticket = $state({ amount: '', every: '12' });
+	// The employee as saved, and the first day typed for the pay in the form (undefined: the one offered).
+	let saved = $state<Employee | undefined>();
+	let payFrom = $state<string | undefined>();
+	const firstDay = $derived(payFrom ?? payFirstDay(saved, emp));
 
 	function editEmployee(e: Employee | null) {
 		emp = e ? { ...e, custom_fields: { ...e.custom_fields }, pension: e.pension ? { ...e.pension, components: e.pension.components && [...e.pension.components] } : null, eos: e.eos ? { ...e.eos } : null } : blank();
 		ticket = { amount: e?.air_ticket?.amount ?? '', every: String(e?.air_ticket?.every_months ?? 12) };
+		saved = e ?? undefined;
+		payFrom = undefined;
 		empErrors = {};
 		empOpen = true;
 	}
@@ -346,6 +370,7 @@
 		empErrors = {};
 		try {
 			const { id, ...body } = emp as EmployeeInput & { id?: string; fixed_monthly?: string; iloe?: unknown };
+			body.pay_from = firstDay || null;
 			delete (body as { fixed_monthly?: string }).fixed_monthly;
 			delete body.iloe;
 			body.air_ticket = ticket.amount.trim() ? { amount: ticket.amount.trim(), every_months: Number(ticket.every) || 12 } : null;
@@ -507,6 +532,7 @@
 										</span>
 										<span class="stack tight end">
 											<span class="num">{money(e.fixed_monthly)}</span>
+											{#if e.coming_pay}<span class="small muted">{t('prl.pay_from_day', { amount: money(e.coming_pay.fixed_monthly), date: date(e.coming_pay.from) })}</span>{/if}
 											{#if e.off_payroll}<span class="badge">{t('hx.pay_off')}</span>{:else if !e.payroll_ready && !left(e)}<span class="badge warn">{t('hr.pay_missing')}</span>{:else}<span class="badge {left(e) ? '' : 'ok'}">{left(e) ? t('prl.left') : t('prl.active')}</span>{/if}
 										</span>
 										<Icon name="chevron" size={18} />
@@ -781,6 +807,7 @@
 								<td>
 									<span class="strong">{l.name}</span>{#if run.under_85.includes(l.employee_id)} <span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
 									<br /><span class="small muted mono">{l.person_id}</span>
+									{#if l.pay_parts?.length}<br /><span class="small muted pays">{t('prl.pay_changed', { pays: payList(l.pay_parts), amount: money((p ?? l).fixed_paid) })}</span>{/if}
 								</td>
 								<td class="num">{l.days}</td>
 								{#if editable}
@@ -877,6 +904,17 @@
 				<div class="alert warn" role="status">
 					<p>{t('wps.below_85', { names: run.under_85.map(nameOf).join(', ') })}</p>
 					{#if run.wps_ratio && Number(run.wps_ratio) < 85}<p>{t('wps.run_below_85', { pct: run.wps_ratio })}</p>{/if}
+				</div>
+			{/if}
+			{#if run.left_out?.length}
+				<div class="alert warn" role="status">{t('prl.left_out', { names: run.left_out.map((x) => t('prl.left_out_name', { name: x.name, date: date(x.last_day) })).join(', ') })}</div>
+			{/if}
+			{#if run.taken_over}<div class="alert" role="status">{t('prl.taken_over', { amounts: provisions(run.taken_over) })}</div>{/if}
+			{#if run.left_over}<div class="alert warn" role="status">{t('prl.left_over', { amounts: provisions(run.left_over) })}</div>{/if}
+			{#if run.details_changed?.length}
+				<div class="alert warn row between wrap" role="status">
+					<span class="grow">{t('prl.details_changed', { names: run.details_changed.map(nameOf).join(', ') })}</span>
+					<button class="btn sm" onclick={renewDetails} disabled={!!busy}><Icon name="refresh" size={16} />{t('prl.renew')}</button>
 				</div>
 			{/if}
 			{#if dirty}<p class="alert warn small" role="status" dir="auto">{t('prl.unsaved')}</p>{/if}
@@ -982,6 +1020,10 @@
 			<Field id="emp-housing" label={t('prl.f_housing')} bind:value={emp.housing} inputmode="decimal" dir="ltr" error={empErrors.housing} />
 			<Field id="emp-transport" label={t('prl.f_transport')} bind:value={emp.transport} inputmode="decimal" dir="ltr" error={empErrors.transport} />
 			<Field id="emp-other" label={t('prl.f_other')} bind:value={emp.other_allowances} inputmode="decimal" dir="ltr" error={empErrors.other_allowances} />
+			{#if firstDay || payFrom !== undefined}
+				<Field id="emp-payfrom" field="pay_from" label={t('prl.f_pay_from')} type="date" bind:value={() => firstDay, (v: string) => (payFrom = v)} hint={t('prl.f_pay_from_hint')} error={empErrors.pay_from} />
+			{/if}
+			{#if saved?.pay_before?.length}<p class="small muted">{t('prl.pay_so_far', { pays: payList([...saved.pay_before, { ...saved, from: saved.pay_from }]) })}</p>{/if}
 			<Field id="emp-route" field="routing_code" label={t('prl.f_routing')} bind:value={emp.routing_code} inputmode="numeric" dir="ltr" hint={t('prl.f_routing_hint')} error={empErrors.routing_code} />
 			<Field id="emp-iban" label={t('prl.f_iban')} bind:value={emp.iban} dir="ltr" error={empErrors.iban} />
 		</div>
@@ -1076,6 +1118,11 @@
 	}
 	.run td {
 		white-space: nowrap;
+	}
+	.run .pays {
+		display: inline-block;
+		max-width: 32ch;
+		white-space: normal;
 	}
 	.run th {
 		white-space: normal;

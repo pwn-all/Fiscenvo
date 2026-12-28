@@ -196,7 +196,8 @@ warns instead of refusing in these cases:
   Approved leave counts as soon as it is approved; `ahead` gives its days after the date, still unused on it (the
   leave salary provision counts them). Future approved cash payouts also reserve days immediately.
   They reduce the provision on their posting date.
-  - The per-person **adjustment** carries in leave from before the app, or corrects the balance.
+  - The per-person **adjustment** carries in leave from before the app, or corrects the balance. Unpaid days typed on pay
+    runs are taken off by themselves: an adjustment that takes them off too counts them twice, so remove that part of it.
   - Leave carried forward needs the employer's approval and is limited to half the year's leave
     (Art. 29(5), Executive Regulation Art. 19(1)). The app does not expire carried leave.
 - **Counting days.** The law says "thirty days" and does not say whether these are calendar or working
@@ -205,6 +206,9 @@ warns instead of refusing in these cases:
   - **Working days** is more favourable, which Art. 29(7) allows.
   - Until the company chooses, calendar days are counted, and the leave tab says so.
   - Other leave counts calendar days.
+  - For an employee in DEWS, a DIFC employer's, a day not taken is paid by the work day; a balance in calendar days is
+    turned into work days by the person's schedule. The DIFC's and ADGM's other leave and sick pay rules are not modelled
+    ([PAYROLL.md](PAYROLL.md#difc-and-adgm)).
 - **Sick leave.**
   - Sick leave counts per service year. The new allowance starts on the joining anniversary itself
     (1 March in a non-leap year for a 29 February start). The law says "per year" and does
@@ -329,8 +333,8 @@ A draft payroll run lists, per employee, what their approved timesheets up to th
 - **Exports.** **Time → Timesheets → CSV / Excel** exports the month with the shared `io.rs` CSV and XLSX
   writers.
 - **Department.** It is a field of the employee record (Payroll → Employees).
-- **Cost uses today's pay.** The report's overtime cost uses the employee's current pay; the payroll run
-  uses the pay on the run.
+- **Cost uses the employee's record.** The report's overtime cost uses the pay the employee's record gives for the month
+  ([a change of pay](PAYROLL.md#a-change-of-pay) counts from its first day); the payroll run uses the pay on the run.
 
 ## Notification bell
 

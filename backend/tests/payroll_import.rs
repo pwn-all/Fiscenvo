@@ -331,3 +331,63 @@ async fn an_imported_line_keeps_the_contracts_wage() {
     let line = next["lines"].as_array().unwrap().iter().find(|l| l["employee_id"] == id).unwrap();
     assert_eq!(amount(&line["fixed_paid"]), 12000.0, "{line}");
 }
+
+/// Asha left on 31 August and is hired again on 1 October under the same labour card: October's register means the new
+/// record, by card, name or Emirates ID, also with the IBAN of the old one. Without a record yet, the row's joining date
+/// makes her a new employee; without one she is somebody who left.
+#[tokio::test]
+async fn someone_hired_again_is_matched_by_the_month() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(AppState::new(db.clone(), test_config(url)));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("pimp-again-{run}@falcon.ae"), PW).await;
+    let profile = json!({
+        "legal_name": "Falcon Trading LLC", "legal_form": "llc", "legal_id_type": "TL", "legal_id": "1", "legal_id_authority": "DET",
+        "vat_registered": true, "trn": "100123456700003",
+        "address": { "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" }
+    });
+    let company = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
+    let base = format!("/api/companies/{}", company["company"]["id"].as_str().unwrap());
+    let import = format!("{base}/payroll/import");
+    let mut old = employee("Asha R", "55501", "12345678901234");
+    (old["emirates_id"], old["end_date"]) = (json!("784199012345671"), json!("2026-08-31"));
+    ceo.ok("POST", &format!("{base}/employees"), Some(old.clone())).await;
+    let colleague = ceo.ok("POST", &format!("{base}/employees"), Some(employee("Bela", "600", "22345678901234"))).await;
+    let mut check = async |month: &str, row: Value| {
+        let other = json!({ "person_id": "600", "basic": "8000" });
+        let body = json!({ "month": month, "rows": [row, other], "dry_run": true });
+        let r = ceo.ok("POST", &import, Some(body)).await;
+        assert_eq!(r["rows"][1]["employee_id"], colleague["id"], "{r}");
+        (r["rows"][0]["match"].clone(), r["rows"][0]["employee_id"].clone(), r["rows"][0]["errors"].clone())
+    };
+    let mut row = json!({ "person_id": "55501", "name": "Asha R", "basic": "10000", "nationality": "IN",
+                          "routing_code": "803320101", "iban": "98765432109876" });
+    assert_eq!(check("2026-10", row.clone()).await.2, json!({ "employee": "not_active" }));
+    row["joining_date"] = json!("2026-10-01");
+    let (how, _, errors) = check("2026-10", row.clone()).await;
+    assert_eq!((how, errors), (json!("new"), json!({})));
+    let mut new = old;
+    (new["joining_date"], new["end_date"], new["iban"]) = (json!("2026-10-01"), Value::Null, json!("98765432109876"));
+    let new = ceo.ok("POST", &format!("{base}/employees"), Some(new)).await;
+    let mut check = async |month: &str, row: Value| {
+        let r = ceo.ok("POST", &import, Some(json!({ "month": month, "rows": [row], "dry_run": true }))).await;
+        (r["rows"][0]["employee_id"].clone(), r["rows"][0]["errors"].clone())
+    };
+    for row in [
+        row,
+        json!({ "name": "Asha R", "basic": "10000" }),
+        json!({ "emirates_id": "784-1990-1234567-1", "iban": "12345678901234", "basic": "10000" }),
+    ] {
+        assert_eq!(check("2026-10", row.clone()).await, (new["id"].clone(), json!({})), "{row}");
+    }
+    // August's register still means the record of August; Asha's card with Bela's account is nobody's.
+    assert_ne!(check("2026-08", json!({ "person_id": "55501", "basic": "10000" })).await.0, new["id"]);
+    let mixed = json!({ "person_id": "55501", "iban": "22345678901234", "basic": "10000" });
+    assert_eq!(check("2026-10", mixed).await.1["employee"], "conflicting_ids");
+}

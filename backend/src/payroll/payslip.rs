@@ -40,7 +40,7 @@ fn deduction_label(kind: &str) -> String {
 
 /// The payslip of line `l` of `run`: the period, every earning and deduction, net pay, how and when it is paid, and
 /// the leave balance its approval counted. Earnings add up to the line's gross pay and deductions to its deductions.
-/// `e`: the employee as now; their allowances split the fixed pay only while their pay is still the line's.
+/// `e`: the employee as now, for what the line does not keep.
 fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<(String, String)> {
     let gap = || (String::new(), String::new());
     let less = |d: Decimal| format!("- {}", aed(d));
@@ -66,13 +66,22 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
         Some(s) => r.extend(super::settlement::entitlements(s)),
         None => {
             let paid = l.fixed_paid();
-            let basic = if l.fixed.is_zero() { Decimal::ZERO } else { round2(paid * l.basic / l.fixed) };
+            let pay = l.pay();
+            let fixed = pay.fixed();
+            let basic = if fixed.is_zero() { Decimal::ZERO } else { round2(paid * pay.basic / fixed) };
             r.push((bi("Basic salary", "الراتب الأساسي"), aed(basic)));
-            let parts = e.filter(|e| e.basic == l.basic && e.fixed() == l.fixed).map(|e| {
+            // Lines from before the allowances were kept on them: the employee's, while their pay is still the line's.
+            let allowances = match l.allowances {
+                Some(_) => Some([pay.housing, pay.transport, pay.other_allowances]),
+                None => e
+                    .filter(|e| e.basic == l.basic && e.fixed() == l.fixed)
+                    .map(|e| [e.housing, e.transport, e.other_allowances]),
+            };
+            let parts = allowances.map(|[housing, transport, other]| {
                 [
-                    (bi("Housing allowance", "بدل السكن"), e.housing),
-                    (bi("Transport allowance", "بدل النقل"), e.transport),
-                    (bi("Other allowances", "البدلات الأخرى"), e.other_allowances),
+                    (bi("Housing allowance", "بدل السكن"), housing),
+                    (bi("Transport allowance", "بدل النقل"), transport),
+                    (bi("Other allowances", "البدلات الأخرى"), other),
                 ]
             });
             let mut left = paid - basic;
@@ -81,7 +90,7 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
                     let parts: Vec<_> = parts.into_iter().filter(|p| !p.1.is_zero()).collect();
                     for (k, (label, monthly)) in parts.iter().enumerate() {
                         // The last allowance takes the rounding, so the rows add up to the fixed pay paid.
-                        let x = if k + 1 == parts.len() { left } else { round2(paid * monthly / l.fixed) };
+                        let x = if k + 1 == parts.len() { left } else { round2(paid * monthly / fixed) };
                         left -= x;
                         r.push((label.clone(), aed(x)));
                     }
@@ -172,9 +181,10 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
     let account = l.iban.get(l.iban.len().saturating_sub(4)..).unwrap_or_default();
     r.push((bi("Paid to", "مدفوع إلى"), format!("{} · ****{account}", l.routing_code)));
     // Days earned in the first six months are provided for, but are no balance yet (Decree-Law 33/2021 Art. 29(1)(b)).
+    // Unpaid days are none of those months (`Provision.waiting`).
     let half_year = l.service.and_then(|s| crate::sales::add_months(s.joining, 6));
     let balance = half_year.is_none_or(|d| l.period().1.next_day().is_some_and(|next| d <= next));
-    if let Some(days) = l.provision.as_ref().and_then(|p| p.leave_days).filter(|_| balance) {
+    if let Some(days) = l.provision.as_ref().filter(|p| balance && !p.waiting).and_then(|p| p.leave_days) {
         r.push((
             bi("Annual leave balance at the month end, days", "رصيد الإجازة السنوية في نهاية الشهر، بالأيام"),
             days.to_string(),
@@ -392,10 +402,46 @@ mod tests {
         // The SIF pays the net: its fixed and variable amounts add up to the payslip's net pay.
         let (fixed, variable) = l.sif_amounts();
         assert_eq!(fixed + variable, amount(&rows[net].1));
-        // Pay changed since: the allowances are shown together, still adding up.
+        // Within the six months once the unpaid days are left out: the days cannot be taken yet.
+        let mut early = l.clone();
+        early.provision.as_mut().unwrap().waiting = true;
+        let rows = super::rows("Falcon Trading LLC", &run, &early, Some(&e));
+        assert!(!rows.iter().any(|(k, _)| k.starts_with("Annual leave balance")), "{rows:?}");
+        // Pay split otherwise since: a line keeps its own split; one from before it was kept shows the allowances together,
+        // still adding up.
+        let moved = EmployeeData { housing: d("2500"), transport: d("0"), ..e.clone() };
+        let own = RunLine { allowances: Some([d("2000"), d("500"), d("0")]), ..l.clone() };
+        let rows = super::rows("Falcon Trading LLC", &run, &own, Some(&moved));
+        assert!(rows.iter().any(|(k, v)| k.starts_with("Housing") && v == "AED 1,933.33"), "{rows:?}");
         let raised = EmployeeData { housing: d("2500"), ..e };
         let rows = super::rows("Falcon Trading LLC", &run, l, Some(&raised));
         assert!(rows.iter().any(|(k, v)| k.starts_with("Fixed allowances") && v == "AED 2,416.67"), "{rows:?}");
+    }
+
+    /// Basic 10,000 and housing 4,000, the basic 16,000 from 16 December: 13,096.77 and 4,000 of 17,096.77.
+    #[test]
+    fn a_changed_pay_is_shown_by_its_days() {
+        let (mut run, e) = sample();
+        let pay = |from: &str, basic: &str| crate::payroll::pay::Pay {
+            from: Some(from.into()),
+            basic: d(basic),
+            housing: d("4000"),
+            ..Default::default()
+        };
+        let l = RunLine {
+            basic: d("16000"),
+            fixed: d("20000"),
+            allowances: Some([d("4000"), d("0"), d("0")]),
+            pay_parts: vec![pay("2026-12-01", "10000"), pay("2026-12-16", "16000")],
+            start: "2026-12-01".into(),
+            end: "2026-12-31".into(),
+            leave_days: 0,
+            ..run.data.lines[0].clone()
+        };
+        run.month = time::macros::date!(2026 - 12 - 01);
+        let rows = rows("Falcon Trading LLC", &run, &l, Some(&e));
+        let at = |en: &str| rows.iter().find(|(k, _)| k.starts_with(en)).map(|r| r.1.as_str());
+        assert_eq!((at("Basic salary"), at("Housing")), (Some("AED 13,096.77"), Some("AED 4,000.00")));
     }
 
     /// A settlement states the days its own salary covers: none when the month's run paid them.

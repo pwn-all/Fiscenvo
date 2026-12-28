@@ -5,7 +5,8 @@
 //!   (5% insured, 12.5% employer, 2.5% government; salary AED 1,000–50,000), Federal Decree-Law No. 57 of 2023
 //!   from then (11% insured, 15% employer, of which the government bears 2.5% while the contribution salary is
 //!   below AED 20,000, Art. 4; salary AED 3,000–70,000 in the private sector).
-//!   The contribution salary is January's for the whole calendar year (`bases`).
+//!   The contribution salary is January's for the whole calendar year (`bases`). A person hired again within the month they
+//!   left owes the month once (`rehired`).
 //! - ADPF (Abu Dhabi Pension Fund, Law No. 2 of 2000 as amended by Law No. 18 of 2023): members first registered from
 //!   1 December 2023 11% and 15% (salary AED 6,000–100,000), earlier members 5% and 15% (AED 6,000–150,000).
 //! - GCC nationals (the GCC insurance protection extension, paid through GPSSA): their home country's rates, which
@@ -13,7 +14,7 @@
 //!
 //! Every rate can be overridden on the employee: the Cabinet may change them, and the GCC cap could not be checked
 //! against the law's text.
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rust_decimal::Decimal;
 use serde::{Deserialize, Serialize};
@@ -328,15 +329,45 @@ pub(super) async fn bases(
         if first == this && line.is_none() {
             continue;
         }
-        if let Some((l, [housing, transport, other_allowances])) = line.and_then(|l| Some((l, l.allowances?))) {
-            let pay = EmployeeData { basic: l.basic, housing, transport, other_allowances, ..Default::default() };
-            out.insert(e.id, p.base(&pay));
+        if let Some(l) = line.filter(|l| l.allowances.is_some()) {
+            out.insert(e.id, p.base(&e.data.paid(l.pay())));
+            continue;
+        }
+        if line.is_none() && e.data.knows_pay_of(last) {
+            out.insert(e.id, p.base(&e.data.over(first, last)));
             continue;
         }
         let saved = crate::revisions::versions(st, ctx, "employees", e.id).await?;
-        out.insert(e.id, p.base(base_pay(&saved, &e.data, line, last)));
+        out.insert(e.id, p.base(&base_pay(&saved, &e.data, line, last).over(first, last)));
     }
     Ok(out)
+}
+
+/// The employees hired again within the month an earlier record of theirs left, insured with the GPSSA under Decree-Law
+/// 57/2023: Art. 11(3) counts a partial month in full, so the first record's line owes the month's contribution and the new
+/// one's would owe it a second time for one insured person and one month. (Law 7/1999 Art. 10(b) leaves the partial final
+/// month out and counts the joining one; the other funds count days.)
+pub(super) fn rehired(employees: &[Employee]) -> HashSet<Uuid> {
+    let insured = |e: &Employee| {
+        let rates = e.data.pension.as_ref().and_then(Pension::rates);
+        rates.is_some_and(|r| r.scheme == "gpssa_2023")
+    };
+    let day = |d: Option<&str>| d.and_then(v::parse_date);
+    let mut out = HashSet::new();
+    for e in employees.iter().filter(|e| insured(e)) {
+        let Some(joined) = day(Some(&e.data.joining_date)) else { continue };
+        let earlier = |o: &&Employee| {
+            o.id != e.id
+                && insured(o)
+                && e.data.one_person(&o.data).is_some()
+                && day(o.data.end_date.as_deref())
+                    .is_some_and(|end| end < joined && month_bounds(end) == month_bounds(joined))
+        };
+        if employees.iter().any(|o| earlier(&o)) {
+            out.insert(e.id);
+        }
+    }
+    out
 }
 
 /// The version of an employee whose pay was in force in the month ending on `last`: the one saved at its end, or first
@@ -388,6 +419,39 @@ mod tests {
         let old = scheme("gpssa", "2023-10-30").contribution(&pay("60000"), 30, 30).unwrap();
         assert_eq!((old.scheme.as_str(), old.salary), ("gpssa_1999", d("50000.00")), "capped at AED 50,000");
         assert_eq!(shares(&old), (d("2500"), d("6250"), d("1250")));
+    }
+
+    /// Left on 10 November, hired again on the 20th: one insured person and one month, counted in full on the first record
+    /// (Decree-Law 57/2023 Art. 11(3)). Under the 1999 law the first record's last month is left out, and the new one counts.
+    #[test]
+    fn someone_hired_again_in_the_month_owes_it_once() {
+        let record = |joined: &str, end: Option<&str>, since: &str| Employee {
+            id: Uuid::now_v7(),
+            data: EmployeeData {
+                person_id: "777".into(),
+                joining_date: joined.into(),
+                end_date: end.map(Into::into),
+                pension: Some(scheme("gpssa", since)),
+                ..pay("10000")
+            },
+        };
+        let (left, back) = (Some("2026-11-10"), "2026-11-20");
+        let staff = [record("2024-03-01", left, "2024-03-01"), record(back, None, "2024-03-01")];
+        let again = rehired(&staff);
+        assert_eq!(again, HashSet::from([staff[1].id]));
+        let terms = crate::payroll::provisions::Terms { rehired: again, ..Default::default() };
+        let share = |e: &Employee, from: Date| {
+            let (from, to) = e.data.active_in(from, month_bounds(from).1).unwrap();
+            crate::payroll::new_line(e, from, to, &terms).pension.map(|c| (c.employee, c.employer))
+        };
+        assert_eq!(share(&staff[0], date!(2026 - 11 - 01)), Some((d("1100.00"), d("1250.00"))));
+        assert_eq!(share(&staff[1], date!(2026 - 11 - 01)), None);
+        assert_eq!(share(&staff[1], date!(2026 - 12 - 01)), Some((d("1100.00"), d("1250.00"))));
+        // A month later, or under the 1999 law, both records count for themselves.
+        assert!(
+            rehired(&[record("2024-03-01", left, "2024-03-01"), record("2026-12-01", None, "2024-03-01")]).is_empty()
+        );
+        assert!(rehired(&[record("2020-03-01", left, "2020-03-01"), record(back, None, "2020-03-01")]).is_empty());
     }
 
     #[test]

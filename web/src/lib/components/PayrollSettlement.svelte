@@ -39,6 +39,7 @@
 		(['resignation', 'termination', 'contract_expiry', 'dismissal', 'death'] as const).map((r) => ({ value: r, label: t(`stl.r_${r}`), hint: t(`stl.r_${r}_hint`) }))
 	);
 	const people = $derived(employees.filter((e) => e.payroll_ready).map((e) => ({ value: e.id, label: e.name, hint: e.end_date ? t('stl.leaves_on', { date: e.end_date }) : (e.designation ?? undefined) })));
+	const difc = $derived(employees.find((e) => e.id === form.employee_id)?.eos?.scheme === 'dews');
 	const dismissed = $derived(form.reason === 'dismissal');
 
 	async function create(e: SubmitEvent) {
@@ -82,7 +83,7 @@
 		<span class="section-title">{t('stl.entitlements')}</span>
 		<div class="grid c2">
 			<Field id="stl-notice" label={t('stl.notice_days')} type="number" min="0" max="90" bind:value={form.notice_days} hint={t('stl.notice_hint')} error={errors.notice_days} />
-			<Field id="stl-leave" label={t('stl.leave_days')} bind:value={form.leave_days} inputmode="decimal" dir="ltr" optional hint={t('stl.leave_hint')} error={errors.leave_days} />
+			<Field id="stl-leave" label={t('stl.leave_days')} bind:value={form.leave_days} inputmode="decimal" dir="ltr" optional hint={difc ? t('stl.leave_hint_difc') : t('stl.leave_hint')} error={errors.leave_days} />
 			<Field id="stl-ticket" label={t('stl.ticket')} bind:value={form.ticket} inputmode="decimal" dir="ltr" optional disabled={dismissed} hint={dismissed ? t('stl.ticket_dismissal') : t('stl.ticket_hint')} error={errors.ticket} />
 			<Field id="stl-days" label={t('stl.salary_days')} type="number" min="0" max="31" bind:value={form.salary_days} hint={t('stl.salary_days_hint')} error={errors.salary_days} />
 		</div>

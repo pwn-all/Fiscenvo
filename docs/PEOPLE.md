@@ -74,7 +74,9 @@ shown only to members who may change pay (owners, and admins whose Payroll acces
 
 The pay goes straight into the Payroll record, sealed with the company key like any pay; People's answer never shows
 it. Later changes are Payroll's: `PUT /people/:id` ignores `pay` and `off_payroll`, and Payroll's amendment history
-keeps every change after the first ([LEDGER.md → Amendments](LEDGER.md#amendments)). The audit log records whether the
+keeps every change after the first ([LEDGER.md → Amendments](LEDGER.md#amendments)). A [change of
+pay](PAYROLL.md#a-change-of-pay) still to come shows on the person with its first day (`pay_changes_on`), without amounts and only
+to who reaches Payroll. Dates that put service after an approved final settlement are refused (`409 employee_settled`). The audit log records whether the
 pay was set (`people.profile_created` and `recruitment.applicant_hired` carry `pay: set | pending | off_payroll`),
 never the amounts.
 
@@ -261,7 +263,8 @@ for the current employees at that date (default today), shown as a card on Peopl
   permits MoHRE counts (default: from the current employees), whether the company is in a listed sector, and the
   yearly contribution per Emirati missing (default AED 120,000, MoHRE's 2026 figure). The answer gives `shortfall` and
   `fine` (shortfall × contribution).
-- Leavers and future joiners are left out. The bell reminds in May and November.
+- Leavers, future joiners and people marked [not on payroll](PAYROLL.md#pay-terms) (partners, contractors) are left out: they
+  are not the company's employees. The bell reminds in May and November.
 - **Private healthcare facilities of 50 or more** must fill half of the yearly 2% with specialised healthcare professions
   (MoHRE, June 2026; from the second half of 2026, checked from early 2027). The card does not check it: it knows only
   skilled and other jobs.
