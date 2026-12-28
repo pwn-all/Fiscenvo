@@ -131,10 +131,9 @@ the line (`changed`), `problems` names it (`lines.N.attendance: attendance_chang
 January's 12,000 (1,935.48), are 1,612.90 once December is approved at 10,000.
 
 **Closed periods.** Approval books salaries, employer costs and the gratuity provision at the month end,
-and the payment on its date. A run for a month that ends in a closed period (a filed VAT period, or on
-or before the date the books are closed up to, [LEDGER.md → Closing the books](LEDGER.md#closing-the-books))
-cannot be created, imported or approved, and a run cannot be marked paid on a date in a closed period
-(`409 period_locked`).
+and the payment on its date. A run for a month that ends in closed books (on or before the date the books are closed
+up to, [LEDGER.md → Closing the books](LEDGER.md#closing-the-books)) cannot be created, imported or approved, and a
+run cannot be marked paid on a date there (`409 period_locked`). A filed VAT return holds no salaries and stops neither.
 
 ### A draft made again
 
@@ -176,7 +175,7 @@ The books, provisions, slips, loans, claims and time are then those of a run tha
   a run or settlement approved later counts on it (`later_run` names it, and the run's `later_run`): it pays one of the same
   people, or the same month of their other record when they were hired again in it (the records owe one pension contribution),
   left out the leaver the settlement paid off, or shared out provisions brought in, so approvals are taken back in the
-  reverse order; the month is in a filed VAT period or closed books (`period_locked`); an approved or filed Corporate Tax
+  reverse order; the month is in closed books (`period_locked`); an approved or filed Corporate Tax
   return counted it (`ct_return_approved`); the leaver was hired again as a new employee (`hired_again`).
 - **A WPS file that was downloaded** may be paid by the bank: the request needs `confirm: true`, the word that the bank did not
   get it (`409 file_downloaded` before). The run approved again may then go through the bank or give a new file.

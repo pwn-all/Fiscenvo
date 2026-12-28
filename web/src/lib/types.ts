@@ -1305,7 +1305,7 @@ export function checkLinks(code: string, refs: string[], company: (id: string) =
 					? `/c/${c}/tax/${code.startsWith('ct_') ? 'ct' : 'vat'}/${id}`
 					: code === 'excise_correction_needs_voluntary_disclosure'
 						? `/c/${c}/tax/excise/${id}`
-						: code === 'income_outside_documents'
+						: code === 'income_outside_documents' || code === 'closing_entries'
 							? `/c/${c}/accounting?tab=journal`
 							: ['excise_content_missing', 'excise_excluded_units_deducted', 'designated_zone_shortage'].includes(code)
 								? `/c/${c}/items?open=${id}`

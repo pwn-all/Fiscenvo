@@ -107,6 +107,8 @@ export type BankSuggestion = {
 	 * `id` is the other leg (a line of another own account, e.g. a payment provider's payout). */
 	payment_id?: string;
 	links?: { kind: 'payment'; id: string; payment_id: string }[];
+	/** A document in another currency than the account's: `amount` is in this one, and the line pays it alone. */
+	currency?: string;
 	label: string;
 	detail: string;
 	amount: string;

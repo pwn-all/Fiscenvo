@@ -82,7 +82,7 @@ pub(super) fn counted_on_by<'a>(run: &Run, runs: &'a [Run], rehired: &[Employee]
 /// The entries of `day` may change: no filed VAT return or closed books, and no approved or filed Corporate Tax return
 /// counted them.
 async fn ensure_open(st: &AppState, ctx: &CompanyCtx, day: Date) -> AppResult<()> {
-    crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [day]).await?;
     crate::filings::ensure_ct_open(st, ctx, &[(day, day)]).await
 }
 

@@ -360,7 +360,7 @@ pub(super) async fn create(st: &AppState, ctx: &CompanyCtx, mut req: SettlementI
     }
     err.finish()?;
     let last = last.expect("checked");
-    crate::filings::ensure_unlocked(&st.db, ctx.id, last).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [last]).await?;
     // No pay run claims a timesheet meanwhile (`post_attendance`), and none is reopened.
     let mut tx = ctx.begin_exclusive(&st.db).await?;
     // One settlement per employee: a second request waits here, then sees the first one's.

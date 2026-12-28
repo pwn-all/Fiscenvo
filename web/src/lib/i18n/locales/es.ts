@@ -1330,6 +1330,7 @@ export const es: Record<string, string> = {
   "lg.journal.new": "Nuevo asiento",
   "lg.journal.hint":
     "Para saldos iniciales, periodificaciones y correcciones. Los asientos nunca se eliminan: para anular uno, cree su contraasiento.",
+  "lg.journal.closing": "Los libros llevan solos el resultado del año a resultados acumulados. Un asiento de cierre vaciaría la cuenta de resultados del año y su declaración del Impuesto de Sociedades: regístrelo solo para corregir un año anterior.",
   "lg.journal.empty": "Aún no hay asientos manuales",
   "lg.journal.empty_sub":
     "Empiece por sus saldos iniciales: banco, capital y cualquier importe adeudado.",
@@ -1731,6 +1732,7 @@ export const es: Record<string, string> = {
   "bank.rate": "AED por 1 {currency}",
   "bank.opening_balance": "Saldo inicial",
   "bank.opening_date": "Fecha del saldo inicial",
+  "bank.opening_owed": "Deuda de la tarjeta en la fecha inicial",
   "bank.ledger_code": "Cuenta contable {code}",
   "bank.balance": "Saldo",
   "bank.statement_balance": "Extracto: {amount}",
@@ -1768,6 +1770,7 @@ export const es: Record<string, string> = {
   "bank.matched_to": "Emparejado con",
   "bank.categorised_to": "Contabilizado en {account}",
   "bank.ignored_note": "Ignorado: no forma parte de la contabilidad.",
+  "bank.in_opening": "Fecha anterior a la del saldo inicial: ya está incluido en él.",
   "bank.undo": "Deshacer",
   "bank.undone": "Conciliación deshecha",
   "bank.create_expense": "Crear gasto",
@@ -1841,6 +1844,7 @@ export const es: Record<string, string> = {
     "El archivo indica una cuenta distinta de la seleccionada.",
   "bank.warn.other_currency":
     "El archivo está en una moneda distinta de la de la cuenta.",
+  "bank.warn.before_opening": "Algunos movimientos son anteriores a la fecha del saldo inicial. Ya están incluidos en él, así que se importan como ignorados.",
   "bank.do_import": "Importar {n} movimientos",
   "bank.imported": "{n} movimientos importados",
   "bank.imported_auto":
@@ -2629,6 +2633,7 @@ export const es: Record<string, string> = {
   "apr.excluded": "Los totales solo incluyen los gastos registrados.",
   "chk.expense_pending_approval":
     "Hay gastos con fecha en este periodo pendientes de aprobación (no incluidos)",
+  "chk.closing_entries": "Hay asientos que llevan ingresos o gastos a resultados acumulados. Los libros trasladan solos el resultado del año, así que un asiento de cierre deja esos ingresos fuera de esta declaración. Reviértalo con su misma fecha; la corrección de un año anterior puede quedarse.",
   "res.badge": "Los datos permanecen en los EAU",
   "res.note":
     "Residencia de datos: los datos de la empresa solo se envían a los servicios dentro del país que su operador ha aprobado. Los demás están desactivados.",
@@ -10384,6 +10389,13 @@ export const es: Record<string, string> = {
   "chk.dz_goods_standard_rated": "Mercancías vendidas al 5 % entre zonas designadas: si permanecen bajo control aduanero y no se consumen, el suministro queda fuera del ámbito de aplicación del IVA.",
   "chk.domestic_reverse_charge_conditions": "Entregas con inversión del sujeto pasivo emitidas sin las declaraciones del comprador o sin un número de registro fiscal verificado antes de la fecha de la entrega, o realizadas antes de que la inversión se aplicara a esos bienes: se gravan al 5 % y van en la casilla 1.",
   "v.before_write_off": "Con fecha anterior a la baja: es necesario un pago posterior",
+  "v.before_original": "Anterior a la factura que corrige: use esa fecha o una posterior",
+  "err.supply_filed": "La declaración de IVA de la fecha de suministro ya está presentada. Abra la factura y emítala desde allí: puede indicar esa fecha y declarar su IVA en la declaración abierta.",
+  "view.late_title": "Suministro de una declaración de IVA ya presentada",
+  "view.late_body": "La declaración de IVA de la fecha de suministro, {date}, se presentó sin esta venta. La factura indicará esa fecha y su IVA irá a la declaración de la fecha de la factura. Así se corrige un error de hasta 10.000 AED de impuesto. Si con los demás errores de esa declaración se supera ese importe, presente antes una divulgación voluntaria.",
+  "view.late_confirm": "Emitir con su IVA en la declaración abierta",
+  "view.late_note": "Suministrado el {date}, un día cuya declaración de IVA ya está presentada. La factura indica esa fecha y su IVA va a la declaración de la fecha de la factura.",
+  "chk.late_supplies": "Ventas de una declaración anterior facturadas después de presentarla: su IVA va en esta y la corrige. Si el impuesto de todos los errores de una declaración supera 10.000 AED, presente una divulgación voluntaria de ella y reste aquí ese IVA como ajuste.",
   "v.rc_conditions_unmet": "Falta la declaración del comprador en la fecha de suministro",
   "v.per_supply": "La chatarra metálica se declara en cada suministro, en la factura",
   "v.input_tax_recovered": "Se recuperó su IVA soportado: no forma parte del precio de compra",
@@ -12141,6 +12153,8 @@ export const es: Record<string, string> = {
   "st.mode.previous_period": "Con el período anterior",
   "st.mode.previous_year": "Con respecto al año anterior",
   "st.at": "A {date}",
+  "st.flow.receipts": "cobros",
+  "st.flow.payments": "pagos",
   "st.open_ledger": "Abra el libro mayor para estas fechas",
   "st.col.change": "Cambiar",
   "st.col.percent": "Porcentaje de variación",
@@ -13347,7 +13361,7 @@ export const es: Record<string, string> = {
   "err.agent_unavailable": "El trabajo en segundo plano del asistente está desactivado en este servidor. Pida primero a quien lo administra que lo configure.",
   "err.already_approved": "Este parte de horas ya está aprobado. Si debe cambiar, ábralo de nuevo primero.",
   "err.already_billed": "Parte de este trabajo se acaba de facturar en otro lugar. Recargue la página y elija lo que queda.",
-  "err.already_filed": "Esta declaración del grupo ya está marcada como presentada.",
+  "err.already_filed": "Esta declaración ya está marcada como presentada.",
   "err.already_linked": "Este movimiento bancario ya está en la cuenta de la FTA.",
   "err.already_recorded": "Se registró un cobro de este importe después de enviarlo al banco. Revise primero los cobros de la factura.",
   "err.already_registered": "Esta sesión ya está vinculada a un dispositivo. Vuelva a iniciar sesión para cambiarlo.",

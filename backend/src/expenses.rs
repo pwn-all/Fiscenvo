@@ -1586,11 +1586,13 @@ impl ExpenseData {
         self.paid_at.as_deref().and_then(v::parse_date).or_else(|| self.tax_point())
     }
 
-    /// The Corporate Tax tag in force: client entertainment is the default for entertainment.
+    /// The Corporate Tax tag in force: client entertainment is the default for entertainment, by category or account.
     pub fn deductibility(&self) -> &str {
+        let entertainment =
+            || self.category == "entertainment" || self.account.as_deref() == Some(crate::ledger::acct::ENTERTAINMENT);
         match self.deductibility.as_deref() {
             Some(d) => d,
-            None if self.category == "entertainment" => "client_entertainment",
+            None if entertainment() => "client_entertainment",
             None => "normal",
         }
     }
@@ -3190,7 +3192,7 @@ async fn update_claimed(st: AppState, ctx: CompanyCtx, id: Uuid, body: ExpenseIn
 }
 
 /// The expense changed after the edit started: saving would undo that change (FTA checklist 2.20).
-fn changed() -> AppError {
+pub(crate) fn changed() -> AppError {
     AppError::conflict("expense_changed", "This purchase was changed meanwhile; reload it")
 }
 
@@ -3556,9 +3558,6 @@ pub(crate) fn changed_dates(old: &StoredExpense, new: &StoredExpense) -> Vec<Dat
                 *counts.entry((p.date, i, p.source, format!("{:?}", p.lines))).or_insert(0) += sign;
             }
         }
-        for c in e.vat_dates_at_risk() {
-            *counts.entry((c.date, 0, "input_vat", format!("{c:?}"))).or_insert(0) += sign;
-        }
         // Check both dates even for a payment that produces no posting (credit applied).
         for p in e.data.paid() {
             if let Some(date) = v::parse_date(&p.date) {
@@ -3566,7 +3565,38 @@ pub(crate) fn changed_dates(old: &StoredExpense, new: &StoredExpense) -> Vec<Dat
             }
         }
     }
-    counts.into_iter().filter_map(|((day, ..), count)| (count != 0).then_some(day)).collect()
+    let mut days: Vec<Date> = counts.into_iter().filter_map(|((day, ..), count)| (count != 0).then_some(day)).collect();
+    days.extend(changed_vat_dates(old, new));
+    days
+}
+
+/// Of `changed_dates`, the days whose VAT return the change reaches: input tax the purchase recovers or takes back.
+fn changed_vat_dates(old: &StoredExpense, new: &StoredExpense) -> Vec<Date> {
+    use crate::ledger::acct::{VAT_INPUT, VAT_OUTPUT};
+    let mut counts = std::collections::BTreeMap::new();
+    for (e, sign) in [(old, -1), (new, 1)] {
+        for p in crate::ledger::expense_postings(e, crate::ledger::Basis::Accrual) {
+            for l in p.lines.iter().filter(|l| [VAT_INPUT, VAT_OUTPUT].contains(&l.account.as_str())) {
+                *counts.entry((p.date, format!("{} {} {}", l.account, l.debit, l.credit))).or_insert(0) += sign;
+            }
+        }
+        for c in e.vat_dates_at_risk() {
+            *counts.entry((c.date, format!("{c:?}"))).or_insert(0) += sign;
+        }
+    }
+    counts.into_iter().filter_map(|((day, _), count)| (count != 0).then_some(day)).collect()
+}
+
+/// `409 period_locked` when a change of what was paid on a purchase, when or from where, moves an entry of closed books or
+/// input tax of a filed VAT return: the payment itself is no part of that return.
+pub(crate) async fn ensure_payments_open(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    old: &StoredExpense,
+    new: &StoredExpense,
+) -> AppResult<()> {
+    filings::ensure_books_open(&st.db, ctx.id, changed_dates(old, new)).await?;
+    filings::ensure_unlocked_all(&st.db, ctx.id, changed_vat_dates(old, new)).await
 }
 
 /// Takes the row locks of these purchases in one order, so two requests changing the same pair never deadlock.
@@ -3645,7 +3675,7 @@ pub(crate) async fn change_settlement(
             "This bill would release more retention than it holds on that day: remove the release first",
         ));
     }
-    filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(&before, &after)).await?;
+    ensure_payments_open(st, ctx, &before, &after).await?;
     // What an advance does to the cost of goods or of an asset changes every later cost of sales and depreciation.
     if crate::ledger::paid_ahead(&before) != crate::ledger::paid_ahead(&after) {
         let was = crate::items::bill_effects(&mut *tx, ctx, &before).await?;

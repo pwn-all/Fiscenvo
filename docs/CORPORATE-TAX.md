@@ -162,8 +162,10 @@ The figures are checked by the unit tests in `backend/src/corporate_tax.rs`.
      entertainment is fully deductible.
    - In full: fines and penalties (except compensation for damages or breach of contract),
      non-qualifying donations, bribes, distributions, Corporate Tax, foreign tax, and a natural-person
-     owner's drawings (Art. 33): a purchase's by its tag, and whatever else books 7370 Tax penalties
-     (a journal, a voluntary disclosure, a bank line categorised to it).
+     owner's drawings (Art. 33).
+   - A purchase goes by its tag. Entertainment is of clients unless tagged otherwise. What no purchase books (a journal,
+     a bank line, a voluntary disclosure) goes by its account: 6500 Entertainment is of clients and 7370 Tax penalties
+     are fines. Book staff events without a purchase to another account.
    - The owner's private share of mixed costs. The rules above apply to the business share only, so a
      cost is never added back beyond its amount.
    - Each rule takes its share of what the one before leaves of a cost: first the excess over market value, then the
@@ -300,9 +302,12 @@ dirhams** EmaraTax shows and you type in (a filed return shows even the tax line
     line once: an asset's disposal, its invoice's other income and a partial retirement's loss are disposals; then
     interest (the [interest accounts](#interest) and the [sub-types](LEDGER.md#account-sub-types) interest income and
     finance cost), exchange differences (sub-type `fx`, gains and losses per account), the revenue lines and cost of
-    sales; the operating costs by the purchase's tag (fines, donations, client entertainment; 7370 Tax penalties are fines
-    whatever booked them), by sub-type (salaries, depreciation, also each asset class's depreciation account), else
-    other expenses. Disposals at a gain and at a loss in one period show as their net (a known shortcut). The
+    sales; the operating costs by the purchase's tag (fines, donations, client entertainment; without a purchase, 6500
+    Entertainment is client entertainment, and 7370 Tax penalties are fines whatever booked them), by sub-type (salaries,
+    depreciation, also each asset class's depreciation account), else
+    other expenses. Dividends received are the income accounts of sub-type dividends and, of the other income, the
+    dividends listed in the return's income from participations (in a Tax Group's schedule the accounts only).
+    Disposals at a gain and at a loss in one period show as their net (a known shortcut). The
     salaries line is a payroll total: a member without payroll totals sees it blank, also in an approved return's
     snapshot and its files (as the Free Zone schedule's salaries per emirate);
   - other comprehensive income: nil (the app books none), so total comprehensive income is the net profit;

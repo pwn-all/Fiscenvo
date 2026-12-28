@@ -2295,3 +2295,59 @@ async fn charging_an_overdue_export_adds_the_vat_only() {
     assert_eq!(field(&res, "customer.foreign_tax_id").as_deref(), Some("required"), "{}", res.1);
     assert_eq!(count(&mut b).await, before, "no draft and no credit note is left");
 }
+
+/// Output tax is adjusted after the supply (Decree-Law Art. 61(1)): a credit note or a debit note dated the day before its
+/// invoice is refused, on its save, and the day itself is taken.
+#[tokio::test]
+async fn a_note_is_not_dated_before_its_invoice() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    let of = issued(&mut b, &base, invoice(&buyer, "2026-11-10", json!([line("Work", "S", "1000", "S")]))).await;
+    for note in ["credit_note", "debit_note"] {
+        let mut body = invoice(&buyer, "2026-11-09", json!([line("Work", "S", "100", "S")]));
+        body["kind"] = json!(if note == "credit_note" { "credit_note" } else { "invoice" });
+        body[note] = json!({ "reason_code": if note == "credit_note" { "DL8.61.1.D" } else { "DL8.61.1.B" },
+                             "original_invoice_id": id(&of) });
+        let early = b.call("POST", &format!("{base}/invoices"), Some(body.clone())).await;
+        assert_eq!(field(&early, "issue_date").as_deref(), Some("before_original"), "{note}: {}", early.1);
+        body["issue_date"] = json!("2026-11-10");
+        let (status, saved) = b.call("POST", &format!("{base}/invoices"), Some(body)).await;
+        assert!(status.is_success(), "{note}: {saved}");
+    }
+}
+
+/// Goods of 28 June billed on 21 July, the return of April to June filed on 20 July. Issuing says that return is filed; the
+/// draft can then state 28 June and count in July's return, whose check adds up what it corrects: 35 is little, 11,000 of
+/// tax asks for a voluntary disclosure. An invoice of an open quarter is not late.
+#[tokio::test]
+async fn a_sale_of_a_filed_quarter_is_billed_with_its_date_of_supply() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    issued(&mut b, &base, invoice(&buyer, "2026-05-10", json!([line("Work", "S", "1000", "S")]))).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    for (net, severity) in [("700", "info"), ("220000", "warning")] {
+        let mut late = invoice(&buyer, "2026-07-21", json!([line("Goods", "S", net, "S")]));
+        late["supply_date"] = json!("2026-06-28");
+        let draft = b.ok("POST", &format!("{base}/invoices"), Some(late)).await;
+        let path = format!("{base}/invoices/{}", id(&draft));
+        let (status, err) = b.call("POST", &format!("{path}/issue"), None).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("supply_filed")), "{err}");
+        let moved = b.ok("POST", &format!("{path}/late-supply"), None).await;
+        assert_eq!((&moved["supply_dropped"], &moved["supply_date"]), (&json!("2026-06-28"), &Value::Null), "{moved}");
+        let sold = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!((&sold["status"], &sold["supply_dropped"]), (&json!("issued"), &json!("2026-06-28")));
+        let ret = b.ok("GET", &q3, None).await;
+        let c = check(&ret, "late_supplies").unwrap();
+        assert_eq!((&c["severity"], refs(&ret, "late_supplies").contains(&id(&sold))), (&json!(severity), true), "{c}");
+    }
+    let ret = b.ok("GET", &q3, None).await;
+    assert_eq!(vat_box(&ret, "1b").1, "11035.00", "35 and 11,000 are declared here");
+    let filed = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(filed["changed_since_approval"], json!(false));
+    let mut open = invoice(&buyer, "2026-08-10", json!([line("Goods", "S", "10", "S")]));
+    open["supply_date"] = json!("2026-07-28");
+    let draft = b.ok("POST", &format!("{base}/invoices"), Some(open)).await;
+    let none = b.call("POST", &format!("{base}/invoices/{}/late-supply", id(&draft)), None).await;
+    assert_eq!(field(&none, "supply_date").as_deref(), Some("invalid"));
+}

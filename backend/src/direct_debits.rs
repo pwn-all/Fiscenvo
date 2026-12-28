@@ -1305,7 +1305,7 @@ async fn record(st: &AppState, ctx: &CompanyCtx, c: &Collection, i: &Instalment)
         let account = crate::bank::ledger_code(st, ctx, c.data.account_id.ok_or_else(AppError::not_found)?).await?;
         let paid =
             i.processed_on.as_deref().and_then(v::parse_date).unwrap_or_else(invoices::today).min(invoices::today());
-        let locked = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
+        let locked = crate::filings::closed_to_money(&st.db, ctx.id, !s.doc.write_offs.is_empty()).await?;
         let date = crate::filings::first_open_day(&locked, paid).to_string();
         let req = invoices::PaymentIn {
             date,

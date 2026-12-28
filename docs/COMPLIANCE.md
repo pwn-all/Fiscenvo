@@ -197,9 +197,9 @@ test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
   name, instead of composition rules.
 - **Password history.** None of the last five passwords can be reused, on change, reset and recovery;
   only Argon2id verifiers are kept.
-- **Transactions protected once the period is closed.** Filing a VAT return locks its period: issued
-  documents were already immutable; expenses, their trash and restore, and journals dated in it answer
-  `409 period_locked`. [LEDGER.md → Amendments](LEDGER.md#amendments).
+- **Transactions protected once the period is closed.** Filing a VAT return locks what it reported: issued
+  documents were already immutable; expenses, their trash and restore dated in it answer `409 period_locked`. Closing the
+  books locks everything up to a day, journals, payments and bank lines included. [LEDGER.md → Amendments](LEDGER.md#amendments).
 - **Amendments only through adjusting entries.** Posted records (issued invoices and credit notes,
   journals, anything in a filed period) are never edited: credit notes, supplier credit notes and journal
   reversals dated in an open period correct them. With **corrections by adjusting entries only** switched on

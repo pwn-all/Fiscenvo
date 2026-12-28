@@ -555,7 +555,7 @@ async fn pay_all(
     if c.data.links.is_empty() {
         return Ok(());
     }
-    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?; // its payments post on that day
+    crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?; // its payments post on that day
     let code = held_code(st, ctx, c.incoming()).await?;
     let returned = amounts.is_none();
     if !c.incoming() && !returned && c.data.batch.is_none() {
@@ -787,7 +787,7 @@ async fn prepare(st: &AppState, ctx: &CompanyCtx, req: &ChequeIn) -> AppResult<(
     e.finish()?;
     let date = day.expect("validated");
     if !links.is_empty() {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?;
     }
     let data = ChequeData {
         number: number.unwrap_or_default(),
@@ -1149,7 +1149,7 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
             if p.currency != c.data.currency {
                 return Err(AppError::field("account_id", "invalid"));
             }
-            crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+            crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?;
             let (held, _) = held(&mut tx, ctx, &c).await?;
             let to = Deposit { line: Uuid::nil(), account: p.code.clone(), date: date.to_string() };
             clear_all(st, &mut tx, ctx, &c, Some(&to), None, &mut touched).await?;
@@ -1162,12 +1162,12 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
             if by_hand {
                 // Its clearing entry leaves the day it was marked on.
                 let day = c.data.cleared.take().and_then(|x| v::parse_date(&x.date));
-                crate::filings::ensure_unlocked_all(&st.db, ctx.id, day).await?;
+                crate::filings::ensure_books_open(&st.db, ctx.id, day).await?;
                 clear_all(st, &mut tx, ctx, &c, None, Some(Uuid::nil()), &mut touched).await?;
             }
             if withdraw {
                 // Undo only the latest, unmatched collection, never a closed receipt.
-                crate::filings::ensure_unlocked(&st.db, ctx.id, c.held_from()).await?;
+                crate::filings::ensure_books_open(&st.db, ctx.id, [c.held_from()]).await?;
                 for l in &c.data.links {
                     on_document(st, &mut tx, ctx, &c, l, &Op::Withdraw, &mut touched).await?;
                 }
@@ -1529,7 +1529,7 @@ pub(crate) async fn clear_by_line(
     }
     // Taking over a marking by hand moves its entry off that day.
     if let Some(d) = c.data.cleared.as_ref().filter(|x| x.line.is_none()).and_then(|x| v::parse_date(&x.date)) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
     }
     let mut touched = Touched::default();
     let to = Deposit { line, account: code.into(), date: date.to_string() };
@@ -1575,7 +1575,7 @@ pub(crate) async fn unclear(
         Some(h) => {
             // Its entry comes back on its own day.
             if let Some(d) = v::parse_date(&h.date) {
-                crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+                crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
             }
             let to = Deposit { line: Uuid::nil(), account: h.account.clone(), date: h.date.clone() };
             clear_all(st, &mut *tx, ctx, &c, Some(&to), None, touched).await?;

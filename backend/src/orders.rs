@@ -2515,6 +2515,7 @@ async fn update_order(
     if before != o.doc.input.customer_id {
         crate::portal::touch(&st, &ctx, before).await;
     }
+    crate::sales::refresh_share(&st, &ctx, crate::sales::DocKind::Order, id).await;
     Ok(Json(order_out(&st, &ctx, id).await?))
 }
 
@@ -2676,6 +2677,7 @@ async fn change_status_with(
         crate::rules::emit(st, ctx.id, "sales_order", id, "confirmed", &[], &[]).await;
     }
     crate::portal::touch(st, ctx, o.doc.input.customer_id).await;
+    crate::sales::refresh_share(st, ctx, crate::sales::DocKind::Order, id).await;
     order_out(st, ctx, id).await
 }
 

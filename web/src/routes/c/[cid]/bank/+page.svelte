@@ -179,7 +179,7 @@
 			bic: a?.bic ?? '',
 			currency: a?.currency ?? 'AED',
 			exchange_rate: a?.exchange_rate ?? '',
-			opening_balance: a?.opening_balance ?? '0',
+			opening_balance: a?.kind === 'card' ? owed(a.opening_balance) : (a?.opening_balance ?? '0'),
 			opening_date: a?.opening_date ?? '',
 			provider: a?.provider ?? 'stripe',
 			fee_vat: a?.fee_vat ?? 'reverse_charge',
@@ -190,6 +190,9 @@
 		if (isAdmin()) get<{ install: string; name: string }[]>(`/api/companies/${cid}/plugins/providers?kind=payment`).then((p) => (plugins = p)).catch(() => {});
 	}
 
+	/** A card's balance is negative while money is owed; the form asks what is owed, and back. */
+	const owed = (balance: string) => (Number(balance) === 0 ? balance : balance.trim().startsWith('-') ? balance.trim().slice(1) : `-${balance.trim()}`);
+
 	async function saveAccount(e: SubmitEvent) {
 		e.preventDefault();
 		busy = true;
@@ -197,6 +200,7 @@
 		const body = {
 			...form,
 			custodian: form.kind === 'cash' ? form.custodian || undefined : undefined,
+			opening_balance: form.kind === 'card' ? owed(form.opening_balance) : form.opening_balance,
 			exchange_rate: form.currency === 'AED' ? undefined : form.exchange_rate,
 			provider: clearing ? form.provider : undefined,
 			fee_vat: clearing ? form.fee_vat : undefined,
@@ -569,7 +573,7 @@
 			{#if form.currency !== 'AED'}
 				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />
 			{/if}
-			{#if form.kind !== 'cash'}<Field id="ba-ob" field="opening_balance" label={t('bank.opening_balance')} bind:value={form.opening_balance} inputmode="decimal" dir="ltr" error={formErrors.opening_balance} />{/if}
+			{#if form.kind !== 'cash'}<Field id="ba-ob" field="opening_balance" label={t(form.kind === 'card' ? 'bank.opening_owed' : 'bank.opening_balance')} bind:value={form.opening_balance} inputmode={form.kind === 'bank' ? undefined : 'decimal'} dir="ltr" error={formErrors.opening_balance} />{/if}
 			{#if form.kind === 'clearing'}
 				<Field id="ba-od" field="opening_date" label={t('mny.since')} type="date" bind:value={form.opening_date} hint={t('mny.since_hint')} error={formErrors.opening_date} />
 			{:else}

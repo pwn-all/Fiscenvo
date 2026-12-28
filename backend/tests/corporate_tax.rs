@@ -3658,3 +3658,48 @@ async fn an_impairment_deducted_before_is_taken_back() {
         assert!(!has_check(&f26, "ct_filed_return_impairment"));
     }
 }
+
+/// 1,000,000 of sales, 14,000 of client dinners by journal on 6500 and 50,000 of dividends on 4100. Half of the dinners is
+/// added back (CT Law Art. 32), the dividend has its own line of the accounting schedule, a closing entry is named until
+/// it is reversed on its day, and a filed mark repeated says the return is filed.
+#[tokio::test]
+async fn a_return_from_journals_alone() {
+    let rows = [
+        ("2025-03-01", "1010", "4000", "1000000"),
+        ("2025-04-01", "6500", "1010", "14000"),
+        ("2025-06-30", "1010", "4100", "50000"),
+    ];
+    let Some((mut b, base)) = traded("ct-journals", &rows).await else { return };
+    let register = json!({ "participations": [{ "name": "Gulf", "country": "AE", "percent": "1",
+                                                "acquired_on": "2024-01-02" }] });
+    let p = b.ok("PUT", &format!("{base}/ct-profile/participations"), Some(register)).await;
+    let ct = format!("{base}/filings/ct/2025-01-01");
+    let income = json!([{ "participation": p["participations"][0]["id"], "date": "2025-06-30", "kind": "dividend",
+                          "amount": "50000" }]);
+    let f = b.ok("PUT", &ct, Some(json!({ "ct": { "participation_income": income } }))).await;
+    let backs = &f["ct"]["add_backs"];
+    assert_eq!(
+        (&backs["client_entertainment"], &backs["client_entertainment_addback"], &f["ct"]["taxable_income"]),
+        (&json!("14000.00"), &json!("7000.00"), &json!("993000.00"))
+    );
+    let line = |f: &Value, key: &str| {
+        let lines = f["ct"]["accounting_schedule"]["profit_or_loss"].as_array().unwrap();
+        lines.iter().find(|l| l["key"] == key).unwrap()["amount"].clone()
+    };
+    assert_eq!((line(&f, "dividends"), line(&f, "other_revenue")), (json!("50000.00"), json!("0.00")));
+    assert_eq!((line(&f, "client_entertainment"), line(&f, "net_profit")), (json!("14000.00"), json!("1036000.00")));
+
+    let closing = journal("2025-12-31", "4000", "3100", "1000000");
+    let id = b.ok("POST", &format!("{base}/ledger/journals"), Some(closing)).await["id"].clone();
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!((&f["ct"]["revenue"], check_refs(&f, "closing_entries")), (&json!("50000.00"), json!([id])));
+    let undo = format!("{base}/ledger/journals/{}/reverse", id.as_str().unwrap());
+    b.ok("POST", &undo, Some(json!({ "date": "2025-12-31" }))).await;
+    let f = b.ok("GET", &ct, None).await;
+    assert_eq!((&f["ct"]["revenue"], check_refs(&f, "closing_entries")), (&json!("1050000.00"), Value::Null));
+
+    file(&mut b, &ct, "2026-03-01").await;
+    let again = json!({ "reference": "CT-2026-03-01", "filed_at": "2026-03-01" });
+    let (status, err) = b.call("POST", &format!("{ct}/mark-filed"), Some(again)).await;
+    assert_eq!((status.as_u16(), &err["error"]), (409, &json!("already_filed")));
+}

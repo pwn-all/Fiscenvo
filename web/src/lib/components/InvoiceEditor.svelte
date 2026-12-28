@@ -803,7 +803,7 @@
 					<Field id="inv-supply" label={t('ed.supply_date')} type="date" bind:value={inv.supply_date} optional={!flags[3]} hint={flags[3] ? t('cs.summary_supply') : t('ed.supply_hint')} error={errors.supply_date} />
 				{/if}
 				{#if mode === 'invoice' && invoice?.supply_dropped && !inv.supply_date}
-					<p class="alert warn small" role="status" style="grid-column: 1 / -1">{t('einv.supply_dropped', { date: date(invoice.supply_dropped) })}</p>
+					<p class="alert warn small" role="status" style="grid-column: 1 / -1">{t(invoice.replaces ? 'einv.supply_dropped' : 'view.late_note', { date: date(invoice.supply_dropped) })}</p>
 				{/if}
 				<Field id="inv-currency" label={t('ed.currency')} bind:value={inv.currency} options={currencyOpts} error={errors.currency} />
 				{#if inv.currency !== 'AED'}

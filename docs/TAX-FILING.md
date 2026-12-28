@@ -394,9 +394,19 @@ period without recovery (a bank charge booked from its debit) is not edited (`40
 in box 9's adjustment column of the return for the day the invoice was received. Purchases recorded before
 `received_on` existed keep their date, so no filed figure moves. What a bill recovers changes later when it stays
 unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bills and cash payments](#unpaid-bills-and-cash-payments).
-- A filed period keeps its figures (the snapshot taken when it was approved), and nothing can be issued or
-  recorded into it (`409 period_locked`). Credit notes issued before 13 December 2026 with a date of supply
-  keep counting in that date's period, as they were reported; new ones never do.
+- A filed period keeps its figures (the snapshot taken when it was approved), and nothing the return reads can be issued or
+  recorded into it (`409 period_locked`); its money and other entries can until the books are closed ([LEDGER.md → Closing
+  the books](LEDGER.md#closing-the-books)).
+- A **sale of a filed period billed after it** (goods of 28 June, the return of June filed on 20 July, the invoice of 21
+  July) states its date of supply (Executive Regulation Art. 59(1)(f)) and counts in the return of its own date: issuing
+  the draft answers `409 supply_filed`, `POST /invoices/:id/late-supply` marks it (`supply_dropped`, as on a [re-issued
+  invoice](E-INVOICING.md#credit-and-re-issue)) and it is issued. Its VAT there corrects the filed return, which the law
+  allows up to AED 10,000 of tax for all errors of one return (Cabinet Decision 74/2023 Art. 10(1)): the check
+  `late_supplies` lists such sales, a warning once they and the return's corrections are above that. Then submit a
+  voluntary disclosure of the filed return and take the VAT off here in the adjustment column. Test
+  `a_sale_of_a_filed_quarter_is_billed_with_its_date_of_supply`.
+- Credit notes issued before 13 December 2026 with a date of supply keep counting in that date's period, as they were
+  reported; new ones never do.
 
 ### Unpaid bills and cash payments
 
@@ -601,6 +611,7 @@ with box 1 as a whole.
 | `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
 | `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
+| `late_supplies` | Sales of an earlier return billed after it was filed, whose VAT is in this return ([a sale of a filed period](#when-input-tax-is-recovered)): information, a warning once they and this return's corrections of that return change its tax by more than AED 10,000 (the references are the invoices). |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
 | `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
 | `previous_app_figures_missing` | The period holds the day the books were brought over, and the return says nothing of the days before it (error: approval is refused; `detail`: `[{company, from, to}]`): [The period you moved in](#the-period-you-moved-in). |
@@ -1447,7 +1458,7 @@ stateDiagram-v2
   needs a voluntary disclosure ([Corrections of earlier returns](#corrections-of-earlier-returns)).
 - **Marking a VAT or Excise return filed** closes its period, and is serialised with every write: it holds the
   company record while it commits and counts the filing (`filed_seq`), so a write that checked the period before it
-  is refused (`409 period_locked`) and nothing is booked into the period after the filing began. Under that lock the
+  is refused (`409 period_locked`) and nothing the return reads is booked into the period after the filing began. Under that lock the
   figures are computed again: when the books changed after approval, marking filed is refused
   (`409 changed_since_approval`) unless the approver confirms that the approved figures were filed on EmaraTax
   (`accept_changes: true`, recorded in the audit trail). The difference then goes into a later return.

@@ -1984,7 +1984,7 @@ async fn create_run(st: &AppState, ctx: &CompanyCtx, month: &str) -> AppResult<R
     let first = parse_month(month).ok_or_else(|| AppError::field("month", "invalid"))?;
     let (start, end) = month_bounds(first);
     // Approval books the month at its end: a run for a filed or closed month could never be approved.
-    crate::filings::ensure_unlocked(&st.db, ctx.id, end).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [end]).await?;
     let lines = draft::lines(st, ctx, &load_runs(st, ctx).await?, start).await?.0;
     let (id, data) = (Uuid::now_v7(), RunData { lines, ..Default::default() });
     let mut tx = ctx.begin(&st.db).await?;
@@ -2106,7 +2106,7 @@ async fn approve_run(
         return Err(AppError::conflict("not_draft", "Only a draft run can be approved"));
     }
     run.check_revision(revision.ok_or_else(|| AppError::field("updated_at", "required"))?)?;
-    crate::filings::ensure_unlocked(&st.db, ctx.id, run.booked_on()).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [run.booked_on()]).await?;
     let mut tx = ctx.begin(&st.db).await?;
     lock_approvals(&mut tx, ctx, &run).await?;
     let runs = load_runs(st, ctx).await?;
@@ -3582,7 +3582,7 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
     if run.status != "approved" {
         return Err(AppError::conflict("not_approved", "Approve the run before marking it paid"));
     }
-    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?; // the payment posts on its date
+    crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?; // the payment posts on its date
     loans::check_payment(st, ctx, &run, date).await?;
     run.status = "paid".into();
     run.data.paid_on = Some(date.to_string());
@@ -3884,7 +3884,7 @@ pub(crate) async fn settle_bank(
     if run.data.paid_on.as_ref().is_some_and(|on| run.data.returns.iter().any(|x| &x.date < on)) {
         return Err(AppError::conflict("salary_returned", "The salary cannot be paid after its return"));
     }
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, dates).await?;
     save_run_in(&mut *tx, ctx, &run, &from).await?;
     if undo_legacy_claims {
         crate::claims::unsettle_run(&mut *tx, ctx, id).await?;
@@ -3961,7 +3961,7 @@ pub(crate) async fn record_return(
             if amount.is_zero() || !valid_returns(&run.data, employee, net, Some((date, amount))) {
                 return Err(AppError::field("links", "allocations_must_equal_amount"));
             }
-            crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+            crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?;
             run.data.returns.push(Returned {
                 line,
                 employee_id: employee,
@@ -3977,7 +3977,7 @@ pub(crate) async fn record_return(
                 return Err(AppError::conflict("return_paid_again", "Undo the later salary movements first"));
             }
             if let Some(d) = v::parse_date(&x.date) {
-                crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+                crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
             }
         }
     }

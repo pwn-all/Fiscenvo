@@ -71,12 +71,18 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   counts when it moves money from or to another cash, bank or card account; one that only restates the account does not,
   nor does one that restates two accounts in other currencies against unrealised exchange differences (7310): a transfer
   between them has a realised difference (7300) or none.
+  When the first statement starts later than the opening day, what the books moved on the account between the two
+  (payments typed until then) is in the balance too: as the statement's own running balance says it began, or, when its lines
+  carry none, as the books have it. A statement that begins with the opening balance counts only its lines.
   A journal called *Opening balances*
   (or *Opening balance*), and its reversal, brings the opening balance whatever its amount; another journal of the opening
   day does when the amount is the same. A member who does not see payroll totals gets
   their own books' figure, salaries left out, as the notice above the figures says. The list of accounts
   (`GET /bank/accounts`) and the assistant's `list_bank_accounts` give the same balances, with the latest statement
   balance beside them (`statement_balance`).
+- **Before the opening day.** The opening balance holds what came before its date. Lines of a file or feed dated earlier come
+  in as ignored (the preview warns, `before_opening`): they are not counted, not matched and block no close. Moving the
+  opening date makes them lines to reconcile, or the other way round.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
@@ -96,10 +102,11 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   allocations must add up to the line. Undoing the match removes those payments again. Not on a credit
   card: money in there is a refund or the card's payment (`422 links: card_money_in`; categorise it), and
   its suggestions list no invoices or payouts. On an account in another currency the payment is worth the
-  account's rate. An invoice in **another currency than the account** (a USD invoice paid in dirhams) is matched
-  alone, with its amount in its own currency (`{ kind: "invoice", id, amount: "1000" }`; `422 links:
-  amount_required` without it): the line's AED makes the payment's rate, and the difference from the invoice's rate is
-  a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)).
+  account's rate. An invoice or a bill in **another currency than the account** (a USD invoice paid in dirhams) is matched
+  alone, with its amount in its own currency (`{ kind: "invoice", id, amount: "1000" }`, `kind: "expense"` for a bill; `422
+  links: amount_required` without it): the line's AED makes the payment's rate, and the difference from the document's rate is
+  a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)). On a dirham account such a document is
+  suggested when the bank's text names its number or party and the line is within 5% of what it is worth.
   A match follows the rules of a payment entered by hand on the line's day: not before the supply (`422 date:
   advance_required`; a payment of the invoice it [replaces](E-INVOICING.md#credit-and-re-issue) fits on its own day), nor before the write-off of a bad debt it would recover (`before_write_off`); money for a debt written
   off brings it back. A [cash float](#cash-floats-and-entries-by-hand) receives in cash (means 10).
@@ -114,8 +121,8 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
 - **A transfer between own accounts** (`transfer`): see [Payment providers](#payment-providers).
 - **Matched to expenses** (money out): linked; the expense posts itself, paid from the line's account: an
   expense whose payment posts to another bank code (one entered on its own posts to 1010) gets this
-  account's code (a credit card's 202x, a second bank account's), so the entries that changes must be in open
-  periods (`409 period_locked`); undoing the match restores it. A matched immediate expense keeps its payment
+  account's code (a credit card's 202x, a second bank account's), so the entries that changes must not be in closed books,
+  nor the input tax it moves in a filed VAT return (`409 period_locked`); undoing the match restores it. A matched immediate expense keeps its payment
   amount, currency, rate, direction, method, date and account. Reset the match before changing them or turning
   it into a bill (`409 reconciled`). A **bill** (a purchase to pay later, or an open
   bill brought over from another app, [MIGRATION.md](MIGRATION.md), [PURCHASING.md](PURCHASING.md#bills-and-payments))
@@ -205,8 +212,8 @@ A WPS transfer leaves the bank as one debit for the run's net pay
 - **Pay run** (`{ links: [{ kind: "payroll_run", id }] }`, money out): the line must be exactly the run's net pay
   in AED (`422 links: allocations_must_equal_amount`) of an approved or paid run, matched once. An approved run
   becomes paid on the line's date from the line's account. Match reimbursements on their own bank lines.
-  A run marked paid on another date or from another account moves only the salary payment. The old
-  and the new dates must be open (`409 period_locked`). Undoing the match puts back what it changed (an approved
+  A run marked paid on another date or from another account moves only the salary payment. Neither the old nor
+  the new date may be in closed books (`409 period_locked`). Undoing the match puts back what it changed (an approved
   run is approved again and its net owed in 2200); a run that would become unpaid while a salary of it is
   returned keeps the match until that return is undone (`409 salary_returned`).
 - **Returned salary** (`{ kind: "payroll_return", id: <run>, employee_id }`): money in that the bank returned for
@@ -228,8 +235,9 @@ A WPS transfer leaves the bank as one debit for the run's net pay
 
 **Find and match** (`GET /transactions/:id/candidates?q=&kind=`) lists every open document of the line's direction,
 not only the likely ones: invoices, recorded receipts and supplier credit notes for money in; bills and other
-purchases, expense claims, payment batches and refunds recorded on credit notes for money out; a facility's expected
-movements either way. `q` searches the number, name and amount, `kind` keeps one kind; the line's exact amount comes
+purchases, expense claims, payment batches and payments recorded on bills or refunds on credit notes for money out; a
+facility's expected movements either way. A document in another currency names it (`currency`, its `amount` in it) and is
+matched alone. `q` searches the number, name and amount, `kind` keeps one kind; the line's exact amount comes
 first, then the nearest dates; at most 50, of the areas the member reaches. Several can be chosen, each with what it
 takes of the line (an invoice or a bill may take part of its balance).
 
@@ -306,7 +314,9 @@ against the **ledger balance** of the account's code, with what lies between:
   date that no reconciled line of the account stands for, e.g. a cheque handed over and not cleared, a payment
   recorded by hand (a line stands for one payment of a document: of two transfers on one invoice on the same day, the
   one no line reconciled stays outstanding); entries before the statement's start (the account's opening date, else its first line) are in the
-  balance it starts from. What the opening journal has more or less than the account's opening balance (a cheque not
+  balance it starts from. When the first line comes later than the opening date and the bank's balance is exactly the
+  books' with everything booked before that line, those entries are in the balance the statement began with too (`start` is
+  then the first line's day). What the opening journal has more or less than the account's opening balance (a cheque not
   presented when the books began) is one of them, also when that journal is dated before the opening day;
 - **statement lines not in the books**: lines up to the date still to reconcile, or ignored.
 
@@ -370,7 +380,7 @@ and gets the question again; one about a document the line has no more to do wit
 document out of the books in one transaction: a purchase goes to the trash, or is reversed under corrections by adjusting
 entries only ([LEDGER.md](LEDGER.md#corrections-by-adjusting-entries)); an issued invoice gets a credit note of all of it
 (`409 approval_required` where the member's credit notes need approval). It is refused whole when the document cannot go: its
-date is in a closed or filed period, it has other payments, or a landed cost or a claim rests on it. API tokens need
+date is in closed books or a filed VAT period, it has other payments, or a landed cost or a claim rests on it. API tokens need
 `full`. `keep` leaves the document in the books as paid from the account; the line then suggests it. No question is asked
 once the document left the books, nor for a line that cannot be undone (`409 period_locked`). Automation always keeps.
 
@@ -381,7 +391,10 @@ new one.
 
 A cheque or transfer typed on its invoice ([API.md](API.md#invoices-and-credit-notes)) is reconciled with its statement line without
 recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payment> }` (money in; money out: a refund on
-a credit note, for a payment provider's statement). The line must add up to the payments it names, in its currency.
+a credit note, for a payment provider's statement). A payment typed on a **bill**, or money back typed on a supplier's
+credit note, is reconciled the same way, `id` the purchase (the line then shows it as an `expense` link with
+its `payment_id`); one paid in cash or by a cheque of the register is not (`payment_not_matchable`). The line must add up
+to the payments it names, in its currency; a payment typed on a bill in another currency counts what it was worth in dirhams.
 Loyalty points, applied credit, marketplace settlements and register cheques cannot be matched as receipts
 (`422 links: payment_not_matchable`). On imported documents both the payment and the bank line must fall after the
 cutover (`422 links: before_cutover`).
@@ -392,13 +405,19 @@ cutover (`422 links: before_cutover`).
 - **Deposited.** Money in hand (cash, undeposited funds) stays on its own day there; the match deposits it: Dr the
   line's account / Cr 1170 on the line's date. A cheque received into 1170 on 5 March and deposited on 8 March: 1170
   holds it from the 5th to the 8th, then nets to zero.
-- **Moved.** A payment typed as a bank payment moves to the line's account and date (its old and new dates must be
-  open, `409 period_locked`). It cannot move before the supply (`422 date: advance_required`) nor before a write-off of the
+- **Moved.** A payment typed as a bank payment moves to the line's account and date.
+- **Kept.** One typed on the line's own account stays on its day when that day is in closed books or in a signed-off
+  statement of the account, or when its voucher is printed: the receipt of the month's last day, booked by the bank after
+  the close, clears the item outstanding at the month end, and no closed entry moves. On another account a closed day
+  refuses the match (`409 period_locked`).
+- **When.** A payment cannot move before the supply (`422 date: advance_required`) nor before a write-off of the
   invoice it recovers (`before_write_off`): the debt would be paid before it was written off and the VAT relief stay. The
   line then stays to reconcile, also by automation.
 - **Once.** A payment a line already reconciled (or recorded) cannot be reconciled by another (`409
-  already_reconciled`; two lines at once: one of them). Undoing the line puts each payment back where it was.
+  already_reconciled`; two lines at once: one of them). Undoing the line puts each payment back where it was; a bill's
+  payment is shown as recorded by the line until then.
   To delete a reconciled transfer, undo its bank match first (`409 payment_linked`).
+  Tests: `a_payment_typed_on_a_bill_is_reconciled_with_its_line`, `a_payment_of_a_closed_month_stays_there_when_its_line_comes`.
 - **Suggestions** offer a recorded payment of exactly the line's amount (higher with its reference or the invoice
   number in the bank text, the customer's name, a near date, the same account), and **sets**: the payments in hand of
   the 30 days before a deposit (or those of the line's day on its own account, a provider's day of card payments) when
@@ -632,12 +651,14 @@ account's own AED rate. Lines categorised before this rule keep the rate they we
 account's rate later converts only lines that take it from then on (posted lines, filed periods included, keep theirs;
 a revaluation restates the lines matched or categorised and the opening balance from the rates they had,
 [FX-RATES.md](FX-RATES.md#revaluation); changing the currency, opening balance or opening date it read is
-`409 period_locked` once its day is closed). A transfer
+`409 period_locked` once its day is in closed books). A transfer
 between two own accounts posts once, from the money-out side, when both legs are categorised; when the legs differ in
 AED (two currencies, the bank's spread) the money-in side posts the difference to 7300 FX differences,
 so each account shows what really left and arrived. Within five days reciprocal categorisations
 pair once, at equal amounts for the same currency or within 1% in AED for different currencies.
-Both dates must be open. A same-currency receipt short by up to 10% of the amount sent (or up to 100 in its currency,
+The second side pairs also when the first is in closed books or under a signed-off statement, as long as the entry there
+stays as it is: money that left on 30 November, November closed, and arrived on 2 December. A pairing that would move
+that entry to another day is refused (`409 period_locked`, `reconciliation_locked`). A same-currency receipt short by up to 10% of the amount sent (or up to 100 in its currency,
 when that is more) is not categorised to the other account on its own (`422 account: confirm_transfer`): if the
 shortfall is a bank fee, match it to the debit as a transfer. The fee posts to 7100 at the receiving line’s rate, with
 any separate exchange difference on 7300. A wider gap is taken for another transfer; Suggestions still offers the pair.
@@ -674,10 +695,13 @@ picker. Unarchiving brings it all back. Lines left to reconcile keep blocking th
 ([LEDGER.md](LEDGER.md#closing-a-period)): the screen says how many before it archives, and the close checklist names
 the archived accounts that hold them.
 
-A line dated in a filed VAT period cannot be matched, categorised, turned into an expense or reset
-(`409 period_locked`): each of these posts on the line's date. Ignoring it posts nothing and stays
-allowed. Resetting a line also gives its expenses back their own payment date and account: it is refused
-too when that would change an entry in a closed period.
+A line dated in [closed books](LEDGER.md#closing-the-books) cannot be matched, categorised, turned into an expense or reset
+(`409 period_locked`): each of these posts on the line's date. Ignoring it posts nothing and stays allowed. Resetting a
+line also gives its expenses back their own payment date and account: it is refused too when that would change an entry
+in closed books. In a **filed VAT period** whose books are open the bank is still reconciled, as statements often come after
+the return: receipts, payments, transfers, charges and salaries are no part of it. What the return reads is refused there:
+income booked as zero-rated or exempt, a purchase or invoice made from the line, input tax that a payment moves (a bill
+paid after six months, the cash limit) and a bad debt it recovers. Test `money_of_a_filed_quarter_is_still_reconciled`.
 
 ## API
 
@@ -690,12 +714,12 @@ All under `/api/companies/:cid/bank`.
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while ledger entries, journal requests, payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
-| POST | `/accounts/:id/preview` | `{ content, format?, mapping?, expected_currency? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` and `correction` (`replace`, `delete`), counts `new`, `duplicates`, `corrections` and `identified` (lines already here that take the bank's ids); `422 content: mixed_statement` with `mixed`; `409 correction_reconciled \| correction_unknown` |
+| POST | `/accounts/:id/preview` | `{ content, format?, mapping?, expected_currency? }` | format, mapping, headers, sample rows, `warnings` (`other_account`, `other_currency`, `before_opening`: lines the opening balance holds, which come in ignored), lines with `duplicate` and `correction` (`replace`, `delete`), counts `new`, `duplicates`, `corrections` and `identified` (lines already here that take the bank's ids); `422 content: mixed_statement` with `mixed`; `409 correction_reconciled \| correction_unknown` |
 | POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, corrected, duplicates, identified, automation }` (`import_id` null without new lines). Send the reviewed currency on both requests. A currency change invalidates the import (`409 account_changed`). Saving the mapping and lines is atomic. |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&q&line&limit&offset` | – | `{ total, items }`, newest first. Search text, counterparty, reference and amount before paging (zero-based offset, default limit 1,000, maximum 5,000). `line` looks up one UUID including archived accounts. `provisional: true` on a line from the bank's notification that its statement has not brought yet; `booked_on`: the bank's booking day of a line reconciled on its notified day, which a reset moves it to ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
-| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked`; `409 invoice_changed` when a payment was recorded on a matched invoice after the match checked it (the line records nothing and stays unmatched) |
+| POST | `/transactions/:id/match` | `{ links: [{ kind, id, amount?, payment_id?, part? }], difference?: { account, amount } }`; `kind` also `payment` (a recorded payment of an invoice, credit note or bill, `payment_id`), `transfer` (`id`: the other own account's line), `expense` for money in (a supplier credit note) and `facility` (`part`, [FACILITIES.md](FACILITIES.md#api)) | line; `422 links: allocations_must_equal_amount \| amount_exceeds_due \| amount_required \| payment_not_matchable \| transfer_only \| before_cutover \| bill_amount_mismatch \| bill_changed \| batch_not_payable \| card_money_in \| duplicate \| …`; `409 already_reconciled \| period_locked`; `409 invoice_changed` when a payment was recorded on a matched invoice after the match checked it (the line records nothing and stays unmatched) |
 | POST | `/transactions/:id/categorise` | `{ account, note?, vat?, einvoice_reason? }` or `{ lines: [{ account, amount, vat?, note? }] }` | line. `vat` only for an income account: `out_of_scope` (default), `exempt` or `zero`, its VAT return box ([TAX-FILING.md](TAX-FILING.md#income-outside-invoices)); `422 vat: invalid` otherwise, `vat: needs_einvoice` ([after the go-live](#zero-rated-income-after-the-e-invoicing-go-live)). `422 account: vat_account` for 1300 (input VAT comes from purchases) |
 | POST | `/transactions/:id/expense` | paid expense fields in the line's currency (`409 duplicate` for a repeated supplier document, `allow_duplicate: true` after confirmation, also within `expense` on manual entries), no `pay_later` or `due_date` (`422 bank_payment_required`) | `{ transaction, expense }` |
 | GET | `/transactions/:id/candidates?q&kind` | – | open documents for [Find and match](#find-and-match) |

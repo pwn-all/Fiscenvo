@@ -210,6 +210,9 @@ pub struct Row {
     /// An account kept for a role: its reserved code (the app names it in the user's language).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub role: Option<&'static str>,
+    /// Of a financing account with money both ways in the statement of cash flows: its "receipts" or its "payments".
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub flow: Option<&'static str>,
     pub amounts: Vec<Option<Decimal>>,
 }
 
@@ -242,7 +245,8 @@ fn minus(a: &[Decimal], b: &[Decimal]) -> Amounts {
 }
 
 fn row(kind: &'static str, key: &str, amounts: &[Decimal]) -> Row {
-    Row { kind, key: key.into(), name: None, role: None, amounts: amounts.iter().map(|x| Some(nz(*x))).collect() }
+    let amounts = amounts.iter().map(|x| Some(nz(*x))).collect();
+    Row { kind, key: key.into(), name: None, role: None, flow: None, amounts }
 }
 
 fn account_row(a: Account, amounts: &[Decimal]) -> Row {
@@ -250,7 +254,7 @@ fn account_row(a: Account, amounts: &[Decimal]) -> Row {
 }
 
 fn heading(key: &str) -> Row {
-    Row { kind: "heading", key: key.into(), name: None, role: None, amounts: Vec::new() }
+    Row { kind: "heading", key: key.into(), name: None, role: None, flow: None, amounts: Vec::new() }
 }
 
 /// The account rows `keep` selects (each column's amount from `per`; an account without any left out), and their total.
@@ -545,7 +549,8 @@ fn cash_share(paid: &mut Decimal, money: Decimal, part: Decimal, total: Decimal)
 /// - investing: money for non-current assets, all the money paid for a capitalised purchase (its VAT and realised exchange
 ///   difference included, IAS 7.16(a)), and receipts attributable to fixed assets. An advance is operating when paid and
 ///   moves here on the day it is applied to such a purchase, so the period it was paid in stays as reported;
-/// - financing: equity, borrowings and lease liabilities, per account. A dividend declared first (equity to a liability,
+/// - financing: equity, borrowings and lease liabilities, per account, its receipts and its payments apart (IAS 7.21; IFRS
+///   for SMEs 7.10). A dividend declared first (equity to a liability,
 ///   without money) is financing on the equity account when it is paid, as one paid at once (IAS 7.17, 7.31); of one paid in
 ///   part at once, the part paid is, and the rest when it is paid.
 ///
@@ -566,10 +571,21 @@ struct Flows {
     disposals: Decimal,
     received: Decimal,
     paid_interest: Decimal,
-    financing: BTreeMap<String, Decimal>,
+    financing: Financing,
     fx_effect: Decimal,
     opening: Decimal,
     closing: Decimal,
+}
+
+/// The money of each financing account: what came in and what went out (negative).
+#[derive(Default, Debug, PartialEq)]
+struct Financing(BTreeMap<String, [Decimal; 2]>);
+
+impl Financing {
+    /// `back`: `v` takes back money that went the other way (a reversal, the interest in a lease payment).
+    fn add(&mut self, code: &str, v: Decimal, back: bool) {
+        self.0.entry(code.to_owned()).or_default()[usize::from((v < Decimal::ZERO) != back)] += v;
+    }
 }
 
 impl Flows {
@@ -586,7 +602,7 @@ impl Flows {
         self.purchases + self.disposals + self.received
     }
     fn financing_total(&self) -> Decimal {
-        self.financing.values().sum::<Decimal>() + self.paid_interest
+        self.financing.0.values().flatten().sum::<Decimal>() + self.paid_interest
     }
 }
 
@@ -800,7 +816,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                     }
                 }
                 if p.date >= from && !interest.is_zero() {
-                    *f.financing.entry(code.clone()).or_default() += interest;
+                    f.financing.add(code, interest, true);
                     if ifrs18 {
                         f.paid_interest -= interest;
                     } else {
@@ -837,7 +853,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
         if !rent.is_zero()
             && let Some((_, account, _, _)) = lease
         {
-            *f.financing.entry(account.clone()).or_default() += rent;
+            f.financing.add(account, rent, false);
             let contra =
                 accounts.iter().find(|a| a.kind == AccountType::Liability).map_or(acct::PAYABLES, |a| a.code.as_str());
             *f.working.entry(contra.to_string()).or_default() -= rent;
@@ -870,6 +886,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             f.disposals += proceeds;
             f.disposal_gains -= result;
         }
+        let undone = p.source_id.is_some_and(|id| docs.reverses.contains_key(&id));
         for (i, (l, a)) in p.lines.iter().zip(&accounts).enumerate() {
             let v = l.credit - l.debit + accrual[i];
             if cash(a) || (v.is_zero() && !accrual[i].is_zero()) {
@@ -892,7 +909,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
                 f.received += collected[i];
                 *f.working.entry(a.code.clone()).or_default() += v - collected[i];
             } else if let Some((_, _, equity)) = declared.get(&a.code).filter(|_| !distributed[i].is_zero()) {
-                *f.financing.entry(equity.clone()).or_default() -= distributed[i];
+                f.financing.add(equity, -distributed[i], undone);
                 *f.working.entry(a.code.clone()).or_default() += v + distributed[i];
             } else if tax(a) {
                 f.tax_paid += v;
@@ -922,7 +939,7 @@ fn flows(chart: &Chart, postings: &[Posting], (from, to): (Date, Date), docs: &C
             } else if financed(a) && !has_cash {
                 f.non_cash += v;
             } else if financed(a) {
-                *f.financing.entry(a.code.clone()).or_default() += v;
+                f.financing.add(&a.code, v, undone);
             } else {
                 *f.working.entry(a.code.clone()).or_default() += v;
             }
@@ -971,8 +988,19 @@ fn cash_flow(
     optional(&mut rows, "interest_received", col(&|f| f.received));
     rows.push(row("subtotal", "investing_activities", &col(&|f| f.investing())));
     rows.push(heading("financing_activities"));
-    let financing: Vec<BTreeMap<String, Decimal>> = all.iter().map(|f| f.financing.clone()).collect();
-    rows.extend(account_rows(chart, &financing, |_| true).0);
+    let accounts: BTreeSet<&String> = all.iter().flat_map(|f| f.financing.0.keys()).collect();
+    for code in accounts {
+        let way = |i: usize| col(&|f| f.financing.0.get(code).map_or(Decimal::ZERO, |x| x[i]));
+        let of = |amounts: &[Decimal], flow| Row { flow, ..account_row(chart.get(code), amounts) };
+        let used = |amounts: &Amounts| amounts.iter().any(|x| !x.is_zero());
+        match (way(0), way(1)) {
+            (received, paid) if used(&received) && used(&paid) => {
+                rows.extend([of(&received, Some("receipts")), of(&paid, Some("payments"))]);
+            }
+            (received, paid) if used(&received) || used(&paid) => rows.push(of(&plus(&received, &paid), None)),
+            _ => {}
+        }
+    }
     optional(&mut rows, "interest_paid", col(&|f| f.paid_interest));
     rows.push(row("subtotal", "financing_activities", &col(&|f| f.financing_total())));
     let net = col(&|f| f.operating() + f.investing() + f.financing_total());
@@ -1195,7 +1223,7 @@ impl Books {
     /// `disposals` and `fx_<code>` as gains less losses. Asset sales are their disposal's and their invoice's other
     /// income, and a partial retirement's loss is a disposal's too; then interest (`is_interest`), exchange differences
     /// (sub-type `fx`), the revenue lines, cost of sales, and the operating costs by the purchase's Corporate Tax tag
-    /// (fines, donations, client entertainment; 7370 Tax penalties are fines whatever booked them), by sub-type
+    /// (fines, donations, client entertainment; without a purchase `account_tag`; 7370 Tax penalties always), by sub-type
     /// (salaries, depreciation; also the asset classes' depreciation accounts) or as other expenses. `skip` leaves
     /// lines out (a Tax Group's eliminations).
     pub fn emaratax_pnl(
@@ -1228,6 +1256,7 @@ impl Books {
                             .map_or(t.deductibility.as_str(), |x| x.1.as_str())
                     })
                 });
+                let tagged = tagged.or_else(|| super::account_tag(&a));
                 let (key, gain) = if matches!(p.source, "disposal" | "partial_disposal") || sold {
                     ("disposals".to_string(), true)
                 } else if is_interest(&a) {
@@ -1392,9 +1421,10 @@ pub(crate) fn sheet(s: &Statement, note: String) -> Sheet {
         if matches!(r.kind, "subtotal" | "total") {
             out.strong.push(out.rows.len());
         }
-        let name = match &r.name {
-            Some(n) => format!("{} {n}", r.key),
-            None => label(&r.key).to_string(),
+        let name = match (&r.name, r.flow) {
+            (Some(n), Some(flow)) => format!("{} {n}: {flow}", r.key),
+            (Some(n), None) => format!("{} {n}", r.key),
+            (None, _) => label(&r.key).to_string(),
         };
         let label = match (r.kind, r.key.as_str()) {
             ("subtotal", "operating_activities" | "investing_activities" | "financing_activities") => {
@@ -1801,6 +1831,12 @@ mod tests {
         assert_eq!(amount(&cf, "investing_activities", 0), d("500"));
         // Loan 20,000 less 1,000 repaid, drawings 400; the lease liability moved no money.
         assert_eq!(amount(&cf, "financing_activities", 0), d("18600"));
+        // What was drawn and what was repaid stand apart (IAS 7.21); the drawings went one way only.
+        let loan = cf.iter().filter(|r| r.key == "2610").map(|r| (r.flow, r.amounts[0]));
+        let both = [(Some("receipts"), Some(d("20000"))), (Some("payments"), Some(d("-1000")))];
+        assert_eq!(loan.collect::<Vec<_>>(), both);
+        let drawn = cf.iter().filter(|r| r.key == "3200").map(|r| (r.flow, r.amounts[0]));
+        assert_eq!(drawn.collect::<Vec<_>>(), [(None, Some(d("-400")))]);
         assert_eq!(amount(&cf, "income_tax_paid", 0), d("-50"));
         assert_eq!(amount(&cf, "1100", 0), Decimal::ZERO, "the receivable was settled");
         assert_eq!(amount(&cf, "2000", 0), d("1000"), "the bill is not paid yet");

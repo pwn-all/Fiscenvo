@@ -9,6 +9,7 @@
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { date, money, today } from '#lib/format.ts';
 	import { decimalInput } from '#lib/calc.ts';
+	import { addDays } from '#lib/dates.ts';
 	import type { Invoice } from '#lib/types.ts';
 	import Field from './Field.svelte';
 	import Modal from './Modal.svelte';
@@ -17,7 +18,9 @@
 
 	const base = $derived(`/api/companies/${cid}/invoices/${inv.id}`);
 	const due = $derived(Number(inv.totals.due));
-	const eligible = $derived(!!inv.relief_from && today() > inv.relief_from);
+	/** The first day a write-off is taken: more than six months have passed the day after `relief_from`. */
+	const from = $derived(inv.relief_from ? addDays(inv.relief_from, 1) : null);
+	const eligible = $derived(!!from && today() >= from);
 	const vatOf = (id: string) => inv.bad_debts?.find((e) => e.id === id)?.vat;
 	const recovered = $derived((inv.bad_debts ?? []).filter((e) => !e.written_off));
 
@@ -106,9 +109,9 @@
 		{#if eligible && inv.relief_ended}
 			<p class="small muted">{t('bd.no_relief')}</p>
 		{:else if eligible}
-			<p class="small muted">{t('bd.eligible', { date: date(inv.relief_from!) })}</p>
+			<p class="small muted">{t('bd.eligible', { date: date(from!) })}</p>
 		{:else if inv.relief_from}
-			<p class="small muted">{t('bd.not_yet', { date: date(inv.relief_from) })}</p>
+			<p class="small muted">{t('bd.not_yet', { date: date(from!) })}</p>
 		{/if}
 		{#if sent}<p class="alert info small" role="status">{t('bd.notice_done', { date: date(sent.notified_on), amount: money(sent.amount, inv.currency) })}</p>{/if}
 		{#if canWrite()}

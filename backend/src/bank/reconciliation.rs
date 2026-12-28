@@ -28,8 +28,9 @@ struct Statement {
     account: String,
     code: String,
     date: String,
-    /// The first day the statement covers: the account's opening date, else its first line's. Book entries before it
-    /// are in the balance the statement starts from.
+    /// The first day the statement covers: the account's opening date, else its first line's; its first line's too when
+    /// what the books moved before it is in the balance the statement began with. Book entries before it are in that
+    /// balance.
     start: Option<String>,
     statement_balance: Decimal,
     ledger_balance: Decimal,
@@ -107,7 +108,7 @@ pub(super) async fn locked_until(
 /// A document a booked line stands for (`compute`).
 struct Stand {
     date: Date,
-    /// Its entry is dated the line's day (a payment the match recorded or moved).
+    /// Its entry is dated `date` (a payment the match recorded, moved or left on its day).
     exact: bool,
     aed: Decimal,
     used: bool,
@@ -148,7 +149,10 @@ async fn compute(
             let exact = matches!(l.kind.as_str(), "invoice" | "payment" | "payroll_return")
                 || (l.kind == "expense" && l.settled);
             let aed = l.rate.map_or(l.amount, |r| round2(l.amount * r)).abs();
-            stands.entry(l.id).or_default().push(Stand { date: t.date, exact, aed, used: false, line: t.id });
+            // A payment that stayed on its day (`stays`): the entry is dated there.
+            let own = l.moved.as_ref().filter(|_| l.kept).and_then(|m| v::parse_date(&m.date));
+            let date = own.unwrap_or(t.date);
+            stands.entry(l.id).or_default().push(Stand { date, exact, aed, used: false, line: t.id });
         }
     }
     let basis = ledger::settings(st, ctx).await?.basis;
@@ -230,8 +234,18 @@ async fn compute(
             id: Some(t.id),
         })
         .collect();
-    let expected = ledger_balance - outstanding.iter().map(|i| i.amount).sum::<Decimal>()
+    let mut expected = ledger_balance - outstanding.iter().map(|i| i.amount).sum::<Decimal>()
         + unmatched.iter().map(|i| i.amount).sum::<Decimal>();
+    // What the books moved on the account before its first statement line (payments typed until the first import) is in the
+    // balance the statement began with, when its closing balance says exactly that.
+    let first = lines.iter().filter(|t| !t.data.manual && start.is_none_or(|s| t.date >= s)).map(|t| t.date).min();
+    let early = |i: &Item| first.is_some_and(|first| i.date < first.to_string());
+    let held: Decimal = outstanding.iter().filter(|i| early(i)).map(|i| i.amount).sum();
+    let mut start = start;
+    if !held.is_zero() && statement_balance - expected == held {
+        outstanding.retain(|i| !early(i));
+        (expected, start) = (expected + held, first);
+    }
     // A second read can return same-day items in another order. Keep the preview and signed copy stable.
     outstanding.sort();
     let mut unmatched = unmatched;

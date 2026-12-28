@@ -132,6 +132,13 @@
 			if (issued.credit_check?.outcome === 'warned') toast(t('rcv.warned_toast'), 'err');
 		} catch (e) {
 			if (e instanceof ApiError && e.error === 'invoice_changed' && (await changedMeanwhile(e, reloadInvoice))) return;
+			// Supplied in a VAT return already filed: its VAT goes into the open one, once the user agrees, and it is issued.
+			if (e instanceof ApiError && e.error === 'supply_filed') {
+				const day = date(inv?.supply_date ?? '');
+				if (!(await ask({ title: t('view.late_title'), body: t('view.late_body', { date: day }), confirm: t('view.late_confirm') }))) return;
+				if (await act('issue', () => post<Invoice>(`${path}/late-supply`, { updated_at }))) await issue(false);
+				return;
+			}
 			if (e instanceof ApiError && e.status === 422) problems = Object.entries(e.fields);
 			if (!problems.length) toastError(e);
 		} finally {
@@ -736,7 +743,7 @@
 			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t(inv.exchange_rate ? 'inv.rate_unchecked' : 'inv.rate_missing', { currency: inv.currency })}</p>
 		{/if}
 		{#if inv.supply_dropped && !inv.supply_date && inv.status === 'draft'}
-			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t('einv.supply_dropped', { date: date(inv.supply_dropped) })}</p>
+			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t(inv.replaces ? 'einv.supply_dropped' : 'view.late_note', { date: date(inv.supply_dropped) })}</p>
 		{/if}
 		{#if inv.retention_outside_registration}
 			<p class="alert warn no-print" role="status" style="margin-bottom: 16px">{t('ret.outside_registration')}</p>

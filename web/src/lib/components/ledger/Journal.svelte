@@ -85,6 +85,15 @@
 	const diff = $derived(sum('debit') - sum('credit'));
 	const ok = $derived(diff === 0 && sum('debit') > 0 && form.lines.every((l) => l.account && (Number(l.debit) > 0) !== (Number(l.credit) > 0)));
 
+	// Income or costs against retained earnings alone: a closing entry, which the books do not need (`closing_entries`).
+	const closes = $derived.by(() => {
+		const of = (code: string) => accounts.find((a) => a.code === code);
+		const result = (code: string) => ['income', 'expense'].includes(of(code)?.type ?? '');
+		const earnings = (code: string) => of(code)?.subtype === 'retained_earnings' && code !== '3200';
+		const codes = form.lines.map((l) => l.account).filter(Boolean);
+		return codes.some(result) && codes.some(earnings) && codes.every((c) => result(c) || earnings(c));
+	});
+
 	function newEntry(j?: Journal, date = today()) {
 		form = journalDraft(date, j);
 		errors = {};
@@ -265,6 +274,7 @@
 			<span>{t('lg.credit')} <strong>{money((sum('credit') / 100).toFixed(2))}</strong></span>
 			<span class="badge {diff === 0 ? 'ok' : 'warn'}">{diff === 0 ? t('lg.bs.balanced') : t('lg.difference', { amount: money((Math.abs(diff) / 100).toFixed(2)) })}</span>
 		</div>
+		{#if closes}<div class="alert warn" role="status">{t('lg.journal.closing')}</div>{/if}
 		{#if errors.lines}<p class="err" role="alert">{t(`err.${errors.lines}` as never)}</p>{/if}
 		{#if seesLink('journal', level, isAdmin()) && canWrite('files')}
 			<label class="btn sm attach"><Icon name="upload" size={16} />{form.attach.length ? t('tr.attached_n', { n: form.attach.length }) : t('fl.attach')}<input class="sr-only" type="file" multiple accept={ACCEPT} onchange={(e) => (form.attach = [...((e.currentTarget as HTMLInputElement).files ?? [])])} /></label>

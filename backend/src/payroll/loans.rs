@@ -330,7 +330,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut req): Inp
     ctx.require(Role::Admin)?;
     let employee = req.employee_id.ok_or_else(|| AppError::field("employee_id", "required"))?;
     checked(&st, &ctx, &mut req.data, None).await?;
-    crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&req.data.date).expect("checked")).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [v::parse_date(&req.data.date).expect("checked")]).await?;
     let id = Uuid::now_v7();
     let mut tx = ctx.begin(&st.db).await?;
     super::keep_employees(&mut tx, &ctx, &[employee]).await?;
@@ -375,7 +375,7 @@ async fn update(
             ));
         }
         let dates: Vec<Date> = [&old.data.date, &req.data.date].into_iter().filter_map(|d| v::parse_date(d)).collect();
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, dates).await?;
     }
     sqlx::query("UPDATE employee_loans SET data = $3, updated_at = now() WHERE id = $1 AND company_id = $2")
         .bind(id)
@@ -397,7 +397,7 @@ async fn remove(
     ctx.require(Role::Admin)?;
     let old = load_one(&st, &ctx, id).await?;
     if let Some(d) = v::parse_date(&old.data.date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
     }
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, &ctx, id).await?;

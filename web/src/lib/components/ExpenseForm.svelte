@@ -254,8 +254,8 @@
 	const accountOptions = $derived([{ value: '', label: t('bill.account_default') }, ...accounts]);
 	const PAY_METHODS = ['bank_transfer', 'card', 'credit_card', 'cheque', 'cash', 'employee', 'marketplace'] as const;
 	const BILL_METHODS = ['bank_transfer', 'cheque', 'cash', 'card'] as const;
-	const deductOptions = (category: string) => [
-		{ value: '', label: t('lg.exp.deduct_default', { name: t(`lg.deduct.${category === 'entertainment' ? 'client_entertainment' : 'normal'}`) }) },
+	const deductOptions = (category: string, account?: string | null) => [
+		{ value: '', label: t('lg.exp.deduct_default', { name: t(`lg.deduct.${category === 'entertainment' || account === '6500' ? 'client_entertainment' : 'normal'}`) }) },
 		...DEDUCTIBILITY.map((d) => ({ value: d, label: t(`lg.deduct.${d}`) }))
 	];
 	let errors = $state<Record<string, string>>({});
@@ -937,13 +937,13 @@
 							id="ex-l{i}-deduct"
 							label="{t('bill.line_n', { n: i + 1 })} · {t('lg.exp.deductibility')}"
 							bind:value={l.deductibility}
-							options={deductOptions(l.category)}
+							options={deductOptions(l.category, l.account)}
 							error={errors[`lines.${i}.deductibility`]}
 						/>
 					{/each}
 					<span class="hint">{t('lg.exp.deductibility_hint')}</span>
 				{:else}
-					<Field id="ex-deduct" label={t('lg.exp.deductibility')} bind:value={more.deductibility} options={deductOptions(x.category)} hint={t('lg.exp.deductibility_hint')} />
+					<Field id="ex-deduct" label={t('lg.exp.deductibility')} bind:value={more.deductibility} options={deductOptions(x.category, more.account)} hint={t('lg.exp.deductibility_hint')} />
 				{/if}
 				<div class="grid c2">
 					<Field id="ex-private" label={t('lg.exp.private_percent')} bind:value={more.private_percent} inputmode="decimal" dir="ltr" hint={t('lg.exp.private_hint')} error={errors.private_percent} />

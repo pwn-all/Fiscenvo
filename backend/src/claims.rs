@@ -924,7 +924,7 @@ async fn approve(
     let approval = decision(&ctx, true, comment.clone());
     if !c.doc.fx_aed.is_zero() {
         let day = approval.day().ok_or_else(|| AppError::field("date", "invalid"))?;
-        filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+        filings::ensure_books_open(&st.db, ctx.id, [day]).await?;
     }
     c.doc.decision = Some(approval);
     c.status = "approved".into();
@@ -1019,7 +1019,7 @@ async fn reopen(
     if !c.doc.fx_aed.is_zero()
         && let Some(day) = c.doc.decision.as_ref().and_then(Decision::day)
     {
-        filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+        filings::ensure_books_open(&st.db, ctx.id, [day]).await?;
     }
     if c.payroll_run_id.is_some() {
         ctx.need(crate::access::Area::Payroll, true)?; // it leaves that draft, as in `put_payroll`

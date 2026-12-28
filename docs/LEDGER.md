@@ -289,7 +289,7 @@ currencies held only in bank accounts too. The difference posts to **7310 Unreal
 difference as realised. Example: an open USD 1,000 invoice at 3.6725 revalued on 31 December at 3.6800 posts 7.50 to
 7310 that day and takes it back on 1 January; paid at 3.6900 on 10 January, 17.50 is realised. Runs are accrual only
 (the cash basis books money only), one per day (`409 conflict`), and refused (and kept) when the day or the next is in
-a closed period (`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange
+closed books (`409 period_locked`). The FX report (`GET /ledger/reports/fx`, Accounting → Reports → Exchange
 differences) gives the realised and unrealised amounts per currency with what makes them up, transfer spreads and
 employee claim differences included; unrealised amounts appear on accrual only. The general ledger shows each
 receivable, payable and payment line's amount in the document's currency (`fcy`). This includes post-cutover
@@ -306,7 +306,7 @@ life come from the expense. The default class uses 1500/1590/7200 and straight-l
 at month ends; the last month takes the rounding. A disposal stops depreciation (months ending after
 the disposal date are not depreciated) and books the gain (4100) or loss (7900). Depreciation is
 derived, not run: a change to an asset is refused when it would alter any of its entries, on either
-basis, dated in a closed period (`409 period_locked`); recording the disposal of an asset bought in a
+basis, dated in closed books (`409 period_locked`); recording the disposal of an asset bought in a
 closed period is fine as long as the disposal and the depreciation it stops fall after it.
 
 ### Asset classes and changes in value
@@ -360,8 +360,8 @@ recoverable share follows the usual input VAT rules.
 Actual bills drive settlement, so reconcile their net amounts to the schedule. Cash books expense rent when paid.
 Remeasure on a later payment-period boundary with replacement terms for the remaining term. Earlier months
 stay intact. Handle scope reductions, variable consideration and irregular payments separately. A lease entered
-by mistake can be deleted with its entries while no purchase is linked to it, none of its entries is in a closed
-period and corrections by adjusting entries only is off (`409 lease_in_use`, `period_locked`,
+by mistake can be deleted with its entries while no purchase is linked to it, none of its entries is in closed
+books and corrections by adjusting entries only is off (`409 lease_in_use`, `period_locked`,
 `adjusting_entries_only`). Saving or restoring a rent purchase locks its lease until the purchase is
 recorded. For new and remeasured terms the principal due within twelve months has a floor of zero.
 Interest accruing during a rent-free interval cannot create a negative current balance. If removal finishes first, the purchase is refused with `422 lease_id: invalid`.
@@ -565,7 +565,7 @@ Balanced manual entries (opening balances, accruals, corrections). They are neve
 **Reverse** posts the opposite entry, so the audit trail stays complete (once: a second reversal, also
 one sent at the same moment, gets `409 already_reversed`), dated today or on the `date` given: the screen asks for
 it, so an accrual of 31 December typed back on 20 January is reversed on 1 January. Neither a journal nor its
-reversal can be dated in a filed VAT period (`409 period_locked`). **Reverse and re-enter** in the
+reversal can be dated in closed books (`409 period_locked`); a year-end adjustment of a quarter whose VAT return is filed can. **Reverse and re-enter** in the
 journal list opens a copy to correct and save once the reversal posts. While a reversal waits for approval,
 the original stays in the books (`reversal_pending: true`, `reversed: false`). After approval, choose **Copy**
 on the original to enter the correction. Rejection makes **Reverse** available again.
@@ -613,7 +613,8 @@ line at **posting**:
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
 | Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
 | Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers); with [corrections by adjusting entries only](#corrections-by-adjusting-entries) on, only its non-posting fields | Locked (`409 period_locked`, also for trash and restore) | Supplier credit or debit note, **reverse and re-enter**, or a journal dated in an open period |
-| Anything else dated in a closed period | – | Locked: invoice payments and applied credit (added or removed; a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), stock movements, landed costs, assembly orders, the per-location costing date, transfers, stamp range costs, POS session close (today), fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | As above |
+| Stock movements, landed costs, assembly orders, the per-location costing date, transfers, stamp range costs, POS session close (today) | – | Locked in a filed VAT period and in closed books | As above |
+| What no VAT return reads ([two locks](#closing-the-books)): payments and applied credit of invoices and bills (a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), cheques, journals, loans and guarantees, leases, revaluations, fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | – | Locked in closed books; in a filed VAT period only where it moves VAT | As above |
 
 A period is **closed** when its VAT return is filed, or when it lies on or before the "close the books"
 date ([below](#closing-the-books)); every module checks both through one function
@@ -733,9 +734,18 @@ their own cancel or void (dated, under the period lock).
 
 An owner or admin closes the books up to a date (`PUT /settings` with `books_closed_until`, web
 **Accounting → Settings → Close the books**): from then on nothing dated on or before it can be added,
-changed or deleted in any module, exactly as in a filed VAT period (`409 period_locked`). It closes a month
+changed or deleted in any module (`409 period_locked`). It closes a month
 or a financial year independently of VAT: inside a VAT quarter whose return is open, and for a company
-not registered for VAT. The date cannot be in the future (`422 out_of_range`); closing further needs an
+not registered for VAT.
+
+**Two locks.** A **filed VAT return** closes its period for what the return reads: invoices, credit notes, purchases, the stock
+documents behind them, income booked from a bank line as zero-rated or exempt, and every change of the input tax or bad
+debt relief it reported. **Closed books** close everything. So the bank statement that arrives after the return is
+still reconciled, a payment is recorded on the day it was made, salaries are paid, and the accountant posts depreciation,
+accruals and other year-end adjustments of December after the return of 28 January, until the books are closed
+(`filings::ensure_books_open` and `ensure_unlocked_all`; a filed return's figures stay as approved either way, and
+`changed_since_approval` says when the documents would give others). Closing the books at the end of the work is
+what makes a year final: a filed Corporate Tax return offers it. The date cannot be in the future (`422 out_of_range`); closing further needs an
 owner or admin.
 
 Moving the date back, or clearing it, reopens closed periods: the **owner** only (`403` for anyone else),
@@ -744,8 +754,8 @@ ledger settings' history (`GET /history/ledger_settings/:cid`); the audit log re
 `ledger.books_closed` or `ledger.books_reopened` with the old and the new date only. Filed VAT periods
 stay locked whatever the date.
 
-The lock is a date range from the beginning of time to the close date, checked together with the filed
-VAT periods: a date is locked when it is in a filed period or on or before the close date. When returns
+The lock is a date range from the beginning of time to the close date, checked, for what a VAT return reads, together with
+the filed VAT periods: such a date is locked when it is in a filed period or on or before the close date. When returns
 are filed in order this is `max(last filed period end, close date)`; a period left unfiled before a filed
 one stays open until its own return is filed, so a late return can still be completed. The date is kept
 in plaintext (`companies.books_closed_until`), like the filed periods, because the lock is checked where
@@ -755,7 +765,8 @@ Settings the entries of a closed day read are closed with it. A foreign-currency
 opening date and currency a [revaluation](FX-RATES.md#revaluation) of a closed day restated, and no account that would
 have been part of it is opened (`409 period_locked`); a rate changed later leaves the entries of closed days alone. Input
 VAT deferral is not switched on or off while that moves input VAT on a closed day. The VAT calendar, recovery settings,
-excise registration, stock tracking and location costing, facility terms and lease schedules are checked the same way.
+excise registration, stock tracking and location costing are checked the same way, facility terms and lease schedules
+against closed books.
 How an account is classified in the statements is presentation, and applies to all periods shown.
 
 Closing waits for the writes already under way, and a write whose request started before the books were
@@ -774,6 +785,13 @@ years, the default range of the reports, the close checklist, the dashboard, bud
   financial year (Decree-Law 47/2022 Art. 57);
 - the period of a recorded change of the year end (`ct_transitions`), the years before it ending as they did;
 - else the twelve months to the year-end month (December without tax settings).
+
+The books carry the result of each year to the next by themselves: the balance sheet shows the earnings of earlier years
+not yet closed to retained earnings, and no closing entry is due. A journal that moves income or costs to an account of
+sub-type `retained_earnings` (3200 Owner drawings aside) and touches nothing else (`closing_entries`) would leave the
+year without its profit: the journal form says so, and a Corporate Tax return names every such journal up to its last
+day, unless it is reversed with its own date. A correction of an earlier year's result is the same entry and stays.
+Tests: `closing_entries_are_the_journals_of_the_result_alone`, `a_return_from_journals_alone`.
 
 Days of closed books keep the financial years they were closed with when the tax settings change them later; opened again,
 they take the new ones; a year end that comes with an imported backup of an earlier version keeps them too. The year before
@@ -955,7 +973,9 @@ change in cash to the fils (`ledger::statements::flows`):
   -40,000 in operating, January -105,000 in investing and 40,000 back in operating; within one period all 105,000 is
   investing. An advance applied before `ledger_rules2_from` stays in operating;
 - **financing**: equity, borrowings and lease liabilities, per account (capital introduced, drawings, loans drawn and
-  repaid, lease principal). A dividend declared first (a journal from equity to a liability, such as Dr 3200, Cr an account
+  repaid, lease principal). When money went both ways on an account in the period, what came in and what went out are two
+  rows (`flow`: `receipts`, `payments`; IAS 7.21, IFRS for SMEs 7.10): 120,000 drawn and 109,723.39 repaid, not 10,276.61.
+  Money a reversal takes back is taken off its own side. A dividend declared first (a journal from equity to a liability, such as Dr 3200, Cr an account
   of your own "Dividends payable") is shown on the equity account when a journal or bank line pays it, also in a later
   period, as one paid at once is (IAS 7.17, 7.31). Of one entry that declares 9,000 and pays 4,000 of them, 4,000 are
   financing on its day and the 5,000 it leaves owed when they are paid; both entries reversed, in either order, leave nothing; what the account owes beyond it stays operating. Against an account of

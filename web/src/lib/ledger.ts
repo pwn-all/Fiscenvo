@@ -22,7 +22,7 @@ export type StatementKind = 'profit_and_loss' | 'balance_sheet' | 'trial_balance
 /** A column: a period (`from`–`to`; a balance at `to` without `from`) or `total`, `change`, `percent`, `debit`, `credit`, an equity component. */
 export type StatementColumn = { key: string; from: string | null; to: string | null };
 /** `key`: the account's code for an `account` row, else the label's key; `amounts` follow the columns. */
-export type StatementRow = { kind: 'heading' | 'account' | 'line' | 'subtotal' | 'total'; key: string; name?: string; role?: string; amounts: (string | null)[] };
+export type StatementRow = { kind: 'heading' | 'account' | 'line' | 'subtotal' | 'total'; key: string; name?: string; role?: string; flow?: 'receipts' | 'payments'; amounts: (string | null)[] };
 /** `GET /ledger/reports/statement` (docs/LEDGER.md "Financial statements"). */
 export type Statement = {
 	kind: StatementKind;

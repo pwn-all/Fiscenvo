@@ -319,6 +319,7 @@ async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &mut Quote) -> AppResult
     for c in previous.into_iter().map(Some).chain([q.doc.input.customer_id]) {
         crate::portal::touch(st, ctx, c).await;
     }
+    refresh_share(st, ctx, DocKind::Quote, q.id).await;
     Ok(())
 }
 
@@ -1162,6 +1163,37 @@ fn share_url(st: &AppState, id: Uuid, key: &[u8; 32]) -> String {
 /// The document's active link, with a fresh snapshot (same key, new nonce), or a new link. A quote's or order's
 /// proforma invoice (B157) has its own (`doc_kind` `proforma`), so sending one never turns the other's link into it.
 async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResult<ShareOut> {
+    Ok(snapshot_share(st, ctx, doc, true).await?.expect("made when there was none"))
+}
+
+/// The live links of a document that changed (a payment, a credit, a quote's new price) show what holds now, until they
+/// expire as before. Never fails the change itself: a failed refresh is logged.
+pub(crate) async fn refresh_share(st: &AppState, ctx: &CompanyCtx, kind: DocKind, id: Uuid) {
+    // Boxed as `portal::touch`: every document save awaits this.
+    let run = Box::pin(async {
+        let live: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT doc_kind FROM shares WHERE company_id = $1 AND doc_id = $2 AND doc_kind IN ($3, 'proforma') \
+             AND revoked_at IS NULL AND expires_at > now()",
+        )
+        .bind(ctx.id)
+        .bind(id)
+        .bind(kind.as_str())
+        .fetch_all(&st.db)
+        .await?;
+        for shown in live {
+            let mut doc = load_doc(st, ctx, kind, id).await?;
+            doc.print.proforma = shown == "proforma";
+            snapshot_share(st, ctx, &doc, false).await?;
+        }
+        AppResult::Ok(())
+    });
+    if let Err(e) = run.await {
+        tracing::warn!("the link of document {id} was not refreshed: {e:?}");
+    }
+}
+
+/// `ensure_share`; without `new` only the snapshot of a link there is, whose last day stays (`None`: no link).
+async fn snapshot_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView, new: bool) -> AppResult<Option<ShareOut>> {
     let kind = if doc.print.proforma { "proforma" } else { doc.kind.as_str() };
     let snapshot = json!({
         "v": 1, "kind": doc.kind.as_str(), "doc": doc.json,
@@ -1179,8 +1211,11 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
     .bind(kind)
     .fetch_optional(&st.db)
     .await?;
+    if existing.is_none() && !new {
+        return Ok(None);
+    }
     let nonce: [u8; 12] = crypto::random_bytes();
-    let expires = OffsetDateTime::now_utc() + Duration::days(SHARE_DAYS);
+    let expires = OffsetDateTime::now_utc() + if new { Duration::days(SHARE_DAYS) } else { Duration::ZERO };
     let mut tx = ctx.begin(&st.db).await?;
     let (id, key, row) = match existing {
         Some(r) => {
@@ -1224,14 +1259,14 @@ async fn ensure_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView) -> AppResu
         }
     };
     tx.commit().await?;
-    Ok(ShareOut {
+    Ok(Some(ShareOut {
         id,
         url: share_url(st, id, &key),
         expires_at: rfc3339(row.get("expires_at")),
         views: row.get("views"),
         last_viewed_at: row.get::<Option<OffsetDateTime>, _>("last_viewed_at").map(rfc3339),
         created_at: rfc3339(row.get("created_at")),
-    })
+    }))
 }
 
 /// Live links whose snapshot was made before it held only what its page shows (`for_customer`, `seller_shown`): the same

@@ -34,7 +34,7 @@
 				{:else}
 					<tr class={r.kind}>
 						<td class="first">
-							{#if r.kind === 'account'}<span class="code">{r.key}</span>{accountName({ code: r.key, name: r.name ?? r.key, role: r.role })}{:else}{label(r)}{/if}
+							{#if r.kind === 'account'}<span class="code">{r.key}</span>{accountName({ code: r.key, name: r.name ?? r.key, role: r.role })}{#if r.flow}{' · '}{t(`st.flow.${r.flow}`)}{/if}{:else}{label(r)}{/if}
 						</td>
 						{#each r.amounts as a, j (j)}
 							<td class="num nowrap">

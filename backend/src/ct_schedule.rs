@@ -136,7 +136,10 @@ pub fn assemble(
     out
 }
 
-/// The schedule of one company's period on `basis` from postings derived on it.
+/// The schedule of one company's period on `basis` from postings derived on it. `dividends`: those the return names;
+/// what of them the books hold as other income is moved to its own line.
+// shortcut: a Tax Group's schedule has only what its members booked on accounts of sub-type dividends, pass the members'
+// dividends once a group with holdings asks.
 pub fn schedule(
     books: &Books,
     postings: &[Posting],
@@ -144,9 +147,17 @@ pub fn schedule(
     basis: Basis,
     interest_accounts: &[String],
     employees: Decimal,
+    dividends: Decimal,
 ) -> Value {
     let none = |_: &Posting, _: &PostLine| false;
-    let pnl = books.emaratax_pnl(postings, period, |a| crate::corporate_tax::is_interest(a, interest_accounts), none);
+    let mut pnl =
+        books.emaratax_pnl(postings, period, |a| crate::corporate_tax::is_interest(a, interest_accounts), none);
+    let held = |k: &str| pnl.get(k).copied().unwrap_or_default().max(Decimal::ZERO);
+    let part = (dividends - held("dividends")).clamp(Decimal::ZERO, held("other_revenue"));
+    if !part.is_zero() {
+        *pnl.entry("other_revenue".into()).or_default() -= part;
+        *pnl.entry("dividends".into()).or_default() += part;
+    }
     let position = (basis == Basis::Accrual).then(|| books.by_subtype(postings, period.1, none));
     assemble(&pnl, position.as_ref(), employees)
 }

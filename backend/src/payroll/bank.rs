@@ -604,7 +604,7 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
         return Err(AppError::field("value_date", "out_of_range"));
     }
     // The day the bank pays is the day the payment is booked: what the books would refuse then never leaves.
-    let closed = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let closed = crate::filings::closed_to_money(&st.db, ctx.id, false).await?;
     let lent = super::loans::payable_from(st, ctx, &run).await?;
     let from = crate::filings::first_open_day(&closed, lent.map_or(value_date, |d| d.max(value_date)));
     if from > value_date {

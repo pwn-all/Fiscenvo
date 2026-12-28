@@ -35,7 +35,7 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
 - **Interest accrued** (accrual basis, IAS 23): each instalment's interest over its period by days, a share at each
   month end in it and the rest on its due date (`ledger::spread`): Dr 7150 Interest expense, Cr 2620 Accrued interest
   (`source: "facility"`). Nothing accrues after the loan is repaid in full. Interest accrues from the start date by the
-  schedule, whether or not the drawdown is matched yet; a loan whose interest would fall in a closed period is refused
+  schedule, whether or not the drawdown is matched yet; a loan whose interest would fall in closed books is refused
   (`409 period_locked`), as is a change of its terms that moves posted interest.
 - **Drawdown** (money in, `part: "drawdown"`): Dr bank, Cr 2610 Bank borrowings; never more than the principal
   (`422 links: exceeds_facility`). Cancelled loans reject bank matches (`422 links: closed`), including earlier

@@ -3580,17 +3580,29 @@ async fn load_journals(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Journal
     Ok(all)
 }
 
-/// The days a journal posts on: its own and its automatic reversal's (approving it posts both).
-pub(crate) async fn journal_dates(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<Date>> {
+/// `409 period_locked` unless journal `id` and its automatic reversal, which approving it posts, are dated in open days.
+pub(crate) async fn ensure_journal_open(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()> {
     let all = all_journals(&st.db, ctx).await?;
     if !all.iter().any(|j| j.id == id) {
         return Err(AppError::not_found());
     }
-    Ok(all
-        .iter()
-        .filter(|j| j.id == id || (j.data.reverses == Some(id) && j.data.auto_reversal))
-        .filter_map(|j| v::parse_date(&j.data.date))
-        .collect())
+    let posted = all.iter().filter(|j| j.id == id || (j.data.reverses == Some(id) && j.data.auto_reversal));
+    ensure_journals_open(st, ctx, &posted.map(|j| &j.data).collect::<Vec<_>>()).await
+}
+
+/// A journal waits for no VAT return but one its VAT accounts are reconciled with: beside them (depreciation, an accrual,
+/// a year-end adjustment) only closed books refuse its day.
+async fn ensure_journals_open(st: &AppState, ctx: &CompanyCtx, journals: &[&JournalData]) -> AppResult<()> {
+    let suspended = role_code(&settings(st, ctx).await?.accounts, acct::VAT_SUSPENDED);
+    let vat = |j: &JournalData| {
+        let vat = |c: &str| c == acct::VAT_INPUT || c == acct::VAT_OUTPUT || suspended.as_deref() == Some(c);
+        j.lines.iter().any(|l| vat(&l.account))
+    };
+    let days = |tax: bool| {
+        journals.iter().filter(move |j| vat(j) || !tax).filter_map(|j| v::parse_date(&j.date)).collect::<Vec<_>>()
+    };
+    crate::filings::ensure_books_open(&st.db, ctx.id, days(false)).await?;
+    crate::filings::ensure_unlocked_all(&st.db, ctx.id, days(true)).await
 }
 
 /// Manual journals (a member's, the assistant's or MCP's) dated in `[from, to]` that credit an income account: income
@@ -3772,13 +3784,8 @@ pub(crate) async fn insert_journal_in(
     if data.lines.iter().any(|l| crate::bank::bank_code_ok(&l.account)) {
         data.validate(&Chart::load(st, ctx).await?)?;
     }
-    // A filed period is closed: corrections are dated in an open one (docs/LEDGER.md "Amendments").
-    crate::filings::ensure_unlocked_all(
-        &st.db,
-        ctx.id,
-        [Some(data), reversal].into_iter().flatten().filter_map(|j| v::parse_date(&j.date)),
-    )
-    .await?;
+    // A closed period stays: corrections are dated in an open one (docs/LEDGER.md "Amendments").
+    ensure_journals_open(st, ctx, &[Some(data), reversal].into_iter().flatten().collect::<Vec<_>>()).await?;
     let amount: Decimal = data.lines.iter().map(|l| l.debit).sum();
     let pending = crate::approvals::needed(st, ctx, "journal", amount).await?;
     let id = Uuid::now_v7();
@@ -5021,6 +5028,16 @@ fn asset_gaps(
     out
 }
 
+/// The Corporate Tax tag of a cost no purchase tags, by its account: tax penalties are fines (CT Law Art. 33(2)) and
+/// entertainment is of clients (Art. 32), as `ExpenseData::deductibility` takes it.
+pub(crate) fn account_tag(a: &Account) -> Option<&'static str> {
+    match a.code.as_str() {
+        _ if a.role == Some(acct::TAX_PENALTIES) => Some("fine_penalty"),
+        acct::ENTERTAINMENT => Some("client_entertainment"),
+        _ => None,
+    }
+}
+
 /// Of an entry's untagged `cost`, the Corporate Tax: set against the liability (2600), it is no more deductible on
 /// another expense account than on 8000 (CT Law Art. 33(6)). What the entry has on 8xxx is the liability's first: profit
 /// before tax never held it. An entry with income or equity is balances brought over.
@@ -5069,19 +5086,15 @@ fn tax_summary(
             let earned = |l: &&PostLine| chart.get(&l.account).kind == AccountType::Income;
             out.market.add(share, p.lines.iter().filter(earned).map(|l| l.credit - l.debit).sum());
         }
-        // Tax penalties booked other than by a purchase (a disclosure, a journal, a bank line) are fines, CT Law Art.
-        // 33(2); a purchase keeps its own tag.
+        // What no purchase booked (a disclosure, a journal, a bank line) goes by its account; a purchase keeps its own tag.
         let Some(tag) = p.source_id.and_then(|id| tags.get(&id)) else {
             let mut cost = Decimal::ZERO;
             for l in p.lines.iter().filter(before_tax) {
                 // A reversed purchase's lines keep their tags too, but left the books with their add-backs.
-                let tag = match l.deductibility.as_deref().filter(|_| p.source == "disclosure") {
-                    None if chart.get(&l.account).role == Some(acct::TAX_PENALTIES) => "fine_penalty",
-                    None => {
-                        cost += l.debit - l.credit;
-                        continue;
-                    }
-                    Some(tag) => tag,
+                let own = l.deductibility.as_deref().filter(|_| p.source == "disclosure");
+                let Some(tag) = own.or_else(|| account_tag(&chart.get(&l.account))) else {
+                    cost += l.debit - l.credit;
+                    continue;
                 };
                 *out.by_deductibility.entry(tag.into()).or_default() += l.debit - l.credit;
             }
@@ -5390,6 +5403,26 @@ impl Books {
     pub(crate) fn reverses(&self, id: Uuid) -> Option<Uuid> {
         self.src.journals.iter().find(|j| j.id == id)?.data.reverses
     }
+    /// Journals up to `to` that move income or costs to retained earnings and nothing else: year-end closing entries,
+    /// after which the year's profit and Corporate Tax read nil (the books carry the result over by themselves). One
+    /// reversed on its own day is none.
+    pub(crate) fn closing_entries(&self, to: Date) -> Vec<Uuid> {
+        let closes = |j: &&Journal| {
+            let of = |l: &JournalLine| {
+                let a = self.chart.get(&l.account);
+                (pl_group(&a).is_some(), a.subtype == "retained_earnings" && a.code != acct::OWNER_DRAWINGS)
+            };
+            let sides: Vec<_> = j.data.lines.iter().map(of).collect();
+            v::parse_date(&j.data.date).is_some_and(|d| d <= to)
+                && sides.iter().all(|s| s.0 || s.1)
+                && sides.iter().any(|s| s.0)
+                && sides.iter().any(|s| s.1)
+        };
+        let all: Vec<&Journal> = self.src.journals.iter().filter(closes).collect();
+        let undoes = |a: &Journal, b: &Journal| a.data.reverses == Some(b.id) && a.data.date == b.data.date;
+        all.iter().filter(|j| !all.iter().any(|o| undoes(o, j) || undoes(j, o))).map(|j| j.id).collect()
+    }
+
     /// Reversed purchases (their entries and the reversal are in `postings`).
     pub fn reversed(&self) -> &[StoredExpense] {
         &self.src.reversed
@@ -6346,7 +6379,7 @@ async fn create_asset_inner(st: &AppState, ctx: &CompanyCtx, mut a: AssetData) -
     if let Some(x) = &asset {
         x.check_terms()?;
     }
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(None, asset.as_ref())).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, changed_dates(None, asset.as_ref())).await?;
     if a.capital_scheme.is_some() {
         let expenses = expenses::load_range(st, ctx, None, None).await?;
         let before = assets(&load_assets(st, ctx).await?, &expenses);
@@ -6527,7 +6560,7 @@ pub(crate) async fn sell_assets(
         } else {
             manual_asset(id, &data)
         };
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(Some(&before), after.as_ref())).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, changed_dates(Some(&before), after.as_ref())).await?;
         // Its capital assets scheme entries (the years a sale settles, their reversal by a credit note) are input tax
         // of the periods they are reported in: none may move in a closed one.
         if before.capital_scheme.is_some() {
@@ -6617,7 +6650,7 @@ async fn update_asset(
     {
         return Err(crate::filings::adjusting_entries_only("asset"));
     }
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, changed_dates(before_asset.as_ref(), after.as_ref())).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, changed_dates(before_asset.as_ref(), after.as_ref())).await?;
     // So do the capital assets scheme adjustments of the asset (and the input tax figures its sale changes).
     if before_asset.as_ref().is_some_and(|b| b.capital_scheme.is_some()) || a.capital_scheme.is_some() {
         let next: Vec<Asset> = register.iter().filter(|x| x.id != id).cloned().chain(after.clone()).collect();
@@ -6693,7 +6726,7 @@ async fn reverse_asset(
         }
         None => None,
     };
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, dates).await?;
     // Its capital assets scheme adjustments, and the replacement's, may sit in a closed period of their own.
     let entered = replacement.as_ref().and_then(|(rid, r)| manual_asset(*rid, r));
     ensure_scheme_kept(&st, &ctx, id, entered).await?;
@@ -9691,6 +9724,76 @@ mod tests {
         // The return's accounting schedule shows both as fines, the bank line's too (B117).
         let m = books.emaratax_pnl(&posted, (from, to), |_| false, |_, _| false);
         assert_eq!(m["fines"], d("20000"), "{m:?}");
+    }
+
+    /// A client dinner of 10,000 paid from a bank line and one of 4,000 by a journal, both on 6500, are entertainment as
+    /// one bought is (CT Law Art. 32), and so is a purchase of another category put on that account; one tagged keeps its
+    /// tag.
+    #[test]
+    fn entertainment_goes_by_its_account_without_a_tag() {
+        let bought = |tag: Option<&str>| {
+            expense("2026-05-01", "1000", "other", |x| {
+                x.account = Some(acct::ENTERTAINMENT.into());
+                x.recoverable_percent = Decimal::ZERO;
+                x.deductibility = tag.map(str::to_owned);
+            })
+        };
+        let src = sources_of(vec![], vec![bought(None), bought(Some("staff_entertainment"))]);
+        let books = Books { src, chart: chart0() };
+        let mut posted = books.postings(Basis::Accrual);
+        for (source, amount) in [("bank", "10000"), ("journal", "4000")] {
+            posted.push(Posting {
+                date: day("2026-05-01"),
+                source,
+                source_id: Some(Uuid::now_v7()),
+                reference: String::new(),
+                memo: "Dinner".into(),
+                lines: vec![PostLine::debit(acct::ENTERTAINMENT, d(amount)), PostLine::credit(acct::BANK, d(amount))],
+            });
+        }
+        let year = (day("2026-01-01"), day("2026-12-31"));
+        let tags = books.tax_summary(&posted, year.0, year.1, |_| true).by_deductibility;
+        assert_eq!((tags["client_entertainment"], tags["staff_entertainment"]), (d("15050"), d("1050")), "{tags:?}");
+        let m = books.emaratax_pnl(&posted, year, |_| false, |_, _| false);
+        assert_eq!((m["client_entertainment"], m["other_expenses"]), (d("15050"), d("1050")), "{m:?}");
+    }
+
+    /// Income and costs to retained earnings, by one journal, are a closing entry; not one reversed that day, one with a
+    /// balance (an opening) or one of the owner's drawings.
+    #[test]
+    fn closing_entries_are_the_journals_of_the_result_alone() {
+        let journal = |date: &str, reverses: Option<Uuid>, lines: &[(&str, &str, &str)]| Journal {
+            id: Uuid::now_v7(),
+            data: JournalData {
+                date: date.into(),
+                memo: "Year end".into(),
+                lines: (lines.iter())
+                    .map(|(account, debit, credit)| JournalLine {
+                        account: (*account).into(),
+                        debit: d(debit),
+                        credit: d(credit),
+                        ..Default::default()
+                    })
+                    .collect(),
+                reverses,
+                ..Default::default()
+            },
+            created_at: time::OffsetDateTime::now_utc(),
+        };
+        let closing = [("4000", "900", "0"), ("5000", "0", "300"), ("3100", "0", "600")];
+        let undone = [("4000", "0", "900"), ("5000", "300", "0"), ("3100", "600", "0")];
+        let opening = [("1010", "700", "0"), ("6100", "200", "0"), ("4000", "0", "800"), ("3100", "0", "100")];
+        let first = journal("2025-12-31", None, &closing);
+        let (kept, taken) = (first.id, journal("2026-12-31", None, &closing));
+        let (same_day, private) = (
+            journal("2026-12-31", Some(taken.id), &undone),
+            journal("2026-06-30", None, &[("3200", "50", "0"), ("6400", "0", "50")]),
+        );
+        let mut src = sources_of(vec![], vec![]);
+        src.journals.extend([first, taken, same_day, private, journal("2026-01-01", None, &opening)]);
+        let books = Books { src, chart: chart0() };
+        assert_eq!(books.closing_entries(day("2026-12-31")), [kept]);
+        assert!(books.closing_entries(day("2025-12-30")).is_empty(), "after the period");
     }
 
     #[test]

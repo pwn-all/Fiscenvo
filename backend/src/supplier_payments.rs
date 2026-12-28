@@ -530,7 +530,7 @@ async fn set_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, b
     }
     // Settled today: never in closed books, as a cancel (`unset_off`) could not take it back there.
     let day = invoices::today();
-    crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [day]).await?;
     expenses::lock_rows(&mut *tx, ctx, &ids).await?;
     let today = day.to_string();
     for e2e in &covered {
@@ -603,7 +603,7 @@ async fn unset_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
         if let Some(p) = &i.planned {
             let now = expenses::load_locked(&mut *tx, ctx, i.expense_id, true).await?;
             let days = [now.data.paid_date(), p.at.as_deref().and_then(v::parse_date)];
-            crate::filings::ensure_unlocked_all(&st.db, ctx.id, days.into_iter().flatten()).await?;
+            crate::filings::ensure_books_open(&st.db, ctx.id, days.into_iter().flatten()).await?;
             expenses::set_paid_tx(&mut *tx, ctx, i.expense_id, p.clone(), true, false).await?;
             continue;
         }
@@ -613,7 +613,7 @@ async fn unset_off(st: &AppState, tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
         if days.is_empty() {
             continue;
         }
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, days).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, days).await?;
         expenses::change_payments(st, &mut *tx, ctx, i.expense_id, true, |_, list| {
             list.retain(|p| p.by != Some(b.id));
             Ok(())

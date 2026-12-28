@@ -3173,3 +3173,55 @@ async fn a_downgrade_credits_the_re_issued_invoice() {
     assert_eq!((note["kind"].as_str(), &note["credit_note"]["original_invoice_id"]), (Some("credit_note"), &copy));
     assert_eq!(dec(&note["totals"]["tax_exclusive"]), dec(&json!("258.06")));
 }
+
+/// A document's link shows what holds now: a payment recorded after it was sent, a credit note that clears the rest, and a
+/// quote's new price, each until the day the link ends as before. A document without a link gets none.
+#[tokio::test]
+async fn a_customers_link_follows_its_document() {
+    let Some((app, db, _, mut ceo, base, run)) = company("live-links").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
+    let (inv, _) = invoice(&mut ceo, &base, &c, &day(-5), &day(10), "1000", false).await;
+    let (other, _) = invoice(&mut ceo, &base, &c, &day(-5), &day(10), "300", false).await;
+    let path = format!("{base}/invoices/{inv}");
+    let link = ceo.ok("POST", &format!("{path}/share"), None).await;
+    let url = link["url"].as_str().unwrap().to_string();
+    let due = async |app: &axum::Router| {
+        let doc = open_link(app, &url).await.1.unwrap()["doc"].clone();
+        [&doc["totals"]["paid"], &doc["totals"]["due"]].map(dec)
+    };
+    let at = |x: &str| x.parse::<rust_decimal::Decimal>().unwrap();
+    assert_eq!(due(&app).await, [at("0"), at("1050")]);
+    let paid = json!({ "date": day(-1), "amount": "400", "method": "30" });
+    ceo.ok("POST", &format!("{path}/payments"), Some(paid)).await;
+    assert_eq!(due(&app).await, [at("400"), at("650")]);
+    let credit = ceo.ok("POST", &format!("{path}/credit-note"), Some(json!({ "reason_code": "DL8.61.1.D" }))).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", credit["id"].as_str().unwrap()), None).await;
+    assert_eq!(due(&app).await[1], at("0"), "credited in full");
+    let ends = ceo.ok("GET", &format!("{path}/sales"), None).await["share"]["expires_at"].clone();
+    assert_eq!(ends, link["expires_at"], "the link ends when it did");
+    ceo.ok(
+        "POST",
+        &format!("{base}/invoices/{other}/payments"),
+        Some(json!({ "date": day(-1), "amount": "315", "method": "30" })),
+    )
+    .await;
+    let made: i64 = sqlx::query_scalar("SELECT count(*) FROM shares WHERE doc_id = $1::uuid")
+        .bind(&other)
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(made, 0, "nobody asked for a link to this one");
+
+    let quote = |price: &str| {
+        json!({ "kind": "invoice", "customer_id": c, "issue_date": day(0), "due_date": day(20), "currency": "AED",
+                "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work",
+                "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price, "tax_category": "S" }] })
+    };
+    let q = ceo.ok("POST", &format!("{base}/quotes"), Some(quote("900"))).await;
+    let q = format!("{base}/quotes/{}", q["id"].as_str().unwrap());
+    let link = ceo.ok("POST", &format!("{q}/share"), None).await["url"].as_str().unwrap().to_string();
+    ceo.ok("PUT", &q, Some(quote("700"))).await;
+    let shown = open_link(&app, &link).await.1.unwrap()["doc"]["totals"]["tax_inclusive"].clone();
+    assert_eq!(shown, "735.00");
+}

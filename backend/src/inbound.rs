@@ -1820,7 +1820,10 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
             }
             Err(e) => return Err(e),
         };
-    let mut seen: std::collections::HashMap<_, _> = all.iter().map(|s| (s.doc.identity(), s.id)).collect();
+    // Dismissed and uploaded again, the one that stands is the document.
+    let (gone, kept): (Vec<&Stored>, Vec<&Stored>) = all.iter().partition(|s| s.status == "dismissed");
+    let mut seen: std::collections::HashMap<_, _> =
+        gone.into_iter().chain(kept).map(|s| (s.doc.identity(), s.id)).collect();
     let mut tx = ctx.begin(&st.db).await?;
     let (mut stored, mut incomplete) = (0, 0);
     let listed: std::collections::HashSet<String> = docs.iter().map(|d| format!("{prefix}{}", d.asp_ref)).collect();

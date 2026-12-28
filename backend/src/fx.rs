@@ -841,7 +841,7 @@ pub(crate) async fn fill_missing(st: &AppState, ctx: &CompanyCtx) -> AppResult<u
     }
     let mut waiting: BTreeMap<Uuid, (String, Date)> = BTreeMap::new();
     for (id, on, currency, day) in waits {
-        if crate::filings::ensure_unlocked(&st.db, ctx.id, on).await.is_ok() {
+        if crate::filings::ensure_books_open(&st.db, ctx.id, [on]).await.is_ok() {
             waiting.insert(id, (currency, day));
         }
     }
@@ -1282,7 +1282,7 @@ async fn create_run(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Inp
         }
     }
     e.finish()?;
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     crate::ledger::role_code_for(&custom, crate::ledger::acct::FX_UNREALISED)?;
     let books = Box::pin(crate::ledger::Books::load_for_revaluation(&st, &ctx)).await?;
@@ -1349,7 +1349,7 @@ async fn delete_run(
         .fetch_optional(&st.db)
         .await?
         .ok_or_else(AppError::not_found)?;
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [date, date.next_day().unwrap_or(date)]).await?;
     let mut tx = ctx.begin(&st.db).await?;
     sqlx::query("DELETE FROM fx_revaluations WHERE id = $1 AND company_id = $2")
         .bind(id)

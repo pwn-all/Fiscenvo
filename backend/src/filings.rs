@@ -542,7 +542,7 @@ pub(crate) async fn in_vat_return(db: &PgPool, company: Uuid, days: &[Date]) -> 
     .await?)
 }
 
-async fn filed_vat_returns(db: &PgPool, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
+async fn filed_vat_returns(db: impl sqlx::PgExecutor<'_>, company: Uuid) -> AppResult<Vec<(Date, Date)>> {
     let rows = sqlx::query(
         // A VAT group member's periods are filed by its representative (`vat_group_periods`); its own return of a period
         // it joined or left within (a day the FTA set) closes only the days it reported (`begin_for`).
@@ -624,6 +624,48 @@ pub async fn ensure_unlocked_all(db: &PgPool, company: Uuid, dates: impl IntoIte
             "period_locked",
             "This date is in a closed period: its VAT return is filed or the books are closed",
         ));
+    }
+    Ok(())
+}
+
+/// `ensure_unlocked_all` read in the caller's transaction.
+pub(crate) async fn ensure_unlocked_in(
+    db: &mut sqlx::PgConnection,
+    company: Uuid,
+    dates: impl IntoIterator<Item = Date>,
+) -> AppResult<()> {
+    let dates: Vec<Date> = dates.into_iter().collect();
+    if dates.is_empty() {
+        return Ok(());
+    }
+    ensure_books_open(&mut *db, company, dates.iter().copied()).await?;
+    let filed = filed_vat_returns(&mut *db, company).await?;
+    if dates.iter().any(|d| filed.iter().any(|(s, e)| s <= d && d <= e)) {
+        return Err(AppError::conflict("period_locked", "The VAT return of this date is filed"));
+    }
+    Ok(())
+}
+
+/// The closed days money cannot be booked on, for `first_open_day`: closed books; with `relief`, of an invoice with a bad
+/// debt written off, those of filed VAT returns too (a receipt recovers it, and its VAT falls due that day).
+pub(crate) async fn closed_to_money(db: &PgPool, company: Uuid, relief: bool) -> AppResult<Vec<(Date, Date)>> {
+    if relief {
+        return filed_vat_periods(db, company).await;
+    }
+    Ok(books_closed_until(db, company).await?.map(|d| (Date::MIN, d)).into_iter().collect())
+}
+
+/// `409 period_locked` when any of `dates` is in closed books: for entries no VAT return reads (money received, paid or
+/// moved, a bank line booked without VAT, salaries, a journal beside the VAT accounts). A filed VAT return keeps its
+/// documents and its tax (`ensure_unlocked_all`); the bank's lines of its quarter are often reconciled after it.
+pub(crate) async fn ensure_books_open(
+    db: impl sqlx::PgExecutor<'_>,
+    company: Uuid,
+    dates: impl IntoIterator<Item = Date>,
+) -> AppResult<()> {
+    let closed = books_closed_until(db, company).await?;
+    if closed.is_some_and(|until| dates.into_iter().any(|d| d <= until)) {
+        return Err(AppError::conflict("period_locked", "The books are closed up to a later day"));
     }
     Ok(())
 }
@@ -2714,6 +2756,25 @@ fn vat_figures(
     let (warning, info) = &inp.missing;
     let severity = if warning.is_empty() { "info" } else { "warning" };
     check(&mut checks, "expense_without_einvoice", severity, warning.iter().chain(info).cloned().collect());
+    // Sales of an earlier return billed after it was filed (`invoices::late_supply`): their VAT in this return corrects that
+    // one, with its other corrections here and in filed returns.
+    let late: Vec<&Stored> =
+        inp.invoices.iter().filter(|s| s.doc.supply_dropped.is_some() && s.doc.replaces.is_none()).collect();
+    let start =
+        |d: &str| inp.calendar.as_ref().zip(v::parse_date(d)).map(|(cal, d)| vat_period(cal, d).start.to_string());
+    let mut raised: BTreeMap<String, Decimal> = BTreeMap::new();
+    for s in &late {
+        if let Some(of) = s.doc.supply_dropped.as_deref().and_then(start) {
+            *raised.entry(of).or_default() += s.doc.totals().tax_total_aed;
+        }
+    }
+    let over = raised.iter().any(|(of, vat)| {
+        let same = inp.corrections.iter().filter(|c| start(&c.period).as_ref() == Some(of));
+        let net = *vat + same.map(Correction::payable).sum::<Decimal>();
+        over_limit(net, inp.corrected_before.get(of).copied().unwrap_or_default())
+    });
+    let severity = if over { "warning" } else { "info" };
+    check(&mut checks, "late_supplies", severity, late.iter().map(|s| s.id.to_string()).collect());
     check(
         &mut checks,
         "customer_missing_trn",
@@ -4482,6 +4543,8 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
     let reported = inp.income.iter().filter(|i| i.treatment != "out_of_scope");
     check(&mut checks, "bank_income", "info", reported.map(|i| i.id.to_string()).collect());
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
+    let closed = books.closing_entries(f.period.end);
+    check(&mut checks, "closing_entries", "warning", closed.iter().map(Uuid::to_string).collect());
     if register_disagrees {
         check(&mut checks, "ct_register_ownership_changed", "warning", vec!["registers".into()]);
     }
@@ -4694,8 +4757,16 @@ async fn ct_figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx, inp: &Inputs) -> A
         };
         let employees = crate::ct_schedule::employees(st, ctx, f.period.start, f.period.end).await?;
         let period = (f.period.start, f.period.end);
-        let mut sched =
-            crate::ct_schedule::schedule(&books, on_basis, period, basis, &profile.interest_accounts, employees);
+        let dividends = participation_lines.iter().filter(|l| l.kind == "dividend").map(|l| l.amount).sum();
+        let mut sched = crate::ct_schedule::schedule(
+            &books,
+            on_basis,
+            period,
+            basis,
+            &profile.interest_accounts,
+            employees,
+            dividends,
+        );
         sched["audit"] = json!({ "required": audit, "audited": f.data.ct.audited, "opinion": f.data.ct.audit_opinion,
                                  "auditor": f.data.ct.auditor });
         Some((sched, crate::ct_schedule::summary(&r, ab)))
@@ -6095,8 +6166,8 @@ fn keep_known(live: &mut Value, approved: &Value) {
 /// Whether live figures differ from approved ones in what the approval held. For Corporate Tax, a part a later version
 /// shows that the snapshot never had (a new schedule, a list in one) is no change: its effect on the tax is in
 /// `ct_result`, which is compared; nor are the R&D projects with what the books hold for each, a starting point for the
-/// claim only, and how the liabilities split into current and non-current, as loans fall due. VAT and Excise compare
-/// everything, as their optional parts carry amounts of their own.
+/// claim only, how the liabilities split into current and non-current, as loans fall due, and what of the other income
+/// is shown as dividends. VAT and Excise compare everything, as their optional parts carry amounts of their own.
 fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
     let (mut live, mut approved) = (live.clone(), current_form(approved));
     plain_zeros(&mut live);
@@ -6142,6 +6213,10 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
             let position = v.pointer_mut("/accounting_schedule/financial_position").and_then(Value::as_array_mut);
             if let Some(lines) = position {
                 lines.retain(|l| l["key"] != "current_liabilities" && l["key"] != "non_current_liabilities");
+            }
+            let result = v.pointer_mut("/accounting_schedule/profit_or_loss").and_then(Value::as_array_mut);
+            if let Some(lines) = result {
+                lines.retain(|l| l["key"] != "dividends" && l["key"] != "other_revenue");
             }
         }
     }
@@ -9075,6 +9150,14 @@ fn require_rd_audit(figures: &Value) -> AppResult<()> {
     Ok(())
 }
 
+/// Why a return that is not approved is neither sent nor marked filed: one filed already says so (a click repeated).
+fn not_approved(status: &str) -> AppError {
+    match status {
+        "filed" => AppError::conflict("already_filed", "This return is already marked filed"),
+        _ => AppError::conflict("conflict", "Approve the filing first"),
+    }
+}
+
 async fn mark_filed(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -9085,7 +9168,7 @@ async fn mark_filed(
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let mut f = load(&st, &ctx, &kind, p).await?;
     if f.status != "approved" && f.status != "submitted" {
-        return Err(AppError::conflict("conflict", "Approve the filing first"));
+        return Err(not_approved(&f.status));
     }
     unchanged(&ctx, &f, &req.revision, None)?;
     let mut e = Errors::default();
@@ -9737,7 +9820,7 @@ async fn submit(
     let p = resolve(&st, &ctx, &kind, &start).await?;
     let f = load(&st, &ctx, &kind, p).await?;
     if f.status != "approved" {
-        return Err(AppError::conflict("conflict", "Approve the filing first"));
+        return Err(not_approved(&f.status));
     }
     // The approval the screen showed is the one sent: one reopened and approved again since is reviewed first.
     unchanged(&ctx, &f, &req.revision, None)?;

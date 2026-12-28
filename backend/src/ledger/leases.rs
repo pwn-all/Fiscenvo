@@ -249,7 +249,7 @@ pub(super) async fn create(
     let s = enabled(&st, &ctx).await?;
     let id = Uuid::now_v7();
     let plan = l.plan(id, &s.accounts)?;
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, plan.entries.iter().map(|p| p.date).chain([start])).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, plan.entries.iter().map(|p| p.date).chain([start])).await?;
     sqlx::query("INSERT INTO leases (id,company_id,data) VALUES ($1,$2,$3)")
         .bind(id)
         .bind(ctx.id)
@@ -290,9 +290,7 @@ pub(super) async fn modify(
     {
         return Err(AppError::field("start", "out_of_range"));
     }
-    if crate::filings::locked_until(&st.db, ctx.id).await?.is_some_and(|d| d >= start) {
-        return Err(AppError::conflict("period_locked", "Remeasure after the last closed period"));
-    }
+    crate::filings::ensure_books_open(&st.db, ctx.id, [start]).await?;
     t.principal_maturity = true;
     l.modifications.push(t);
     let plan = l.plan(id, &s.accounts)?;
@@ -329,7 +327,7 @@ pub(super) async fn remove(
     let l: Lease = open_doc(&ctx.dek, "leases", id, &data)?;
     let start = l.terms.validate()?;
     let dates = l.plan(id, &s.accounts)?.entries.into_iter().map(|p| p.date);
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates.chain([start])).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, dates.chain([start])).await?;
     if expenses::load_range_all(&st, &ctx, None, None).await?.iter().any(|e| e.data.lease_id == Some(id)) {
         return Err(AppError::conflict("lease_in_use", "Unlink the rent purchases from this lease first"));
     }

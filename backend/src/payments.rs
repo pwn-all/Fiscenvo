@@ -827,9 +827,11 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
         .filter_map(|p| Some((p.reference.clone()?, p.amount)))
         .collect();
     let (mut added, mut over, mut misdated) = (Vec::new(), 0, 0);
-    // A charge dated in a closed period (its return filed before the sync saw it) is booked on the first open
-    // day after it, as a refund confirmed then is: the filed period's books stay as they were filed.
-    let locked = if found.is_empty() { Vec::new() } else { crate::filings::filed_vat_periods(&st.db, ctx.id).await? };
+    // A charge dated in closed books (closed before the sync saw it) is booked on the first open day after them, as a
+    // refund confirmed then is.
+    let relief = !s.doc.write_offs.is_empty();
+    let locked =
+        if found.is_empty() { Vec::new() } else { crate::filings::closed_to_money(&st.db, ctx.id, relief).await? };
     // From its switch date a provider's receipts go to its clearing account (B062), paid out net of fees later.
     let clearing = if found.is_empty() { None } else { Some(crate::bank::Clearing::load(st, ctx).await?) };
     // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
@@ -1250,8 +1252,8 @@ async fn resolve_refund(
     }
     e.finish()?;
     if let (true, Some(d)) = (refunded, date) {
-        // The refund is booked on the date given: never into a VAT period already filed.
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        // The refund is booked on the date given: never into closed books.
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
     }
     let lease = crate::try_lock(&st.db, &format!("refund:{inv}"))
         .await?
@@ -1557,11 +1559,10 @@ async fn stripe_refund(
 }
 
 /// The date a refund the provider confirms now is booked on: today (UAE), when the money left as far as
-/// the books can tell. If a VAT return covering today was already filed (filed early), the first day after
-/// the closed period instead: the refund happened and must be recorded, refusing it would leave it pending
-/// for good, and a filed period's books stay as they were filed.
+/// the books can tell. If the books are closed over today already, the first day after them instead: the refund
+/// happened and must be recorded, refusing it would leave it pending for good.
 async fn confirmed_on(st: &AppState, ctx: &CompanyCtx, settlement: time::Date) -> AppResult<String> {
-    let closed = crate::filings::filed_vat_periods(&st.db, ctx.id).await?;
+    let closed = crate::filings::closed_to_money(&st.db, ctx.id, false).await?;
     Ok(crate::filings::first_open_day(&closed, settlement).to_string())
 }
 

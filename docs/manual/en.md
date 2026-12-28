@@ -2074,6 +2074,11 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
   into clearing and match the payout to the bank.
 - A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
   Archive accounts with statement or ledger history, even if the balance is zero. This keeps the account code tied to its records.
+- A payment you typed on an invoice or a bill is offered for the line that shows it: accept it, and nothing is booked
+  twice. When its month is closed or its statement signed off, it stays on its own day.
+- Lines dated before the account's opening balance date come in as ignored: the opening balance holds them already.
+- An invoice or a bill in another currency than the account is chosen alone in **Find and match**, with its amount in its own
+  currency. The amount of the line sets the rate.
 - To remove a reconciled payment, undo its bank match first. On imported invoices, both the transfer and the bank line
   must be dated after the cutover. Loyalty points never appear as bank receipts.
 - **Create expense** records a purchase already paid by the selected bank line. For a bill or a purchase requiring
@@ -2090,7 +2095,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - For transfers, categorise the first line to the other account. Match the reciprocal line within five days.
   When the bank deducts a fee in transit, check the shortfall shown against 7100 in Suggestions before accepting the same-currency transfer.
   For different currencies review the AED exchange difference in Suggestions before accepting a wide spread.
-  Both dates must be open.
+  The second side pairs also when the first is already in a closed month or a signed statement.
 - **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
   receives (**New entry**), top it up from the bank (a transfer, posted once), pay purchases from it (**Paid from** in
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
@@ -2948,7 +2953,8 @@ after filing 2025, an approved short period would run from 1 January to 30 June 
 3. Choose the accounting basis for the return: accrual, or cash when revenue on the cash basis is
    AED 3 million or less.
 4. Review the add-backs that come from expense tags (for example 50% of client entertainment, fines,
-   non-qualifying donations, private use) and enter other adjustments.
+   non-qualifying donations, private use) and enter other adjustments. A bank line or a journal has no tag: 6500
+   Entertainment counts as client entertainment and 7370 Tax penalties as a fine, so put staff events on another account.
 5. Decide on **Small Business Relief**. Fiscenvo offers it when revenue is AED 3 million or less in this
    and every earlier Tax Period, and the period ends by 31 December 2029. Earlier years in a Tax Group count with
    the group's revenue for its parent and the company's own for a subsidiary; for a natural person the turnover you
@@ -3472,9 +3478,9 @@ What cannot go to the trash:
 
 A period is closed in either of two ways:
 
-- its VAT return is **marked as filed** (6.6): the VAT period is closed;
+- its VAT return is **marked as filed** (6.6): the VAT period is closed for what the return reports;
 - an owner or admin **closes the books** up to a date in **Accounting → Settings → Close the books**:
-  every date up to and including it is closed. Use it to close a month or a financial year, also inside
+  every date up to and including it is closed for everything. Use it to close a month or a financial year, also inside
   a VAT quarter whose return is not filed yet, and also if the company is not registered for VAT. The
   date cannot be in the future. Closing further (a later date) needs an owner or admin, who confirms the date first.
 
@@ -3494,6 +3500,10 @@ With something still open only an owner can close, giving the reason. Closed che
 When the books are reopened, the sign-off ends (the checklist still shows who had signed) and those days are closed again
 from the checklist, with a new sign-off. A filed Corporate Tax return offers to
 close the books to the end of its year.
+
+Post no closing entries. The books carry the result of each year to retained earnings by themselves, and a journal that
+moves the year's income and costs to 3100 would leave the profit and loss report and the Corporate Tax return of that
+year empty. The journal form warns, and the return names such journals. If you posted one, reverse it with its own date.
 
 Check drafts that post into the period, or whose goods left in it, even if dated later. Signing keeps the period start and freezes the
 VAT included in asset cost just as closing in Settings does. For a mainland LLC or joint stock company, review
@@ -3516,15 +3526,27 @@ refuses:
 - approving an expense;
 - restoring an expense from the trash;
 - importing expenses, or invoices from a backup, into the period;
+- stock movements, stock counts, landed costs, assembly orders and transfers dated in the period;
+- posting a bank line dated in the period as zero-rated or exempt income.
+
+On or before the date the books are closed up to, it also refuses:
+
 - posting a journal entry, or reversing one, dated in the period;
 - recording or removing a payment, an applied credit note or a refund dated in the period;
 - matching, categorising or resetting a bank line dated in the period;
-- stock movements, stock counts, landed costs, assembly orders and transfers dated in the period;
 - adding a fixed asset acquired in the period, and any change to an asset (cost, useful life, residual
   value, acquisition or disposal date) that would change its acquisition, depreciation or disposal
   entries in the period;
 - creating, importing or approving a payroll run for a month that ends in the period, and marking a
   run paid on a date in the period.
+
+So a bank statement that arrives after the VAT return is still reconciled, and the year-end adjustments of December are
+posted after the return of January. Close the books when that work is done. In a filed VAT period a payment is
+refused only when it moves VAT the return reported (a bill unpaid for six months, the cash limit, a bad debt).
+
+If you bill a sale after the return of its date of supply was filed, issuing asks whether the invoice should state that
+date and its VAT go into the open return. That is how an error of AED 10,000 of tax or less is corrected. Above that,
+counting the other errors of the same return, submit a voluntary disclosure first (6.13).
 
 The message is "This date is in a closed period: its VAT return is filed or the books are closed up to
 it". Expenses in the period are shown as read-only.
@@ -3533,7 +3555,7 @@ it". Expenses in the period are shown as read-only.
 
 The lock does not block:
 
-- importing bank statement lines (matching them is blocked, above);
+- importing bank statement lines;
 - drafts (they are blocked only when you try to issue them);
 - changes to an asset or a payroll run that only affect dates after the closed period (for example
   recording the disposal of an asset bought in a closed period).

@@ -82,7 +82,7 @@ lives on the server, so it survives reloads, other devices and the AI assistant.
 currency:
 
 - one line per **task and rate** (on `member_rate` projects also per member), in the order the work
-  was first done. The net equals the sum of the selected entries valued in minutes and rounded to fils.
+  was first done. The net is the minutes of its entries together at its rate, rounded to the fils.
   Lines use hours (`HUR`) when exact, otherwise minutes (`MIN`). If a four-decimal minute price would
   change the net, one service (`C62`) states the minutes and hourly rate in its description. VAT is
   calculated on the resulting net (VAT Executive Regulation Art. 61).

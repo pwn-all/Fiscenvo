@@ -1074,6 +1074,7 @@ See [E-INVOICING.md](E-INVOICING.md#debit-notes).
 | POST | `/api/companies/:cid/invoices/:id/bad-debt-notice` | `{amount?, email?, to?}` | `{file_id, notified_on, amount, vat_aed, emailed}`: the notice of the amount written off (English and Arabic; `amount` defaults to and is checked as for the write-off), kept in Files linked to the invoice and the customer; with `email: true` sent to `to` (up to 10) or the customer's address through the company's mail server (`422 to: required`, `409 email_disabled`, `424 email_failed`). Accountant+; tokens need `full`; audited `invoice.bad_debt_notice` |
 | PUT | `/api/companies/:cid/invoices/:id/export-evidence` | `ExportEvidence` | `Invoice`: records a goods export's evidence after issue, in any period (history kept). Evidence can change Excise on a zone release or a duty-paid export while its period is open. `409 not_export` unless it is an issued invoice of zero-rated goods with a buyer or delivery address abroad or flagged as an export; `422 kind \| exported_on \| files …`; `409 period_locked` when completing or removing it would move an excise deduction already in a filed excise period. Audited `invoice.export_evidence_updated` |
 | POST | `/api/companies/:cid/invoices/:id/charge-vat` | `{treatment?: "S" \| "Z" \| "E", exemption_code?, price?: "included" \| "on_top"}` | `201 {credit_note: Invoice, invoice: Invoice}`: a sale billed without VAT that was taxable: an export without evidence past its deadline (no body: 5% on top), or a sale billed before the company was registered, supplied since the registration took effect (`price` required at 5%, `exemption_code` for `E`). A credit note takes it back and a debit note charges it, both issued today ([TAX-FILING.md](TAX-FILING.md#exports), [TAX-FILING.md](TAX-FILING.md#sales-before-a-backdated-registration)); the debit note stays a draft when it cannot be issued, with why in `refused: {error, message}`, and the sale stays to be answered until it is issued. `409 nothing_to_charge \| charge_draft` (its debit note is a draft already) `\| charge_by_hand \| approval_required \| period_locked`. API tokens: `full` |
+| POST | `/api/companies/:cid/invoices/:id/late-supply` | `{updated_at?}` | `Invoice` (draft): billed after the VAT return of its date of supply was filed, it states that date (`supply_dropped`) and counts in the return of its own date ([TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)); `422 supply_date: invalid` for any other draft |
 | POST | `/api/companies/:cid/invoices/:id/reissue` | `{reason_code?, reason?}` | `{credit_note: Invoice, draft: Invoice}`: credit and re-issue an issued invoice: a credit note for all of it (default reason `DL8.61.1.A`; `DL8.61.1.C` when it bills goods of a delivery note, where `A` and `D` are `422 reason_code: invalid`), issued at once and settling what is still owed, and a draft copy dated today (`replaces`) with the date of supply it had, or none, no summary flag and `supply_dropped` when that day belongs to an earlier VAT return (without a filing calendar, an earlier month) or closed books, linked back (`reissued_as`, recorded before the credit note is issued). `409 linked_invoice` for an asset disposal; `409 mixed_goods` when it bills goods of a delivery note and goods it took out of stock itself; `422 reason_code: invalid` for a reason that leaves the latter with the customer. `409 conflict` once re-issued or for a credit note. `409 invoice_changed` when the invoice kept changing meanwhile (nothing is issued then); `409 approval_required` when this member's credit notes wait for approval ([PURCHASING.md](PURCHASING.md#approvals)). Accountant+; tokens need `full` |
 
 `InvoiceInput` is the editable subset: `kind, customer_id, issue_date, due_date?, supply_date?, stock_release_date?,
@@ -1747,17 +1748,19 @@ of each imported document (`422 date: before_cutover`).
 read. Another edit or bank match in progress on the same purchase also returns `409 expense_changed` to
 the editor. Reload the purchase before retrying.
 
-Writes whose date falls inside a **closed** period, that is a filed VAT period or on or before the date
-the books are closed up to ([LEDGER.md → Closing the books](LEDGER.md#closing-the-books)), are refused
-with `409 period_locked`. This applies to expenses (their date, payment date `paid_at` and the months a
-service period spreads their cost over, before and after an edit), to issuing invoices whose tax date
+Writes whose date falls inside a **closed** period are refused with `409 period_locked`. Two locks close one
+([LEDGER.md → Closing the books](LEDGER.md#closing-the-books)): **a filed VAT period** and **closed books**, on or before
+the date they are closed up to. Both refuse expenses (their date, payment date `paid_at` and the months a
+service period spreads their cost over, before and after an edit), issuing invoices whose tax date
 (`supply_date` or `issue_date`), issue date or any month their service period recognises revenue in is in
-such a period, to recording or removing an invoice payment or applied credit dated in
-it, to journals, to stock movements (manual and purchase-order receipts), to a digital tax stamp range with
-a cost, to reconciling a bank line dated in it (match, categorise, create an expense, reset; ignoring stays
-allowed), to closing a POS session while today is in it (cash over and short posts on the closing day), to
-fixed asset changes that would alter an entry dated in it, and to payroll runs whose month ends in it
-(create, import, approve) or paid on a date in it. See docs/LEDGER.md, "Amendments".
+such a period, stock movements (manual and purchase-order receipts), a digital tax stamp range with
+a cost, closing a POS session while today is in it (cash over and short posts on the closing day) and income booked from
+a bank line as zero-rated or exempt. Closed books alone refuse what no VAT return reads: recording or removing a payment
+or applied credit, journals, reconciling a bank line (match, categorise, reset; ignoring stays allowed), fixed asset
+changes that would alter an entry, revaluations, loans, leases, and payroll runs whose month ends there (create, import,
+approve) or paid on a date there; in a filed VAT period such a write is refused where it moves input tax or bad debt
+relief the return reported. A draft supplied in a filed return and billed after it answers `409 supply_filed`
+(`POST /invoices/:id/late-supply`). See docs/LEDGER.md, "Amendments".
 
 An expense booked from an approved expense claim keeps its AED total and `payment_method: "employee"`, and
 cannot be deleted (`409 claim_expense`, [EXPENSE-CLAIMS.md](EXPENSE-CLAIMS.md#approval-and-booking)).
@@ -2131,7 +2134,8 @@ tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, 
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,
 `excise_drafts`, `excise_exports_not_deducted`, `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`,
 `excise_foreign_receipts` (references are purchase orders);
-Corporate Tax: `ct_error_revenue_required`, `ct_prior_turnover_missing`, `ct_opening_loss_invalid`,
+Corporate Tax: `closing_entries` (journals between income or costs and retained earnings: a year-end closing entry takes
+that income out of the return; the references are the journals), `ct_error_revenue_required`, `ct_prior_turnover_missing`, `ct_opening_loss_invalid`,
 `ct_tp_evidence_missing`, `ct_first_deadline_review`, `ct_correction_needs_voluntary_disclosure`, `ct_exemption_apply_by`, `ct_filed_return_interest_changed`, `ct_filed_return_losses_changed`
 (approved or filed earlier periods whose losses no longer add up after a disclosure), `ct_filed_return_relief_lost`
 (approved or filed earlier periods with Small Business Relief that the corrected revenue of a period before them ends),

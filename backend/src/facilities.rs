@@ -731,7 +731,7 @@ fn loan_figures(d: &FacilityData, m: &Moved, on: Date) -> (Decimal, Decimal, Dec
 }
 
 async fn check_later_accruals(st: &AppState, ctx: &CompanyCtx, d: &FacilityData, date: Date) -> AppResult<()> {
-    crate::filings::ensure_unlocked_all(
+    crate::filings::ensure_books_open(
         &st.db,
         ctx.id,
         accruals(d, None).into_iter().map(|x| x.0).filter(|day| *day > date),
@@ -798,7 +798,7 @@ fn margin_limits(f: &Stored, m: &Moved) -> Result<(), &'static str> {
 async fn check_invocation_dates(st: &AppState, ctx: &CompanyCtx, f: &Stored, from: Date) -> AppResult<()> {
     let dates =
         f.data.events.iter().filter(|e| e.kind == "invoked").filter_map(|e| day(&e.date)).filter(|&d| d >= from);
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await
+    crate::filings::ensure_books_open(&st.db, ctx.id, dates).await
 }
 
 /// A positive difference on the margin role means the bank covered part of a bill
@@ -1591,7 +1591,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<F
     data.legacy_periods = false;
     validate(&st, &ctx, &req.kind, &mut data, None).await?;
     // A loan's interest accrues from its start: none of it may land in a closed period.
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0)).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0)).await?;
     let f = Stored { id: Uuid::now_v7(), kind: req.kind, data, updated_at: time::OffsetDateTime::now_utc() };
     let mut tx = ctx.begin(&st.db).await?;
     save(&mut tx, &ctx, &f, true).await?;
@@ -1648,7 +1648,7 @@ async fn update_held(
         // Interest accrued in a closed period stays as it was posted.
         let before = accruals(&old.data, None).into_iter().map(|x| x.0);
         let after = accruals(&data, None).into_iter().map(|x| x.0);
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, before.chain(after)).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, before.chain(after)).await?;
     }
     let f = Stored { data, ..old };
     let mut tx = ctx.begin(&st.db).await?;
@@ -1683,7 +1683,7 @@ async fn remove_held(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<()>
     if !m.lines.is_empty() || !m.drawn.is_zero() || !f.data.events.is_empty() || used {
         return Err(AppError::conflict("facility_used", "Lines, events or other facilities refer to it"));
     }
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
     let mut tx = ctx.begin(&st.db).await?;
     crate::revisions::track(&mut tx, ctx, "bank_facilities", id, &Value::Null).await?;
     sqlx::query("DELETE FROM bank_facilities WHERE id = $1 AND company_id = $2")
@@ -1779,7 +1779,7 @@ async fn add_event_held(
     let date = date.expect("validated");
     // An invocation posts on its day.
     if req.kind == "invoked" {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?;
     }
     // Cancelling a loan takes back all the interest it accrued (`postings`): only one never drawn, with none of that
     // interest in a closed period.
@@ -1788,7 +1788,7 @@ async fn add_event_held(
         if !m.lines.is_empty() || !m.drawn.is_zero() {
             return Err(AppError::conflict("facility_used", "Lines or a bill it paid refer to this loan"));
         }
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
     }
     let mut event = Event {
         kind: req.kind.clone(),
@@ -1869,7 +1869,7 @@ async fn add_event_held(
                     ..Default::default()
                 };
                 validate(&st, &ctx, "loan", &mut data, None).await?;
-                crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0))
+                crate::filings::ensure_books_open(&st.db, ctx.id, accruals(&data, None).into_iter().map(|x| x.0))
                     .await?;
                 new_loan = Stored {
                     id: Uuid::now_v7(),
@@ -1966,7 +1966,7 @@ async fn undo_event_held(
     let mut f = load(&st, &ctx, id).await?;
     let last = f.data.events.pop().ok_or_else(|| AppError::conflict("no_events", "Nothing to take back"))?;
     if let Some(d) = day(&last.date).filter(|_| last.kind == "invoked") {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
         check_invocation_dates(&st, &ctx, &f, d).await?;
         let m = moved(&st, &ctx).await?.remove(&id).unwrap_or_default();
         margin_limits(&f, &m).map_err(|_| AppError::conflict("facility_used", "Undo the invocation debits first"))?;
@@ -1987,7 +1987,7 @@ async fn undo_event_held(
     }
     // Taking back a loan's cancellation brings back the interest it accrued.
     if f.kind == "loan" && last.kind == "cancelled" {
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, accruals(&f.data, None).into_iter().map(|x| x.0)).await?;
     }
     // Hold the child as well so a bank match cannot slip between checking its lines
     // and removing it. The parent, loan and supplier payment change together.
@@ -2002,7 +2002,7 @@ async fn undo_event_held(
             if !m.lines.is_empty() || !tr.data.events.is_empty() {
                 return Err(AppError::conflict("facility_used", "Undo the trust receipt's lines and events first"));
             }
-            crate::filings::ensure_unlocked_all(&st.db, ctx.id, accruals(&tr.data, None).into_iter().map(|x| x.0))
+            crate::filings::ensure_books_open(&st.db, ctx.id, accruals(&tr.data, None).into_iter().map(|x| x.0))
                 .await?;
         } else if last.kind == "bill_paid" {
             check_draw_undo(&moved(&st, &ctx).await?.remove(&id).unwrap_or_default())?;

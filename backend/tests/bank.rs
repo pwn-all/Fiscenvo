@@ -4775,3 +4775,388 @@ async fn a_rule_names_the_lines_its_split_does_not_fit() {
         (&refund, &json!("expense_rules_are_money_out"), &Value::Null)
     );
 }
+
+/// A bill of 4,200 paid by hand on 30 November, 1,000 of another in part and money back of 300 on a supplier's credit note:
+/// each is offered to the line the bank books it on, which stands for it (the bill is paid once), moves it to its own day
+/// and gives it back as it was. A payment a line stands for is not deleted; one line can be two of them.
+#[tokio::test]
+async fn a_payment_typed_on_a_bill_is_reconciled_with_its_line() {
+    let Some((mut co, acc, ..)) = falcon_co("Falcon Paid By Hand LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let typed = async |u: &mut support::User, number: &str, net: &str, paid: &str, on: &str, back: bool| {
+        let bill = json!({ "date": "2026-11-10", "due_date": "2026-12-10", "supplier_name": "Gulf Steel", "category": "materials",
+            "document_number": number, "net_amount": net, "vat_amount": "0", "treatment": "zero_rated", "credit_note": back });
+        let id = support::id(&u.post(&format!("{base}/expenses"), bill).await);
+        let body = json!({ "date": on, "amount": paid, "method": "bank_transfer" });
+        let e = u.post(&format!("{base}/expenses/{id}/payments"), body).await;
+        (id, e["payments"][0]["id"].as_str().unwrap().to_string())
+    };
+    let whole = typed(u, "S-900", "4200", "4200", "2026-11-30", false).await;
+    let part = typed(u, "S-901", "2500", "1000", "2026-12-02", false).await;
+    let refund = typed(u, "CN-90", "300", "300", "2026-11-30", true).await;
+    let lines = import_lines(
+        u,
+        &base,
+        &acc,
+        "01/12/2026;TT GULF STEEL S-900;A1;4200.00;\n03/12/2026;GULF STEEL REFUND CN-90;A2;;300.00\n\
+         04/12/2026;TT SUPPLIERS;A3;5200.00;\n",
+    )
+    .await;
+    let tx = |r: &str| format!("{base}/bank/transactions/{}", lines[r]);
+    let payment = async |u: &mut support::User, (bill, pid): &(String, String)| {
+        let e = u.get(&format!("{base}/expenses/{bill}")).await;
+        e["payments"].as_array().unwrap().iter().find(|p| p["id"] == json!(pid)).cloned().unwrap()
+    };
+
+    for (line, (bill, pid)) in [("A1", &whole), ("A2", &refund)] {
+        let offered = u.get(&format!("{}/suggestions", tx(line))).await;
+        assert_eq!((&offered[0]["kind"], &offered[0]["id"]), (&json!("payment"), &json!(bill)), "{offered}");
+        assert_eq!((&offered[0]["payment_id"], &offered[0]["confidence"]), (&json!(pid), &json!("high")));
+    }
+    let found = u.get(&format!("{}/candidates?q=S-900&kind=payment", tx("A1"))).await;
+    assert_eq!(found[0]["payment_id"], json!(whole.1), "{found}");
+    let link = |(bill, pid): &(String, String)| json!({ "kind": "payment", "id": bill, "payment_id": pid });
+    let got = u.post(&format!("{}/match", tx("A1")), json!({ "links": [link(&whole)] })).await;
+    assert_eq!((&got["status"], &got["links"][0]["kind"]), (&json!("matched"), &json!("expense")));
+    u.post(&format!("{}/match", tx("A2")), json!({ "links": [link(&refund)] })).await;
+    let p = payment(u, &whole).await;
+    assert_eq!((&p["date"], &p["account"], &p["by"]), (&json!("2026-12-01"), &json!("1010"), &json!(lines["A1"])));
+    assert_eq!(payment(u, &refund).await["date"], "2026-12-03");
+    // Paid once, on the line's day: 10,000 of nothing else on the account.
+    assert_eq!(balance(&mut u.b, &base, "2026-11-30", "1010").await, dec("0"));
+    assert_eq!(balance(&mut u.b, &base, "2026-12-03", "1010").await, dec("-4900"), "4,200 and 1,000 out, 300 back");
+    let again = json!({ "links": [link(&whole)] });
+    let err = u.fails(StatusCode::CONFLICT, "POST", &format!("{}/match", tx("A3")), Some(again)).await;
+    assert_eq!(err["error"], "already_reconciled");
+    let delete = format!("{base}/expenses/{}/payments/{}", whole.0, whole.1);
+    assert_eq!(u.fails(StatusCode::CONFLICT, "DELETE", &delete, None).await["error"], "payment_linked");
+
+    // Undone, it is as it was typed; then one line is both payments, the exact sum of them.
+    u.post(&format!("{}/reset", tx("A1")), json!({})).await;
+    let p = payment(u, &whole).await;
+    assert_eq!((&p["date"], &p["account"], &p["by"]), (&json!("2026-11-30"), &Value::Null, &Value::Null));
+    let both = json!({ "links": [link(&whole), link(&part)] });
+    assert_eq!(u.post(&format!("{}/match", tx("A3")), both).await["status"], "matched");
+    assert_eq!(payment(u, &part).await["date"], "2026-12-04");
+    let e = u.get(&format!("{base}/expenses/{}", part.0)).await;
+    assert_eq!(support::d(&e["open_balance"]), dec("1500"), "{e}");
+    u.post(&format!("{}/ignore", tx("A1")), json!({ "ignored": true })).await;
+    let at = format!("{base}/bank/accounts/{acc}/reconciliation?date=2026-12-31&statement_balance=-9100");
+    let s = u.get(&at).await;
+    assert_eq!((support::d(&s["difference"]), s["outstanding"].as_array().unwrap().len()), (dec("0"), 0), "{s}");
+}
+
+/// A receipt and a bill paid by hand on 30 November, the last day of closed books, are booked by the bank on 1 December:
+/// the lines stand for them where they are, November's entries stay, and December's statement lists nothing.
+#[tokio::test]
+async fn a_payment_of_a_closed_month_stays_there_when_its_line_comes() {
+    let Some((mut co, acc, _, _)) = falcon_co("Falcon Month End LLC").await else { return };
+    let base = co.base.clone();
+    let customer = support::id(&co.owner.get(&format!("{base}/customers")).await[0]);
+    let u = &mut co.owner;
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-11-05", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "10000", "tax_category": "S" }] });
+    let inv = support::id(&u.post(&format!("{base}/invoices"), sale).await);
+    u.b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let paid = json!({ "date": "2026-11-30", "amount": "10500", "method": "30", "account": "1010" });
+    let receipt = u.post(&format!("{base}/invoices/{inv}/payments"), paid).await["payments"][0]["id"].clone();
+    let bill = json!({ "date": "2026-11-10", "due_date": "2026-12-10", "supplier_name": "Gulf Steel", "category": "materials",
+        "net_amount": "2000", "vat_amount": "0", "treatment": "zero_rated" });
+    let bill = support::id(&u.post(&format!("{base}/expenses"), bill).await);
+    let paid = json!({ "date": "2026-11-30", "amount": "2000", "method": "bank_transfer", "account": "1010" });
+    let payment = u.post(&format!("{base}/expenses/{bill}/payments"), paid).await["payments"][0]["id"].clone();
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let lines =
+        import_lines(u, &base, &acc, "01/12/2026;TT OASIS;C1;;10500.00\n01/12/2026;TT GULF STEEL;C2;2000.00;\n").await;
+    for (line, id, pid) in [("C1", &inv, &receipt), ("C2", &bill, &payment)] {
+        let link = json!({ "links": [{ "kind": "payment", "id": id, "payment_id": pid }] });
+        let got = u.post(&format!("{base}/bank/transactions/{}/match", lines[line]), link).await;
+        assert_eq!(got["status"], "matched", "{line}: {got}");
+    }
+    let kept = u.get(&format!("{base}/invoices/{inv}")).await["payments"][0].clone();
+    assert_eq!((&kept["date"], &kept["account"]), (&json!("2026-11-30"), &json!("1010")));
+    assert_eq!(balance(&mut u.b, &base, "2026-11-30", "1010").await, dec("8500"));
+    assert_eq!(balance(&mut u.b, &base, "2026-12-31", "1010").await, dec("8500"), "booked once");
+    // As at the month's end the bank had neither yet; a month later nothing is open.
+    for (day, bank, open) in [("2026-11-30", "0", 2), ("2026-12-31", "8500", 0)] {
+        let at = format!("{base}/bank/accounts/{acc}/reconciliation?date={day}&statement_balance={bank}");
+        let s = u.get(&at).await;
+        let got = (support::d(&s["difference"]), s["outstanding"].as_array().unwrap().len());
+        assert_eq!(got, (dec("0"), open), "{day}: {s}");
+    }
+    // Undone, both are typed payments again, still in November.
+    for line in ["C1", "C2"] {
+        let got = u.post(&format!("{base}/bank/transactions/{}/reset", lines[line]), json!({})).await;
+        assert_eq!(got["status"], "unmatched");
+    }
+    let e = u.get(&format!("{base}/expenses/{bill}")).await;
+    assert_eq!((&e["payments"][0]["date"], &e["payments"][0]["by"]), (&json!("2026-11-30"), &Value::Null));
+}
+
+/// Money sent from one own account to another is on both statements. The first side is reconciled and its month closed or
+/// its statement signed off before the second arrives: pairing them changes no entry, so it is taken, and undone, all the
+/// same. A second side that would move the entry is not.
+#[tokio::test]
+async fn the_second_side_of_a_transfer_pairs_after_the_first_is_closed() {
+    let Some((mut co, enbd, ..)) = falcon_co("Falcon Two Banks LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let adcb = support::id(&u.post(&format!("{base}/bank/accounts"), json!({ "name": "ADCB" })).await);
+    let card = support::id(&u.post(&format!("{base}/bank/accounts"), json!({ "name": "Visa", "kind": "card" })).await);
+    let out = "10/11/2026;TO ADCB;T1;20000.00;\n12/11/2026;CARD PAYMENT;T2;700.00;\n30/11/2026;TO ADCB;T3;500.00;\n";
+    let first = import_lines(u, &base, &enbd, out).await;
+    let codes = u.get(&format!("{base}/bank/accounts")).await;
+    let code = |id: &str| {
+        let all = codes["accounts"].as_array().unwrap();
+        all.iter().find(|a| a["id"] == json!(id)).unwrap()["ledger_code"].as_str().unwrap().to_string()
+    };
+    let to = async |u: &mut support::User, line: &str, code: &str| {
+        u.b.call("POST", &format!("{base}/bank/transactions/{line}/categorise"), Some(json!({ "account": code }))).await
+    };
+    for (line, other) in [("T1", &adcb), ("T2", &card), ("T3", &adcb)] {
+        assert_eq!(to(u, &first[line], &code(other)).await.0, StatusCode::OK);
+    }
+    let sign = json!({ "date": "2026-11-30", "statement_balance": "-21200" });
+    u.post(&format!("{base}/bank/accounts/{enbd}/reconciliations"), sign).await;
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let entries = async |u: &mut support::User| {
+        let all = u.get(&format!("{base}/ledger/postings?from=2026-11-01&to=2026-12-31")).await;
+        let lines = all.as_array().unwrap().iter().map(|p| json!([p["date"], p["lines"]]).to_string());
+        let mut lines: Vec<String> = lines.map(|l| l.replace("\"bank_line\"", "")).collect();
+        lines.sort();
+        (lines, all)
+    };
+    let (_, before) = entries(u).await;
+    let second = import_lines(u, &base, &adcb, "02/12/2026;FROM ENBD;U3;;500.00\n").await;
+    let got = to(u, &second["U3"], "1010").await;
+    assert_eq!(got.0, StatusCode::OK, "left on 30 November, closed, and arrived on 2 December: {}", got.1);
+    let sums = |all: &Value| {
+        let mut out = std::collections::BTreeMap::new();
+        for p in all.as_array().unwrap() {
+            for l in p["lines"].as_array().unwrap() {
+                let key = (p["date"].to_string(), l["account"].to_string());
+                *out.entry(key).or_insert(dec("0")) += support::d(&l["debit"]) - support::d(&l["credit"]);
+            }
+        }
+        out
+    };
+    let (_, after) = entries(u).await;
+    assert_eq!(sums(&before), sums(&after), "the transfer is booked once, on the day it left");
+    let undone = u.post(&format!("{base}/bank/transactions/{}/reset", second["U3"]), json!({})).await;
+    assert_eq!(undone["status"], "unmatched");
+    // The books open again, the first account's statement still signed off: the lines of the same day pair too.
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": null, "reason": "One more bank" })).await;
+    let on_day = import_lines(u, &base, &adcb, "10/11/2026;FROM ENBD;U1;;20000.00\n").await;
+    let paid = import_lines(u, &base, &card, "12/11/2026;PAYMENT RECEIVED;U2;;700.00\n").await;
+    for line in [&on_day["U1"], &paid["U2"]] {
+        let got = to(u, line, "1010").await;
+        assert_eq!(got.0, StatusCode::OK, "{}", got.1);
+    }
+    let (_, after) = entries(u).await;
+    assert_eq!(sums(&before), sums(&after));
+    // Money that arrived first on a signed-off statement and leaves on another day would move its entry.
+    let sign = json!({ "date": "2026-12-02", "statement_balance": "20000" });
+    u.post(&format!("{base}/bank/transactions/{}/ignore", second["U3"]), json!({ "ignored": true })).await;
+    let err = u.b.call("POST", &format!("{base}/bank/accounts/{adcb}/reconciliations"), Some(sign)).await;
+    assert_eq!(err.0, StatusCode::UNPROCESSABLE_ENTITY, "the ignored 500 is a difference: {}", err.1);
+}
+
+/// 50,000 on 1 January, a receipt of 21,000 typed in March, and in July the first statement, which starts at 71,000: the
+/// account holds what the statement says, 70,000, not 49,000, and its reconciliation ties. A statement without balances
+/// counts the books before it; one that starts from the opening balance counts only its lines.
+#[tokio::test]
+async fn the_balance_keeps_what_was_booked_before_the_first_statement() {
+    let Some((mut co, ..)) = falcon_co("Falcon Late Import LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let header = "Date;Description;Reference;Debit;Credit;Balance\n";
+    for (name, content, held, signed) in [
+        ("With balances", format!("{header}05/07/2026;MONTHLY FEE;F1;1000.00;;70000.00\n"), "70000", true),
+        (
+            "Without",
+            "Date;Description;Reference;Debit;Credit\n05/07/2026;MONTHLY FEE;F2;1000.00;\n".into(),
+            "70000",
+            true,
+        ),
+        ("From the opening", format!("{header}05/07/2026;MONTHLY FEE;F3;1000.00;;49000.00\n"), "49000", false),
+    ] {
+        let a = json!({ "name": name, "opening_balance": "50000", "opening_date": "2026-01-01" });
+        let a = u.post(&format!("{base}/bank/accounts"), a).await;
+        let (id, code) = (support::id(&a), a["ledger_code"].as_str().unwrap().to_string());
+        let entry = |date: &str, amount: &str, against: &str| {
+            json!({ "date": date, "memo": if against == "3000" { "Opening balances" } else { "Received" },
+                    "lines": [{ "account": code, "debit": amount, "credit": "0" },
+                              { "account": against, "debit": "0", "credit": amount }] })
+        };
+        u.post(&format!("{base}/ledger/journals"), entry("2026-01-01", "50000", "3000")).await;
+        u.post(&format!("{base}/ledger/journals"), entry("2026-03-15", "21000", "4100")).await;
+        let row = async |u: &mut support::User| {
+            let all = u.get(&format!("{base}/bank/balances")).await;
+            let page = u.get(&format!("{base}/bank/accounts")).await;
+            [&all["accounts"], &page["accounts"]].map(|rows| {
+                support::d(&rows.as_array().unwrap().iter().find(|a| a["id"] == json!(id)).unwrap()["balance"])
+            })
+        };
+        assert_eq!(row(u).await, [dec("71000"); 2], "{name}: nothing imported");
+        u.post(&format!("{base}/bank/accounts/{id}/import"), json!({ "content": content })).await;
+        assert_eq!(row(u).await, [dec(held); 2], "{name}");
+        let lines = u.get(&format!("{base}/bank/transactions?account_id={id}")).await;
+        let fee = lines["items"][0]["id"].as_str().unwrap().to_string();
+        u.post(&format!("{base}/bank/transactions/{fee}/categorise"), json!({ "account": "7100" })).await;
+        let at = format!("{base}/bank/accounts/{id}/reconciliation?date=2026-07-31&statement_balance={held}");
+        let s = u.get(&at).await;
+        assert_eq!(support::d(&s["difference"]), dec("0"), "{name}: {s}");
+        let open = s["outstanding"].as_array().unwrap().len();
+        let from = s["start"].as_str().unwrap();
+        assert_eq!((open, from), if signed { (0, "2026-07-05") } else { (1, "2026-01-01") }, "{name}");
+    }
+}
+
+/// Lines dated before the opening day are in the opening balance: the file says so, they come in ignored, automation leaves
+/// the invoice they name alone, and they block no close. An earlier opening day makes them lines to reconcile.
+#[tokio::test]
+async fn lines_before_the_opening_day_are_part_of_the_opening_balance() {
+    let Some((mut co, ..)) = falcon_co("Falcon Overlap LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let a = json!({ "name": "Opened", "opening_balance": "10000", "opening_date": "2026-12-05" });
+    let a = u.post(&format!("{base}/bank/accounts"), a).await;
+    let id = support::id(&a);
+    let content = "Date;Description;Reference;Debit;Credit\n03/12/2026;TT OASIS RETAIL INV-00001;B1;;1050.00\n\
+                   06/12/2026;FEE;B2;10.00;\n";
+    let seen = u.post(&format!("{base}/bank/accounts/{id}/preview"), json!({ "content": content })).await;
+    assert_eq!(seen["warnings"], json!(["before_opening"]), "{seen}");
+    let got = u.post(&format!("{base}/bank/accounts/{id}/import"), json!({ "content": content })).await;
+    assert_eq!((&got["imported"], &got["automation"]["invoices"]), (&json!(2), &json!(0)), "{got}");
+    let status = async |u: &mut support::User| {
+        let all = u.get(&format!("{base}/bank/transactions?account_id={id}")).await;
+        let by = lines_by_ref(&all);
+        [by["B1"]["status"].as_str().unwrap().to_string(), by["B2"]["status"].as_str().unwrap().to_string()]
+    };
+    assert_eq!(status(u).await, ["ignored", "unmatched"]);
+    let close = u.get(&format!("{base}/ledger/close/2026-12-04")).await;
+    let open = close["checks"].as_array().unwrap().iter().find(|c| c["code"] == "bank_unreconciled").cloned();
+    assert_eq!(open.map_or(0, |c| c["count"].as_i64().unwrap()), 0, "{close}");
+    let mut edit = json!({ "name": "Opened", "opening_balance": "8950", "opening_date": "2026-12-01" });
+    edit["updated_at"] = u.get(&format!("{base}/bank/accounts")).await["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|x| x["id"] == json!(id))
+        .unwrap()["updated_at"]
+        .clone();
+    let saved = u.put(&format!("{base}/bank/accounts/{id}"), edit.clone()).await;
+    assert_eq!(
+        (status(u).await, support::d(&saved["balance"])),
+        (["unmatched".into(), "unmatched".into()], dec("9990"))
+    );
+    (edit["opening_date"], edit["updated_at"]) = (json!("2026-12-05"), saved["updated_at"].clone());
+    u.put(&format!("{base}/bank/accounts/{id}"), edit).await;
+    assert_eq!(status(u).await, ["ignored", "unmatched"]);
+}
+
+/// The return of July to September is filed on 20 October, then its last statement comes: a receipt, a payment of a bill, a
+/// bank charge and a depreciation journal of the quarter are booked on their days and leave the return as filed. What a VAT
+/// return reads is refused: zero-rated income, a purchase with VAT, a journal on the VAT account. Closed books refuse all.
+#[tokio::test]
+async fn money_of_a_filed_quarter_is_still_reconciled() {
+    let Some((mut co, acc, customer, _)) = falcon_co("Falcon Filed Early LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    u.put(&format!("{base}/tax-settings"), calendar).await;
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-09-10", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "10000", "tax_category": "S" }] });
+    let inv = support::id(&u.post(&format!("{base}/invoices"), sale).await);
+    u.b.ok("POST", &format!("{base}/invoices/{inv}/issue"), None).await;
+    let bill = |net: &str, vat: &str| {
+        json!({ "date": "2026-09-12", "due_date": "2026-10-12", "supplier_name": "Gulf Steel", "category": "materials",
+                "document_number": format!("S-{net}"), "supplier_trn": "100999888700003", "net_amount": net, "vat_amount": vat,
+                "treatment": "standard" })
+    };
+    let owed = support::id(&u.post(&format!("{base}/expenses"), bill("2000", "100")).await);
+    let filed = support::file_vat(u, &base, "2026-07-01", "VAT-Q3", "2026-10-20").await;
+    let boxes = filed["vat"]["boxes"].clone();
+    let lines = import_lines(
+        u,
+        &base,
+        &acc,
+        "28/09/2026;TT OASIS;Q1;;10500.00\n29/09/2026;TT GULF STEEL;Q2;2100.00;\n30/09/2026;CHARGES;Q3;25.00;\n\
+         30/09/2026;OTHER;Q4;;40.00\n",
+    )
+    .await;
+    let tx = |r: &str| format!("{base}/bank/transactions/{}", lines[r]);
+    let invoice = json!({ "links": [{ "kind": "invoice", "id": inv }] });
+    assert_eq!(u.post(&format!("{}/match", tx("Q1")), invoice).await["status"], "matched");
+    let paid = json!({ "links": [{ "kind": "expense", "id": owed }] });
+    assert_eq!(u.post(&format!("{}/match", tx("Q2")), paid).await["status"], "matched");
+    let charge = json!({ "account": "7100" });
+    assert_eq!(u.post(&format!("{}/categorise", tx("Q3")), charge).await["status"], "categorised");
+    let interest = |vat: &str| json!({ "account": "4100", "vat": vat });
+    let zero =
+        u.fails(StatusCode::CONFLICT, "POST", &format!("{}/categorise", tx("Q4")), Some(interest("exempt"))).await;
+    assert_eq!(zero["error"], "period_locked");
+    u.post(&format!("{}/categorise", tx("Q4")), interest("out_of_scope")).await;
+    let journal = |debit: &str| {
+        json!({ "date": "2026-09-30", "memo": "Year end", "lines": [{ "account": debit, "debit": "100", "credit": "0" },
+                                                                       { "account": "6400", "debit": "0", "credit": "100" }] })
+    };
+    u.post(&format!("{base}/ledger/journals"), journal("7200")).await;
+    let refused =
+        u.fails(StatusCode::CONFLICT, "POST", &format!("{base}/ledger/journals"), Some(journal("1300"))).await;
+    assert_eq!(refused["error"], "period_locked");
+    let late = u.fails(StatusCode::CONFLICT, "POST", &format!("{base}/expenses"), Some(bill("300", "15"))).await;
+    assert_eq!(late["error"], "period_locked");
+    let now = u.get(&format!("{base}/filings/vat/2026-07-01")).await;
+    assert_eq!((&now["vat"]["boxes"], &now["changed_since_approval"]), (&boxes, &json!(false)), "{now}");
+    assert_eq!(
+        balance(&mut u.b, &base, "2026-09-30", "1010").await,
+        dec("8415"),
+        "as the statement: 10,500 - 2,100 - 25 + 40"
+    );
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": "2026-09-30" })).await;
+    let shut = u.fails(StatusCode::CONFLICT, "POST", &format!("{}/reset", tx("Q3")), Some(json!({}))).await;
+    assert_eq!(shut["error"], "period_locked");
+}
+
+/// A bill of USD 1,000 at 3.6725 paid from the dirham account: the bank took 3,680.00. The bill is offered by its number and
+/// supplier, the line pays the amount named in dollars, and 7.50 is the exchange difference. A payment typed on such a bill
+/// is the line when it was worth exactly that.
+#[tokio::test]
+async fn a_dirham_line_pays_a_bill_in_dollars() {
+    let Some((mut co, acc, ..)) = falcon_co("Falcon Dollar Bills LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let bill = |number: &str| {
+        json!({ "date": "2026-12-01", "due_date": "2026-12-31", "supplier_name": "Cloudware Inc", "category": "software",
+                "document_number": number, "net_amount": "1000", "vat_amount": "0", "treatment": "out_of_scope",
+                "currency": "USD", "exchange_rate": "3.6725" })
+    };
+    let first = support::id(&u.post(&format!("{base}/expenses"), bill("CW-900")).await);
+    let second = support::id(&u.post(&format!("{base}/expenses"), bill("CW-901")).await);
+    let typed = json!({ "date": "2026-12-04", "amount": "1000", "method": "bank_transfer", "rate": "3.6725" });
+    let e = u.post(&format!("{base}/expenses/{second}/payments"), typed).await;
+    let pid = e["payments"][0]["id"].clone();
+    let csv = "05/12/2026;TRF CLOUDWARE INC CW-900;D1;3680.00;\n06/12/2026;TRF CLOUDWARE INC CW-901;D2;3672.50;\n";
+    let lines = import_lines(u, &base, &acc, csv).await;
+    let tx = |r: &str| format!("{base}/bank/transactions/{}", lines[r]);
+    let offered = u.get(&format!("{}/suggestions", tx("D1"))).await;
+    let of = |k: &str| offered[0][k].clone();
+    assert_eq!((of("id"), of("currency"), of("amount")), (json!(first), json!("USD"), json!("1000")), "{offered}");
+    let link = json!({ "links": [{ "kind": "expense", "id": first }] });
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &format!("{}/match", tx("D1")), Some(link)).await;
+    assert_eq!(err["fields"]["links"], "amount_required");
+    let link = json!({ "links": [{ "kind": "expense", "id": first, "amount": "1000" }] });
+    assert_eq!(u.post(&format!("{}/match", tx("D1")), link).await["status"], "matched");
+    let e = u.get(&format!("{base}/expenses/{first}")).await;
+    assert_eq!((support::d(&e["open_balance"]), support::d(&e["payments"][0]["rate"])), (dec("0"), dec("3.68")), "{e}");
+    assert_eq!(balance(&mut u.b, &base, "2026-12-05", "7300").await, dec("7.50"));
+    assert_eq!(balance(&mut u.b, &base, "2026-12-05", "1010").await, dec("-7352.50") + dec("0"), "with the typed one");
+    let link = json!({ "links": [{ "kind": "payment", "id": second, "payment_id": pid }] });
+    assert_eq!(u.post(&format!("{}/match", tx("D2")), link).await["status"], "matched");
+    assert_eq!(balance(&mut u.b, &base, "2026-12-05", "1010").await, dec("-3680"), "moved to its line's day");
+    assert_eq!(balance(&mut u.b, &base, "2026-12-31", "1010").await, dec("-7352.50"));
+}

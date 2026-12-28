@@ -555,8 +555,7 @@ async fn decide_locked(
             }
         }
         "journal" if approve => {
-            let dates = crate::ledger::journal_dates(st, ctx, record).await?;
-            crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+            crate::ledger::ensure_journal_open(st, ctx, record).await?;
         }
         "dd_collection" => crate::direct_debits::check_decision(st, ctx, record, &r.doc.version).await?,
         _ => {}

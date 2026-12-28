@@ -145,7 +145,7 @@
 		act(
 			() =>
 				post<BankTx>(`${base}/match`, {
-					links: s.links ?? [{ kind: s.kind, id: s.id, employee_id: s.employee_id, payment_id: s.payment_id, part: s.part, interest: s.interest_required ? decimalInput(interest) : undefined }]
+					links: s.links ?? [{ kind: s.kind, id: s.id, amount: s.currency ? s.amount : undefined, employee_id: s.employee_id, payment_id: s.payment_id, part: s.part, interest: s.interest_required ? decimalInput(interest) : undefined }]
 				}),
 			t('bank.matched')
 		);
@@ -321,7 +321,7 @@
 				{#if tx.facility}<a class="small" href="/c/{cid}/bank/facilities?open={tx.facility.id}">{tc('tr.part', tx.facility.part)}</a>{/if}
 				{#if tx.note}<span class="small muted">{tx.note}</span>{/if}
 			{:else}
-				<span class="muted">{t('bank.ignored_note')}</span>
+				<span class="muted">{t(account.opening_date && tx.date < account.opening_date ? 'bank.in_opening' : 'bank.ignored_note')}</span>
 			{/if}
 			{#if tx.by}<span class="badge">{tc('bank.by', tx.by)}</span>{/if}
 			{#if canWrite() && created}
@@ -380,7 +380,7 @@
 								{#if s.interest_required}<span class="small muted">{t('tr.sugg_interest')}</span>{/if}
 							</span>
 							<span class="badge {s.confidence === 'high' ? 'ok' : s.confidence === 'medium' ? 'warn' : ''}">{tc('bank.conf', s.confidence)}</span>
-							<span class="num small"><Amount value={s.amount} currency={account.currency} /></span>
+							<span class="num small"><Amount value={s.amount} currency={s.currency ?? account.currency} /></span>
 							{#if canWrite()}
 								{#if s.interest_required}
 									<input id="br-interest-{i}" class="amt" inputmode="decimal" dir="ltr" aria-label={t('tr.find_interest')} placeholder={t('tr.f_interest_col')} bind:value={interest} onkeydown={(e) => e.key === 'Enter' && interest.trim() && !busy && accept(s)} />

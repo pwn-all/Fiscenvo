@@ -2028,6 +2028,14 @@ pub(crate) async fn save_in(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, docs:
     }
     let mut stamps = Vec::with_capacity(docs.len());
     for s in docs.iter() {
+        // A payment after a write-off recovers the bad debt, and which one does follows from the others: a filed VAT
+        // return keeps its relief (Decree-Law Art. 64), as closed books do.
+        if !s.doc.write_offs.is_empty() {
+            let was = load_in(&mut *tx, ctx, s.id).await?.doc.bad_debts().events;
+            let is = s.doc.bad_debts().events;
+            let moved = was.iter().filter(|e| !is.contains(e)).chain(is.iter().filter(|e| !was.contains(e)));
+            crate::filings::ensure_unlocked_in(&mut *tx, ctx.id, moved.map(|e| e.date)).await?;
+        }
         crate::revisions::track(&mut *tx, ctx, "invoices", s.id, &s.doc).await?;
         // An issued document is posted: each version of it goes into the posting chain (B159).
         let sealed = match s.issued() {
@@ -2066,6 +2074,9 @@ pub(crate) async fn touch_portals(st: &AppState, ctx: &CompanyCtx, docs: &[&mut 
     customers.dedup();
     for c in customers {
         crate::portal::touch(st, ctx, Some(c)).await;
+    }
+    for s in docs.iter().filter(|s| s.issued()) {
+        crate::sales::refresh_share(st, ctx, crate::sales::DocKind::Invoice, s.id).await;
     }
 }
 
@@ -2456,7 +2467,11 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
                         e.add("credit_note.original_issue_date", "required");
                     }
                 }
-                opt_date(&mut e, "credit_note.original_issue_date", &cn.original_issue_date);
+                let original = opt_date(&mut e, "credit_note.original_issue_date", &cn.original_issue_date);
+                // Output tax is adjusted after the supply (Decree-Law Art. 61(1)): a note is not dated before its invoice.
+                if issue.zip(original).is_some_and(|(issue, original)| issue < original) {
+                    e.add("issue_date", "before_original");
+                }
                 // A number typed for an invoice issued elsewhere; one booked here gives its own, whole (a buyer's
                 // number can be longer: `received_sale`).
                 if cn.original_invoice_id.is_none() {
@@ -2492,7 +2507,10 @@ pub fn validate(input: &InvoiceInput) -> AppResult<()> {
         match &dn.original_issue_date {
             None => e.add("debit_note.original_issue_date", "required"),
             d => {
-                opt_date(&mut e, "debit_note.original_issue_date", d);
+                let original = opt_date(&mut e, "debit_note.original_issue_date", d);
+                if issue.zip(original).is_some_and(|(issue, original)| issue < original) {
+                    e.add("issue_date", "before_original");
+                }
             }
         }
         if let Some(day) = opt_date(&mut e, "debit_note.event_date", &dn.event_date)
@@ -2759,6 +2777,7 @@ pub fn routes() -> Router<AppState> {
         .route("/api/companies/{cid}/invoices/deposit-accounts", get(deposit_accounts_route))
         .route("/api/companies/{cid}/invoices/{id}", get(read).put(update).delete(remove))
         .route("/api/companies/{cid}/invoices/{id}/issue", post(issue))
+        .route("/api/companies/{cid}/invoices/{id}/late-supply", post(late_supply))
         .route("/api/companies/{cid}/invoices/{id}/credit-note", post(credit_note))
         .route("/api/companies/{cid}/invoices/{id}/debit-note", post(debit_note))
         .route("/api/companies/{cid}/invoices/{id}/charge-vat", post(charge::charge_vat))
@@ -3400,6 +3419,49 @@ pub(crate) async fn check_ready(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> Ap
     Ok(())
 }
 
+/// Whether `s` is a sale billed after the VAT return of its date of supply was filed; it is then left as `late_supply` saves
+/// it: stating that day, which no longer decides its period (`InvoiceDoc::supply_dropped`), as a copy of an invoice of an
+/// earlier return does. Not one whose own days are closed too.
+async fn billed_late(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<bool> {
+    let i = &s.doc.input;
+    let day = i.supply_date.as_deref().and_then(v::parse_date);
+    if s.kind != "invoice"
+        || i.debit_note.is_some()
+        || i.deemed()
+        || day.is_none_or(|d| d.to_string() >= i.issue_date)
+        || !crate::filings::is_filed(&st.db, ctx.id, day).await?
+    {
+        return Ok(false);
+    }
+    s.doc.supply_dropped = s.doc.input.supply_date.take();
+    s.doc.input.set_flag(pint_ae::FLAG_SUMMARY, false); // a summary invoice states its date of supply
+    s.doc.prepare_postings();
+    Ok(crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(s)).await.is_ok())
+}
+
+/// `POST …/late-supply`: the draft states its date of supply, of a filed VAT return, and counts in the return of its own
+/// date (Cabinet Decision 74/2023 Art. 10(1): an error of AED 10,000 or less is corrected in the return of the period
+/// it is found in; the return's check `late_supplies` adds up a filed return's).
+async fn late_supply(
+    State(st): State<AppState>,
+    ctx: CompanyCtx,
+    Path((_, id)): Path<(Uuid, Uuid)>,
+    crate::validate::InputOr(req): crate::validate::InputOr<IssueIn>,
+) -> AppResult<Json<Value>> {
+    ctx.require(Role::Accountant)?;
+    let mut draft = load_any(&st, &ctx, id, true).await?;
+    v::check_seen(v::version(&req.updated_at)?, draft.updated_at)?;
+    if draft.issued() {
+        return Err(AppError::conflict("conflict", "Already issued"));
+    }
+    if !billed_late(&st, &ctx, &mut draft).await? {
+        return Err(AppError::field("supply_date", "invalid"));
+    }
+    let details = json!({ "invoice_id": id, "supply_date": draft.doc.supply_dropped });
+    save_with(&st, &ctx, &mut [&mut draft], "invoice.late_supply", details).await?;
+    Ok(Json(draft.to_json(None)))
+}
+
 /// Everything issuing checks and freezes in a draft, up to its number, in the transaction that is to issue it; with the
 /// purchase a self-billed note corrects. `only_check`: nothing is issued ([`check_ready`]).
 #[allow(clippy::too_many_arguments)]
@@ -3532,7 +3594,18 @@ async fn ready(
         crate::filings::ensure_vat_unfiled(&st.db, ctx.id, day).await?;
         dates = v::parse_date(&s.doc.input.issue_date).into_iter().collect();
     }
-    crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await?;
+    if let Err(refused) = crate::filings::ensure_unlocked_all(&st.db, ctx.id, dates).await {
+        return Err(if billed_late(st, ctx, &mut s).await? {
+            AppError::conflict(
+                "supply_filed",
+                "The VAT return of the date of supply is filed. Its VAT can be declared in the open return, the invoice \
+                 stating that day (POST /invoices/{id}/late-supply), when that return's errors come to AED 10,000 of tax \
+                 or less; above that the law asks for a voluntary disclosure of it",
+            )
+        } else {
+            refused
+        });
+    }
     // A registered VAT group (docs/TAX-FILING.md "VAT groups"): a member's documents carry the group TRN, and a supply
     // to another member is disregarded (Decree-Law Art. 14(4)): out of scope. A note follows the invoice it corrects.
     let g = crate::vat_group::load(st, ctx).await?;
@@ -3918,6 +3991,11 @@ pub(crate) async fn issue_loaded(
         crate::payments::switch_off(st, ctx, Some(link)).await;
     }
     crate::portal::touch(st, ctx, s.doc.input.customer_id).await;
+    if credit {
+        for of in credits::references(&s) {
+            crate::sales::refresh_share(st, ctx, crate::sales::DocKind::Invoice, of).await;
+        }
+    }
     // Handed to the e-invoicing provider at once when the company chose so (docs/E-INVOICING.md "Transmission").
     Box::pin(crate::einvoices::on_issue(st, ctx, &mut s)).await;
     Ok(s)
@@ -5136,7 +5214,7 @@ pub(crate) async fn check_payment(
     e.finish()?;
     let (mut rate, mut rate_missing) = (req.rate, None);
     if let Some(d) = v::parse_date(&req.date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // payments post on their date
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?; // payments post on their date
         check_receipt_date(st, ctx, &s, d, req.amount).await?;
         // Unsaid, a foreign-currency payment is worth the day's rate of the company's provider (IAS 21.21-22; the
         // Central Bank's unless it chose another, docs/FX-RATES.md): not a tax document's rate.
@@ -5369,7 +5447,7 @@ async fn settle_credit(
     }
     e.finish()?;
     if let Some(d) = v::parse_date(&date) {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?;
     }
     let pid = Uuid::now_v7();
     // At different exchange rates each side keeps the other's: the invoice books the difference (B063,
@@ -5477,13 +5555,7 @@ pub(crate) async fn remove_payment_in(
     };
     opening(&s)?;
     if let Some(d) = date {
-        crate::filings::ensure_unlocked(&st.db, ctx.id, d).await?; // a filed period keeps its payments
-    }
-    // Which later payment recovers a bad debt follows from the others: a filed period keeps its recoveries too.
-    if let Some(first) = s.doc.write_offs.iter().filter_map(|w| v::parse_date(&w.date)).min() {
-        let later: Vec<Date> =
-            s.doc.payments.iter().filter_map(|p| v::parse_date(&p.date)).filter(|d| *d >= first).collect();
-        crate::filings::ensure_unlocked_all(&st.db, ctx.id, later).await?;
+        crate::filings::ensure_books_open(&st.db, ctx.id, [d]).await?; // closed books keep their payments
     }
     // A till's tender is also in its register's records (drawer, Z report): it is corrected by a POS refund.
     let pos: bool =

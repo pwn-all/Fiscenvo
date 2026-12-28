@@ -1463,24 +1463,21 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
     let mut sorted: Vec<&&Entry> = entries.iter().collect();
     sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
     type Key = (Option<String>, Option<Uuid>, Decimal); // task, member, rate
-    let mut groups: Vec<(Key, u32, Decimal)> = Vec::new();
+    let mut groups: Vec<(Key, u32)> = Vec::new();
     for e in sorted {
         let key = (
             e.data.task.clone(),
             e.user_id.filter(|_| by_member),
             e.data.rate.ok_or_else(|| AppError::field("entry_ids", "missing_rate"))?,
         );
-        match groups.iter_mut().find(|(k, _, _)| *k == key) {
-            Some((_, m, net)) => {
-                *m += e.data.minutes;
-                *net += e.data.value();
-            }
-            None => groups.push((key, e.data.minutes, e.data.value())),
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, minutes)) => *minutes += e.data.minutes,
+            None => groups.push((key, e.data.minutes)),
         }
     }
     Ok(groups
         .into_iter()
-        .map(|((task, member, rate), minutes, net)| {
+        .map(|((task, member, rate), minutes)| {
             let mut description = p.data.name.clone();
             if let Some(t) = task {
                 description = format!("{description} — {t}");
@@ -1488,8 +1485,9 @@ pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>
             if let Some(name) = member.and_then(|m| names.get(&m)) {
                 description = format!("{description} ({name})");
             }
-            // Price from the recorded minutes, including each entry's rounding. When even a
-            // four-decimal per-minute price changes the net, bill the group as one service.
+            // The line's minutes at its rate, as its text says. When even a four-decimal per-minute price changes the
+            // net, bill the group as one service.
+            let net = amount(minutes, rate);
             let mins = Decimal::from(minutes);
             let per_minute = (rate / Decimal::from(60)).round_dp(4);
             let (quantity, unit_code, unit_price) = if minutes % 3 == 0 && round2(hours(minutes) * rate) == net {
@@ -2391,6 +2389,11 @@ mod tests {
         );
         assert_eq!(lines.iter().map(|l| l.unit_code.as_str()).collect::<Vec<_>>(), ["HUR", "HUR", "MIN"]);
         assert!(lines.iter().all(|l| l.project_id == Some(Uuid::nil())));
+        // Three times 10 minutes at 100 an hour are half an hour, 50.00, though each alone is 16.67.
+        let tens: Vec<Entry> =
+            (1..=3).map(|n| entry(&format!("2026-12-0{n}"), 10, None, a, Some("100"), None)).collect();
+        let line = &time_lines(&project("project_rate"), &tens.iter().collect::<Vec<_>>(), &names).unwrap()[0];
+        assert_eq!((line.quantity, line.unit_code.as_str(), line.unit_price), (d("0.5"), "HUR", d("100")));
         // Member-rate projects also split by member and name them.
         let lines = time_lines(&project("member_rate"), &refs, &names).unwrap();
         assert_eq!(lines[1].description, "Website — Design (Aisha)");

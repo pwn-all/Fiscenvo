@@ -67,7 +67,9 @@
 	/** What the final settlement leaves of the principal the app shows (its principal is the line less its interest): the
 	 * amount the confirmation shows and sends, which the server books only while it is still the gap. */
 	const gap = $derived(facility?.outstanding && interest.trim() ? sumAmounts([facility.outstanding, `-${line}`, decimalInput(interest)]) : '0.00');
-	const total = $derived(facility ? line : sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
+	/** A document in another currency: the line pays its amount whole, which makes the rate. */
+	const foreign = $derived(Object.values(chosen).find((x) => x.c.currency)?.c);
+	const total = $derived(facility || foreign ? line : sumAmounts(Object.values(chosen).map((x) => decimalInput(x.amount))));
 	// Signed as it moves the bank: less arrived (or more left) than the documents settle is negative.
 	const difference = $derived((Number(line) - Number(total)).toFixed(2));
 	const editable = (c: BankSuggestion) => c.kind === 'invoice' || c.kind === 'expense';
@@ -94,8 +96,10 @@
 			delete chosen[k];
 			return;
 		}
+		// It is matched alone: what was chosen before gives way.
+		if (c.currency || foreign) chosen = {};
 		const left = Math.max(0, Number(line) - Number(total));
-		const amount = editable(c) && left > 0 ? Math.min(left, Number(c.amount)).toFixed(2) : c.amount;
+		const amount = c.currency ? c.amount : editable(c) && left > 0 ? Math.min(left, Number(c.amount)).toFixed(2) : c.amount;
 		chosen[k] = { c, amount };
 	}
 
@@ -172,9 +176,10 @@
 						</span>
 					</label>
 					{#if on && editable(c)}
-						<input class="amt" inputmode="decimal" dir="ltr" aria-label={t('tr.amount')} bind:value={chosen[key(c)].amount} />
+						<input class="amt" inputmode="decimal" dir="ltr" aria-label="{t('tr.amount')}{c.currency ? ` ${c.currency}` : ''}" bind:value={chosen[key(c)].amount} />
+						{#if c.currency}<span class="small muted">{c.currency}</span>{/if}
 					{:else}
-						<span class="num small"><Amount value={c.amount} currency={account.currency} /></span>
+						<span class="num small"><Amount value={c.amount} currency={c.currency ?? account.currency} /></span>
 					{/if}
 				</li>
 			{/each}
