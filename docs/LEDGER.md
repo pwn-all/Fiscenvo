@@ -743,7 +743,8 @@ request that changes `basis` and `books_closed_until` together saves both or nei
 ## Closing a period
 
 **Accounting → Close** is the checklist before closing the books to a day (`GET /close/:period_end`), for the days from
-the one after the current close date (the start of the year when the books were never closed):
+the one after the current close date (the start of the financial year, by the company's year end, when the books were
+never closed; the tax archive of a closing covers the same days):
 
 | Check | Blocks closing |
 | ----- | -------------- |
@@ -788,7 +789,10 @@ owners and admins) checks the blocking entries and tasks after waiting for earli
 the close-the-books date under the same company lock. The signature records the period start for subsequent
 checks. Saving the tasks and closing both send the checklist's `updated_at` as read: when another member changed it
 since, the answer is `409 close_changed` and nothing is saved or closed. Both closing routes freeze capitalised residual VAT, and asset edits compare depreciation including that VAT.
-A closed period's task list is read-only until the books are reopened. On the screen, **Close the books** saves tasks
+A closed period's task list is read-only until the books are reopened. **Reopening ends the sign-off** of every checklist
+after the new date, whichever page it is done from: who signed, when and the reason stay in the checklist
+(`signed_before`) and the audit log. Those days are closed again with a new sign-off only: the close-the-books date in the
+settings refuses to pass a day signed off before (`409 sign_off_needed`), the checklist signs it. On the screen, **Close the books** saves tasks
 not saved yet first, and changing the date with unsaved tasks asks before dropping them. While a blocking check fails
 or a task is
 open it answers `409 close_checks_failed`, unless an **owner** gives a `reason` (3–500 characters), kept with the

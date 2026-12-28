@@ -24,7 +24,9 @@ Fiscenvo opens one per customer on request, through a connected bank that offers
   automation matches it by itself, as it does for an invoice number in the bank's text; a line naming one
   customer's virtual account and another customer's invoice or recorded payment is left to a person,
   even when only the other customer's invoice matches the amount. The virtual account still identifies its
-  customer after their last open invoice has been paid. A number, IBAN or reference that
+  customer after their last open invoice has been paid. A reference learned from its statement counts on lines of the bank
+  account it pays into, in that account's currency: another bank may give the same reference to another payer. A number, IBAN
+  or reference that
   several customers' virtual accounts name (a test bank's fixed answers) names none of them.
 - **The bank's statement as evidence.** Accountants fetch the bank's own statement of the virtual account for a
   period (at most 366 days, up to today). **Save to Files** keeps it as a PDF linked to the customer. Missing or malformed lines, a further page or over 5,000 rows prevent saving a partial statement. Request shorter intervals or check the source with the bank (Cabinet Decision 74/2023, Arts. 2 and 4). The

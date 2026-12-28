@@ -13159,4 +13159,12 @@ export const es: Record<string, string> = {
   "so.cancel_drafts_body": "El pedido deja de reservar existencias. Sus borradores de factura van a la papelera con él, porque ya no se podrían emitir: {drafts}.",
   "err.open_drafts": "Este pedido tiene borradores de factura: se eliminan con él al cancelarlo.",
   "err.order_cancelled": "El pedido de venta de este anticipo está cancelado, por lo que no se puede emitir. Elimine este borrador.",
+  "bank.correction.replace": "sustituye un movimiento anterior",
+  "bank.correction.delete": "elimina un movimiento anterior",
+  "bank.corrections": "Correcciones de movimientos anteriores: {n}",
+  "err.correction_reconciled": "Este archivo corrige un movimiento ya conciliado. Deshaga su conciliación y vuelva a importar el archivo. Movimiento: {left}",
+  "err.correction_unknown": "Este archivo corrige un movimiento que no está en esta cuenta. Importe primero el extracto que lo contiene. Número del movimiento en el banco: {left}",
+  "v.before_bounce": "Antes de que se devolviera el cheque anterior",
+  "cl.signed_before": "Aprobado por {name}, {date}, hasta que se reabrió la contabilidad",
+  "err.sign_off_needed": "Estos días se aprobaron antes de reabrir la contabilidad, así que necesitan una nueva aprobación. Ciérrelos en Contabilidad → Cierre, con la lista de control del {left}",
 };

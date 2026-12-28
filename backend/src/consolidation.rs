@@ -580,7 +580,13 @@ pub struct Mismatch {
 pub(crate) fn eliminated(code: &str, kind: AccountType, role: Option<&str>) -> bool {
     matches!(kind, AccountType::Income | AccountType::Expense)
         || INTERCOMPANY_BALANCES.contains(&code)
-        || matches!(role, Some(acct::RETENTION_RECEIVABLE | acct::RETENTION_PAYABLE))
+        // Cheques in hand settle the trade balance until the bank pays them (docs/BANK.md "Cheques").
+        || matches!(
+            role,
+            Some(
+                acct::RETENTION_RECEIVABLE | acct::RETENTION_PAYABLE | acct::PDC_RECEIVABLE | acct::PDC_PAYABLE
+            )
+        )
 }
 
 /// Sums postings dated in `[from, to]` into the matrix and eliminates intercompany documents: their
@@ -1817,6 +1823,50 @@ mod tests {
             }
         }
         assert!(!eliminated("1105", AccountType::Asset, None));
+    }
+
+    /// A sells B 10,000 and gets a post-dated cheque: neither the balance nor the cheque is the group's, before the bank
+    /// pays it, after it does, and when it bounces instead.
+    #[test]
+    fn cheques_between_members_are_no_balance_of_the_group() {
+        let (sale, bill) = (Uuid::now_v7(), Uuid::now_v7());
+        let (sold, given, paid) = (date!(2026 - 12 - 01), date!(2026 - 12 - 20), date!(2027 - 01 - 10));
+        let ten = d("10000");
+        let entry = |on, id, debit: &str, credit: &str| {
+            post(on, id, vec![PostLine::debit(debit, ten), PostLine::credit(credit, ten)])
+        };
+        for bounced in [false, true] {
+            let a = [
+                entry(sold, sale, "1100", "4000"),
+                entry(given, sale, "1120", "1100"),
+                if bounced { entry(paid, sale, "1100", "1120") } else { entry(paid, sale, "1010", "1120") },
+            ];
+            let b = [
+                entry(sold, bill, "6700", "2000"),
+                entry(given, bill, "2000", "2060"),
+                if bounced { entry(paid, bill, "2060", "2000") } else { entry(paid, bill, "2060", "1010") },
+            ];
+            let sides = [
+                Side { postings: &a, intercompany: &HashMap::from([(sale, (1, true))]), capital: &HashMap::new() },
+                Side { postings: &b, intercompany: &HashMap::from([(bill, (0, false))]), capital: &HashMap::new() },
+            ];
+            let role = |_: usize, code: &str| {
+                let role = match code {
+                    "1120" => Some(acct::PDC_RECEIVABLE),
+                    "2060" => Some(acct::PDC_PAYABLE),
+                    _ => None,
+                };
+                (kind(code), role)
+            };
+            for to in [given, paid] {
+                let (m, _) = matrix(&sides, role, None, to);
+                for code in ["1100", "1120", "2000", "2060"] {
+                    let total = m.rows[code].0.iter().sum::<Decimal>() + m.rows[code].1;
+                    assert_eq!(total, Decimal::ZERO, "{code} at {to}, bounced: {bounced}");
+                }
+                assert!(!m.rows.contains_key(DIFFERENCES), "{to}, bounced: {bounced}");
+            }
+        }
     }
 
     #[test]

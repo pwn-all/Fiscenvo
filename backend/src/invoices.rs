@@ -1692,7 +1692,8 @@ impl Stored {
         out
     }
 
-    pub fn summary(&self, customer_name: &str, today: Date) -> Value {
+    /// Its totals with what is paid and due as at the end of `today`, for lists and reports.
+    pub(crate) fn totals_by(&self, today: Date) -> Totals {
         let mut t = self.doc.totals();
         let ahead = self.doc.payments.iter().filter(|p| v::parse_date(&p.date).is_some_and(|d| d > today));
         let ahead: Decimal = ahead.map(|p| p.amount).sum();
@@ -1703,6 +1704,11 @@ impl Stored {
             t.due = open.max(Decimal::ZERO) + round2(Decimal::ZERO);
             t.paid -= ahead;
         }
+        t
+    }
+
+    pub fn summary(&self, customer_name: &str, today: Date) -> Value {
+        let t = self.totals_by(today);
         // When what it still asks for fell due, as in statements; the document keeps its own due date.
         let due = self.doc.due_on(t.due, today).map(|d| d.to_string());
         json!({

@@ -2886,3 +2886,42 @@ async fn late_cash_invoice_triggers_aggregate_review() {
     assert_eq!(check_refs(&q2, "input_tax_cash_over_aggregate"), Some(("error".into(), vec![bill])));
     assert!(q2["checklist"].as_array().unwrap().iter().any(|i| i["item"] == "cash_aggregate_reviewed"));
 }
+
+/// A purchase of 120,000 + 6,000 typed as paid by transfer and matched to what a cash float paid is paid in cash, as the
+/// same purchase entered on the float: nothing of its VAT is recovered (Art. 54(3)). Undone, it is as it was.
+#[tokio::test]
+async fn a_purchase_matched_to_a_float_is_paid_in_cash() {
+    let Some((mut b, base)) = setup().await else { return };
+    let float = json!({ "name": "Site cash", "kind": "cash" });
+    let float = b.ok("POST", &format!("{base}/bank/accounts"), Some(float)).await;
+    assert_eq!(float["ledger_code"], "1001");
+    let bought = |number: &str, how: Value| {
+        let mut extra = json!({ "document_number": number });
+        for (k, v) in how.as_object().unwrap() {
+            extra[k] = v.clone();
+        }
+        purchase("2027-01-10", "120000", "6000", "taxable", extra)
+    };
+    let typed = post(&mut b, &base, bought("F-1", json!({ "payment_method": "bank_transfer" }))).await;
+    post(&mut b, &base, bought("F-2", json!({ "payment_method": "cash", "paid_account": "1001" }))).await;
+    let q1 = format!("{base}/filings/vat/2027-01-01");
+    let recovered = async |b: &mut Browser| vat_box(&b.ok("GET", &q1, None).await, "9").1;
+    assert_eq!(recovered(&mut b).await, "6000", "only the transfer's");
+    let entry = json!({ "date": "2027-01-10", "amount": "-126000", "description": "Paid on site" });
+    let entries = format!("{base}/bank/accounts/{}/entries", float["id"].as_str().unwrap());
+    let line = b.ok("POST", &entries, Some(entry)).await;
+    let line = format!("{base}/bank/transactions/{}", line["id"].as_str().unwrap());
+    let links = json!({ "links": [{ "kind": "expense", "id": typed }] });
+    b.ok("POST", &format!("{line}/match"), Some(links)).await;
+    let path = format!("{base}/expenses/{typed}");
+    let paid = async |b: &mut Browser| {
+        let e = b.ok("GET", &path, None).await;
+        (e["payment_method"].clone(), e["paid_account"].clone())
+    };
+    assert_eq!(paid(&mut b).await, (json!("cash"), json!("1001")));
+    assert_eq!(recovered(&mut b).await, "0");
+    assert_eq!(balance(&mut b, &base, "1001", "2027-01-31").await, dec("-252000"));
+    b.ok("POST", &format!("{line}/reset"), None).await;
+    assert_eq!(paid(&mut b).await.0, json!("bank_transfer"));
+    assert_eq!(recovered(&mut b).await, "6000");
+}

@@ -2645,20 +2645,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(body): Input<
     paid_from_float(&st, &ctx, &mut data, float).await?;
     let date = validate_entry(&st, &ctx, &mut data).await?;
     let (mut e, mut tx) = insert_tx(&st, &ctx, data, date, None, body.allow_duplicate).await?;
-    // A purchase paid when bought, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
-    if let Some(m) = e.data.payment_method.as_deref() {
-        let ev = crate::aml::Event {
-            contact_id: e.data.supplier_id,
-            amount: round2(e.data.gross() * e.data.fx()),
-            method: crate::aml::money_method(m),
-            source_kind: "expense".into(),
-            source_id: e.id,
-            on: date,
-            entity: false,
-            foreign: false,
-        };
-        crate::aml::after_save(&st, &mut tx, &ctx, &ev).await?;
-    }
+    purchase_movement(&st, &mut tx, &ctx, e.id).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let group = crate::vat_group::load(&st, &ctx).await?;
     tx.commit().await?;
@@ -3523,6 +3510,53 @@ struct PaymentIn {
     allow_duplicate: bool,
 }
 
+/// What payment `pid` of bill `e` moved, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused.
+pub(crate) async fn bill_payment_movement(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    e: &StoredExpense,
+    pid: Uuid,
+) -> AppResult<()> {
+    let Some(p) = e.data.paid().iter().find(|p| p.id == pid) else { return Ok(()) };
+    let Some(on) = v::parse_date(&p.date) else { return Ok(()) };
+    let ev = crate::aml::Event {
+        contact_id: e.data.supplier_id,
+        amount: round2(p.amount * p.rate.unwrap_or_else(|| e.data.fx())),
+        method: crate::aml::money_method(&p.method),
+        source_kind: "expense_payment".into(),
+        source_id: pid,
+        on,
+        entity: false,
+        foreign: false,
+    };
+    crate::aml::after_save(st, tx, ctx, &ev).await
+}
+
+/// What a purchase paid when bought moved, at its AED value (docs/COMPLIANCE.md "AML"): recorded, never refused, and
+/// recorded again when a bank line changes how it was paid.
+pub(crate) async fn purchase_movement(
+    st: &AppState,
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    id: Uuid,
+) -> AppResult<()> {
+    let e = load_locked(&mut *tx, ctx, id, true).await?;
+    crate::aml::forget(&mut *tx, ctx, id).await?;
+    let (Some(m), Some(on)) = (e.data.payment_method.as_deref(), v::parse_date(&e.data.date)) else { return Ok(()) };
+    let ev = crate::aml::Event {
+        contact_id: e.data.supplier_id,
+        amount: round2(e.data.gross() * e.data.fx()),
+        method: crate::aml::money_method(m),
+        source_kind: "expense".into(),
+        source_id: id,
+        on,
+        entity: false,
+        foreign: false,
+    };
+    crate::aml::after_save(st, tx, ctx, &ev).await
+}
+
 /// Records a payment of a bill made outside the bank reconciliation (a cheque handed over, cash): docs/API.md "Bill
 /// payments". A part payment leaves the rest open.
 async fn add_payment(
@@ -3560,16 +3594,6 @@ async fn add_payment(
     };
     let rate = rate.filter(|r| *r != bill.data.fx());
     let pid = Uuid::now_v7();
-    let pay = crate::aml::Event {
-        contact_id: bill.data.supplier_id,
-        amount: round2(req.amount * rate.unwrap_or_else(|| bill.data.fx())),
-        method: crate::aml::money_method(&method),
-        source_kind: "expense_payment".into(),
-        source_id: pid,
-        on: date,
-        entity: false,
-        foreign: false,
-    };
     let mut tx = ctx.begin(&st.db).await?;
     lock_unbatched(&mut tx, &ctx, &[id]).await?;
     let (_, mut after) = change_payments(&st, &mut tx, &ctx, id, false, |b, list| {
@@ -3598,7 +3622,7 @@ async fn add_payment(
     })
     .await?;
     ctx.audit_tx(&mut tx, "expense.payment_recorded", json!({ "expense_id": id, "payment_id": pid })).await?;
-    crate::aml::after_save(&st, &mut tx, &ctx, &pay).await?;
+    bill_payment_movement(&st, &mut tx, &ctx, &after, pid).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     tx.commit().await?;
     Ok((StatusCode::CREATED, Json(shown(&st, &ctx, &mut after, false, frozen).await?)).into_response())

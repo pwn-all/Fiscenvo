@@ -1415,3 +1415,52 @@ async fn a_cheque_typed_again_is_questioned() {
     }
     u.post(&p("cheques"), cheque("000777", "ADCB", "500")).await;
 }
+
+/// 1,000 received on 10 December came back on 2 January: a cheque in its place settles the invoice from that day, not in
+/// December beside the first. Nor may it be another paper that is still open. Received and issued alike.
+#[tokio::test]
+async fn a_replacement_follows_the_bounce_and_is_a_new_paper() {
+    let Some((mut co, account, customer, invoice)) = start("Oasis Replacements LLC").await else { return };
+    let base = co.base.clone();
+    let p = |t: &str| format!("{base}/{t}");
+    let u = &mut co.owner;
+    let bill = json!({ "date": "2026-06-01", "supplier_name": "Delta Supplies", "description": "Parts", "category": "cost_of_sales",
+                       "currency": "AED", "net_amount": "5000", "vat_amount": "0", "treatment": "out_of_scope",
+                       "due_date": "2026-07-01" });
+    let bill = id(&u.post(&p("expenses"), bill).await);
+    for (direction, doc, held, owed) in [("in", &invoice, "1120", "1100"), ("out", &bill, "2060", "2000")] {
+        let cheque = |number: &str| {
+            let mut c = json!({ "direction": direction, "number": number, "bank": "ADCB", "party": "Same party", "amount": "1000",
+                                "date": "2026-06-10", "cheque_date": "2026-06-20", "links": [{ "id": doc }] });
+            if direction == "in" {
+                c["contact_id"] = json!(customer);
+            } else {
+                c["account_id"] = json!(account);
+            }
+            c
+        };
+        let june = tb(u, &base, "2026-06-30").await.get(owed);
+        let first = id(&u.post(&p("cheques"), cheque("000101")).await);
+        let second = u.post(&p("cheques"), cheque("000102")).await;
+        u.post(&p(&format!("cheques/{first}/bounce")), json!({ "date": "2026-07-02", "reason": "No funds" })).await;
+        let replace = p(&format!("cheques/{first}/replace"));
+        let with = |number: &str, date: &str| json!({ "number": number, "date": date, "cheque_date": "2026-08-01" });
+        let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &replace, Some(with("000103", "2026-06-30"))).await;
+        assert_eq!(err["fields"]["date"], "before_bounce", "{err}");
+        let err = u.fails(StatusCode::CONFLICT, "POST", &replace, Some(with("000102", "2026-07-02"))).await;
+        assert_eq!(err["error"], "duplicate", "{err}");
+        assert_eq!(u.get(&p(&format!("cheques/{first}"))).await["status"], "bounced", "nothing changed");
+        u.post(&replace, with("000103", "2026-07-02")).await;
+        // Two cheques of 1,000 in June, two in July: the second and the replacement.
+        let sign = if direction == "in" { dec("1") } else { dec("-1") };
+        for day in ["2026-06-30", "2026-07-31"] {
+            let t = tb(u, &base, day).await;
+            assert_eq!(
+                (t.get(held), t.get(owed)),
+                (sign * dec("2000"), june - sign * dec("2000")),
+                "{direction} {day}"
+            );
+        }
+        assert_eq!(second["status"], if direction == "in" { "in_hand" } else { "issued" });
+    }
+}

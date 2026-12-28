@@ -5458,3 +5458,51 @@ async fn a_corporate_tax_mark_is_taken_back() {
     assert_eq!((f["status"].as_str(), f["ct"]["payable"].as_str()), (Some("approved"), Some("56250.00")));
     assert_eq!(b.ok("GET", &account, None).await["obligations"], json!([]));
 }
+
+/// A financial year ending in March, closed for the first time: the checklist looks at it from April, so a draft of
+/// December is found. Reopened, the sign-off ends and is kept; the settings cannot close those days without a new one, the
+/// checklist gives it.
+#[tokio::test]
+async fn a_first_close_covers_the_year_and_reopening_ends_its_sign_off() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 3 });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let customer = sell(&mut b, &base, "2026-01-02", None, "100").await["customer_id"].clone();
+    let draft = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2025-12-10", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "S" }] });
+    let draft = id(&b.ok("POST", &format!("{base}/invoices"), Some(draft)).await);
+    let path = format!("{base}/close/2026-03-31");
+    let drafts = |c: &Value| {
+        let row = c["checks"].as_array().unwrap().iter().find(|x| x["key"] == "draft_invoices").unwrap().clone();
+        row["count"].as_u64()
+    };
+    let c = b.ok("GET", &path, None).await;
+    assert_eq!((c["period_start"].as_str(), drafts(&c)), (Some("2025-04-01"), Some(1)), "{c}");
+    b.ok("DELETE", &format!("{base}/invoices/{draft}"), None).await;
+
+    let sign = format!("{path}/close");
+    let task = |title: &str, at: &Value| json!({ "tasks": [{ "title": title, "assignee": null, "status": "done" }], "updated_at": at });
+    let c = b.ok("PUT", &path, Some(task("Count the till", &Value::Null))).await;
+    let c = b.ok("POST", &sign, Some(json!({ "updated_at": c["updated_at"] }))).await;
+    assert_eq!((c["signed"]["by"].as_str(), c["signed_before"].clone()), (Some("Aisha Owner"), json!([])));
+    let settings = format!("{base}/ledger/settings");
+    let until = |day: Value| json!({ "books_closed_until": day, "reason": "A late bill" });
+    b.ok("PUT", &settings, Some(until(json!("2026-02-28")))).await;
+    let c = b.ok("GET", &path, None).await;
+    assert_eq!((c["closed"].as_bool(), &c["signed"]), (Some(false), &Value::Null), "{c}");
+    assert_eq!(c["signed_before"][0]["by"], "Aisha Owner");
+    let c = b.ok("PUT", &path, Some(task("Count the safe", &c["updated_at"]))).await;
+    // Not without a new sign-off, to that day or past it; the days before it stay free.
+    for day in ["2026-03-31", "2026-04-30"] {
+        let refused = b.call("PUT", &settings, Some(until(json!(day)))).await;
+        assert_eq!(code(refused), (StatusCode::CONFLICT, Some("sign_off_needed".into())), "{day}");
+    }
+    b.ok("PUT", &settings, Some(until(json!("2026-03-15")))).await;
+    let c = b.ok("POST", &sign, Some(json!({ "updated_at": c["updated_at"] }))).await;
+    assert_eq!((c["period_start"].as_str(), c["closed"].as_bool()), (Some("2026-03-16"), Some(true)));
+    assert_eq!(
+        (c["signed"]["by"].as_str(), c["signed_before"].as_array().map(Vec::len)),
+        (Some("Aisha Owner"), Some(1))
+    );
+}

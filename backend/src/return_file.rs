@@ -547,12 +547,13 @@ async fn gaps(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Gap>> {
         out.push(Gap { kind, period, notice, due: false, told: true });
     }
     let Some(closed) = closed else { return Ok(out) };
+    let year_end = crate::ledger::year_end_month(st, ctx).await?;
     let day = |v: &Value| v.as_str().and_then(crate::validate::parse_date);
     let mut closings: Vec<(Date, Date, OffsetDateTime)> = Vec::new();
     for (_, d, at) in trail.iter().filter(|(a, ..)| *a == "ledger.books_closed") {
         let Some(until) = day(&d["until"]).filter(|u| *u <= closed) else { continue };
         closings.retain(|c| c.1 != until);
-        closings.push((crate::closing::closed_from(day(&d["from"]), until), until, *at));
+        closings.push((crate::closing::closed_from(day(&d["from"]), until, year_end), until, *at));
     }
     let reopened = trail.iter().any(|(a, d, _)| *a == "ledger.books_reopened" && day(&d["until"]) == Some(closed));
     if !reopened && !closings.iter().any(|c| c.1 == closed) {
@@ -566,7 +567,7 @@ async fn gaps(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Gap>> {
         };
         if !folders.iter().flatten().any(kept) {
             let before = closings.iter().map(|c| c.1).max();
-            closings.push((crate::closing::closed_from(before, closed), closed, OffsetDateTime::UNIX_EPOCH));
+            closings.push((crate::closing::closed_from(before, closed, year_end), closed, OffsetDateTime::UNIX_EPOCH));
         }
     }
     for (from, until, at) in closings {

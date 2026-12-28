@@ -18,6 +18,9 @@ pub struct Line {
     pub balance: Option<Decimal>,
     #[serde(skip)]
     pub(crate) fitid: Option<String>,
+    /// An OFX correction: the id of the line it replaces, or (`true`) deletes.
+    #[serde(skip)]
+    pub(crate) corrects: Option<(String, bool)>,
     /// For an aggregate booking only, the text and reference previously used for duplicate
     /// detection. Re-imports must still recognise the original statement.
     #[serde(skip)]
@@ -91,9 +94,30 @@ pub fn parse(text: &str, format: &str, mapping: Option<CsvMapping>) -> Result<Pa
         "camt053" => camt053(text),
         "mt940" => mt940(text),
         "ofx" => ofx(text),
-        "qif" => Ok(qif(text)),
-        _ => Ok(csv(text, mapping)),
+        "qif" => qif(text),
+        _ => csv(text, mapping),
     }
+}
+
+/// `mixed_statement`, then what the file mixes: the accounts, or the currencies of one.
+fn mixed(names: &[String]) -> String {
+    format!("mixed_statement: {}", names.join(", "))
+}
+
+/// The one account a file is of (`None` when it names none). A file of several is refused with their names: its lines
+/// would all be booked into one.
+fn one_account(names: impl Iterator<Item = String>) -> Result<Option<String>, String> {
+    let mut found: Vec<String> = Vec::new();
+    for name in names.filter(|n| !n.is_empty()) {
+        let name: String = name.chars().take(60).collect();
+        if !found.iter().any(|f| f.to_lowercase() == name.to_lowercase()) {
+            found.push(name);
+        }
+        if found.len() == 10 {
+            break; // enough to tell which file it is
+        }
+    }
+    if found.len() > 1 { Err(mixed(&found)) } else { Ok(found.pop()) }
 }
 
 // ---------------------------------------------------------------------------
@@ -140,37 +164,117 @@ fn decimal_comma<'a>(cells: impl Iterator<Item = &'a str>) -> Option<bool> {
     (comma != point).then_some(comma)
 }
 
-/// Reads `1,234.56`, `-1,234.56`, `(1,234.56)`, `1234.56-`, `1,234.56 CR`/`DR`, `AED 1,234.56`.
+/// Reads `1,234.56`, `-1,234.56`, `(1,234.56)`, `1234.56-`, `1,234.56 CR`/`DR`, `DR 1,234.56`, `AED 1,234.56`.
 pub fn amount(raw: &str, decimal_comma: bool) -> Option<Decimal> {
     signed_amount(raw, decimal_comma, None)
 }
 
-/// A sign, an accounting suffix and a directional column are evidence of the same direction.
-/// Compatible indicators reinforce one another. Contradictions require a human check.
+/// Words and letters beside an amount for money out and money in: English, Arabic, German (Soll and Haben), French,
+/// Spanish, Russian and Chinese statements.
+const DEBIT_MARKS: [&str; 17] = [
+    "DR",
+    "DB",
+    "D",
+    "DEBIT",
+    "S",
+    "SOLL",
+    "DÉBIT",
+    "DEBE",
+    "CARGO",
+    "مدين",
+    "عليه",
+    "منه",
+    "ДТ",
+    "ДЕБЕТ",
+    "借",
+    "借方",
+    "支出",
+];
+const CREDIT_MARKS: [&str; 16] = [
+    "CR",
+    "C",
+    "CREDIT",
+    "H",
+    "HABEN",
+    "CRÉDIT",
+    "HABER",
+    "ABONO",
+    "دائن",
+    "له",
+    "КТ",
+    "КРЕДИТ",
+    "贷",
+    "贷方",
+    "貸",
+    "收入",
+];
+/// How a currency is written beside an amount, besides its code or sign.
+const CURRENCY_WORDS: [&str; 6] = ["DH", "DHS", "RS", "د.إ", "درهم", "دراهم"];
+
+/// What a word beside an amount says: `Some(true)` money out, `Some(false)` money in, `None` a currency. Any other word
+/// is an error: a direction the app does not know is never read as money in.
+fn mark(word: &str) -> Result<Option<bool>, ()> {
+    let word = word.trim_end_matches(['.', ':']);
+    let currency_sign = |c: char| matches!(c, '$' | '£' | '¥' | '¢' | '﷼' | '\u{20a0}'..='\u{20cf}');
+    let signed = word.contains(currency_sign);
+    let word = word.replace(currency_sign, "");
+    let is = |known: &[&str]| known.contains(&word.as_str());
+    if signed && is(&["", "US", "A", "C", "S", "HK", "NZ"]) {
+        Ok(None) // S$ is a currency, S alone a debit
+    } else if is(&DEBIT_MARKS) {
+        Ok(Some(true))
+    } else if is(&CREDIT_MARKS) {
+        Ok(Some(false))
+    } else if crate::validate::is_currency(&word) || is(&CURRENCY_WORDS) {
+        Ok(None)
+    } else {
+        Err(())
+    }
+}
+
+/// A sign, the accounting marks before and after the number and a directional column are evidence of the same direction.
+/// Compatible indicators reinforce one another. Contradictions and unknown marks require a human check.
 fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<Decimal> {
-    let mut s: String = latin_digits(raw)
+    let s: String = latin_digits(raw)
         .chars()
-        .filter(|c| !c.is_whitespace() && *c != '\'')
+        // Thousands apostrophes, a spreadsheet's `="1.00"`, and the marks that order right-to-left text.
+        .filter(|c| {
+            !matches!(c, '\'' | '’' | '=' | '"' | '\u{feff}' | '\u{61c}')
+                && !matches!(c, '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
         .map(|c| match c {
             '−' | '﹣' | '－' | '–' => '-',
             '＋' => '+',
-            _ => c.to_ascii_uppercase(),
+            c if c.is_whitespace() => ' ',
+            c => c,
         })
+        .flat_map(char::to_uppercase)
         .collect();
-    let mut direction = debit;
-    for (suffix, negative) in [("CR", false), ("DR", true), ("DB", true), ("C", false), ("D", true)] {
-        if let Some(value) = s.strip_suffix(suffix)
-            && value.as_bytes().last().is_some_and(|c| c.is_ascii_digit() || matches!(c, b')' | b'-' | b'+'))
-        {
-            if direction.is_some_and(|d| d != negative) {
-                return None;
-            }
-            s.truncate(value.len());
-            direction = Some(negative);
-            break;
+    let (point, group) = if decimal_comma { (',', '.') } else { ('.', ',') };
+    let (mut start, mut end) = (s.find(|c: char| c.is_ascii_digit())?, s.rfind(|c: char| c.is_ascii_digit())? + 1);
+    if s[..start].ends_with([point, group]) {
+        // The full stop of an abbreviation (`Dr.500.00`), or the number's own (`.50`).
+        if !s[..start - 1].ends_with(char::is_alphabetic) {
+            start -= 1;
+        } else if !s[start..end].contains(point) {
+            return None; // `Rs.500` is 500 or 0.500
         }
     }
-    s.retain(|c| c.is_ascii_digit() || matches!(c, '.' | ',' | '-' | '(' | ')' | '+'));
+    if s[end..].starts_with([point, group]) {
+        end += 1;
+    }
+    let sign = |c: char| matches!(c, '-' | '+' | '(' | ')');
+    let mut direction = debit;
+    for word in s[..start].split(sign).chain(s[end..].split(sign)).flat_map(str::split_whitespace) {
+        if let Some(d) = mark(word).ok()? {
+            if direction.is_some_and(|known| known != d) {
+                return None;
+            }
+            direction = Some(d);
+        }
+    }
+    let signs = |part: &str| part.chars().filter(|c| sign(*c)).collect::<String>();
+    let s = format!("{}{}{}", signs(&s[..start]), s[start..end].replace(' ', ""), signs(&s[end..]));
     let (digits, sign) = if let Some(n) = s.strip_prefix('(').and_then(|n| n.strip_suffix(')')) {
         (n, Some(true))
     } else if let Some(n) = s.strip_prefix('-').or_else(|| s.strip_suffix('-')) {
@@ -180,14 +284,12 @@ fn signed_amount(raw: &str, decimal_comma: bool, debit: Option<bool>) -> Option<
     } else {
         (s.as_str(), None)
     };
-    if digits.contains(['+', '-', '(', ')']) || sign.zip(direction).is_some_and(|(a, b)| a != b) {
+    if !digits.chars().all(|c| c.is_ascii_digit() || matches!(c, '.' | ','))
+        || sign.zip(direction).is_some_and(|(a, b)| a != b)
+    {
         return None;
     }
-    let s = if decimal_comma { plain(digits, ',', '.')? } else { plain(digits, '.', ',')? };
-    if s.is_empty() {
-        return None;
-    }
-    let d = bounded(s.parse().ok()?)?;
+    let d = bounded(plain(digits, point, group)?.parse().ok()?)?;
     Some(if sign.or(direction) == Some(true) { -d } else { d })
 }
 
@@ -400,7 +502,11 @@ pub fn remembered(text: &str, mut m: CsvMapping) -> CsvMapping {
     m
 }
 
-fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
+/// Headers of a column naming the account a row belongs to, in a file of several.
+const OWN_ACCOUNT: [&str; 7] =
+    ["account", "account number", "account no", "own account", "my account", "رقم الحساب", "الحساب"];
+
+fn csv(text: &str, mapping: Option<CsvMapping>) -> Result<Parsed, String> {
     let rows = rows(text);
     let mut out = Parsed { format: "csv", ..Default::default() };
     out.sample = rows.iter().take(12).cloned().collect();
@@ -411,7 +517,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
     };
     let Some(mut m) = mapping.or_else(detected) else {
         out.errors.push((0, "mapping_required".into()));
-        return out;
+        return Ok(out);
     };
     out.headers = rows.get(m.header_row).cloned().unwrap_or_default();
     let mut columns = std::collections::HashSet::new();
@@ -422,7 +528,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
         .all(|i| columns.insert(i));
     if !unique || m.date.is_none() || m.amount.is_some() == (m.debit.is_some() || m.credit.is_some()) {
         out.errors.push((0, "mapping_required".into()));
-        return out;
+        return Ok(out);
     }
     let body = || rows.iter().enumerate().skip(m.header_row.saturating_add(1));
     let format = match m.date_format.as_str() {
@@ -431,6 +537,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
         "ymd" => "ymd",
         _ => guess_date_format(body().filter_map(|(_, r)| cell(r, m.date))),
     };
+    let mut kept: Vec<&[String]> = Vec::new();
     for (i, row) in body() {
         let Some(raw_date) = cell(row, m.date) else { continue }; // blank or footer rows
         let Some(d) = date(raw_date, format) else {
@@ -451,6 +558,7 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             continue;
         };
         let description = m.description.iter().filter_map(|c| cell(row, Some(*c))).collect::<Vec<_>>().join(" ");
+        kept.push(row);
         out.lines.push(Line {
             date: d,
             amount: value,
@@ -460,11 +568,24 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
             balance: num(m.balance).flatten(),
             batch_identity: None,
             fitid: None,
+            corrects: None,
         });
+    }
+    // Filled on every line imported: the file's own accounts, not those of the other parties (empty for a bank fee).
+    let own = (0..out.headers.len()).filter(|i| !columns.contains(i)).find(|i| {
+        let words = out.headers[*i].to_lowercase();
+        let words: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+        OWN_ACCOUNT.contains(&words.join(" ").as_str())
+    });
+    if let Some(own) = own {
+        let accounts: Vec<String> = kept.iter().filter_map(|r| cell(r, Some(own))).map(str::to_string).collect();
+        if accounts.len() == kept.len() {
+            one_account(accounts.into_iter())?;
+        }
     }
     m.date_format = format.into();
     out.mapping = Some(m);
-    out
+    Ok(out)
 }
 
 // ---------------------------------------------------------------------------
@@ -473,8 +594,8 @@ fn csv(text: &str, mapping: Option<CsvMapping>) -> Parsed {
 
 fn header(slot: &mut Option<String>, value: Option<String>) -> Result<(), String> {
     if let Some(value) = value {
-        if slot.as_ref().is_some_and(|s| !s.eq_ignore_ascii_case(&value)) {
-            return Err("mixed_statement".into());
+        if let Some(other) = slot.as_ref().filter(|s| !s.eq_ignore_ascii_case(&value)) {
+            return Err(mixed(&[other.clone(), value]));
         }
         *slot = Some(value);
     }
@@ -502,11 +623,17 @@ fn mt940(text: &str) -> Result<Parsed, String> {
             }
         }
     }
+    out.account = one_account(fields.iter().filter(|(tag, _)| tag == "25").map(|(_, v)| v.trim().to_string()))?;
     let mut balance: Option<Decimal> = None;
+    // Whether an `:86:` is about the last line read: not after a line that could not be read, nor after the closing
+    // balance, where it is about the statement.
+    let mut open = false;
     for (n, (tag, value)) in fields.iter().enumerate() {
         match tag.as_str() {
-            "25" => header(&mut out.account, Some(value.trim().to_string()))?,
-            "62F" | "62M" => header(&mut out.currency, value.trim().get(7..10).map(str::to_string))?,
+            "62F" | "62M" => {
+                open = false;
+                header(&mut out.currency, value.trim().get(7..10).map(str::to_string))?;
+            }
             "60F" | "60M" => {
                 // C/D mark, YYMMDD, currency, amount
                 let v = value.trim();
@@ -521,13 +648,17 @@ fn mt940(text: &str) -> Result<Parsed, String> {
                         l.balance = Some(*b);
                     }
                     out.lines.push(l);
+                    open = true;
                 }
-                None => out.errors.push((n, format!(":61: {}", value.lines().next().unwrap_or("")))),
+                None => {
+                    out.errors.push((n, format!(":61: {}", value.lines().next().unwrap_or(""))));
+                    (open, balance) = (false, None); // its amount is not in the running balance either
+                }
             },
             "86" => {
                 // Each :86: goes in front of the line's description: past what an import keeps (1000 characters)
                 // more only costs time, quadratic in a file of many :86: fields.
-                if let Some(last) = out.lines.last_mut().filter(|l| l.description.len() < 4000) {
+                if let Some(last) = out.lines.last_mut().filter(|l| open && l.description.len() < 4000) {
                     // Structured :86: uses ?NN subfield markers; keep the words.
                     let mut text = String::new();
                     let mut chars = value.chars().peekable();
@@ -604,6 +735,7 @@ fn mt940_line(value: &str) -> Option<Line> {
         balance: None,
         batch_identity: None,
         fitid: None,
+        corrects: None,
     })
 }
 
@@ -641,25 +773,25 @@ fn remittance(tx: Node<'_, '_>) -> String {
 fn camt053(text: &str) -> Result<Parsed, String> {
     let doc = crate::validate::xml(text).map_err(|e| format!("XML: {e}"))?;
     let mut out = Parsed { format: "camt053", ..Default::default() };
-    for (index, stmt) in doc.descendants().filter(|n| n.tag_name().name() == "Stmt").enumerate() {
-        let account = text_at(stmt, &["Acct", "Id", "IBAN"]).or_else(|| text_at(stmt, &["Acct", "Id", "Othr", "Id"]));
-        let account = account.as_deref().map(crate::validate::compact_upper);
-        // Every entry is booked into one destination account. A later statement must not
-        // change the identity or denomination of earlier entries.
-        if index > 0 && (account.is_none() || out.account != account) {
-            return Err("mixed_statement".into());
-        }
-        out.account = account;
+    let statements: Vec<_> = doc.descendants().filter(|n| n.tag_name().name() == "Stmt").collect();
+    let account = |stmt: &Node<'_, '_>| {
+        let id = text_at(*stmt, &["Acct", "Id", "IBAN"]).or_else(|| text_at(*stmt, &["Acct", "Id", "Othr", "Id"]));
+        id.as_deref().map(crate::validate::compact_upper)
+    };
+    // Every entry is booked into one destination account. A later statement must not
+    // change the identity or denomination of earlier entries.
+    out.account = one_account(statements.iter().filter_map(account))?;
+    if statements.len() > 1 && statements.iter().any(|s| account(s).is_none()) {
+        return Err(mixed(&out.account.into_iter().chain(["?".to_string()]).collect::<Vec<_>>()));
+    }
+    for stmt in statements {
         let currency = text_at(stmt, &["Acct", "Ccy"]);
         let amounts = stmt
             .children()
             .filter(|n| matches!(n.tag_name().name(), "Bal" | "Ntry"))
             .filter_map(|n| path(n, &["Amt"])?.attribute("Ccy"));
         for code in currency.as_deref().into_iter().chain(amounts) {
-            if out.currency.as_deref().is_some_and(|c| !c.eq_ignore_ascii_case(code)) {
-                return Err("mixed_statement".into());
-            }
-            out.currency = Some(code.to_ascii_uppercase());
+            header(&mut out.currency, Some(code.to_ascii_uppercase()))?;
         }
         let mut balance: Option<Decimal> = None;
         for bal in stmt.children().filter(|n| n.tag_name().name() == "Bal") {
@@ -680,6 +812,7 @@ fn camt053(text: &str) -> Result<Parsed, String> {
                 .and_then(|d| date(&d, "ymd"));
             let (Some(value), Some(day)) = (value, day) else {
                 out.errors.push((n + 1, "entry".into()));
+                balance = None; // its amount is not in the running balance either
                 continue;
             };
             let value = if credit { value } else { -value };
@@ -733,6 +866,7 @@ fn camt053(text: &str) -> Result<Parsed, String> {
                 balance,
                 batch_identity,
                 fitid: None,
+                corrects: None,
             });
         }
     }
@@ -760,9 +894,12 @@ fn ofx_field(block: &str, tag: &str) -> Option<String> {
 fn ofx(text: &str) -> Result<Parsed, String> {
     let mut out = Parsed { format: "ofx", ..Default::default() };
     // Only the account in a statement header identifies its owner. Transfers may also name a destination.
-    for block in text.split("<STMTRS>").flat_map(|s| s.split("<CCSTMTRS>")) {
-        let head = block.split("<STMTTRN>").next().unwrap_or_default();
-        header(&mut out.account, ofx_field(head, "ACCTID"))?;
+    let heads = || {
+        let blocks = text.split("<STMTRS>").flat_map(|s| s.split("<CCSTMTRS>"));
+        blocks.map(|b| b.split("<STMTTRN>").next().unwrap_or_default())
+    };
+    out.account = one_account(heads().filter_map(|h| ofx_field(h, "ACCTID")))?;
+    for head in heads() {
         header(&mut out.currency, ofx_field(head, "CURDEF"))?;
     }
     for (n, block) in text.split("<STMTTRN>").skip(1).enumerate() {
@@ -771,13 +908,21 @@ fn ofx(text: &str) -> Result<Parsed, String> {
         // YYYYMMDD, then an optional time and zone.
         let day = ofx_field(block, "DTPOSTED")
             .and_then(|d| ymd(d.get(..4)?.parse().ok()?, d.get(4..6)?.parse().ok()?, d.get(6..8)?.parse().ok()?));
-        let (Some(value), Some(day)) = (value, day) else {
+        // The bank corrects a line it sent before (OFX "Correcting transactions").
+        let corrects = match (ofx_field(block, "CORRECTFITID"), ofx_field(block, "CORRECTACTION").as_deref()) {
+            (None, None) => Some(None),
+            (Some(id), Some("REPLACE")) => Some(Some((id, false))),
+            (Some(id), Some("DELETE")) => Some(Some((id, true))),
+            _ => None,
+        };
+        let fitid = ofx_field(block, "FITID");
+        let corrects = corrects.filter(|c| c.is_none() || fitid.is_some()); // known by its own id when repeated
+        let (Some(value), Some(day), Some(corrects)) = (value, day, corrects) else {
             out.errors.push((n + 1, "transaction".into()));
             continue;
         };
         let (name, memo) = (ofx_field(block, "NAME"), ofx_field(block, "MEMO"));
         let description = [name.clone(), memo].into_iter().flatten().collect::<Vec<_>>().join(" ");
-        let fitid = ofx_field(block, "FITID");
         let reference = ofx_field(block, "REFNUM").or_else(|| ofx_field(block, "CHECKNUM")).or_else(|| fitid.clone());
         out.lines.push(Line {
             date: day,
@@ -788,31 +933,48 @@ fn ofx(text: &str) -> Result<Parsed, String> {
             balance: None,
             batch_identity: None,
             fitid,
+            corrects,
         });
     }
     Ok(out)
 }
 
 /// Quicken Interchange Format: records of `D` date, `T` amount, `P` payee, `M` memo, `N` number, ended by `^`.
-/// Dates are numeric (`12/01/2026`, `12/1'26`): day first unless the file proves otherwise, as for CSV.
-fn qif(text: &str) -> Parsed {
+/// Dates are numeric (`12/01/2026`, `12/1'26`): day first unless the file proves otherwise, as for CSV. An `!Account`
+/// block names the account of the records after it (between `!Option:AutoSwitch` and the next `!Type`, a list of them).
+fn qif(text: &str) -> Result<Parsed, String> {
     let mut out = Parsed { format: "qif", ..Default::default() };
     let mut records: Vec<Vec<(char, String)>> = Vec::new();
-    let (mut current, mut skipping) = (Vec::new(), false);
+    let (mut current, mut skipping, mut listing) = (Vec::new(), false, false);
+    // The accounts holding transactions: by name, else by their type.
+    let (mut name, mut kind, mut accounts) = (None, String::new(), Vec::new());
     for raw in text.lines() {
         let line = raw.trim_end();
         if let Some(header) = line.strip_prefix('!') {
             skipping = header.starts_with("Account") || header.starts_with("Option"); // not transactions
+            if header.starts_with("Option:AutoSwitch") || header.starts_with("Clear:AutoSwitch") {
+                (listing, name) = (header.starts_with("Option"), None);
+            }
+            if let Some(t) = header.strip_prefix("Type:") {
+                kind = t.trim().to_string();
+            }
             continue;
         }
         let mut chars = line.chars();
         match chars.next() {
-            Some('^') if skipping => skipping = false,
-            Some('^') => records.push(std::mem::take(&mut current)),
+            Some('^') if skipping => skipping = listing,
+            Some('^') => {
+                if matches!(kind.as_str(), "" | "Bank" | "CCard" | "Cash" | "Oth A" | "Oth L" | "Invst") {
+                    accounts.push(name.clone().unwrap_or_else(|| kind.clone()));
+                }
+                records.push(std::mem::take(&mut current));
+            }
+            Some('N') if skipping => name = Some(chars.as_str().trim().to_string()),
             Some(code) if !skipping => current.push((code, chars.as_str().trim().to_string())),
             _ => {}
         }
     }
+    one_account(accounts.into_iter())?;
     let field = |r: &[(char, String)], c: char| {
         r.iter().find(|(k, _)| *k == c).map(|(_, v)| v.clone()).filter(|v| !v.is_empty())
     };
@@ -837,9 +999,10 @@ fn qif(text: &str) -> Parsed {
             balance: None,
             batch_identity: None,
             fitid: None,
+            corrects: None,
         });
     }
-    out
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1166,5 +1329,109 @@ mod tests {
         let p = parse(text, detect(text), None).unwrap();
         let amounts: Vec<Decimal> = p.lines.iter().map(|l| l.amount).collect();
         assert_eq!(amounts, vec![d("5000.00"), d("-70.00")], "a returned payment comes back in");
+    }
+    /// Letters that say debit or credit count before the number as after it, in the languages of the banks' files; one
+    /// nobody knows is no amount.
+    #[test]
+    fn direction_marks_stand_on_either_side() {
+        for raw in [
+            "DR 500.00",
+            "Dr. 500.00",
+            "Dr.500.00",
+            "500.00 Dr.",
+            "D 500.00",
+            "DEBIT 500.00",
+            "AED DR 500.00",
+            "DR AED 500.00",
+            "DR -500.00",
+            "(500.00) DR",
+            "مدين 500.00",
+            "٥٠٠٫٠٠ مدين",
+            "500.00 S",
+            "Soll 500.00",
+            "débit 500.00",
+            "借 500.00",
+        ] {
+            assert_eq!(amount(raw, false), Some(d("-500")), "{raw}");
+        }
+        for raw in [
+            "CR 500.00",
+            "500.00 CR",
+            "500.00 H",
+            "دائن 500.00",
+            "500.00 د.إ",
+            "$500.00",
+            "S$500.00",
+            "Dhs. 500.00",
+            "500.00",
+        ] {
+            assert_eq!(amount(raw, false), Some(d("500")), "{raw}");
+        }
+        for raw in [
+            "CR -500.00",
+            "DR 500.00 CR",
+            "+500 DR",
+            "XX 500.00",
+            "500.00 XX",
+            "500/-",
+            "12AB34",
+            "Rs.500",
+            "REV 500.00",
+        ] {
+            assert_eq!(amount(raw, false), None, "{raw}");
+        }
+        assert_eq!((amount("AED .50", false), amount("1 234,50 DR", true)), (Some(d("0.50")), Some(d("-1234.50"))));
+        let p =
+            parse("Date,Description,Amount\n2026-12-01,Rent,DR 500.00\n2026-12-02,Sale,?? 10\n", "csv", None).unwrap();
+        assert_eq!((p.lines[0].amount, p.lines.len(), p.errors.len()), (d("-500"), 1, 1));
+    }
+
+    #[test]
+    fn a_file_of_several_accounts_is_refused_with_their_names() {
+        let qif = "!Account\nNMain\nTBank\n^\n!Type:Bank\nD20/12/2026\nT100\n^\n\
+                   !Account\nNReserve\nTBank\n^\n!Type:Bank\nD20/12/2026\nT-40\n^\n";
+        assert_eq!(parse(qif, "qif", None).unwrap_err(), "mixed_statement: Main, Reserve");
+        // A list of the accounts of the program, and the transactions of one of them.
+        let listed = "!Option:AutoSwitch\n!Account\nNMain\nTBank\n^\nNReserve\nTBank\n^\n!Clear:AutoSwitch\n\
+                      !Account\nNMain\nTBank\n^\n!Type:Bank\nD20/12/2026\nT100\n^\n";
+        let p = parse(listed, "qif", None).unwrap();
+        assert_eq!((p.lines.len(), p.lines[0].amount, p.errors.len()), (1, d("100"), 0));
+        let csv = |second: &str| {
+            format!("Account Number,Date,Description,Amount\n1001,20/12/2026,Sale,100\n{second},20/12/2026,Fee,-40\n")
+        };
+        assert_eq!(parse(&csv("1002"), "csv", None).unwrap_err(), "mixed_statement: 1001, 1002");
+        assert_eq!(parse(&csv("1001"), "csv", None).unwrap().lines.len(), 2);
+        assert_eq!(parse(&csv(""), "csv", None).unwrap().lines.len(), 2, "the other parties' accounts, a fee has none");
+        let ofx = "<OFX><STMTRS><ACCTID>A1<STMTRS><ACCTID>B2<CCSTMTRS><ACCTID>C3";
+        assert_eq!(parse(ofx, "ofx", None).unwrap_err(), "mixed_statement: A1, B2, C3");
+    }
+
+    #[test]
+    fn a_failed_mt940_line_takes_its_details_with_it() {
+        let text = ":20:X\n:60F:C261219AED0,\n:61:261220C500,00NTRFNONREF\n:61:261332C700,00NTRFNONREF\n:86:INV-204\n\
+                    :61:261221C10,00NTRFNONREF\n:86:INV-9\n:62F:C261221AED1210,00\n:86:INV-7\n";
+        let p = parse(text, "mt940", None).unwrap();
+        let lines: Vec<(&str, Option<Decimal>)> = p.lines.iter().map(|l| (l.description.as_str(), l.balance)).collect();
+        assert_eq!(lines, [("", Some(d("500"))), ("INV-9", None)], "no balance is known past the line left out");
+        assert_eq!(p.errors.len(), 1);
+    }
+
+    #[test]
+    fn ofx_corrections_name_their_line() {
+        let line =
+            |tags: &str| format!("<OFX><STMTRS><STMTTRN><DTPOSTED>20261205<TRNAMT>-90{tags}<NAME>Shop</STMTTRN>");
+        let read = |tags: &str| parse(&line(tags), "ofx", None).unwrap();
+        let p = read("<FITID>B<CORRECTFITID>A<CORRECTACTION>REPLACE");
+        assert_eq!(p.lines[0].corrects, Some(("A".to_string(), false)));
+        assert_eq!(
+            read("<FITID>B<CORRECTFITID>A<CORRECTACTION>DELETE").lines[0].corrects,
+            Some(("A".to_string(), true))
+        );
+        assert_eq!(read("<FITID>B").lines[0].corrects, None);
+        for tags in
+            ["<FITID>B<CORRECTFITID>A", "<CORRECTFITID>A<CORRECTACTION>REPLACE", "<FITID>B<CORRECTACTION>DELETE"]
+        {
+            assert_eq!((read(tags).lines.len(), read(tags).errors.len()), (0, 1), "{tags}");
+        }
     }
 }

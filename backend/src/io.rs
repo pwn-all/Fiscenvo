@@ -267,7 +267,7 @@ async fn export_csv(
                     &extra,
                 ),
                 rows.into_iter().map(|s| {
-                    let t = s.doc.totals();
+                    let t = s.totals_by(crate::invoices::today()); // as the list shows it
                     let customer = s
                         .doc
                         .customer

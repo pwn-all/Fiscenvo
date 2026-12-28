@@ -1250,6 +1250,8 @@ export type CloseChecklist = {
 	tasks: CloseTask[];
 	ready: boolean;
 	signed: { by: string; at: string; override_reason: string | null } | null;
+	/** Sign-offs that ended when the books were reopened, oldest first. */
+	signed_before: { by: string; at: string | null; override_reason: string | null }[];
 	/** The version shown, sent back with every change (`409 close_changed`); none before the first save. */
 	updated_at: string | null;
 };

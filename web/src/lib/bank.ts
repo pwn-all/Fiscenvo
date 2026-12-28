@@ -131,6 +131,8 @@ export type PreviewLine = {
 	counterparty?: string | null;
 	balance?: string | null;
 	duplicate: boolean;
+	/** What an OFX correction does to the line it names. */
+	correction?: 'replace' | 'delete' | null;
 };
 export type BankPreview = {
 	format: 'csv' | 'mt940' | 'camt053';
@@ -142,10 +144,12 @@ export type BankPreview = {
 	lines: PreviewLine[];
 	new: number;
 	duplicates: number;
+	corrections: number;
 };
 export type ImportResult = {
 	import_id: string | null;
 	imported: number;
+	corrected: number;
 	duplicates: number;
 	automation?: { rules: number; expenses: number; invoices: number };
 };

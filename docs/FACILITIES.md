@@ -62,7 +62,8 @@ Every facility may name its **bank account** (`account_id`, a dirham account: it
     instalment while the rate moves splits it otherwise). Without it the match is refused (`422 links: interest_required`). The app never guesses: a
     guess would expense principal or capitalise interest, and principal repaid is not interest expenditure
     (IFRS 9 3.3.1; Decree-Law 47/2022 Art. 30). The rest of the line is principal, at most what is outstanding
-    (`exceeds_balance`; `out_of_range` for an interest below 0 or above the line, `facility_part` on anything but an
+    on the line's day, money drawn later not counted
+    (`exceeds_balance`; `not_drawn` before the first drawdown; `out_of_range` for an interest below 0 or above the line, `facility_part` on anything but an
     instalment). The interest pays what accrued and is unpaid by the repayment's date, or by the due date of the
     instalment it pays (Dr 2620); what the bank charged beyond that is the period's interest expense (Dr 7150).
   - A repayment **repays the loan** only when the principal it leaves is AED 0.01 or less, or when it is marked as the
@@ -248,7 +249,8 @@ bank's final settlement.
    bank line matched as `release` (Dr bank, Cr 1190).
 
 The last event can be taken back (`DELETE …/events/last`) with the bill payment and the trust receipt's loan it made,
-while no bank line is matched to that loan and no closed period would change.
+while no bank line is matched to that loan and no closed period would change. The documents of a bill the credit's margin
+paid stay until that bank line is undone (`409 facility_used`).
 
 ## Guarantees
 
@@ -262,7 +264,8 @@ while no bank line is matched to that loan and no closed period would change.
   `invocation` (Dr 7900). A margin used so is not held any more (`margin_held`): a release of it is refused
   (`422 links: exceeds_margin`). Each invocation funds only the balance after margin and previous debits,
   in AED at the guarantee rate. A debit beyond the unpaid claims on its date returns
-  `422 links: exceeds_invocation`. Undo dependent bank lines before removing a claim (`409 facility_used`).
+  `422 links: exceeds_invocation`. Only an issued guarantee is invoked: a letter of credit or a guarantee received answers
+  `422 links: facility_part`. Undo dependent bank lines before removing a claim (`409 facility_used`).
 - **Received** from a supplier or subcontractor: a memo with its claim expiry (a contingent asset in the report, IAS
   37.89); **claimed** when called; it never posts (the money received is booked from its bank line).
 

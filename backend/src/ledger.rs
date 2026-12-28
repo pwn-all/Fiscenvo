@@ -5247,6 +5247,9 @@ async fn set_closed_until(
         .bind(until)
         .execute(&mut *db)
         .await?;
+    if reopens {
+        crate::closing::end_sign_offs(&mut *db, ctx, until).await?;
+    }
     let after = json!({ "books_closed_until": until.map(|d| d.to_string()), "reason": reason.map(str::trim) });
     let before = json!({ "books_closed_until": before.map(|d| d.to_string()) });
     crate::revisions::record(db, ctx, "ledger_settings", ctx.id, Some(&before), &after).await?;
@@ -5361,6 +5364,9 @@ async fn put_settings(
         return Err(AppError::field("basis", "cash_basis_over_limit"));
     }
     let mut tx = if close.is_some() { ctx.begin_exclusive(&st.db).await? } else { ctx.begin(&st.db).await? };
+    if let Some(Some(until)) = close {
+        crate::closing::ensure_not_signed_before(&mut tx, &ctx, until).await?;
+    }
     let closed = change_settings(&st, &ctx, &mut tx, close, &body).await?;
     let adjusting = match body.adjusting_entries_only {
         Some(on) => set_adjusting_only(&mut tx, &ctx, on).await?,
@@ -5385,8 +5391,8 @@ async fn put_settings(
         if let (Some(until), "ledger.books_closed") = (until, action) {
             let before = details["from"].as_str().and_then(v::parse_date);
             let fresh = ctx.refreshed(&st.db).await?;
-            crate::return_file::archive_books_or_log(&st, &fresh, crate::closing::closed_from(before, until), until)
-                .await;
+            let from = crate::closing::closed_from(before, until, year_end_month(&st, &ctx).await?);
+            crate::return_file::archive_books_or_log(&st, &fresh, from, until).await;
         }
     }
     get_settings(State(st), ctx).await

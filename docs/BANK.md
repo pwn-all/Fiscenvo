@@ -8,19 +8,19 @@ can also arrive by themselves as bank feeds ([BANK-CONNECTORS.md](BANK-CONNECTOR
 
 | Format | Notes |
 | ------ | ----- |
-| CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or directional debit and/or credit columns (each column has one role), balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names such as `01-OCT-2026`, ISO dates with or without a time, `(12.00)`, `12.00-` and `12.00 DR/CR` are understood. A decimal comma (`1.234,56`, `15,00`) is detected when the amounts can only be read that way; an amount that contradicts the decimal sign in use is a row error, never read without its separator. Thousands may be grouped in India's way (`1,00,000.00`). A Unicode minus or `-100 DR` denotes a debit. Contradictory signs such as `-100 CR` flag a row error. Preview settings are remembered per account only for identical column headers in the same order; the remembered date order and decimal sign give way to what a file itself proves. A changed layout or an older mapping without a header fingerprint triggers fresh detection. Map unrecognised columns manually. |
-| MT940 | Separate files per account and currency. `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. |
+| CSV | Any bank layout. The delimiter (`,` `;` tab `|`), the header row (preamble lines before it are skipped) and the columns are detected from their names: date, description (several columns can be joined), a signed amount or directional debit and/or credit columns (each column has one role), balance, reference, counterparty. Day-first dates unless the file proves otherwise; month names such as `01-OCT-2026`, ISO dates with or without a time, `(12.00)`, `12.00-`, `12.00 DR/CR` and `DR/CR 12.00` are understood, with or without the currency. The mark that says debit or credit counts before the amount as after it, in the languages of the banks' files (DR, DB, D, Debit, مدين, Soll or S; CR, C, Credit, دائن, Haben or H; and in French, Spanish, Russian and Chinese); an unknown mark is a row error. A decimal comma (`1.234,56`, `15,00`) is detected when the amounts can only be read that way; an amount that contradicts the decimal sign in use is a row error, never read without its separator. Thousands may be grouped in India's way (`1,00,000.00`). A Unicode minus or `-100 DR` denotes a debit. Contradictory signs such as `-100 CR` flag a row error. Preview settings are remembered per account only for identical column headers in the same order; the remembered date order and decimal sign give way to what a file itself proves. A changed layout or an older mapping without a header fingerprint triggers fresh detection. Map unrecognised columns manually. A column *Account*, *Account number*, *Account no* or رقم الحساب filled on every line names the account of each: with several accounts in it the file is refused (remove the column when it holds something else). |
+| MT940 | Separate files per account and currency. `:61:` lines with booking dates, `RC`/`RD` reversals and `:86:` details (structured `?NN` subfields become text); running balance from `:60F:`. A `:61:` line that cannot be read is an error with its details: they are not given to the line before, and the running balance is not known after it. An `:86:` after the closing balance is about the statement and is left out. |
 | CAMT.053 | ISO 20022 entries (any version: elements are read by local name): booking date, credit/debit (a reversal, `RvslInd`, keeps the direction `CdtDbtInd` gives: a returned payment is money in), end-to-end reference, remittance text, counterparty; running balance from `OPBD`. Statements in one file must name the same account and currency. An aggregate entry stays one movement (`aggregate: true`) with the bank entry reference and transaction details for manual allocation. Rules and automatic matching skip it. |
-| OFX | Separate files per account and currency. FITID identifies repeat imports within one account regardless of the displayed reference. An identical line imported without a stored ID still counts as a duplicate: the same movement imported before from the bank's CSV (same date, amount and text; the ID shown for want of a reference is left aside). A CSV of days already imported as OFX adds its lines again, so keep to one format for an account. OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. |
-| QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks are skipped. |
+| OFX | Separate files per account and currency. FITID identifies repeat imports within one account regardless of the displayed reference. An identical line imported without a stored ID still counts as a duplicate: the same movement imported before from the bank's CSV (same date, amount and text; the ID shown for want of a reference is left aside). A CSV of days already imported as OFX adds its lines again, so keep to one format for an account. OFX 1.x (SGML, elements without closing tags) and 2.x (XML), bank (`STMTRS`) and credit card (`CCSTMTRS`) statements: `DTPOSTED`, signed `TRNAMT` (on a card a purchase is negative, a payment positive), `NAME` and `MEMO`, the reference from `REFNUM`, `CHECKNUM` or `FITID`; the account (`ACCTID`) and currency (`CURDEF`) for the warnings. [Corrections](#corrections-in-ofx-files) (`CORRECTFITID`) change the line they name. |
+| QIF | `!Type:Bank` / `!Type:CCard` records: `D` date (day first unless a date proves otherwise; `12/1'26` style years too), `T` or `U` amount, `P` payee, `M` memo, `N` number; `!Account` blocks name the account of the records after them: a file with records of several is refused. |
 
 A text file is read as UTF-8 or UTF-16, else the Windows encoding of Arabic (1256) or Western (1252) Excel, whichever gives whole words; if the
 preview does not show the descriptions as you know them, save the file as UTF-8 and pick it again.
 
 Changing any CSV option clears the parsed rows. Choose **Update preview** and check the amounts before importing.
 The preview shows what will be imported, flags lines that are already in the account and warns when
-the file names another IBAN or currency. CAMT files containing different accounts or currencies are rejected
-at preview and import (`422 content: mixed_statement`). A PDF, an Excel workbook, a picture or another file that is no text
+the file names another IBAN or currency. A file of any format holding several accounts, or several currencies, is refused
+at preview and import, before anything is imported, with their names (`422 content: mixed_statement`, `mixed: "Main, Reserve"`). A PDF, an Excel workbook, a picture or another file that is no text
 is refused (`422 content: not_a_statement`). A CAMT currency must match the selected account
 (`422 content: other_currency`). Duplicates are detected with a hash of date, amount,
 description, reference and the occurrence number of identical lines in the file, salted with a secret
@@ -36,6 +36,21 @@ history) is **voided and kept** with that history, for record keeping ([API.md](
 it leaves the lists, balances and matching, and importing the statement again adds it as a new line. The
 audit entry `bank.import_undone` lists the kept lines' ids (`kept`), whose history stays readable at
 `/history/bank_transactions/:id`.
+
+### Corrections in OFX files
+
+A bank corrects a line it sent before with a new one that names it (`CORRECTFITID`) and says `CORRECTACTION`:
+
+- `REPLACE`: the line takes the new date, amount and text; `DELETE`: it leaves the account (voided, kept with its history).
+  The line's earlier version stays in its history. The preview marks these lines (`correction`), and the result counts
+  them (`corrected`). A correction may name a line of its own file.
+- Each counts once: the same file again changes nothing, nor does the original line or the replacement sent again.
+- The line must not be reconciled: a matched or categorised one refuses the file with that line (`409
+  correction_reconciled`), before anything is imported. Undo it and import the file again. A replacement of a line the
+  account does not have is refused too (`409 correction_unknown`): import the statement with the line first. A day
+  under a signed-off reconciliation stays as signed (`409 reconciliation_locked`).
+- Undoing an import takes its lines out as the bank last had them; importing its file again needs the correction's file
+  again too.
 
 ## Balances and totals
 
@@ -72,6 +87,9 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   alone, with its amount in its own currency (`{ kind: "invoice", id, amount: "1000" }`; `422 links:
   amount_required` without it): the line's AED makes the payment's rate, and the difference from the invoice's rate is
   a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)).
+  A match follows the rules of a payment entered by hand on the line's day: not before the supply (`422 date:
+  advance_required`), nor before the write-off of a bad debt it would recover (`before_write_off`); money for a debt written
+  off brings it back. A [cash float](#cash-floats-and-entries-by-hand) receives in cash (means 10).
 - **Matched to recorded payments** (`payment`, see [Recorded receipts](#recorded-receipts)).
 - **Money back on a supplier credit note** (money in, `{ kind: "expense", id: <credit note> }`): a supplier's refund of
   an open credit note (a supplier credit note with a due date) is suggested when it is exactly what is left of it, with
@@ -250,6 +268,10 @@ journal, or comes as a top-up.
   a float's code; `422 paid_account: invalid` otherwise). Its payment leaves the float's code, in cash (the AED 100,000
   cash limit of input tax counts it, MD 256/2026 Art. 4(1)); it is never suggested for a bank line, nor matched to one
   of another account (`422 links: paid_from_cash`).
+- **Matched to a float**: what a float's entry pays or receives is cash. A purchase typed as paid otherwise becomes paid in
+  cash from the float when it is matched, with the cash limit of its input tax (a purchase of 120,000 + 6,000 recovers
+  nothing), as if it had been entered on the float; its return must be open (`409 period_locked`). A bill's payment and an
+  invoice's receipt are recorded in cash. Undoing the match puts the purchase back. A cheque never clears into a float.
 - **Cash count** (`POST /accounts/:id/count { date, counted }`, floats only): the books' balance on the date against
   what was counted; a difference is posted over or short to 7350 Cash over and short by an entry on the float (1,480
   counted against 1,500 in the books posts 20 short). Counting again posts nothing more.
@@ -351,7 +373,9 @@ cutover (`422 links: before_cutover`).
   line's account / Cr 1170 on the line's date. A cheque received into 1170 on 5 March and deposited on 8 March: 1170
   holds it from the 5th to the 8th, then nets to zero.
 - **Moved.** A payment typed as a bank payment moves to the line's account and date (its old and new dates must be
-  open, `409 period_locked`).
+  open, `409 period_locked`). It cannot move before the supply (`422 date: advance_required`) nor before a write-off of the
+  invoice it recovers (`before_write_off`): the debt would be paid before it was written off and the VAT relief stay. The
+  line then stays to reconcile, also by automation.
 - **Once.** A payment a line already reconciled (or recorded) cannot be reconciled by another (`409
   already_reconciled`; two lines at once: one of them). Undoing the line puts each payment back where it was.
   To delete a reconciled transfer, undo its bank match first (`409 payment_linked`).
@@ -401,7 +425,9 @@ guarantee pays.
   of the cheque on each document: the receipt and its return both stay on the invoice and on the customer's statement,
   so earlier periods do not move. If an excess card payment has already been refunded, the returned cheque
   reopens the balance after that refund. A replacement records a new cheque for the same party, amount and documents, linked
-  both ways (`replaces`, `replaced_by`). A cheque a bank line cleared is paid: it no longer bounces; one only marked
+  both ways (`replaces`, `replaced_by`). It is received or handed over on or after the day the first one came back
+  (`422 date: before_bounce`), and is another paper: one like a cheque still open is questioned (`409 duplicate`;
+  `allow_duplicate: true` records it). A cheque a bank line cleared is paid: it no longer bounces; one only marked
   cleared by hand still can (the bounce takes the marking back, from the day it was made).
 - **Partly paid.** When the account holds less, the bank may pay what it holds (Art. 648(2)): `partial { amount }`
   returns the rest to the documents and keeps the paid part waiting for its bank line. After clearing, record
@@ -637,8 +663,8 @@ All under `/api/companies/:cid/bank`.
 | POST / PUT | `/accounts[/:id]` | `{ name, kind?: "bank" \| "card" \| "clearing", bank?, iban?, bic?, currency?, exchange_rate?, opening_balance?, opening_date?, provider?, fee_vat?, fee_tax_invoice? }` (`kind` only when adding: `422 kind: locked` later). `clearing` (owner or admin): `provider` (`stripe`, `pos`, `plugin:<install>`; one account each, `422 provider: taken`; fixed, `422 provider: locked`), `fee_vat` (`reverse_charge` default for Stripe, `standard`), `opening_date` required (the switch date) | `Account` (with `kind`, `bic`, `provider`, `fee_vat`, `fee_tax_invoice`) |
 | DELETE | `/accounts/:id` | – | `204` (admin; 409 `reconciled` \| `lines_kept`: archive it instead, also while ledger entries, journal requests, payments or reconciliation statements are recorded against it; 409 `payment_batches` while a supplier payment batch pays from it) |
 | POST | `/accounts/:id/archive` | `{ archived }` | `Account` (admin) |
-| POST | `/accounts/:id/preview` | `{ content, format?, mapping?, expected_currency? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` |
-| POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, duplicates, automation }`. Send the reviewed currency on both requests. A currency change invalidates the import (`409 account_changed`). Saving the mapping and lines is atomic. |
+| POST | `/accounts/:id/preview` | `{ content, format?, mapping?, expected_currency? }` | format, mapping, headers, sample rows, warnings, lines with `duplicate` and `correction` (`replace`, `delete`), counts `new`, `duplicates`, `corrections`; `422 content: mixed_statement` with `mixed`; `409 correction_reconciled \| correction_unknown` |
+| POST | `/accounts/:id/import` | same + `filename?` | `{ import_id, imported, corrected, duplicates, automation }` (`import_id` null without new lines). Send the reviewed currency on both requests. A currency change invalidates the import (`409 account_changed`). Saving the mapping and lines is atomic. |
 | GET / DELETE | `/imports[/:id]` | – | batches (`reconciled` count) / undo |
 | GET | `/transactions?account_id&status&q&line&limit&offset` | – | `{ total, items }`, newest first. Search text, counterparty, reference and amount before paging (zero-based offset, default limit 1,000, maximum 5,000). `line` looks up one UUID including archived accounts. `provisional: true` on a line from the bank's notification that its statement has not brought yet; `booked_on`: the bank's booking day of a line reconciled on its notified day, which a reset moves it to ([BANK-CONNECTORS.md](BANK-CONNECTORS.md#bank-notifications)) |
 | GET | `/transactions/:id/suggestions` | – | ranked candidates |
@@ -675,7 +701,7 @@ The cheque register and cheque books ([API.md](API.md#cheques)):
 | POST | `/cheques/schedule` | the same with `count` (2–60) and `every_months` (1–12), one link at most | `201` `Cheque[]` |
 | GET / PUT | `/cheques/:id` | `{ number?, bank?, party?, memo?, cheque_date? }` while held or outstanding | `Cheque` |
 | POST | `/cheques/:id/{deposit,clear,bounce,partial,undo_partial,return,cancel,allocate}` | `{ date?, account_id?, reason?, amount?, links? }` | `Cheque`; `409 cheque_status \| cheque_unallocated \| period_locked`, `422 date: before_cheque_date \| before_allocation` |
-| POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id? }` | `201` the new `Cheque` |
+| POST | `/cheques/:id/replace` | `{ number?, bank?, cheque_date, date?, book_id?, allow_duplicate? }` | `201` the new `Cheque`; `422 date: before_bounce`, `409 duplicate` |
 | POST | `/cheques/print` | `{ ids, reprint_reason? }` | PDF; `409 reprint` |
 | GET / POST | `/bank/cheque-books` | `{ account_id, first, last, layout? }` | `{ items, presets }` / `201` book, `409 cheque_book_overlap` |
 | PUT | `/bank/cheque-books/:id` | `{ layout }` | book; `422 layout.<field>: out_of_range` |

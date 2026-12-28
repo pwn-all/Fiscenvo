@@ -190,6 +190,17 @@ impl Cheque {
         partials.last().copied().unwrap_or(start).max(start)
     }
 
+    /// The day it came back (bounced, returned or cancelled) since it was last held: its documents were open again then.
+    fn back_on(&self) -> Option<Date> {
+        self.data.history.iter().fold(None, |back, e| match e.status.as_str() {
+            "bounced" | "returned" | "cancelled" => back.or(v::parse_date(&e.date)),
+            "held" | "in_hand" | "issued" | "deposited" | "allocated" | "partly_paid" | "undo_partial" | "cleared" => {
+                None
+            }
+            _ => back,
+        })
+    }
+
     /// The area whose documents it settles.
     fn area(&self) -> Area {
         if self.incoming() { Area::Sales } else { Area::Purchases }
@@ -1290,10 +1301,13 @@ struct ReplaceIn {
     cheque_date: String,
     date: Option<String>,
     book_id: Option<Uuid>,
+    /// The user confirmed that a cheque like one still open is another one.
+    allow_duplicate: bool,
 }
 
 /// A new cheque in place of one that bounced, was returned or cancelled: the same party, amount and documents,
-/// linked both ways; the old one keeps its history.
+/// linked both ways; the old one keeps its history. Received or handed over once the old one came back, else both
+/// would settle the documents in between.
 async fn replace(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1336,12 +1350,19 @@ async fn replace(
     if !allowed_from("replace", old.incoming()).contains(&old.status.as_str()) {
         return Err(wrong_status(&old.status));
     }
-    record(&st, &mut tx, &ctx, &mut c, &amounts, &mut touched).await?;
     let day = v::parse_date(&c.data.date).unwrap_or_else(invoices::today);
+    if old.back_on().is_some_and(|back| day < back) {
+        return Err(AppError::field("date", "before_bounce"));
+    }
     old.data.replaced_by = Some(c.id);
     old.data.history.push(event(&ctx, "replaced", day, None, None));
     old.status = "replaced".into();
     update(&mut tx, &ctx, &old).await?;
+    // The old one no longer counts: another cheque still open is the paper that settles once.
+    if !req.allow_duplicate {
+        refuse_repeated(&mut tx, &ctx, &[&c]).await?;
+    }
+    record(&st, &mut tx, &ctx, &mut c, &amounts, &mut touched).await?;
     ctx.audit_tx(&mut tx, "cheque.replaced", json!({ "cheque_id": old.id, "replacement_id": c.id })).await?;
     tx.commit().await?;
     touched.finish(&st, &ctx).await;

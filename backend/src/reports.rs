@@ -826,7 +826,8 @@ fn customer_cell(id: Option<Uuid>) -> Cell {
 }
 
 fn invoice_rec(s: &invoices::Stored, customers: &HashMap<Uuid, Customer>, today: Date) -> Rec {
-    let tot = s.doc.totals();
+    // Balance, status and due date as the invoice list and the ageing have them today.
+    let tot = s.totals_by(today);
     let fx = s.doc.fx();
     let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
     let status = if !s.issued() {
@@ -836,7 +837,7 @@ fn invoice_rec(s: &invoices::Stored, customers: &HashMap<Uuid, Customer>, today:
     } else {
         s.payment_status(&tot)
     };
-    let due = s.doc.input.due_date.as_deref().and_then(v::parse_date);
+    let due = s.doc.due_on(tot.due, today);
     let late = due.filter(|_| status == "overdue").map_or(0, |d| (today - d).whole_days());
     let (net_aed, vat_aed) = s.doc.booked_aed();
     rec([
@@ -949,7 +950,7 @@ async fn records(st: &AppState, ctx: &CompanyCtx, src: &Source) -> AppResult<Vec
             let mut stats: HashMap<Uuid, (u32, Decimal, Decimal)> = HashMap::new();
             for s in invoices::load_all(st, ctx).await?.iter().filter(|s| s.issued()) {
                 let Some(id) = s.doc.input.customer_id else { continue };
-                let (tot, fx) = (s.doc.totals(), s.doc.fx());
+                let (tot, fx) = (s.totals_by(today), s.doc.fx());
                 let sign = if s.kind == "credit_note" { Decimal::NEGATIVE_ONE } else { Decimal::ONE };
                 let e = stats.entry(id).or_default();
                 e.0 += u32::from(s.kind == "invoice");
@@ -1608,5 +1609,62 @@ mod tests {
     fn file_names_are_ascii() {
         assert!(file_name("Sales / month: VAT").starts_with("Sales-month-VAT-"));
         assert!(file_name("مبيعات").starts_with("report-"));
+    }
+    /// 1,000 due on 31 January, 100 of it retention released on 1 March: what a receipt dated ahead pays stays owed until
+    /// its day, and once only the release is open it is overdue from the release, as in the invoice list and the ageing.
+    #[test]
+    fn invoices_stand_as_the_list_and_the_ageing_have_them() {
+        use crate::invoices::{InvoiceDoc, Line, Payment, Retention, RetentionEvent, Stored};
+        let mut doc = InvoiceDoc::default();
+        (doc.input.issue_date, doc.input.due_date) = ("2026-01-01".into(), Some("2026-01-31".into()));
+        doc.input.lines = vec![Line {
+            quantity: Decimal::ONE,
+            unit_price: dec("1000"),
+            tax_category: "Z".into(),
+            item_type: "S".into(),
+            ..Default::default()
+        }];
+        doc.input.retention = Some(Retention { percent: dec("10"), vat: "upfront".into(), ..Default::default() });
+        let release = RetentionEvent {
+            id: Uuid::nil(),
+            date: "2026-03-01".into(),
+            amount: dec("100"),
+            kind: "release".into(),
+            ..Default::default()
+        };
+        doc.retention_events = vec![release];
+        let paid = |date: &str| Payment {
+            id: Uuid::new_v4(),
+            date: date.into(),
+            amount: dec("900"),
+            method: "30".into(),
+            ..Default::default()
+        };
+        doc.payments = vec![paid("2026-02-20")];
+        let now = time::OffsetDateTime::now_utc();
+        let mut s = Stored {
+            id: Uuid::nil(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: Some("INV-1".into()),
+            doc,
+            imported: None,
+            created_at: now,
+            updated_at: now,
+        };
+        let read = |s: &Stored, on: Date| {
+            let r = invoice_rec(s, &HashMap::new(), on);
+            let list = s.summary("", on);
+            assert_eq!(r["balance_aed"], n(list["due"].as_str().unwrap().parse().unwrap()), "as listed");
+            assert_eq!(r["due_date"].text(), list["due_date"].as_str().unwrap(), "as listed");
+            (r["balance_aed"].text(), r["status"].text(), r["days_overdue"].text())
+        };
+        let cells = |b: &str, status: &str, days: &str| (b.to_string(), status.to_string(), days.to_string());
+        assert_eq!(read(&s, date!(2026 - 03 - 11)), cells("100.00", "overdue", "10"), "from the release, not 39 days");
+        // The 900 come on 5 April only.
+        s.doc.payments = vec![paid("2026-04-05")];
+        assert_eq!(read(&s, date!(2026 - 03 - 11)).0, "1000.00");
+        assert_eq!(read(&s, date!(2026 - 04 - 04)), cells("1000.00", "overdue", "63"));
+        assert_eq!(read(&s, date!(2026 - 04 - 05)), cells("100.00", "overdue", "35"));
     }
 }
