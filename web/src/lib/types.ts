@@ -1261,6 +1261,8 @@ export const VAT_ADJUSTABLE_BOXES: VatBoxId[] = [...NON_POSITIVE_ADJUSTMENT_BOXE
  * across income accounts, or a document with several lines, is listed once per part. */
 /** Corporate Tax checks whose refs are the first days of other Tax Periods: links to their returns. */
 export const PERIOD_CHECKS = ['ct_filed_return_losses_changed', 'ct_filed_return_relief_lost', 'ct_error_no_tax_effect', 'ct_error_loss_unused', 'ct_loan_interest_trued_up'];
+/** Checks whose refs open nothing: an amount, a day, or the company of a section of the return itself. */
+export const NO_LINK_CHECKS = ['domestic_reverse_charge_sales', 'previous_app_figures_missing', 'previous_app_figures_unreported', 'excise_cut_over_in_period'];
 export function checkLinks(code: string, refs: string[], company: (id: string) => string): string[] {
 	const purchase = ['blocked_input_claimed', 'box6_differs_from_customs', 'employee_benefit_input_claimed', 'deferred_input_tax_expired'];
 	const to = (id: string, c = company(id)) =>
@@ -1306,7 +1308,7 @@ export type BoxFigure = { amount: string; vat: string };
 /** Box 7: a net amount and its VAT, with the customs declaration and the reason. */
 export type ImportAdjustment = BoxFigure & { reference?: string | null; note: string };
 /** One side of the reconciliation of a VAT return with the books' VAT accounts. */
-export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string };
+export type VatAccountsSide = { books: string; return: string; entered: string; timing: string; unexplained: string; previous_app?: string };
 
 export type Filing = {
 	/** The version shown, with its figures: sent back with every change, which the server refuses once the return (or, for
@@ -1332,6 +1334,10 @@ export type Filing = {
 	/** VAT: boxes 2 and 6 as EmaraTax prefills them. */
 	prefilled?: Record<string, BoxFigure>;
 	box7?: ImportAdjustment | null;
+	/** VAT: whose cut-over falls in the period, with its days before it, and the figures entered from their previous app by
+	 * box (none: confirmed that there were none). */
+	previous_app_days?: { company: string; from: string; to: string }[];
+	previous_app?: Record<string, { from: string; to: string; boxes: Record<string, BoxFigure> }>;
 	/** VAT: the books' VAT accounts against boxes 12 and 13. */
 	vat_accounts?: { output: VatAccountsSide; input: VatAccountsSide; ok: boolean; basis: 'accrual' | 'cash' } | null;
 	notes?: string;
@@ -1374,6 +1380,8 @@ export type Filing = {
 		/** Box 6 shows customs' figure: the imports recorded here, and box 7 proposed as the difference. */
 		recorded_6?: BoxFigure;
 		box7_proposed?: BoxFigure;
+		/** The previous app's figures in the boxes. */
+		previous_app?: { company: string; from: string; to: string; boxes: ({ box: string } & BoxFigure)[] }[];
 		import_adjustment?: { reference?: string | null; note: string };
 	};
 	ct?: CtFigures;

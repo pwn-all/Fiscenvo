@@ -22,11 +22,14 @@
 	import VatCorrections from '#lib/components/VatCorrections.svelte';
 	import VatBoxEntries from '#lib/components/VatBoxEntries.svelte';
 	import VatAccountsCard from '#lib/components/VatAccountsCard.svelte';
+	import PreviousAppFigures from '#lib/components/PreviousAppFigures.svelte';
+	import { previousBody, previousForm, type PreviousForm } from '#lib/previousapp.ts';
 	import FilingSettlement from '#lib/components/FilingSettlement.svelte';
 	import EmaraTaxTemplate from '#lib/components/EmaraTaxTemplate.svelte';
 	import CtErrors from '#lib/components/CtErrors.svelte';
 	import {
 		checkLinks,
+		NO_LINK_CHECKS,
 		PERIOD_CHECKS,
 		FTA_PREFILLED_BOXES,
 		NON_POSITIVE_ADJUSTMENT_BOXES,
@@ -77,6 +80,8 @@
 	let pre6 = $state<BoxFigure>(blank());
 	let box7 = $state<ImportAdjustment>({ amount: '', vat: '', reference: '', note: '' });
 	let box7Dirty = $state(false);
+	// Figures of the previous app for the days of the period before the cut-over.
+	let previous = $state<PreviousForm>({});
 	let tourist = $state(false);
 	let aiEnabled = $state(false);
 	let provider = $state<FilingProvider['provider']>('manual');
@@ -124,6 +129,7 @@
 			? { ...next.box7, reference: next.box7.reference ?? '' }
 			: { amount: legacy7 ? '0' : '', vat: legacy7 ?? '', reference: '', note: '' };
 		box7Dirty = false;
+		previous = previousForm(next);
 		corrections = (next.corrections ?? []).map((c) => ({ ...c }));
 		ctErrors = (next.ct_errors ?? []).map((x) => ({ ...x }));
 		notes = next.notes ?? '';
@@ -192,6 +198,9 @@
 	 * members before they joined. */
 	const washUpOf = (x: Filing | null) => sumAmounts([x?.vat?.recovery?.adjustment ?? '0', ...(x?.vat?.member_years ?? []).map((y) => y.adjustment)]);
 	const washUp = $derived(Number(washUpOf(f)) ? washUpOf(f) : null);
+	/** What the previous app's figures add to box `id`, one row a company (and for its e-commerce supplies). */
+	const previousIn = (id: string) =>
+		(f?.vat?.previous_app ?? []).flatMap((x) => x.boxes.filter((b) => b.box === id || b.box === `${id}_online`).map((b) => ({ ...b, key: `${x.company} ${b.box}` })));
 	const memberName = (id: string) => app.me?.companies.find((c) => c.id === id)?.name ?? id;
 	// What bills' input VAT changes add to box 9's adjustment column, the reverse charge's too: the inputs have no other
 	// (docs/TAX-FILING.md "Unpaid bills").
@@ -280,6 +289,7 @@
 		if (kind === 'vat' && payable < 0) body.refund_requested = refund;
 		if (kind === 'vat') {
 			const fig = (x: BoxFigure) => (x.amount.trim() || x.vat.trim() ? { amount: dec(x.amount), vat: dec(x.vat) } : null);
+			if (f?.previous_app_days?.length || Object.keys(f?.previous_app ?? {}).length) body.previous_app = previousBody(previous, dec);
 			body.prefilled = Object.fromEntries(Object.entries({ '2': fig(pre2), '6': fig(pre6) }).filter(([, v]) => v));
 			if (box7Dirty) {
 				delete adjustments['7'];
@@ -333,7 +343,7 @@
 			return true;
 		} catch (e) {
 			const fields = fieldErrors(e);
-			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|box7|ct_errors)/.test(k)));
+			corrErrors = Object.fromEntries(Object.entries(fields).filter(([k]) => /^(corrections|prefilled|previous_app|box7|ct_errors)/.test(k)));
 			adjErrors = Object.fromEntries(Object.entries(fields).map(([k, v]) => [k.replace(/^adjustments\./, ''), v]));
 			refused(e);
 			return false;
@@ -546,6 +556,7 @@
 												<span class="boxno">{id}</span>
 												{tc('box', id)}
 												{#if FTA_PREFILLED_BOXES.includes(id)}<span class="hint block">{t('vbx.prefilled_hint')}</span>{/if}
+												{#each previousIn(id) as x (x.key)}<span class="hint block">{t(id === '4' || id === '5' ? 'pva.box_amount' : 'pva.box_includes', { amount: money(x.amount), vat: money(x.vat) })}</span>{/each}
 											</td>
 											<td class="num" data-label={t('fw.col_amount')}>{show(b?.amount)}</td>
 											<td class="num" data-label={t('fw.col_vat')}>{show(b?.vat)}</td>
@@ -606,6 +617,10 @@
 						</table>
 					</div>
 				</section>
+			{/if}
+
+			{#if f.vat && ((editable && f.previous_app_days?.length) || f.vat.previous_app?.length)}
+				<PreviousAppFigures {f} {editable} bind:form={previous} errors={corrErrors} name={memberName} />
 			{/if}
 
 			{#if f.vat && (editable || Object.keys(f.prefilled ?? {}).length || f.box7 || Number(boxes.get('7')?.vat))}
@@ -737,8 +752,9 @@
 									{#each trueUpNotes(c.detail ?? []) as k (k)}<span class="small">{t(k)}</span>{/each}
 								{/if}
 								{#if c.code === 'member_year_unreported'}{#each c.detail ?? [] as l (l.company)}<span class="small">{memberName(l.company ?? '')}: {money(l.amount)}</span>{/each}{/if}
+								{#if c.code.startsWith('previous_app_') && f.vat?.group_trn}{#each c.detail ?? [] as l (l.company)}<span class="small">{memberName(l.company ?? '')}</span>{/each}{/if}
 								{#if c.code === 'ct_errors_tax_group_period'}<span class="small">{c.refs.map((p) => t('ctx.trued_period', { date: date(p) })).join(', ')}</span>{/if}
-								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && c.code !== 'domestic_reverse_charge_sales'}
+								{#if c.refs.length && (!c.code.startsWith('ct_') || PERIOD_CHECKS.includes(c.code)) && !NO_LINK_CHECKS.includes(c.code)}
 									<span class="row refs">
 										{#each checkLinks(c.code, c.refs, source) as href, i (href)}<a class="small" {href}>{t('fw.open_ref', { n: i + 1 })}</a>{/each}
 										{#if c.code === 'deferred_input_tax_expired' && canWrite()}{#each [...new Set(c.refs)].slice(0, 10) as id, i (id)}<button class="btn sm ghost" onclick={() => markHandled(id)} disabled={!!busy}>{t('chk.mark_handled')} {i + 1}</button>{/each}{/if}

@@ -780,6 +780,178 @@ async fn moving_from_other_apps() {
     assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
 }
 
+/// Moves from Tally on 31 August 2026 with quarters from January: in July the old app sold 100,000 + 5,000 VAT, paid,
+/// and bought 4,000 + 200; here 2,000 + 100 follow in September. The one return of July to September asks for the old
+/// app's figures, and declares 5,100 of output VAT less 200.
+#[tokio::test]
+async fn the_return_of_the_quarter_of_a_move_takes_the_previous_apps_figures() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let app = app(common::later_filings(AppState::new(db.clone(), test_config(url))));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("quarter-{run}@migrate.ae"), PW).await;
+    let calendar = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    let july = TALLY.replace(
+        "</REQUESTDATA>",
+        r#"<TALLYMESSAGE><VOUCHER VCHTYPE="Sales"><DATE>20260710</DATE><VOUCHERNUMBER>S-4</VOUCHERNUMBER><PARTYLEDGERNAME>Desert Rose Trading</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Desert Rose Trading</LEDGERNAME><AMOUNT>-105000.00</AMOUNT><BILLALLOCATIONS.LIST><NAME>S-4</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-105000.00</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Sales</LEDGERNAME><AMOUNT>100000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Output VAT 5%</LEDGERNAME><AMOUNT>5000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+</VOUCHER></TALLYMESSAGE>
+<TALLYMESSAGE><VOUCHER VCHTYPE="Receipt"><DATE>20260720</DATE><VOUCHERNUMBER>R-2</VOUCHERNUMBER><PARTYLEDGERNAME>Desert Rose Trading</PARTYLEDGERNAME>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Desert Rose Trading</LEDGERNAME><AMOUNT>105000.00</AMOUNT><BILLALLOCATIONS.LIST><NAME>S-4</NAME><BILLTYPE>Agst Ref</BILLTYPE><AMOUNT>105000.00</AMOUNT></BILLALLOCATIONS.LIST></ALLLEDGERENTRIES.LIST>
+ <ALLLEDGERENTRIES.LIST><LEDGERNAME>Gulf Trust Bank</LEDGERNAME><AMOUNT>-105000.00</AMOUNT></ALLLEDGERENTRIES.LIST>
+</VOUCHER></TALLYMESSAGE></REQUESTDATA>"#,
+    );
+    let moved = async |ceo: &mut Browser, name: &str, cutover: &str, xml: &str| {
+        let cid = company(ceo, name).await;
+        let base = format!("/api/companies/{cid}");
+        ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar.clone())).await;
+        let body = json!({ "source": "tally", "cutover": cutover });
+        let id = ceo.ok("POST", &format!("{base}/migrate"), Some(body)).await["id"].as_str().unwrap().to_string();
+        ceo.ok("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": xml }))).await;
+        ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+        (cid, base)
+    };
+    let boxed = |r: &Value, id: &str| {
+        let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|b| b["box"] == id).unwrap().clone();
+        [&row["amount"], &row["vat"]].map(|v| v.as_str().unwrap_or_default().to_string())
+    };
+    let severity = |r: &Value, code: &str| {
+        let found = r["checks"].as_array().unwrap().iter().find(|c| c["code"] == code);
+        found.map(|c| c["severity"].as_str().unwrap().to_string())
+    };
+    let (cid, base) = moved(&mut ceo, "Falcon Quarter LLC", "2026-08-31", &july).await;
+    let buyer = json!({ "kind": "business", "name": "Oasis Retail", "legal_name": "Oasis Retail LLC", "trn": "100765432100003",
+                        "address": { "street": "SZR 2", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
+    let buyer = ceo.ok("POST", &format!("{base}/customers"), Some(buyer)).await["id"].clone();
+    let sale = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": "2026-09-10", "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+        "unit_price": "2000", "tax_category": "S" }] });
+    let sale = ceo.ok("POST", &format!("{base}/invoices"), Some(sale)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    let r = ceo.ok("GET", &q3, None).await;
+    assert_eq!(boxed(&r, "1b"), ["2000.00", "100.00"]);
+    assert_eq!(severity(&r, "previous_app_figures_missing").as_deref(), Some("error"), "{}", r["checks"]);
+    assert_eq!(r["previous_app_days"], json!([{ "company": cid, "from": "2026-07-01", "to": "2026-08-31" }]));
+    // The opening entry: 5,000 of this quarter and the 150 of March. Not timing.
+    let out = r["vat_accounts"]["output"].clone();
+    assert_eq!(
+        [&out["books"], &out["return"], &out["timing"], &out["previous_app"], &out["unexplained"]],
+        ["5250.00", "100.00", "0.00", "-5150.00", "0.00"],
+        "{out}"
+    );
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q3}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    let (status, err) = ceo.call("POST", &format!("{q3}/approve"), None).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("previous_app_required")), "{err}");
+    let enter = |company: &str, boxes: Value| json!({ "adjustments": {}, "previous_app": { company: boxes } });
+    let other = uuid::Uuid::now_v7().to_string();
+    for (company, boxes, field, code) in [
+        (cid.as_str(), json!({ "2": { "amount": "-10", "vat": "0" } }), "2", "invalid"),
+        (cid.as_str(), json!({ "4": { "amount": "10", "vat": "1" } }), "4.vat", "out_of_range"),
+        (cid.as_str(), json!({ "1b": { "amount": "10", "vat": "0.001" } }), "1b.vat", "invalid_decimal"),
+        (other.as_str(), json!({}), "", "invalid"),
+    ] {
+        let (status, err) = ceo.call("PUT", &q3, Some(enter(company, boxes))).await;
+        let field = format!("previous_app.{company}.{field}");
+        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{err}");
+        assert_eq!(err["fields"][field.trim_end_matches('.')], code, "{err}");
+    }
+    // Confirmed as none, the check is answered; then the figures of its VAT report.
+    let r = ceo.ok("PUT", &q3, Some(enter(&cid, json!({})))).await;
+    assert_eq!((severity(&r, "previous_app_figures_missing"), boxed(&r, "1b")[0].as_str()), (None, "2000.00"));
+    let figures = json!({ "1b": { "amount": "100000", "vat": "5000" }, "9": { "amount": "4000", "vat": "200" } });
+    let r = ceo.ok("PUT", &q3, Some(enter(&cid, figures))).await;
+    assert_eq!(boxed(&r, "1b"), ["102000.00", "5100.00"]);
+    assert_eq!(boxed(&r, "9"), ["4000.00", "200.00"]);
+    assert_eq!(r["vat"]["payable"], "4900.00");
+    let (out, inp) = (&r["vat_accounts"]["output"], &r["vat_accounts"]["input"]);
+    assert_eq!(
+        [&out["books"], &out["return"], &out["timing"], &out["previous_app"], &out["unexplained"]],
+        ["5250.00", "5100.00", "0.00", "-150.00", "0.00"],
+        "what is left is March's, filed from the old app: {out}"
+    );
+    assert_eq!([&inp["books"], &inp["return"], &inp["previous_app"]], ["0.00", "200.00", "200.00"], "{inp}");
+    // Saved without them, they stay.
+    let r = ceo.ok("PUT", &q3, Some(json!({ "adjustments": {}, "notes": "Checked" }))).await;
+    assert_eq!(boxed(&r, "1b"), ["102000.00", "5100.00"]);
+    // Named in the files, and in the audit file's summary only: no row of the file is made up for them.
+    let csv = ceo.ok("GET", &format!("{q3}/export?format=csv"), None).await;
+    let csv = csv.as_str().unwrap();
+    let row = "\"previous_1b\",\"Included in box 1b, from the previous app, 2026-07-01 to 2026-08-31: Standard rated supplies in Dubai\",\"100000.00\",\"5000.00\"";
+    assert!(csv.contains(row), "{csv}");
+    let faf = ceo.ok("GET", &format!("{base}/faf?from=2026-07-01&to=2026-09-30"), None).await;
+    let s = &faf["summary"];
+    assert_eq!(
+        (&s["ok"], &s["supplies"]["reported_vat"], &s["supplies"]["return_vat"]),
+        (&json!(true), &json!("100.00"), &json!("5100.00")),
+        "{s}"
+    );
+    assert_eq!([&s["previous_app"]["supplies_vat"], &s["previous_app"]["recoverable_vat"]], ["5000.00", "200.00"]);
+    assert!(s["warnings"].as_array().unwrap().contains(&json!("previous_app_not_in_faf")), "{s}");
+
+    ceo.ok("POST", &format!("{q3}/approve"), None).await;
+    let filed = json!({ "reference": "FTA-Q3", "filed_at": "2026-10-20" });
+    let r = ceo.ok("POST", &format!("{q3}/mark-filed"), Some(filed)).await;
+    assert_eq!((r["status"].as_str(), r["vat"]["payable"].as_str()), (Some("filed"), Some("4900.00")));
+    let account = ceo.ok("GET", &format!("{base}/tax-account"), None).await;
+    assert_eq!(account["obligations"][0]["assessed"], "4900.00", "{account}");
+
+    // Moved on the last day of a quarter: the old app filed it, and nothing is asked.
+    let (_, base) = moved(&mut ceo, "Falcon Quarter End LLC", "2026-06-30", TALLY).await;
+    let r = ceo.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!((severity(&r, "previous_app_figures_missing"), &r["previous_app_days"]), (None, &json!([])));
+    assert_eq!(
+        [&r["vat_accounts"]["output"]["previous_app"], &r["vat_accounts"]["output"]["timing"]],
+        ["-150.00", "0.00"]
+    );
+
+    // An opening journal typed by hand is a cut-over too, until something of the company's own comes before it.
+    let cid = company(&mut ceo, "Falcon By Hand LLC").await;
+    let base = format!("/api/companies/{cid}");
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(calendar.clone())).await;
+    let journal = |date: &str, lines: Value| json!({ "date": date, "memo": "Opening balances", "lines": lines });
+    let capital = json!([{ "account": "1010", "debit": "500" }, { "account": "3000", "credit": "500" }]);
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-07-05", capital))).await;
+    let q3 = format!("{base}/filings/vat/2026-07-01");
+    assert_eq!(ceo.ok("GET", &q3, None).await["previous_app_days"], json!([]), "capital paid in is no move");
+    let opening = json!([{ "account": "1100", "debit": "1000" }, { "account": "3000", "credit": "1000" }]);
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal("2026-08-15", opening))).await;
+    let days = json!([{ "company": cid, "from": "2026-07-01", "to": "2026-08-15" }]);
+    assert_eq!(ceo.ok("GET", &q3, None).await["previous_app_days"], days);
+    let bought = json!({ "date": "2026-07-20", "supplier_name": "Stationers", "supplier_trn": "100222333400003", "supplier_country": "AE",
+        "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "5", "treatment": "standard",
+        "recoverable_percent": "100" });
+    let bought = ceo.ok("POST", &format!("{base}/expenses"), Some(bought)).await["id"].as_str().unwrap().to_string();
+    let r = ceo.ok("GET", &q3, None).await;
+    assert_eq!((&r["previous_app_days"], severity(&r, "previous_app_figures_missing")), (&json!([]), None));
+
+    // A return filed without them keeps its figures and warns.
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        ceo.ok("POST", &format!("{q3}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    ceo.ok("POST", &format!("{q3}/approve"), None).await;
+    ceo.ok("POST", &format!("{q3}/mark-filed"), Some(json!({ "reference": "FTA-H", "filed_at": "2026-10-20" }))).await;
+    sqlx::query("UPDATE expenses SET imported_cutover = '2026-08-15' WHERE id = $1::uuid")
+        .bind(&bought)
+        .execute(&db)
+        .await
+        .unwrap();
+    let r = ceo.ok("GET", &q3, None).await;
+    assert_eq!((boxed(&r, "9")[1].as_str(), r["vat"]["payable"].as_str()), ("5.00", Some("-5.00")));
+    assert_eq!(severity(&r, "previous_app_figures_missing"), None);
+    assert_eq!(severity(&r, "previous_app_figures_unreported").as_deref(), Some("warning"), "{}", r["checks"]);
+}
+
 /// An account added while an import waits to write the chart: the code the import planned is taken, so the import is
 /// refused instead of giving the code twice; run again, it takes the next free code.
 #[tokio::test]

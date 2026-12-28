@@ -2598,6 +2598,52 @@ async fn the_fta_changes_the_vat_periods_after_a_return_is_filed() {
     assert_eq!(period(&mut b, "2026-07-01").await[0], "2026-09-30");
 }
 
+/// The FTA's change of periods and the last day of registration saved together, a return of the quarter begun: April
+/// takes it over, and December ends on the last day.
+#[tokio::test]
+async fn a_change_of_periods_and_the_last_day_are_saved_together() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    b.ok("PUT", &format!("{base}/filings/vat/2026-04-01"), Some(json!({ "notes": "Prepared" }))).await;
+    let both = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12,
+                       "vat_changes": [{ "start": "2026-05-01", "months": 1 }], "vat_final_period_end": "2026-12-15" });
+    let saved = b.ok("PUT", &format!("{base}/tax-settings"), Some(both.clone())).await;
+    assert_eq!((&saved["vat_changes"], &saved["vat_final_period_end"]), (&both["vat_changes"], &json!("2026-12-15")));
+    let april = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!((april["period_end"].as_str(), april["notes"].as_str()), (Some("2026-04-30"), Some("Prepared")));
+    let last = b.ok("GET", &format!("{base}/filings/vat/2026-12-01"), None).await;
+    assert_eq!(last["period_end"], "2026-12-15");
+}
+
+/// A VAT group's return filed for 16 to 30 November closes those days of a member's books only: the list says so of
+/// each purchase, as the purchase itself and saving it do.
+#[tokio::test]
+async fn the_purchase_list_locks_the_closed_days_only() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    let path = format!("{base}/expenses");
+    let mut bought = Vec::new();
+    for date in ["2026-11-05", "2026-11-20"] {
+        let e = expense(date, "Stationers", Some("100222333400003"), Some(date));
+        bought.push(id(&b.ok("POST", &path, Some(e)).await));
+    }
+    sqlx::query("INSERT INTO vat_group_periods (company_id, period_start, period_end) VALUES ($1::uuid, '2026-11-16', '2026-11-30')")
+        .bind(base.trim_start_matches("/api/companies/"))
+        .execute(&db)
+        .await
+        .unwrap();
+    let list = b.ok("GET", &path, None).await;
+    for (e, closed) in bought.iter().zip([false, true]) {
+        let row = list.as_array().unwrap().iter().find(|x| x["id"] == e.as_str()).unwrap();
+        let one = b.ok("GET", &format!("{path}/{e}"), None).await;
+        assert_eq!((&row["locked"], &one["locked"]), (&json!(closed), &json!(closed)), "{}", row["date"]);
+        let mut edit =
+            expense(row["date"].as_str().unwrap(), "Stationers", Some("100222333400003"), row["date"].as_str());
+        edit["description"] = json!("Paper");
+        let saved = b.call("PUT", &format!("{path}/{e}"), Some(edit)).await.0;
+        assert_eq!(saved, if closed { StatusCode::CONFLICT } else { StatusCode::OK });
+    }
+}
+
 /// Only a Registrant charges tax (Decree-Law Art. 65(1)): registered from 15 January to 10 November 2026, with the
 /// profile's switch still on, invoices for supplies outside those days take no tax, whenever they are issued.
 #[tokio::test]
@@ -3361,6 +3407,63 @@ async fn input_vat_deferred_until_verified() {
     let mut accountant = member(&app, &mut b, &base, "accountant", &run).await;
     let off = json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": false });
     assert_eq!(accountant.call("PUT", &format!("{base}/tax-settings"), Some(off)).await.0, StatusCode::FORBIDDEN);
+}
+
+/// Returns filed out of order: the first quarter's return is filed releasing the 1,000 of an unverified purchase of the
+/// quarter before, whose own return is still open. Switching the deferral off does not recover the 1,000 there again:
+/// the two returns together take it once.
+#[tokio::test]
+async fn input_vat_released_by_a_later_return_is_not_recovered_again() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let defer = |on: bool| json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12, "defer_unverified_vat": on });
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(defer(true))).await;
+    let body = json!({ "date": "2026-10-05", "supplier_name": "Echo Trading", "supplier_trn": "100000000005003",
+        "description": "Goods", "category": "cost_of_sales", "currency": "AED", "net_amount": "20000", "vat_amount": "1000",
+        "treatment": "standard", "document_number": "E-1" });
+    b.ok("POST", &format!("{base}/expenses"), Some(body)).await;
+    let q4 = format!("{base}/filings/vat/2026-10-01");
+    let q1 = format!("{base}/filings/vat/2027-01-01");
+    let recovered = |r: &Value| {
+        let row = r["vat"]["boxes"].as_array().unwrap().iter().find(|x| x["box"] == "9").unwrap().clone();
+        let n = |k: &str| row[k].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+        (n("vat") + n("adjustment")).to_string()
+    };
+    assert_eq!(recovered(&b.ok("GET", &q4, None).await), "0.00");
+    let db = fiscenvo::db::connect(&std::env::var("DATABASE_URL_TEST").unwrap()).await.unwrap();
+    // Q1's return releases it once Q4's has deferred it and the setting is off; Q4's then counts as still to be filed.
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q4}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{q4}/approve"), None).await;
+    sqlx::query("UPDATE filings SET status = 'filed' WHERE company_id = $1::uuid AND kind = 'vat' AND period_start = '2026-10-01'")
+        .bind(base.trim_start_matches("/api/companies/"))
+        .execute(&db)
+        .await
+        .unwrap();
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(defer(false))).await;
+    assert_eq!(recovered(&b.ok("GET", &q1, None).await), "1000.00");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q1}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{q1}/approve"), None).await;
+    sqlx::query("UPDATE filings SET status = 'open' WHERE company_id = $1::uuid AND kind = 'vat' AND period_start = '2026-10-01'")
+        .bind(base.trim_start_matches("/api/companies/"))
+        .execute(&db)
+        .await
+        .unwrap();
+    // Q1 approved, then filed: Q4 keeps it out, with the deferral off or on.
+    for filed in [false, true] {
+        if filed {
+            b.ok("POST", &format!("{q1}/mark-filed"), Some(json!({ "reference": "FTA-1", "filed_at": "2027-04-15" })))
+                .await;
+        }
+        for on in [false, true] {
+            b.ok("PUT", &format!("{base}/tax-settings"), Some(defer(on))).await;
+            let r = b.ok("GET", &q4, None).await;
+            assert_eq!(recovered(&r), "0.00", "filed {filed}, deferral {on}: {}", r["vat"]);
+            assert_eq!(recovered(&b.ok("GET", &q1, None).await), "1000.00");
+        }
+    }
 }
 
 /// B177 with the cash limit: a bill of AED 120,000 to be paid in cash recovers nothing at its tax point (Executive

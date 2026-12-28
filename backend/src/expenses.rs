@@ -2258,12 +2258,13 @@ async fn list(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Range
         s.as_deref().map(|d| v::parse_date(d).ok_or_else(|| AppError::field(f, "invalid_date"))).transpose()
     };
     let (from, to) = (parse(&q.from, "from")?, parse(&q.to, "to")?);
-    let locked_until = filings::locked_until(&st.db, ctx.id).await?;
+    let closed = filings::filed_vat_periods(&st.db, ctx.id).await?;
     let frozen = filings::adjusting_only(&st.db, ctx.id).await?;
     let mut all = load_range_all(&st, &ctx, from, to).await?;
     let residual = vat_context(&st, &ctx, &mut all).await?;
     let locked = |e: &StoredExpense| {
-        locked_until.is_some_and(|l| e.data.earlier_liability().or_else(|| e.data.tax_point()).is_some_and(|d| d <= l))
+        let day = e.data.earlier_liability().or_else(|| e.data.tax_point());
+        day.is_some_and(|d| closed.iter().any(|(a, b)| *a <= d && d <= *b))
     };
     let g = crate::vat_group::load(&st, &ctx).await?;
     let shown = |e: &StoredExpense| tagged(out(e, residual.of(e.id), locked(e), frozen), &ctx, &e.data, g.as_ref());

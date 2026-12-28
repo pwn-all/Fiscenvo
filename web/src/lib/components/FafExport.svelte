@@ -20,6 +20,8 @@
 		file?: FileCheck;
 		stock?: Part;
 		vat_accounts?: Filing['vat_accounts'];
+		/** VAT: what the return has from the app before the cut-over, with no row in the file. */
+		previous_app?: { supplies_net: string; supplies_vat: string; reverse_charge_vat: string; recoverable_vat: string };
 		ok: boolean;
 		warnings: string[];
 	};
@@ -93,6 +95,7 @@
 	}
 
 	const reconciles = $derived(summary?.ok && summary.vat_accounts?.ok !== false);
+	const previous = (vat?: string) => (vat === undefined ? [] : [['faf.previous_app', vat]]);
 	const rows = $derived(
 		summary?.stock && tax === 'excise'
 			? [
@@ -103,8 +106,8 @@
 				]
 			: summary
 			? [
-					{ key: 'supplies', part: summary.supplies, figures: [['faf.vat', summary.supplies.vat], ['faf.return_vat', summary.supplies.return_vat]] },
-					{ key: 'purchases', part: summary.purchases, figures: [['faf.recoverable', summary.purchases.recoverable_vat], ['faf.return_recoverable', summary.purchases.return_recoverable_vat]] },
+					{ key: 'supplies', part: summary.supplies, figures: [['faf.vat', summary.supplies.vat], ...previous(summary.previous_app?.supplies_vat), ['faf.return_vat', summary.supplies.return_vat]] },
+					{ key: 'purchases', part: summary.purchases, figures: [['faf.recoverable', summary.purchases.recoverable_vat], ...previous(summary.previous_app?.recoverable_vat), ['faf.return_recoverable', summary.purchases.return_recoverable_vat]] },
 					{ key: 'ledger', part: summary.ledger, figures: [['faf.debit', summary.ledger.debit], ['faf.credit', summary.ledger.credit]] }
 				]
 			: []

@@ -189,13 +189,17 @@ Warnings:
   payroll totals grant) and the company has payroll runs;
 - `company_trn_missing`: the company has no TRN;
 - `box7_not_in_faf`: a return of the dates has a box 7 figure (an adjustment to imports), which no row of the file
-  carries.
+  carries;
+- `previous_app_not_in_faf`: a return of the dates has figures of the app used before the company moved here
+  ([TAX-FILING.md](TAX-FILING.md#the-period-you-moved-in)). The file has no rows for them, as their documents are in that
+  app: keep its audit file or listings with this one. The summary names them (`previous_app: { supplies_net,
+  supplies_vat, reverse_charge_vat, recoverable_vat, rows }`) and counts them between the listings and the return.
 
 ## API
 
 | Method | Path | Who | Result |
 | ------ | ---- | --- | ------ |
-| GET | `/api/companies/:cid/faf/check?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the summary: `{ from, to, version, supplies, purchases, reverse_charge, ledger, vat_accounts, file: { ok, problems, errors: [{ line, field, error }] (first 50) }, ok, warnings }` |
+| GET | `/api/companies/:cid/faf/check?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the summary: `{ from, to, version, supplies, purchases, reverse_charge, ledger, vat_accounts, previous_app?, file: { ok, problems, errors: [{ line, field, error }] (first 50) }, ok, warnings }` |
 | GET | `/api/companies/:cid/faf?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | `{ name: "<TRN>_FAF_<from>_<to>.csv", content, summary, seal }`, and audits `faf.exported` |
 | GET | `/api/companies/:cid/faf/master-files?from=YYYY-MM-DD&to=YYYY-MM-DD` | accountant+ | the companion file below: `{ name: "<TRN>_FAF_master_<from>_<to>.csv", content, summary: { suppliers, customers, products, rows, file }, seal }`, and audits `faf.master_files_exported` |
 

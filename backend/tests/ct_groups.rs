@@ -832,6 +832,63 @@ async fn group_refund_includes_members_in_value_order() {
     assert_eq!(b.call("GET", &path(&c), None).await.1["error"], "vat_representative");
 }
 
+/// A member that moved here on 15 May, within the group's quarter: the representative's return asks for its previous
+/// app's figures of 1 April to 15 May and counts them, as it does its documents.
+#[tokio::test]
+async fn a_members_previous_app_reaches_the_groups_return() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], _) = vat_group_of_two("vgm").await;
+    let opening = json!({ "date": "2026-05-15", "memo": "Opening balances",
+        "lines": [{ "account": "1100", "debit": "1050" }, { "account": "3000", "credit": "1050" }] });
+    b.ok("POST", &format!("/api/companies/{c}/ledger/journals"), Some(opening)).await;
+    let buyer = customer(&mut b, &c, "External LLC", "100999888700003").await;
+    sell(&mut b, &c, &buyer, "2026-06-20", &[("S", "200")]).await;
+    let q2 = format!("/api/companies/{a}/filings/vat/2026-04-01");
+    let r = b.ok("GET", &q2, None).await;
+    assert_eq!(r["previous_app_days"], json!([{ "company": c, "from": "2026-04-01", "to": "2026-05-15" }]));
+    let own = r["checks"].as_array().unwrap().iter().find(|x| x["code"] == "previous_app_figures_missing").unwrap();
+    assert_eq!(own["refs"], json!([c]));
+    let figures = |company: &str| json!({ "previous_app": { company: { "1b": { "amount": "1000", "vat": "50" } } } });
+    let (status, err) = b.call("PUT", &q2, Some(figures(&a))).await;
+    assert_eq!(
+        (status, &err["fields"][format!("previous_app.{a}")]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("invalid"))
+    );
+    let r = b.ok("PUT", &q2, Some(figures(&c))).await;
+    assert_eq!(vat_box(&r, "1b"), ("1200.00".into(), "60.00".into()));
+    assert_eq!(r["vat"]["previous_app"][0]["company"], c.as_str());
+    file(&mut b, &q2, "2026-07-20").await;
+}
+
+/// The group's change to months from July 2027 reaches a member while it is one: recorded as having left on 31 March, it
+/// keeps its quarters, and a change of its own is not taken away by saving the group again.
+#[tokio::test]
+async fn a_member_recorded_as_having_left_loses_the_groups_later_change() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_db, mut b, [a, c, _], group) = vat_group_of_two("vgp").await;
+    let changed = |changes: Value| {
+        let mut s = tax_settings(false);
+        s["vat_changes"] = changes;
+        s
+    };
+    let months = json!([{ "start": "2027-07-01", "months": 1 }]);
+    b.ok("PUT", &format!("/api/companies/{a}/tax-settings"), Some(changed(months.clone()))).await;
+    let own = format!("/api/companies/{c}/tax-settings");
+    assert_eq!(b.ok("GET", &own, None).await["vat_changes"], months);
+    let left = registration(&a, &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", Some("2027-03-31"), false)]);
+    b.ok("PUT", &format!("{group}/vat-group"), Some(left.clone())).await;
+    assert_eq!(b.ok("GET", &own, None).await["vat_changes"], json!([]));
+    let q3 = b.ok("GET", &format!("/api/companies/{c}/filings/vat/2027-07-01"), None).await;
+    assert_eq!(q3["period_end"], "2027-09-30");
+    b.ok("PUT", &own, Some(changed(months.clone()))).await;
+    b.ok("PUT", &format!("{group}/vat-group"), Some(left)).await;
+    assert_eq!(b.ok("GET", &own, None).await["vat_changes"], months);
+}
+
 /// A company joins a registered VAT group later: added to the consolidation group (a member stays), then registered
 /// from its first day; the group's return of that period takes its documents.
 #[tokio::test]

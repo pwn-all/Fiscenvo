@@ -190,8 +190,11 @@ the day after the last filed period or closed books (`422 vat_changes.N.start: p
 an approved return: reopen it first). The periods before it stay; one still open ends the day before. A return begun
 for an old period that starts with a new one becomes that period's; one that starts within a new period is removed.
 The tax year under way (Art. 55(1)-(5)) runs on to the first year end of the new periods, or ends with the old ones
-when that would be more than 12 months; when the FTA names another end, record it in the recovery settings. In a VAT
-group the representative records the change, signed in as an owner of every member, and it applies to all of them.
+when that would be more than 12 months (an odd first monthly period over 31 December starts the next year:
+[tax year](#partial-exemption)); when the FTA names another end, record it in the recovery settings. In a VAT
+group the representative records the change, signed in as an owner of every member, and it applies to all of them. When
+a member's last day is recorded, the group's changes after it are taken off its calendar. A change and the last day of
+registration can be saved together.
 
 **Sales outside the registration.** Only a Registrant issues tax invoices (Decree-Law Art. 65(1)). A sale whose date of
 supply (else its issue date) is before an assigned first period or after the last day of registration takes only
@@ -266,8 +269,9 @@ date of supply: it counts in the period of its own date (below). Out-of-scope
 (Federal Decree-Law 8/2017 Art. 9(1)) and are left out: the principal reports them. **Self-billed
 invoices** are purchases: the expense booked when they are issued counts in box 9, and a self-billed credit
 note's (a supplier credit note) reduces box 9 in the period of its date.
-Documents brought over at a migration cut-over were reported by the previous app ([MIGRATION.md](MIGRATION.md))
-and are left out too. The **VAT summary** report (`/reports/vat`) selects documents exactly so, by tax point
+Documents brought over at a migration cut-over belong to the previous app's reporting ([MIGRATION.md](MIGRATION.md))
+and are left out too; when the cut-over falls within a period, that period's return takes the previous app's figures
+([The period you moved in](#the-period-you-moved-in)). The **VAT summary** report (`/reports/vat`) selects documents exactly so, by tax point
 (Decree-Law Art. 25-26), and excludes sales between members according to their effective membership dates. The VAT due
 again on a bad debt recovered in the dates is in its box 1 as in the return's; the relief of a write-off, an adjustment,
 is only in the return.
@@ -285,6 +289,37 @@ margin-scheme sales or `margin_goods` purchases, the figures carry `profit_margi
 return page says to answer *Yes*. Domestic reverse-charge supplies **you make** (precious metals, electronic devices,
 hydrocarbons, metal scrap) go in **no box**: the buyer accounts for the VAT in its box 3 ([Domestic reverse
 charge](#domestic-reverse-charge)).
+
+### The period you moved in
+
+A period has one return. When the company's cut-over falls within a VAT period (first day <= cut-over < last day), the
+return filed from here covers the days before it too, and their documents are not here. The return then has a section
+**From your previous app, <first day> to <cut-over>**: the amount and VAT of each box (1a–1g, with the e-commerce part
+apart when the return splits it, 3, 4, 5, 6, 9, 10) as the previous app's VAT report has them for those days, signed.
+They are added to the Amount and VAT columns, so they count in the totals, the payable tax, the exports and the
+EmaraTax template. The box table, the exported files (rows `previous_…`), the VAT summary of a report pack and the
+[audit file's summary](FAF.md) name them as what they are; no document or listing row is made up for them. Boxes 2 and 7
+are entered for the whole period as EmaraTax shows them, and so are adjustments (bad debt relief, box 9's).
+
+- The cut-over is the one of the move or of the open items from a spreadsheet ([MIGRATION.md](MIGRATION.md)). Without
+  either, an opening journal typed by hand counts: the first journal with equity (3xxx) and receivables (1100), payables
+  (2000) or retained earnings in credit (3100), when no document of the company's own is dated on or before it.
+- Until the figures are entered, or it is confirmed that there were none, the check `previous_app_figures_missing`
+  (error) stops the approval (`409 previous_app_required`).
+- A return approved or filed without them keeps its figures and warns (`previous_app_figures_unreported`). While it is
+  not filed, reopen it. Once filed, correct it in a later return when its tax changes by AED 10,000 or less, or else by a
+  [voluntary disclosure](#voluntary-disclosures) ([Corrections of earlier returns](#corrections-of-earlier-returns)).
+- A **VAT group**'s return has the section for each member that moved within its days in the period, with the member's
+  name; the representative enters it.
+- The previous app's part is taken as it recovered it: the partial exemption percentage of the period and the yearly
+  correction read the documents here only.
+
+Example: quarters from January, moved on 31 August 2026. The previous app sold 100,000 + 5,000 VAT in July; 2,000 + 100
+follow here in September. Box 1b of July to September: 102,000.00 and 5,100.00.
+
+An **Excise** return is a calendar month of the movements recorded here: with a cut-over within the month, the check
+`excise_cut_over_in_period` (warning) asks to record the movements before it with their own dates. Corporate Tax reads the
+books, whose opening journal holds the income and expenses of the year up to the cut-over.
 
 ### Credit and debit notes: their own period
 
@@ -525,6 +560,8 @@ with box 1 as a whole.
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
 | `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
+| `previous_app_figures_missing` | The period holds the day the books were brought over, and the return says nothing of the days before it (error: approval is refused; `detail`: `[{company, from, to}]`): [The period you moved in](#the-period-you-moved-in). |
+| `previous_app_figures_unreported` | The same of a return approved or filed without them: declare them by reopening it, a correction or a voluntary disclosure (warning). |
 | `income_outside_documents` | Manual journals (a member's, the assistant's or MCP's) credit an income account in the period: no box reads them. A standard-rated sale needs a tax invoice; opening balances, accruals and reclassifications are fine (warning; the references are the journals). |
 | `box6_differs_from_customs` | Box 6 as customs prefilled it differs from the imports recorded here: the references are the imports (with their customs declaration numbers), or box 6 itself (`6`) when none is recorded (customs reported an import no purchase holds). A warning until box 7 makes up the difference, then information. |
 
@@ -565,7 +602,9 @@ VAT reaches the return only through documents, so the VAT accounts take no other
 1300 or 2100 is refused (`422 lines.N.account: vat_account`, [LEDGER.md](LEDGER.md#journals)), and a bank line
 cannot be categorised to 1300 (`422 account: vat_account`). VAT paid to or refunded by the FTA is a bank line
 categorised to 2100. A VAT balance brought over from before the company used Fiscenvo goes on an account of its
-own (for example a custom liability "VAT of earlier periods"), not on 2100.
+own (for example a custom liability "VAT of earlier periods"), not on 2100. A move puts it on 1300 and 2100 when the
+wizard maps the source's accounts there: paying the return of [the period you moved in](#the-period-you-moved-in), whose
+payable tax holds the previous app's figures too, clears them.
 
 Income booked by a manual journal to an income account (a member's, the assistant's or MCP's) reaches no box. It is
 not refused, since opening balances, accruals and reclassifications credit income legitimately, but the return
@@ -582,6 +621,7 @@ stays in, so 1300 holds what is recovered. The difference is split by cause:
 | Column | What it holds |
 | ------ | ------------- |
 | Entered | Figures of the return that book nothing: the adjustment columns of 1a–1g (bad debt relief), 9 (your part) and 10, boxes 2 and 7, box 6 as customs prefilled it against the imports recorded, corrections of earlier returns, on the cash basis the input tax changes of bills (on the accrual basis they book on their day and are in the books' column), and for a VAT group's return filed without it, the last tax year of a member before it joined (the members' books hold the group's share of each period's residual input tax and of its yearly adjustments) |
+| Previous app | Only in a period that holds a cut-over: the previous app's figures in the return ([The period you moved in](#the-period-you-moved-in)) less what the opening journal brought to 1300 and 2100. A remainder is VAT of returns that app filed, still owed or refundable at the cut-over |
 | Timing | The VAT of this return's documents booked in another period (on the cash basis, a sale or purchase not paid yet; an invoice issued before its entry was booked on its date of supply, with that date in an earlier period), less other returns' documents booked in this period. In an audit file whose dates cut a VAT period, also the part of the residual input tax moved to 7260 on that period's last day that belongs to purchases on the other side of the cut |
 | Unexplained | What is left; *Reconciled* when it is 0.00 |
 
@@ -876,7 +916,11 @@ no change since approval. A purchase marked "Both" that
 carries no input tax (zero-rated, out of scope, margin goods) has nothing to apportion and adds nothing.
 
 **The tax year (Art. 55(1)-(5)).** Worked out from the VAT calendar: quarterly periods ending in January, February or
-March end the tax year then (the stagger); monthly periods make up the calendar year. It ends early (Art. 55(4)) on
+March end the tax year then (the stagger); monthly periods make up the calendar year. A tax year is whole VAT periods
+(Art. 55(3), (10)): when the first of the monthly ones is longer and runs over 31 December (15 November to 31 January),
+the year ends with the period before it and the next one starts with it, to 31 December of the year it ends in, so the
+yearly correction compares with what the returns recovered. Tax years that ended before the company's posting rules date
+(`ledger_rules2_from`) keep the calendar their returns were approved with. It ends early (Art. 55(4)) on
 deregistration (the last day as a taxable person), on joining a tax group (the day before) or leaving one (the last
 day as a member); Art. 58(13) adds a transfer of the business, and Art. 55(5) lets the FTA set the year in any other
 case. Record these in the recovery settings (step *Tax years*) as the last day of the shortened year, which must end
@@ -1037,7 +1081,8 @@ not_period_end`; or any day the FTA set: below). Every member needs a tax calend
 group TRN's first ten digits (MoF E-invoicing Guidelines §2 and §13.2: each member keeps its own Peppol identifier).
 One return covers all, so from its first day in the group a member takes the representative's VAT periods: a calendar
 with other ones gets a change on that day ([Tax calendar](#tax-calendar)), its own last period ends the day before, and
-the group's periods stay its own after it leaves until another change.
+the group's periods stay its own after it leaves until another change (one the group has after the member's last day is
+not the member's).
 The registration is sealed into every member and marks its profile as a VAT group member; joining is recorded as a
 change of registered data to report to the FTA and the provider ([E-INVOICING.md](E-INVOICING.md)). Once saved, the
 representative, the group TRN and a member's first day stay, and a last day once entered stays; a first day on or
@@ -1634,7 +1679,10 @@ should have known of tax evasion in the supply chain. The checks under Decision 
   `POST /expenses/:id/late-recovery { reason }`, audited `expense.late_recovery_handled`; also for a purchase in a
   filed period, as no figure changes), stops the warning; `DELETE` takes the mark back
   (`expense.late_recovery_reopened`).
-- Filed deferrals and releases keep their recorded amounts and dates. Turning off deferral or falling below the
+- Filed deferrals and releases keep their recorded amounts and dates. A release recorded by any approved or filed return
+  counts before the purchase's own return, when that one is filed later: it keeps the tax out whatever the setting or the
+  checks say by then, so the tax is recovered once. A return approved recovering the tax leaves nothing for the next one
+  to release. Turning off deferral or falling below the
   verification threshold releases an outstanding amount only within that same recovery window.
 - A VAT group member's periods in the group follow the representative's setting and filed returns.
 - A purchase's share of its tax year's [wash-up and actual-use adjustment](#partial-exemption) is input tax of that

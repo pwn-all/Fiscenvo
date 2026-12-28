@@ -153,6 +153,10 @@ fn vat_sheet(figures: &Value, note: String) -> Sheet {
         let cell = |k: &str| b[k].as_str().unwrap_or_default().to_string();
         push(&mut s, vec![id.into(), label.into(), cell("amount"), cell("vat")], ["8", "11", "14"].contains(&id));
     }
+    for r in filings::previous_rows(figures) {
+        let cells = ["box", "label", "amount", "vat"].map(|k| r[k].as_str().unwrap_or_default().to_string());
+        push(&mut s, cells.to_vec(), false);
+    }
     s
 }
 

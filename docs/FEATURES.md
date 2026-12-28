@@ -613,7 +613,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
 - **Move from Zoho Books, QuickBooks Online, Xero** (sign in with OAuth) **or Tally** (XML) at a cut-over
   date: opening balances, customers, items, open documents with their original numbers and an archive
   of settled ones ([details](MIGRATION.md)).
-  Each company has one cut-over date and a retry skips the existing opening.
+  Each company has one cut-over date and a retry skips the existing opening. Moving within a VAT period, its return
+  takes the old app's figures for the days before.
 - **Webhooks** for Zapier, Make, n8n or your own systems: signed events (invoice issued or paid, payment,
   expense, filing, bank import and more) with retries ([details](WEBHOOKS.md)).
 - **Zapier and Make apps**: instant triggers (invoice issued or paid, new customer, new expense) and actions

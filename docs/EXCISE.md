@@ -293,7 +293,8 @@ Checklist: `movements_complete`, `zones_reconciled`, `deductions_evidenced`, `st
 `figures_reconciled`. Checks: `excise_credit_notes`, `excise_drafts`, `excise_exports_not_deducted`,
 `excise_stamp_overrides`, `excise_correction_needs_voluntary_disclosure`, `excise_foreign_receipts` (excise goods
 received on an order from a supplier abroad without saying who paid their excise: an import is missing from box 1; its
-references are the orders).
+references are the orders), `excise_cut_over_in_period` (the company moved here within the month: record the movements
+before that day with their own dates).
 
 **Corrections of earlier months.** A filed month is locked, so an import or release it missed is corrected in a later
 return (Executive Regulation of the Tax Procedures Law Art. 10(1)(b)): `corrections` on `PUT /filings/excise/:start`

@@ -1384,6 +1384,10 @@ issued, even dated ahead; credit notes and payments lower what is owed from thei
   [VIRTUAL-ACCOUNTS.md](../VIRTUAL-ACCOUNTS.md).
 - **Moving from another app** fixes one cut-over date for the company. Use the same source and
   date on a retry. The opening is recorded once, even if it has no unpaid invoices or bills.
+  The last day of a VAT period is the simplest date. If you move on another day, the VAT return of that
+  period is filed from Fiscenvo and has a section **From your previous app**: enter the amount and VAT of
+  each box from your old app's VAT report for the days before, or confirm that there were none. Until
+  then the return cannot be approved ([The period you moved in](../TAX-FILING.md#the-period-you-moved-in)).
 - **Moving from another app without a connector.** Under **Settings → Import / Export → Open invoices and bills at the
   cut-over**, bring in what was still open at your cut-over date from a spreadsheet, after posting the opening journal
   on that date (section 2 of [MIGRATION.md](../MIGRATION.md#open-items-from-a-spreadsheet)): they stay out of VAT
@@ -2178,6 +2182,12 @@ file:
 3. **Box 7**: what completes or corrects box 6, as a net amount and its VAT (either can be negative), with the
    customs declaration and the reason. **Use this in box 7** fills in the difference between your imports and
    customs' figure.
+
+**From your previous app.** Only in the period you moved to Fiscenvo in, when you did not move on its last day. One
+return covers the whole period, so take your old app's VAT report from the first day of the period to the day you moved
+and enter the amount and VAT of each box, or tick **There were no sales, purchases or imports in these days**. The
+figures are added to the boxes, which show how much of them comes from your previous app, and to the tax you pay. The
+return cannot be approved before. A VAT group's return asks for each member that moved in the period.
 
 **Reconciliation with the books.** Under the boxes, the return compares its VAT with your books: the output VAT
 booked to 2100 against box 12 and the input VAT booked to 1300 against box 13. Figures you entered in the return
