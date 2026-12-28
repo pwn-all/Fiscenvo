@@ -8226,7 +8226,6 @@ mod tests {
             description: "COFFEE".into(),
             batch_identity: None,
             fitid: None,
-            corrects: None,
             reference: None,
             counterparty: None,
             balance: None,
