@@ -1,8 +1,9 @@
 // CSV import from other apps (Zoho Books, QuickBooks, Xero, spreadsheets): parsing, header auto-mapping
 // and value normalisation. Pure functions; the server validates every row again.
-import { asTyped, decimalInput, normalizeDigits, sumAmounts, sumPurchaseVat, unclearAmount } from './calc.ts';
+import { asTyped, decimalInput, equalDecimals, normalizeDigits, sumAmounts, sumPurchaseVat, unclearAmount } from './calc.ts';
 import { countryCode } from './countries.ts';
-import { CURRENCIES, type CustomerInput, type Emirate, type ExpenseInput } from './types.ts';
+import { isTrn } from './validators.ts';
+import { CURRENCIES, EXPENSE_CATEGORIES, type CustomerInput, type Emirate, type ExpenseInput } from './types.ts';
 
 export type CsvRow = { line: number; cells: string[] };
 export type Csv = { headers: string[]; rows: CsvRow[] };
@@ -102,9 +103,14 @@ export const SYNONYMS = {
 		credit_note: ['iscredit', 'iscreditnote', 'creditnote', 'documenttype', 'transactiontype', 'type', 'credit'],
 		original_document: ['originaldocument', 'originalinvoice', 'originalinvoicenumber', 'originalbillnumber'],
 		description: ['description', 'memo', 'notes', 'details', 'account', 'expenseaccount', 'item'],
+		category: ['category', 'expensecategory'],
 		net: ['subtotal', 'net', 'netamount', 'amountexclvat', 'amountbeforetax', 'amount', 'expenseamount'],
 		vat: ['vat', 'vatamount', 'tax', 'taxamount'],
 		total: ['total', 'totalamount', 'gross', 'grosstotal', 'amountinclvat'],
+		due_date: ['duedate', 'due', 'paymentdue', 'paymentduedate'],
+		paid: ['paid', 'amountpaid', 'paidamount', 'totalpaid', 'invoiceamountpaid'],
+		open: ['balance', 'balancedue', 'openbalance', 'amountdue', 'invoiceamountdue', 'outstanding', 'outstandingamount'],
+		paid_at: ['paidat', 'paidon', 'paiddate', 'datepaid', 'paymentdate'],
 		currency: ['currency', 'currencycode'],
 		exchange_rate: ['exchangerate', 'rate', 'fxrate'],
 		supplier_country: ['suppliercountry', 'vendorcountry'],
@@ -282,23 +288,34 @@ const EMIRATE_NAMES: Record<string, Emirate> = {
 export const emirateCode = (s: string | undefined): Emirate | undefined => EMIRATE_NAMES[norm(s ?? '')];
 
 const cellOf = (cells: string[], map: Mapping) => (field: string) => (map[field] >= 0 ? (cells[map[field]] ?? '').trim() : '');
+/** The same, of customers and purchases: "-", "N/A" and "none" say that there is nothing. */
+const filledOf = (cells: string[], map: Mapping) => (field: string) => cellOf(cells, map)(field).replace(NOTHING, '');
+const NOTHING = /^(?:[-–—]+|n\/a|none)$/i;
 const opt = (s: string) => s || undefined;
 /** The digits of an identifier (a TRN, a labour card), in any script and however they are grouped. A cell that says something
  * else is an error of its row, never an identifier left out. */
-const idOf = (s: string) => (s ? normalizeDigits(s).replace(/\D/g, '') || INVALID_CELL : undefined);
+const idOf = (s: string) => (s && !NOTHING.test(s) ? normalizeDigits(s).replace(/\D/g, '') || INVALID_CELL : undefined);
+/** The country of a customer or supplier: the file's, else that of a tax number that starts with its country (LU26888617). */
+const countryOf = (raw: string, tax: string) => (raw ? (countryCode(raw) ?? raw) : (countryCode(/^([a-z]{2})[ .-]?\d/i.exec(tax)?.[1]) ?? 'AE'));
+/** The UAE tax number of a customer or supplier; one abroad has it only when registered here as well. */
+const trnOf = (tax: string, country: string) => {
+	const id = idOf(tax);
+	return country === 'AE' || isTrn(id ?? '') ? id : undefined;
+};
 const minus = (a: string, b: string) => sumAmounts([a, b.startsWith('-') ? b.slice(1) : `-${b}`]);
 
 export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
-	const get = cellOf(cells, map);
+	const get = filledOf(cells, map);
 	const legal = get('legal_name');
-	const rawCountry = get('country');
-	const country = countryCode(rawCountry) ?? (rawCountry ? rawCountry : 'AE');
+	const country = countryOf(get('country'), get('trn'));
+	const trn = trnOf(get('trn'), country);
 	const ae = country === 'AE';
 	return {
 		kind: legal ? 'business' : 'individual',
 		name: get('name') || legal,
 		legal_name: opt(legal),
-		trn: idOf(get('trn')),
+		trn,
+		foreign_tax_id: ae || trn ? undefined : opt(get('trn')),
 		email: opt(get('email').toLowerCase()),
 		phone: opt(normalizeDigits(get('phone')).replace(/[\s()-]/g, '')),
 		address: {
@@ -486,8 +503,20 @@ function documentKind(raw: string): 'bill' | 'credit' | 'debit' | null {
 	return null;
 }
 
-export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat | ''): Omit<ExpenseInput, 'credit_note'> & { credit_note: boolean | typeof INVALID_CELL } {
-	const get = cellOf(cells, map);
+type ExpenseRow = Omit<ExpenseInput, 'credit_note'> & {
+	credit_note: boolean | typeof INVALID_CELL;
+	payments?: { date: string; amount: string; method: 'bank_transfer' }[];
+};
+
+/** Whether a purchase says neither when it is due nor what was paid of it: a person has to say if it is paid. An advance
+ * always is. */
+export const paidUnsaid = (cells: string[], map: Mapping): boolean =>
+	!['due_date', 'paid', 'open'].some(filledOf(cells, map)) && categoryOf(filledOf(cells, map)('category')) !== 'supplier_advance';
+const categoryOf = (s: string) => EXPENSE_CATEGORIES.find((c) => c === s.toLowerCase().replace(/[\s-]+/g, '_')) ?? 'other';
+
+/** `owed`: what the person answered for purchases that do not say whether they are paid (`paidUnsaid`). */
+export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat | '', owed = false): ExpenseRow {
+	const get = filledOf(cells, map);
 	const kind = documentKind(get('credit_note'));
 	const currency = (get('currency') || 'AED').toUpperCase();
 	let net = normDecimal(get('net'));
@@ -509,18 +538,30 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat | ''):
 	// Left out, the server works it out as the purchase form does; a total alone does not say whether VAT is in it.
 	vat ??= get('vat') ? INVALID_CELL : selfAssessed || (treatment && get('net')) ? '' : '0.00';
 	treatment ||= Number(vat) > 0 ? 'standard' : 'out_of_scope';
-	const supply = get('supply_date');
+	const day = (field: string) => normDate(get(field), fmt) ?? get(field);
+	const country = countryOf(get('supplier_country').toUpperCase(), get('supplier_trn'));
+	const category = categoryOf(get('category'));
+	// What was paid, as the file says it or as what is left of the total; null: not said.
+	const gross = total ?? (net === null || selfAssessed || !(Number(vat) > 0) ? net : sumAmounts([net, vat]));
+	const left = normDecimal(get('open'));
+	const paid = get('paid') ? (normDecimal(get('paid')) ?? INVALID_CELL) : !get('open') ? null : left === null || gross === null ? INVALID_CELL : minus(gross, left);
+	const settled = category === 'supplier_advance' || (paid === null ? !owed : gross !== null && equalDecimals(paid, gross));
+	// One not paid in full is a bill: due on its own date when the file names no other.
+	const due = opt(day('due_date')) ?? (settled ? undefined : day('date'));
 	return {
-		date: normDate(get('date'), fmt) ?? get('date'),
+		date: day('date'),
+		due_date: due,
+		payments: due && paid !== null && !equalDecimals(paid, '0') ? [{ date: day('paid_at') || day('date'), amount: paid, method: 'bank_transfer' }] : undefined,
+		paid_at: due ? undefined : opt(day('paid_at')),
 		supplier_name: supplier,
-		supplier_trn: idOf(get('supplier_trn')),
-		supplier_country: get('supplier_country').toUpperCase() || 'AE',
+		supplier_trn: trnOf(get('supplier_trn'), country),
+		supplier_country: country,
 		document_number: opt(get('document_number')),
 		credit_note: kind === null ? INVALID_CELL : kind === 'credit',
 		debit_note: kind === 'debit',
 		original_document: opt(get('original_document')),
 		description: get('description') || supplier,
-		category: 'other',
+		category,
 		currency,
 		// Without one the server takes the Central Bank's of the day, as for a purchase typed in, and says so.
 		exchange_rate: currency === 'AED' || !get('exchange_rate') ? undefined : (exactDecimal(get('exchange_rate')) ?? INVALID_CELL),
@@ -531,7 +572,7 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat | ''):
 		customs: opt(customs) as ExpenseInput['customs'],
 		import_value: normDecimal(base) ?? (base ? INVALID_CELL : undefined),
 		permit_no: opt(get('permit_no')),
-		supply_date: normDate(supply, fmt) ?? opt(supply),
+		supply_date: opt(day('supply_date')),
 		recoverable_percent: normDecimal(get('recoverable_percent')) ?? (get('recoverable_percent') ? INVALID_CELL : '')
 	};
 }

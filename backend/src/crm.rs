@@ -1407,6 +1407,12 @@ async fn notifications(
             list.extend(crate::facilities::notices(&st, &ctx).await?);
             // Supplier checks ending within 30 days (FTA Decision 13/2026 Art. 5(1)).
             list.extend(crate::verification::notices(&st, &ctx).await?);
+            // Received e-invoices the provider no longer lists that never came (docs/INBOUND.md).
+            list.extend(crate::inbound::notices(&st, &ctx).await?);
+            // A sanctions list that has to be loaded again (docs/COMPLIANCE.md "Sanctions screening").
+            list.extend(crate::sanctions::notices(&st, &ctx).await?);
+            // Background work of plugins that was given up (docs/PLUGINS.md "Background work").
+            list.extend(crate::plugins::jobs::notices(&st, &ctx).await?);
         }
         body["notices"] = notices;
         let inventory = staff && ctx.reaches(Area::Inventory, false);

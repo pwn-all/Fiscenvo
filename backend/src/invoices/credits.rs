@@ -297,6 +297,9 @@ fn settle_net(note: &mut Stored, docs: &[Stored], balances: &Balances, debits: &
         change.push(calc::Adjustment {
             charge: drift < Decimal::ZERO,
             reason: Some(SETTLED.into()),
+            // PINT AE 1.0.4 asks for a code on an exempt one (`pint_ae::check_legacy`): UNTDID 5189 "Discount", 7161
+            // "Miscellaneous".
+            reason_code: Some(if drift < Decimal::ZERO { "ABK" } else { "95" }.into()),
             amount: Some(drift.abs()),
             tax_category: b.category.clone(),
             exemption_code: exempt.filter_map(|l| l.exemption_code.clone()).next(),
@@ -894,6 +897,45 @@ mod tests {
             assert_eq!(credit(&mut docs, one(id, "10.01")).unwrap().0, d("9.51"));
         }
         assert!(docs[3].doc.input.adjustments.is_empty());
+    }
+
+    /// An exempt service, 3 at 10.25 less 5%, taken back one at a time as above: the last note's allowance of 0.01 has the
+    /// reason code PINT AE 1.0.4 asks for. 3 at 10.15 less 5% are 30.45 − 1.52 = 28.93, one is 10.15 − 0.51 = 9.64: the
+    /// last takes 28.93 − 19.28 = 9.65, a charge of 0.01.
+    #[test]
+    fn the_settling_line_of_an_exempt_note_has_its_reason_code() {
+        let d = |s: &str| s.parse::<Decimal>().unwrap();
+        for (price, first, last, charge, code) in
+            [("10.25", "9.74", "9.73", false, "95"), ("10.15", "9.64", "9.65", true, "ABK")]
+        {
+            let rent = |quantity: &str| Line {
+                item_type: "S".into(),
+                hs_code: None,
+                service_code: Some("997212".into()),
+                tax_category: "E".into(),
+                exemption_code: Some("DL8.46.2".into()),
+                ..mugs(d(quantity), d(price), d("5"))
+            };
+            let mut docs = vec![doc(1, None, vec![rent("3")])];
+            for (id, net) in [(2, first), (3, first), (4, last)] {
+                assert_eq!(credit(&mut docs, doc(id, Some(1), vec![rent("1")])), Ok((d(net), d("0"))), "{price}");
+            }
+            let note = &docs[3].doc;
+            let a = &note.input.adjustments[0];
+            assert_eq!((a.charge, a.amount, a.reason_code.as_deref()), (charge, Some(d("0.01")), Some(code)));
+            for version in ["1.0.4", "1.0.5"] {
+                let issued = InvoiceDoc {
+                    pint_version: Some(version.into()),
+                    type_code: Some("381".into()),
+                    seller: Some(Box::new(crate::pint_ae::tests::seller())),
+                    customer: Some(crate::pint_ae::tests::buyer()),
+                    ..note.clone()
+                };
+                if let Err(AppError::Validation(refused)) = crate::pint_ae::check_issue(&issued, false) {
+                    assert!(refused.iter().all(|(f, _)| !f.starts_with("adjustments")), "{version}: {refused:?}");
+                }
+            }
+        }
     }
 
     /// Two at 10.00, credited one at a time, the second less an allowance of 0.02 the user agreed: no price was rounded,

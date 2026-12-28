@@ -325,11 +325,21 @@ async fn export_csv(
                         "document_type",
                         "original_document",
                         "exchange_rate",
+                        "due_date",
+                        "paid",
+                        "paid_at",
                     ],
                     &extra,
                 ),
                 rows.into_iter().map(|e| {
                     let t = e.data.totals();
+                    // What was paid in its currency and the day of the last payment; retention held back is still owed.
+                    let (paid, paid_at) = if e.is_bill() {
+                        let paid = || e.data.paid().iter().filter(|p| p.method != "retention");
+                        (paid().map(|p| p.amount).sum(), paid().filter_map(|p| v::parse_date(&p.date)).max())
+                    } else {
+                        (e.data.gross(), e.data.paid_date())
+                    };
                     let d = e.data;
                     let more = cells(&extra, &d.custom_fields);
                     [
@@ -362,6 +372,9 @@ async fn export_csv(
                             }),
                             json!(d.original_document),
                             json!(d.exchange_rate),
+                            json!(d.due_date),
+                            json!(paid),
+                            json!(paid_at.map(|d| d.to_string())),
                         ],
                         more,
                     ]

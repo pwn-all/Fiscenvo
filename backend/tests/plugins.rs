@@ -2222,6 +2222,45 @@ async fn background_work_kill_switch_and_uninstall() {
     assert!(w.audit_has("plugin.killed").await && w.audit_has("plugin.uninstalled").await);
 }
 
+/// A plugin whose module does nothing with the events, webhooks and schedules it asked for: its page says what failed last
+/// and when, and the bell rings once for an event given up after its third try, not while it is switched off.
+#[tokio::test(flavor = "multi_thread")]
+async fn failing_background_work_shows_on_the_plugins_page_and_in_the_bell() {
+    let Some(mut w) = world(|_| {}).await else { return };
+    let (base, cid): (String, Uuid) = (w.base.clone(), w.cid.parse().unwrap());
+    let perms = ["customers.read", "events.receive", "jobs.background"];
+    let granted = ["ui.extend", "customers.read", "events.receive", "jobs.background"];
+    let id = w.install(&probe("1.0.0", &perms), HELLO, &TRUSTED, &granted).await;
+    let page = format!("{base}/plugins/{id}");
+    assert_eq!(w.owner.ok("GET", &page, None).await["last_error"], Value::Null);
+    w.customer().await;
+    let bell = async |b: &mut Browser| {
+        let r = b.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
+        let all = r["notices"].as_array().unwrap().clone();
+        all.into_iter().filter(|n| n["code"] == "plugin_failed").collect::<Vec<_>>()
+    };
+    let due =
+        "UPDATE plugin_jobs SET run_at = now() WHERE install_id = $1::uuid AND state = 'pending' AND kind = 'event'";
+    for attempt in 1..=3 {
+        assert!(bell(&mut w.owner).await.is_empty(), "still being tried");
+        sqlx::query(due).bind(&id).execute(&w.db).await.unwrap();
+        assert_eq!(fiscenvo::plugins::jobs::run_due(&w.state, Some(cid)).await.unwrap(), 1);
+        let last = w.owner.ok("GET", &page, None).await["last_error"].clone();
+        assert_eq!(
+            (last["kind"].as_str(), last["name"].as_str(), last["error"].as_str(), last["given_up"].as_bool()),
+            (Some("event"), Some("customer.created"), Some("not_supported"), Some(attempt == 3)),
+            "{last}"
+        );
+        assert!(last["at"].is_string());
+    }
+    let rung = bell(&mut w.owner).await;
+    assert_eq!((rung.len(), rung[0]["title"].as_str()), (1, Some("Probe")), "{rung:?}");
+    assert_eq!(bell(&mut w.owner).await, rung, "the same notice, not another");
+    assert!(bell(&mut w.member("accountant").await).await.is_empty(), "owners and admins manage plugins");
+    w.owner.ok("PUT", &format!("{page}/enabled"), Some(json!({ "enabled": false }))).await;
+    assert!(bell(&mut w.owner).await.is_empty());
+}
+
 /// Uninstalling a plugin with a background grant rotates the key. Two uninstalls at once (a double click) both
 /// start while the grant's token is held: one removes the plugin, the other is told to reload, and neither deadlocks.
 #[tokio::test(flavor = "multi_thread")]

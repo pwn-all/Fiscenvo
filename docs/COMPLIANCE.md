@@ -466,13 +466,27 @@ screens its own customer, and waits for nobody else's screening. Loading a list 
 writing at that moment, then screens them too. A list loaded meanwhile takes over: the earlier one's screening stops. The same list can be loaded again: a decision stays
 while the contact and the listed person are the same.
 A company restored from a backup keeps its matches and decisions, which hold on their own, but not the list: load it
-again to screen new contacts (`GET /screening/lists` answers `loaded: false` until then). A match restored without its
+again to screen new contacts (`GET /screening/lists` answers `loaded: false` until then). A list loaded before every name
+and date of birth on it was read stays in use, but misses the matches those would give: `complete: false`, with the day it
+was loaded (`loaded_at`). In both cases Settings → Compliance says so, and the bell asks owners and admins once
+(`sanctions_reload`). A match restored without its
 list goes only when its unchanged contact matches nobody on the new one, or when an admin decides.
 
+**Names.** Every alias of an entry, of any quality, and every name in its original script counts as its name, as does the
+name without an abbreviation in brackets (`FOREIGN TRADE BANK (FTB)`), and several names written in one field
+("A; B", "A (B; C)") count one by one. A match by an alias shows it (`alias`), and says when the list calls it of low quality
+(`alias_low`): a person decides. A customer is screened by its display name, legal name and Arabic legal name, and the best
+match counts; a supplier's profile has one name. The registers of owners are not screened.
+
+**Dates of birth.** All of an entry count: a full date for that day, a year alone for any day in it, "between" for the years
+it names. A contact's date rules a match out only when it fits none of them; an approximate date, or one the list only
+describes ("30-35 years old"), rules out none. Spreadsheets give one `dob` per row: a date (`YYYY-MM-DD`) or a year; cells
+are placed by their reference, so an empty one shifts nothing.
+
 Names are folded (the same letters, Arabic letter forms, Mohamed/Muhammad, token order) and compared with Jaro-Winkler
-at 0.92, or an exact key. A different date of birth does not match; a missing one still can. A potential hit holds
+at 0.92, or an exact key. A potential hit holds
 issuing that customer's invoice and recording their payment (`409 sanctions_hold`) until an admin clears it as a false
-positive with a reason. A false positive covers the contact as it was cleared: a new list version, another name or
+positive with a reason. A false positive covers the contact as it was cleared: a new list version, another display, legal or Arabic name or
 date of birth, or a match with another listed person opens it again (an edit of any other field keeps it). Editing a
 contact never lifts a hold: a potential or confirmed hit stays until an admin decides, or until a new list version no
 longer has its listed person (the same name and date of birth), when it is removed. A confirmed hit also blocks
@@ -516,9 +530,9 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | PUT | `/aml/cases/:id` | `{status?: "open"\|"filed"\|"cannot_complete"\|"not_reportable", evidence?, reason?, goaml_ref?, ended_on?, last_action_on?, on_hold?}` | `{id, status, report_kind, due_on, evidence}` (`409 evidence_required` or `case_open`). Only admins set the dates (or null) and hold flag. Omitted fields keep their values. |
 | DELETE | `/aml/cases/:id` | – | `204` (`409 aml_retained` while open, unresolved, on hold or within the retention period) |
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
-| GET | `/screening/lists` | – | `{enabled, version, loaded}`: `loaded: false` with `enabled: true` in a company restored without its list |
+| GET | `/screening/lists` | – | `{enabled, version, loaded, complete, loaded_at, id}`: `loaded: false` with `enabled: true` in a company restored without its list, `complete: false` for a list to load again |
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: the next visit finishes it |
-| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, list_version, status, deadline, reason}]` |
+| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, alias, alias_low, list_version, status, deadline, reason}]` |
 | PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason}` | `{id, status}` |
 | GET/PUT | `/uaepass/settings`; public POST `/api/file-links/:id/uaepass` | see [FILES.md](FILES.md#api) | |
 

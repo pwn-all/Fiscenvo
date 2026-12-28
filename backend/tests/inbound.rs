@@ -299,12 +299,19 @@ struct Received {
     forget: bool,
     pending: Vec<String>,
     broken: bool,
+    /// A-Cube and Flick answer this status for the XML of this document alone.
+    refused: Option<(String, u16)>,
     bridge_down: bool,
     bridge_limit: Option<usize>,
     receipt: Option<String>,
 }
 type Shared = Arc<Mutex<Received>>;
 const PARTICIPANT: &str = "019fc2bd-5623-7e33-aeca-a95afb39541a";
+
+fn refused(fake: &Shared, id: &str) -> Option<axum::response::Response> {
+    let status = fake.lock().unwrap().refused.as_ref().filter(|(x, _)| x == id).map(|(_, code)| *code)?;
+    Some((StatusCode::from_u16(status).unwrap(), "{\"error\":\"unavailable\"}").into_response())
+}
 
 /// A-Cube (`direction=incoming` lists and `/source`), Flick (the incoming event feed and `/xml`) and the bridge
 /// (`/inbox`), each holding what `Received` says.
@@ -335,6 +342,9 @@ fn providers(fake: Shared) -> axum::Router {
                 let fake = f2.clone();
                 async move {
                     fake.lock().unwrap().downloads += 1;
+                    if let Some(res) = refused(&fake, &id) {
+                        return res;
+                    }
                     let xml = fake.lock().unwrap().acube.iter().find(|(i, _)| *i == id).map(|(_, x)| x.clone());
                     match xml {
                         Some(x) => ([("content-type", "application/xml")], x).into_response(),
@@ -382,6 +392,9 @@ fn providers(fake: Shared) -> axum::Router {
                     };
                     if pending {
                         return StatusCode::NOT_FOUND.into_response();
+                    }
+                    if let Some(res) = refused(&fake, &id) {
+                        return res;
                     }
                     if broken {
                         return (StatusCode::INTERNAL_SERVER_ERROR, "<html>error</html>").into_response();
@@ -771,16 +784,131 @@ async fn a_late_xml_keeps_the_day_it_was_received_and_its_ten_pages() {
     let booked = ceo.ok("POST", &convert, Some(json!({}))).await["expense"].clone();
     assert_eq!((booked["date"].as_str(), booked["received_on"].as_str()), (Some("2026-03-30"), Some("2026-03-31")));
 
-    // One that never comes: read ten pages from its own on, then the feed goes on after them.
+    // One that never comes: read ten pages from its own on, then the feed goes on after them. Its notice says that it is
+    // no longer asked for, and the bell keeps it.
+    let late = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Copper", "500", "S")]).await;
     {
         let mut f = fake.lock().unwrap();
-        f.bridge.extend((11..22).map(small));
-        f.pending = vec!["small-11".into()];
+        f.bridge.extend([("late".to_string(), late.clone())].into_iter().chain((12..22).map(small)));
+        f.pending = vec!["late".into()];
+        f.receipt = Some("2026-03-31T15:00:00Z".into());
     }
+    let left = async |b: &mut Browser| {
+        let r = b.ok("GET", &format!("{buyer}/notifications?notices=true"), None).await;
+        let all = r["notices"].as_array().unwrap().clone();
+        all.into_iter().find(|n| n["code"] == "einvoice_in_left")
+    };
+    assert_eq!(left(&mut ceo).await, None);
     let (new, missing, asked) = fetched(&mut ceo).await;
-    assert_eq!((new, missing, asked[0].as_str(), asked.len()), (9, 1, "bridge:b11", 10), "{asked:?}");
+    assert_eq!((new, missing, asked[0].as_str(), asked.len()), (9, 0, "bridge:b11", 10), "{asked:?}");
     let (new, missing, asked) = fetched(&mut ceo).await;
     assert_eq!((new, missing, asked[0].as_str()), (1, 0, "bridge:b21"), "{asked:?}");
+    let bell = left(&mut ceo).await.expect("kept once the position has moved");
+    assert_eq!(bell["n"], 1, "{bell}");
+    let notice = bell["href"].as_str().unwrap().split_once("open=").unwrap().1.to_string();
+    let shown = ceo.ok("GET", &format!("{buyer}/inbound/{notice}"), None).await;
+    assert_eq!((shown["error_code"].as_str(), shown["filename"].as_str()), (Some("left"), Some("late")), "{shown}");
+
+    // Its XML uploaded from the notice takes its place, received when the provider got it; anything unreadable does not.
+    let upload = |xml: &str| json!({ "xml": xml, "filename": "late.xml", "notice": notice });
+    let bad = ceo.ok("POST", &format!("{buyer}/inbound"), Some(upload("<nothing/>"))).await;
+    assert_eq!(bad["status"], "invalid");
+    assert!(left(&mut ceo).await.is_some());
+    let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(upload(&late))).await;
+    assert_eq!(up["status"], "ready", "{up}");
+    assert!(up["received_at"].as_str().unwrap().starts_with("2026-03-31T15:00:00"), "{up}");
+    assert_eq!(left(&mut ceo).await, None);
+    assert_eq!(ceo.call("GET", &format!("{buyer}/inbound/{notice}"), None).await.0, StatusCode::NOT_FOUND);
+    let (status, e) = ceo.call("POST", &format!("{buyer}/inbound"), Some(upload(&late))).await;
+    assert_eq!((status, e["fields"]["notice"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{e}");
+}
+
+/// Four received documents, of which the provider answers an error for the third at every fetch: the others come in, and
+/// its notice names it and the answer. It takes its place once it is given. A session that ended still fails the fetch.
+#[tokio::test]
+async fn one_documents_error_holds_up_no_other() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let fake = Shared::default();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = providers(fake.clone());
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    cfg.allow_insecure_asp = true;
+    let app = app(AppState::new(db, cfg));
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("one-{run}@inbound.ae"), "correct horse battery staple").await;
+    let seller = company(&mut ceo, "Falcon Trading LLC", "100123456700003").await;
+    let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
+    let fetch = format!("{buyer}/inbound/fetch");
+    for (n, provider) in ["acube", "flick"].into_iter().enumerate() {
+        let mut docs = Vec::new();
+        for item in ["Steel", "Copper", "Zinc", "Tin"] {
+            let line = (item, if n == 0 { "1000" } else { "700" }, "S");
+            let xml = sale(&mut ceo, &seller, "100765432100003", "2027-01-20", "AED", &[line]).await;
+            docs.push((uuid::Uuid::new_v4().to_string(), xml));
+        }
+        let third = docs[2].0.clone();
+        {
+            let mut f = fake.lock().unwrap();
+            (f.acube, f.flick) = if n == 0 { (docs, Vec::new()) } else { (Vec::new(), docs) };
+            f.refused = Some((third.clone(), 500));
+        }
+        let account = if n == 0 { "ops@oasis.ae" } else { PARTICIPANT };
+        let settings = json!({ "provider": provider, "endpoint_url": fake_url, "account": account,
+                               "api_key": if n == 0 { "pw" } else { "flick_key" }, "fetch_inbound": true });
+        ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(settings)).await;
+        assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 3, "incomplete": 1 }), "{provider}");
+        // Another answer the next time: the notice says the latest.
+        fake.lock().unwrap().refused = Some((third.clone(), 403));
+        assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 0, "incomplete": 1 }), "{provider}");
+        let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+        let notices: Vec<&Value> = rows.as_array().unwrap().iter().filter(|r| r["status"] == "invalid").collect();
+        assert_eq!((notices.len(), notices[0]["filename"].as_str()), (1, Some(third.as_str())), "{rows}");
+        assert_eq!(notices[0]["error_code"], "http_error");
+        assert!(notices[0]["error"].as_str().unwrap().contains("HTTP 403"), "{rows}");
+        fake.lock().unwrap().refused = Some((third.clone(), 429));
+        assert_eq!(
+            ceo.call("POST", &fetch, None).await.0,
+            StatusCode::FAILED_DEPENDENCY,
+            "{provider}: too many requests"
+        );
+        fake.lock().unwrap().refused = None;
+        assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 1, "incomplete": 0 }), "{provider}");
+        let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+        let ready = rows.as_array().unwrap().iter().filter(|r| r["status"] == "ready").count();
+        assert_eq!((rows.as_array().unwrap().len(), ready), (4 * (n + 1), 4 * (n + 1)), "{rows}");
+    }
+
+    // One still asked for when the company changes its provider: nothing asks the old one again, and its notice says so.
+    let lost = uuid::Uuid::new_v4().to_string();
+    {
+        let mut f = fake.lock().unwrap();
+        f.flick.push((lost.clone(), "<Invoice/>".into()));
+        f.refused = Some((lost.clone(), 500));
+    }
+    assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 0, "incomplete": 1 }));
+    let bridge =
+        json!({ "provider": "http", "endpoint_url": fake_url, "api_key": "bridge-key", "fetch_inbound": true });
+    ceo.ok("PUT", &format!("{buyer}/einvoicing"), Some(bridge)).await;
+    assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 0, "incomplete": 0 }));
+    let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
+    let notice = rows.as_array().unwrap().iter().find(|r| r["filename"] == lost.as_str()).unwrap();
+    assert_eq!(notice["error_code"], "left", "{notice}");
+    // Dismissed, it leaves the bell.
+    let bell = async |b: &mut Browser| {
+        let r = b.ok("GET", &format!("{buyer}/notifications?notices=true"), None).await;
+        r["notices"].as_array().unwrap().iter().filter(|n| n["code"] == "einvoice_in_left").count()
+    };
+    assert_eq!(bell(&mut ceo).await, 1);
+    ceo.call("POST", &format!("{buyer}/inbound/{}/dismiss", notice["id"].as_str().unwrap()), None).await;
+    assert_eq!(bell(&mut ceo).await, 0);
 }
 
 #[tokio::test]
@@ -1321,16 +1449,15 @@ async fn a_misbehaving_feed_loses_and_doubles_nothing() {
     assert_eq!(ceo.ok("POST", &fetch, None).await["fetched"], 1, "read again from its own event");
     assert_eq!(fake.lock().unwrap().asked, ["flick:", "flick:c1"]);
 
-    // Flick fails on the third: the fetch fails, the automation run goes on and names the error.
+    // Flick fails on the third: it is listed as not brought in, and the automation run goes on.
     {
         let mut f = fake.lock().unwrap();
         f.flick.push((ids[2].clone(), xml[2].clone()));
         f.broken = true;
     }
-    let (status, err) = ceo.call("POST", &fetch, None).await;
-    assert_eq!((status, err["error"].as_str()), (StatusCode::FAILED_DEPENDENCY, Some("asp_error")), "{err}");
+    assert_eq!(ceo.ok("POST", &fetch, None).await, json!({ "fetched": 0, "incomplete": 1 }));
     let auto = ceo.ok("POST", &format!("{buyer}/automation/run"), None).await;
-    assert_eq!(auto["einvoices_in"], json!({ "fetched": 0, "error": "asp_error" }), "{auto}");
+    assert_eq!(auto["einvoices_in"], json!({ "fetched": 0, "incomplete": 1 }), "{auto}");
     fake.lock().unwrap().broken = false;
 
     // Flick forgot the stored position: the feed starts over, and only the third is new.

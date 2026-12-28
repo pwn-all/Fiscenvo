@@ -314,7 +314,7 @@ async fn install_json(st: &AppState, ctx: &CompanyCtx, i: &Install) -> AppResult
         "permissions": permissions_json(st, m), "settings": settings, "actions": m.actions, "widgets": m.widgets,
         "provides": m.provides, "events": m.events, "schedules": m.schedules,
         "ai_tools": m.ai_tools.iter().map(|t| json!({ "name": t.name, "description": t.description })).collect::<Vec<_>>(),
-        "webhooks": hooks,
+        "webhooks": hooks, "last_error": jobs::last_failure(st, i.id).await?,
         "installed_by": i.installed_by, "installed_at": rfc3339(i.installed_at), "updated_at": rfc3339(i.updated_at),
     }))
 }

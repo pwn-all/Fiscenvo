@@ -320,12 +320,15 @@ pub struct Incoming {
     pub received_at: Option<OffsetDateTime>,
 }
 
-/// Why a document the provider lists is not brought in: too large (or not text) for good, or without its XML so far, which
-/// is asked for again.
+/// Why a document the provider lists is not brought in.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum NotBrought {
+    /// Too large, or not text: for good.
     TooLarge,
-    Missing,
+    /// Without its XML so far, or the provider answered this HTTP status for it: asked for again.
+    Missing(Option<u16>),
+    /// Still so when the feed moved on past it (`resume`): no longer asked for.
+    Left,
 }
 
 /// Pages of a provider's received documents, and new documents, one fetch reads at most (the rest comes next time).
@@ -340,18 +343,24 @@ const INBOX_BYTES: usize = 64 * 1024 * 1024;
 /// Whether a fetch holds all it takes at once: `INBOX_DOCS` documents or `INBOX_BYTES` of XML.
 /// Documents still without XML count for nothing: they are listed again on every fetch.
 fn full(out: &[Incoming]) -> bool {
-    out.iter().filter(|x| x.xml != Err(NotBrought::Missing)).count() >= INBOX_DOCS
+    out.iter().filter(|x| !matches!(x.xml, Err(NotBrought::Missing(_)))).count() >= INBOX_DOCS
         || out.iter().map(|x| x.xml.as_ref().map_or(0, String::len)).sum::<usize>() >= INBOX_BYTES
 }
 
-/// A received document's XML as the provider serves it: too large above `INBOX_XML_MAX` or when not UTF-8;
-/// an error when the reading broke off, so the document is read again next time.
+/// A received document's XML as the provider serves it: too large above `INBOX_XML_MAX` or when not UTF-8. A failure of
+/// this document alone (another status, a web page in its place) holds up no other; only a session that ended, too many
+/// requests or a reading that broke off is an error, and everything is read again next time.
 async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Result<String, NotBrought>> {
-    if res.status() == StatusCode::NOT_FOUND {
-        return Ok(Err(NotBrought::Missing));
+    match res.status() {
+        StatusCode::NOT_FOUND => return Ok(Err(NotBrought::Missing(None))), // not ready yet
+        code @ (StatusCode::UNAUTHORIZED | StatusCode::TOO_MANY_REQUESTS) => {
+            return Err(asp_error(format!("No XML of a received document (HTTP {code})")));
+        }
+        code if !code.is_success() => return Ok(Err(NotBrought::Missing(Some(code.as_u16())))),
+        _ => {}
     }
     if crate::web_page(&res) {
-        return Err(asp_error("A web page came in place of a received document's XML"));
+        return Ok(Err(NotBrought::Missing(None)));
     }
     let mut body = Vec::new();
     while let Some(chunk) = res.chunk().await.map_err(offline)? {
@@ -361,7 +370,7 @@ async fn inbox_xml(mut res: reqwest::Response) -> AppResult<Result<String, NotBr
         }
     }
     Ok(match String::from_utf8(body) {
-        Ok(xml) if xml.trim().is_empty() => Err(NotBrought::Missing),
+        Ok(xml) if xml.trim().is_empty() => Err(NotBrought::Missing(None)),
         Ok(xml) => Ok(xml),
         Err(_) => Err(NotBrought::TooLarge),
     })
@@ -432,11 +441,11 @@ async fn bridge_incoming(
             }
             // Its bytes as given: they tell the document from others (`InboundDoc::identity`).
             let xml = match d["xml"].as_str().filter(|x| !x.trim().is_empty() && !id.is_empty()) {
-                None => Err(NotBrought::Missing),
+                None => Err(NotBrought::Missing(None)),
                 Some(x) if x.len() > INBOX_XML_MAX => Err(NotBrought::TooLarge),
                 Some(x) => Ok(x.to_string()),
             };
-            if xml == Err(NotBrought::Missing) {
+            if matches!(xml, Err(NotBrought::Missing(_))) {
                 again.get_or_insert_with(|| cursor.clone());
             }
             out.push(Incoming { asp_ref: id.into(), xml, received_at: time(&d["received_at"]) });
@@ -447,13 +456,26 @@ async fn bridge_incoming(
         }
         cursor = next;
     }
-    Ok((out, resume(start, again, cursor)))
+    let next = resume(start, again, cursor, &mut out);
+    Ok((out, next))
 }
 
 /// Where the next fetch starts once this one read all its pages, up to `at`: before the first incomplete document
-/// (`again`), whose pages are counted from there, or past them when this fetch started there.
-fn resume(start: Option<&str>, again: Option<Option<String>>, at: Option<String>) -> Option<String> {
-    again.filter(|a| a.as_deref() != start).unwrap_or(at)
+/// (`again`), whose pages are counted from there, or past them when this fetch started there: nothing asks for those
+/// again (`NotBrought::Left`).
+fn resume(
+    start: Option<&str>,
+    again: Option<Option<String>>,
+    at: Option<String>,
+    out: &mut [Incoming],
+) -> Option<String> {
+    if let Some(before) = again.filter(|a| a.as_deref() != start) {
+        return before;
+    }
+    for x in out.iter_mut().filter(|x| matches!(x.xml, Err(NotBrought::Missing(_)))) {
+        x.xml = Err(NotBrought::Left);
+    }
+    at
 }
 
 fn time(v: &Value) -> Option<OffsetDateTime> {
@@ -913,14 +935,10 @@ mod acube {
                     let url = checked_url(st, s.endpoint_url.as_deref(), &format!("{path}/{id_path}/source"))?;
                     let res = st.asp_http.get(url).bearer_auth(&token).header(ACCEPT, "application/xml").send().await;
                     let res = res.map_err(offline)?;
-                    match res.status() {
-                        StatusCode::UNAUTHORIZED => return Err(expired()),
-                        code if !code.is_success() && code != StatusCode::NOT_FOUND => {
-                            return Err(asp_error(format!("A-Cube: no source XML (HTTP {code})")));
-                        }
-                        _ => {}
+                    if res.status() == StatusCode::UNAUTHORIZED {
+                        return Err(expired());
                     }
-                    // Not ready yet (404): every scan lists it again.
+                    // One without its XML is listed again by every scan.
                     out.push(Incoming { asp_ref: id.into(), xml: inbox_xml(res).await?, received_at: None });
                 }
                 if docs.len() < 100 {
@@ -1155,12 +1173,8 @@ mod flick {
                     .send()
                     .await
                     .map_err(offline)?;
-                let code = res.status();
-                if !code.is_success() && code != StatusCode::NOT_FOUND {
-                    return Err(asp_error(format!("Flick: no XML (HTTP {code})")));
-                }
                 let xml = inbox_xml(res).await?;
-                if xml == Err(NotBrought::Missing) {
+                if matches!(xml, Err(NotBrought::Missing(_))) {
                     again.get_or_insert_with(|| at.clone());
                 }
                 out.push(Incoming { asp_ref: id, xml, received_at: super::time(&e["created_at"]) });
@@ -1174,7 +1188,8 @@ mod flick {
                 return Ok((out, again.unwrap_or(at)));
             }
         }
-        Ok((out, super::resume(cursor, again, at)))
+        let next = super::resume(cursor, again, at, &mut out);
+        Ok((out, next))
     }
 
     /// `GET /v1/peppol/lookup/{scheme:value}`: `data.is_registered`, false being an answer, not an error.

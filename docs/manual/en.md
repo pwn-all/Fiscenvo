@@ -1500,8 +1500,10 @@ for at least five calendar years after the latest applicable date. Mark **Legal 
 matter is pending. Clear it only after confirming that the hold has been lifted.
 
 **Sanctions screening** (Settings → Compliance) checks customers and suppliers against a list your
-company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). Matching
-runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
+company loads (the UN Consolidated List XML, or a spreadsheet with `name` and `dob` columns). A customer is checked by its
+display name, legal name and Arabic name, against every name and alias on the list and all dates of birth. A match with an
+alias the list calls weak says so: look twice before you decide. When the page asks you to load the list again, do: the
+one in use misses some of the names. Matching runs on the server; no name is sent anywhere. A possible match holds that customer's invoices and payments
 until an admin clears it as a false positive with a reason; a confirmed match also blocks paying that
 supplier in a payment batch. Imported contacts are screened like those you type in, and a screening that was
 interrupted finishes on its own at your next visit. A company restored from a
@@ -1737,7 +1739,8 @@ rate**; where the file has none, the Central Bank's rate of the day is taken and
 each line. Numbers, dates and TRNs may be written in Arabic, Persian or other digits; a cell that is filled but gives no number
 is reported with its line. **Check rows** lists such rows under **Possible duplicates**, with the date of the purchase already recorded or the
 earlier line of the file, and only the rows you tick are imported. Bills, credit notes and debit
-notes have separate numbering. In a CSV map **Document type or credit flag** to the kind or a
+notes have separate numbering. In a CSV map **Due date** and **Amount paid** or **Balance due**, so that unpaid bills stay
+to pay; if some rows have none of them, Fiscenvo asks once whether they were paid already. Map **Document type or credit flag** to the kind or a
 yes/no credit column. Enter amounts as positive values. Lines for the same document must agree
 on header details such as currency. The credit reduces input VAT when received (Decree-Law
 8 of 2017, Article 63(2)).
@@ -1882,8 +1885,9 @@ imported choose **Imported goods** and enter their value for customs when it is 
 VAT you account for, and the supplier is still owed what it invoiced. If the invoice does not say its currency, or its
 amounts are in another one, you choose it first. A received e-invoice larger than 2 MB (a
 supplier's attachments embedded) is listed as **Not brought in**, with your provider's reference: open it in your
-provider's portal; the e-invoices after it still arrive. So is one your provider lists without its content: Fiscenvo asks
-for it again at every check and shows it once it comes. When a check fails or something did not come in, this page and the
+provider's portal; the e-invoices after it still arrive. So is one your provider lists without its content or answers with an
+error: Fiscenvo asks for it again at every check and shows it once it comes. When it is no longer asked for, the page and
+the bell say so: open it and choose **Upload its XML**, or dismiss it. When a check fails or something did not come in, this page and the
 bell say so.
 
 Check the updated preview after changing the VAT treatment. If the lines disagree with the supplier's net or

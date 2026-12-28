@@ -28,8 +28,67 @@ const MATCH: f64 = 0.92;
 pub struct Listed {
     pub name: String,
     pub name_key: String,
+    /// The first full date of birth listed: with the name, which entry a match is about ([`screen_against`]).
     pub dob: Option<Date>,
     pub kind: String,
+    /// Its further names: aliases of any quality, and names in their original script.
+    pub aliases: Vec<Alias>,
+    /// The days it may be born on, each from and to (ISO dates); none: not known.
+    pub born: Vec<(String, String)>,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug)]
+pub struct Alias {
+    pub name: String,
+    /// The list calls the alias of low quality: it matches too, and is shown as such to who decides.
+    pub low: bool,
+    #[serde(skip)]
+    pub key: String,
+}
+
+impl Listed {
+    /// `others`: its names besides `name`, as written on the list, and whether of low quality.
+    fn new(name: String, others: &[(&str, bool)], dob: Option<Date>, born: Vec<(String, String)>, kind: &str) -> Self {
+        let main = name_key(&name);
+        let mut aliases: Vec<Alias> = std::iter::once(&(name.as_str(), false))
+            .chain(others)
+            .flat_map(|(raw, low)| {
+                names_in(raw).into_iter().map(|name| Alias { key: name_key(&name), name, low: *low })
+            })
+            .filter(|a| !a.key.is_empty() && a.key != main)
+            .collect();
+        // Listed twice, the better quality counts.
+        aliases.sort_by(|a, b| (&a.key, a.low).cmp(&(&b.key, b.low)));
+        aliases.dedup_by(|a, b| a.key == b.key);
+        Self { name_key: main, name, dob, kind: kind.into(), aliases, born }
+    }
+}
+
+/// The names written in one field of a list: "A; B", "A (B; C)" and "A (original script: B)" hold several, "A, born
+/// in …" one and a remark. One plain word in brackets is an abbreviation or a remark ("(LJ)", "(KENYA)"), not a name.
+fn names_in(raw: &str) -> Vec<String> {
+    let (mut outside, mut inside, mut depth) = (String::new(), String::new(), 0u32);
+    for c in raw.chars() {
+        match c {
+            '(' => {
+                depth += 1;
+                inside.push(';');
+            }
+            ')' => depth = depth.saturating_sub(1),
+            _ if depth > 0 => inside.push(c),
+            _ => outside.push(c),
+        }
+    }
+    let outside = outside.split(';').filter_map(|s| s.split(" born ").next());
+    let inside = inside
+        .split(';')
+        .filter_map(|s| s.rsplit(':').next())
+        .filter(|s| !s.is_ascii() || s.split_whitespace().count() > 1);
+    outside
+        .chain(inside)
+        .map(|s| s.replace([',', '"', '“', '”'], " ").split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|s| !s.is_empty())
+        .collect()
 }
 
 /// NFKC, no diacritics, Arabic letter forms folded, a small transliteration so Mohamed, Muhammad and
@@ -118,31 +177,47 @@ pub fn winkler(a: &str, b: &str) -> f64 {
     j + prefix * 0.1 * (1.0 - j)
 }
 
-fn dob_ok(listed: Option<Date>, customer: Option<Date>) -> bool {
-    match (listed, customer) {
-        (Some(a), Some(b)) => a == b,
-        _ => true,
-    }
+/// A date contradicts a listed entry only when it fits none of its dates of birth.
+fn dob_ok(born: &[(String, String)], contact: Option<&str>) -> bool {
+    contact.is_none_or(|d| born.is_empty() || born.iter().any(|(from, to)| from.as_str() <= d && d <= to.as_str()))
 }
 
-/// The best listed person this name could be, when the score is high enough and the dates of birth
-/// do not contradict each other.
-pub fn best_match<'a>(name: &str, dob: Option<Date>, list: &'a [Listed]) -> Option<(&'a Listed, f64)> {
-    let key = name_key(name);
-    let mut best: Option<(&Listed, f64)> = None;
-    for e in list {
-        if !dob_ok(e.dob, dob) {
-            continue;
-        }
-        let score = if e.name_key == key { 1.0 } else { winkler(&key, &e.name_key) };
-        if score + f64::EPSILON < MATCH {
-            continue;
-        }
-        if best.as_ref().is_none_or(|(_, s)| score > *s) {
-            best = Some((e, score));
+/// The keys of a contact's names, each once, the display name first.
+fn name_keys(names: &[&str]) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for key in names.iter().map(|n| name_key(n)) {
+        if !key.is_empty() && !keys.contains(&key) {
+            keys.push(key);
         }
     }
-    best
+    keys
+}
+
+pub struct Found<'a> {
+    pub entry: &'a Listed,
+    /// The further name of the entry that matched, when not its main one.
+    pub alias: Option<&'a Alias>,
+    pub score: f64,
+}
+
+/// The best listed person or entity a contact of these names could be, when the score is high enough and the dates of
+/// birth do not contradict each other. Of equal scores a main name comes before an alias, and one of low quality last.
+pub fn best_match<'a>(names: &[&str], dob: Option<Date>, list: &'a [Listed]) -> Option<Found<'a>> {
+    let (keys, dob) = (name_keys(names), dob.map(|d| d.to_string()));
+    let mut best: Option<((f64, u8), Found)> = None;
+    for entry in list.iter().filter(|e| dob_ok(&e.born, dob.as_deref())) {
+        let listed = std::iter::once((entry.name_key.as_str(), None, 2))
+            .chain(entry.aliases.iter().map(|a| (a.key.as_str(), Some(a), u8::from(!a.low))));
+        for (key, alias, grade) in listed {
+            for contact in &keys {
+                let score = if key == contact { 1.0 } else { winkler(contact, key) };
+                if score + f64::EPSILON >= MATCH && best.as_ref().is_none_or(|(b, _)| (score, grade) > *b) {
+                    best = Some(((score, grade), Found { entry, alias, score }));
+                }
+            }
+        }
+    }
+    best.map(|(_, found)| found)
 }
 
 /// Five UAE business days after `from`. Saturday and Sunday are not business days.
@@ -180,33 +255,69 @@ fn parse_xml(bytes: &[u8]) -> Result<Vec<Listed>, ()> {
         if tag != "INDIVIDUAL" && tag != "ENTITY" {
             continue;
         }
-        let mut parts = Vec::new();
-        let mut dob = None;
+        let (mut parts, mut others) = (Vec::new(), Vec::new());
+        let (mut dob, mut born) = (None, Vec::new());
         for child in node.descendants().filter(|n| n.is_element()) {
-            let name = child.tag_name().name();
             let value = child.text().unwrap_or("").trim();
-            if value.is_empty() {
-                continue;
-            }
-            if matches!(name, "FIRST_NAME" | "SECOND_NAME" | "THIRD_NAME" | "FOURTH_NAME" | "NAME") {
-                parts.push(value.to_string());
-            }
-            if name == "DATE" || name == "YEAR" {
-                dob = dob.or_else(|| v::parse_date(value));
+            match child.tag_name().name() {
+                "FIRST_NAME" | "SECOND_NAME" | "THIRD_NAME" | "FOURTH_NAME" | "NAME" if !value.is_empty() => {
+                    parts.push(value)
+                }
+                "NAME_ORIGINAL_SCRIPT" => others.push((value, false)),
+                "INDIVIDUAL_ALIAS" | "ENTITY_ALIAS" => {
+                    if let Some(name) = field(child, "ALIAS_NAME") {
+                        others.push((name, field(child, "QUALITY").is_some_and(|q| q.eq_ignore_ascii_case("low"))));
+                    }
+                }
+                "INDIVIDUAL_DATE_OF_BIRTH" => {
+                    dob = dob.or_else(|| field(child, "DATE").and_then(v::parse_date));
+                    born.extend(born_in(child));
+                }
+                // An alias's own.
+                "DATE_OF_BIRTH" => born.extend(days(value)),
+                _ => {}
             }
         }
         if parts.is_empty() {
             continue;
         }
-        let name = parts.join(" ");
-        out.push(Listed {
-            name_key: name_key(&name),
-            name,
-            dob,
-            kind: if tag == "ENTITY" { "entity" } else { "person" }.into(),
-        });
+        let kind = if tag == "ENTITY" { "entity" } else { "person" };
+        out.push(Listed::new(parts.join(" "), &others, dob, born, kind));
     }
     Ok(out)
+}
+
+/// The text of `node`'s child element `tag`, when it has any.
+fn field<'a>(node: roxmltree::Node<'a, '_>, tag: &str) -> Option<&'a str> {
+    let child = node.children().find(|c| c.tag_name().name() == tag)?;
+    child.text().map(str::trim).filter(|t| !t.is_empty())
+}
+
+/// The days a full date or a year alone stands for.
+fn days(s: &str) -> Option<(String, String)> {
+    if let Some(d) = v::parse_date(s) {
+        return Some((d.to_string(), d.to_string()));
+    }
+    let year = s.len() == 4 && s.parse::<u16>().is_ok_and(|y| (1900..2200).contains(&y));
+    year.then(|| (format!("{s}-01-01"), format!("{s}-12-31")))
+}
+
+/// The days one listed date of birth stands for. An approximate one, or one only described ("Nov. 1973", "30-35 years
+/// old"), contradicts no date.
+fn born_in(d: roxmltree::Node) -> Option<(String, String)> {
+    const ANY: (&str, &str) = ("0000-01-01", "9999-12-31");
+    let get = |tag: &str| field(d, tag);
+    let exact = match get("TYPE_OF_DATE") {
+        Some(t) if t.eq_ignore_ascii_case("approximately") => None,
+        _ => get("DATE").or(get("YEAR")).and_then(days).or_else(|| {
+            let (from, to) = (days(get("FROM_YEAR")?)?, days(get("TO_YEAR")?)?);
+            Some((from.0, to.1))
+        }),
+    };
+    exact.or_else(|| {
+        let said = ["DATE", "YEAR", "FROM_YEAR", "TO_YEAR", "NOTE"].iter().any(|t| get(t).is_some());
+        said.then(|| (ANY.0.into(), ANY.1.into()))
+    })
 }
 
 fn parse_xlsx(bytes: &[u8]) -> Result<Vec<Listed>, ()> {
@@ -217,27 +328,36 @@ fn parse_xlsx(bytes: &[u8]) -> Result<Vec<Listed>, ()> {
     let doc = v::xml(&sheet).map_err(|_| ())?;
     let mut rows = Vec::new();
     for row in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "row") {
-        let mut cells = Vec::new();
+        // Each cell with its column: Excel leaves empty cells out of the file.
+        let mut cells: Vec<(usize, String)> = Vec::new();
         for c in row.children().filter(|n| n.is_element() && n.tag_name().name() == "c") {
-            cells.push(cell_text(c, &strings));
+            let next = cells.last().map_or(0, |(at, _)| at + 1);
+            cells.push((c.attribute("r").and_then(column).unwrap_or(next), cell_text(c, &strings)));
         }
-        if cells.iter().any(|c| !c.is_empty()) {
+        if cells.iter().any(|(_, c)| !c.is_empty()) {
             rows.push(cells);
         }
     }
     let Some(header) = rows.first() else { return Ok(Vec::new()) };
-    let col = |want: &str| header.iter().position(|h| h.eq_ignore_ascii_case(want));
+    let col = |want: &str| header.iter().find(|(_, h)| h.trim().eq_ignore_ascii_case(want)).map(|(at, _)| *at);
     let (Some(name_at), dob_at) = (col("name"), col("dob")) else { return Ok(Vec::new()) };
     let mut out = Vec::new();
     for row in rows.iter().skip(1) {
-        let name = row.get(name_at).map(|s| s.trim()).unwrap_or("");
+        let cell = |at: usize| row.iter().find(|(i, _)| *i == at).map_or("", |(_, s)| s.trim());
+        let name = cell(name_at);
         if name.is_empty() {
             continue;
         }
-        let dob = dob_at.and_then(|i| row.get(i)).and_then(|s| v::parse_date(s.trim()));
-        out.push(Listed { name_key: name_key(name), name: name.to_string(), dob, kind: "person".into() });
+        let dob = dob_at.map_or("", cell);
+        out.push(Listed::new(name.into(), &[], v::parse_date(dob), days(dob).into_iter().collect(), "person"));
     }
     Ok(out)
+}
+
+/// The column of a cell reference, from 0: "C3" is 2.
+fn column(reference: &str) -> Option<usize> {
+    let letters = reference.bytes().take_while(u8::is_ascii_alphabetic).take(4);
+    letters.fold(0, |n, b| n * 26 + usize::from(b.to_ascii_uppercase() - b'A') + 1).checked_sub(1)
 }
 
 /// One part, refused when it unpacks to more than 64 MB (a small upload must not expand into much more).
@@ -298,7 +418,7 @@ async fn company_list(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResul
         return Ok(None);
     };
     let id: Uuid = row.get("id");
-    let rows = sqlx::query("SELECT id, name, dob, kind FROM sanctions_entries WHERE list_id = $1")
+    let rows = sqlx::query("SELECT id, name, dob, kind, aliases, born FROM sanctions_entries WHERE list_id = $1")
         .bind(id)
         .fetch_all(&mut *db)
         .await?;
@@ -306,8 +426,17 @@ async fn company_list(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResul
     let people = rows
         .iter()
         .map(|r| {
-            let name: String = r.get("name");
-            Listed { name_key: name_key(&name), name, dob: r.get("dob"), kind: r.get("kind") }
+            let (name, dob): (String, Option<Date>) = (r.get("name"), r.get("dob"));
+            let mut aliases = r.get::<sqlx::types::Json<Vec<Alias>>, _>("aliases").0;
+            for a in &mut aliases {
+                a.key = name_key(&a.name);
+            }
+            let mut born = r.get::<sqlx::types::Json<Vec<(String, String)>>, _>("born").0;
+            // An entry of a list loaded before all dates were kept has its first one only.
+            if born.is_empty() {
+                born.extend(dob.map(|d| (d.to_string(), d.to_string())));
+            }
+            Listed { name_key: name_key(&name), name, dob, kind: r.get("kind"), aliases, born }
         })
         .collect();
     Ok(Some(List { id, version: row.get("version"), ids: rows.iter().map(|r| r.get("id")).collect(), people }))
@@ -318,17 +447,25 @@ async fn company_list(db: &mut sqlx::PgConnection, ctx: &CompanyCtx) -> AppResul
 struct HitData {
     reason: Option<String>,
     score: String,
-    /// The contact's name key and date of birth when last screened: a false positive clears only that contact as it
-    /// was (none on hits made before they were kept: the next screening opens those again).
+    /// The keys of all the contact's names (each with its line end) and its date of birth when last screened: a false positive
+    /// clears only that contact as it was (none on hits made before they were kept: the next screening opens those again).
     name_key: Option<String>,
     dob: Option<String>,
     /// Who it matched, name and date of birth as on the list then: another server has no copy of the list itself.
     #[serde(skip_serializing_if = "Option::is_none")]
     listed: Option<(String, Option<String>)>,
+    /// The further name of the listed one that matched, and whether the list calls it of low quality.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    alias: Option<(String, bool)>,
 }
 
 fn born(c: &CustomerData) -> Option<Date> {
     c.cdd.as_ref().and_then(|d| d.dob.as_deref()).and_then(v::parse_date)
+}
+
+/// What a customer goes by: the names on its documents, in both languages, as well as the one on screen.
+fn names(c: &CustomerData) -> Vec<&str> {
+    [Some(&c.name), c.legal_name.as_ref(), c.legal_name_ar.as_ref()].into_iter().flatten().map(String::as_str).collect()
 }
 
 /// Screens customers in the transaction that writes them, when this company has screening on: none is stored without
@@ -340,7 +477,7 @@ pub async fn screen_customers(
 ) -> AppResult<()> {
     let Some(list) = company_list(tx, ctx).await? else { return Ok(()) };
     for (id, c) in customers {
-        screen_against(tx, ctx, &list, "customer", *id, &c.name, born(c)).await?;
+        screen_against(tx, ctx, &list, "customer", *id, &names(c), born(c)).await?;
     }
     Ok(())
 }
@@ -348,9 +485,22 @@ pub async fn screen_customers(
 /// [`screen_customers`] for a supplier's profile.
 pub async fn screen_supplier(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid, name: &str) -> AppResult<()> {
     match company_list(tx, ctx).await? {
-        Some(list) => screen_against(tx, ctx, &list, "supplier", id, name, None).await,
+        Some(list) => screen_against(tx, ctx, &list, "supplier", id, &[name], None).await,
         None => Ok(()),
     }
+}
+
+/// The keys of a contact's names as a hit keeps them ([`HitData::name_key`]).
+fn names_line(names: &[&str]) -> String {
+    name_keys(names).iter().flat_map(|k| [k.as_str(), "\n"]).collect()
+}
+
+/// Whether a hit was about these names. One kept when only the display name was screened (no line end) still covers its
+/// contact when none of the further names matches anyone.
+fn same_names(kept: &str, names: &[&str], dob: Option<Date>, people: &[Listed]) -> bool {
+    let display = names.first().is_some_and(|n| name_key(n) == kept);
+    let further: Vec<&str> = names.iter().copied().filter(|n| name_key(n) != kept).collect();
+    kept == names_line(names) || (display && best_match(&further, dob, people).is_none())
 }
 
 /// Screens one contact. A new list version, another name or date of birth, or another listed person re-opens a false
@@ -362,11 +512,11 @@ async fn screen_against(
     List { version, ids, people, .. }: &List,
     kind: &str,
     contact: Uuid,
-    name: &str,
+    names: &[&str],
     dob: Option<Date>,
 ) -> AppResult<()> {
-    let found = best_match(name, dob, people);
-    let (key, born) = (name_key(name), dob.map(|d| d.to_string()));
+    let found = best_match(names, dob, people);
+    let (key, born) = (names_line(names), dob.map(|d| d.to_string()));
     let person = |p: &Listed| (p.name_key.clone(), p.dob.map(|d| d.to_string()));
     let existing = sqlx::query(
         "SELECT h.id, h.status, h.list_version, h.deadline, h.data, e.name, e.dob FROM screening_hits h \
@@ -389,8 +539,8 @@ async fn screen_against(
             let name: String = r.get::<Option<String>, _>("name")?;
             Some((name_key(&name), r.get::<Option<Date>, _>("dob").map(|d| d.to_string())))
         });
-    let same_contact = prev.name_key.as_deref() == Some(key.as_str()) && prev.dob == born;
-    let Some((entry, score)) = found else {
+    let same_contact = prev.name_key.is_some_and(|k| same_names(&k, names, dob, people)) && prev.dob == born;
+    let Some(Found { entry, alias, score }) = found else {
         if let Some(row) = existing {
             let delisted = match &matched {
                 Some(m) => !people.iter().any(|p| person(p) == *m),
@@ -410,6 +560,7 @@ async fn screen_against(
     let entry_id = people.iter().position(|p| person(p) == person(entry)).map(|i| ids[i]);
     let deadline = business_days(crate::invoices::today(), 5);
     let listed = Some((entry.name.clone(), entry.dob.map(|d| d.to_string())));
+    let alias = alias.map(|a| (a.name.clone(), a.low));
     if let Some(row) = existing {
         let id: Uuid = row.get("id");
         let status: String = row.get("status");
@@ -422,8 +573,14 @@ async fn screen_against(
         // An open hit following its contact keeps the report's deadline; a reopened or new match starts it again.
         let deadline =
             if same_entry && status == "potential" { row.get::<Option<Date>, _>("deadline") } else { Some(deadline) };
-        let data =
-            HitData { reason: prev.reason, score: format!("{score:.3}"), name_key: Some(key), dob: born, listed };
+        let data = HitData {
+            reason: prev.reason,
+            score: format!("{score:.3}"),
+            name_key: Some(key),
+            dob: born,
+            listed,
+            alias,
+        };
         sqlx::query(
             "UPDATE screening_hits SET list_version = $2, entry_id = $3, status = $4, deadline = $5, data = $6 WHERE id = $1",
         )
@@ -441,7 +598,7 @@ async fn screen_against(
         return Ok(());
     }
     let id = Uuid::now_v7();
-    let data = HitData { reason: None, score: format!("{score:.3}"), name_key: Some(key), dob: born, listed };
+    let data = HitData { reason: None, score: format!("{score:.3}"), name_key: Some(key), dob: born, listed, alias };
     let made = sqlx::query(
         "INSERT INTO screening_hits (id, company_id, kind, contact_id, list_version, entry_id, status, deadline, data) \
          VALUES ($1, $2, $3, $4, $5, $6, 'potential', $7, $8) ON CONFLICT (company_id, kind, contact_id) DO NOTHING",
@@ -543,7 +700,7 @@ async fn upload(
     }
     let mut tx = crate::db::begin(&st.db).await?;
     let id = Uuid::now_v7();
-    sqlx::query("INSERT INTO sanctions_lists (id, version, source) VALUES ($1, $2, $3)")
+    sqlx::query("INSERT INTO sanctions_lists (id, version, source, complete) VALUES ($1, $2, $3, true)")
         .bind(id)
         .bind(&version)
         .bind(if req.filename.to_ascii_lowercase().ends_with(".xlsx") { "xlsx" } else { "un" })
@@ -551,7 +708,8 @@ async fn upload(
         .await?;
     for e in &listed {
         sqlx::query(
-            "INSERT INTO sanctions_entries (id, list_id, name, name_key, dob, kind) VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO sanctions_entries (id, list_id, name, name_key, dob, kind, aliases, born) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(Uuid::now_v7())
         .bind(id)
@@ -559,6 +717,8 @@ async fn upload(
         .bind(&e.name_key)
         .bind(e.dob)
         .bind(&e.kind)
+        .bind(sqlx::types::Json(&e.aliases))
+        .bind(sqlx::types::Json(&e.born))
         .execute(&mut *tx)
         .await?;
     }
@@ -614,10 +774,9 @@ pub async fn catch_up(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
 async fn rescreen_company(st: &AppState, ctx: &CompanyCtx, list: &List) -> AppResult<()> {
     let customers = crate::customers::load_all(&st.db, ctx).await?;
     let suppliers = crate::suppliers::load_all(st, ctx).await?;
-    let mut contacts: Vec<_> =
-        customers.iter().map(|c| ("customer", c.id, c.data.name.as_str(), born(&c.data))).collect();
-    contacts.extend(suppliers.iter().map(|p| ("supplier", p.id, p.data.name.as_str(), None)));
-    for (kind, id, name, dob) in contacts {
+    let mut contacts: Vec<_> = customers.iter().map(|c| ("customer", c.id, names(&c.data), born(&c.data))).collect();
+    contacts.extend(suppliers.iter().map(|p| ("supplier", p.id, vec![p.data.name.as_str()], None)));
+    for (kind, id, names, dob) in contacts {
         let mut tx = ctx.begin(&st.db).await?;
         let current = sqlx::query("SELECT 1 FROM screening_settings WHERE company_id = $1 AND list_id = $2 FOR SHARE")
             .bind(ctx.id)
@@ -627,7 +786,7 @@ async fn rescreen_company(st: &AppState, ctx: &CompanyCtx, list: &List) -> AppRe
         if current.is_none() {
             return Ok(());
         }
-        screen_against(&mut tx, ctx, list, kind, id, name, dob).await?;
+        screen_against(&mut tx, ctx, list, kind, id, &names, dob).await?;
         tx.commit().await?;
     }
     sqlx::query("UPDATE screening_settings SET screened = true WHERE company_id = $1 AND list_id = $2")
@@ -639,17 +798,42 @@ async fn rescreen_company(st: &AppState, ctx: &CompanyCtx, list: &List) -> AppRe
 }
 
 /// The company's list: `loaded` is false when screening is on without its list (a company restored from a backup, which
-/// holds the decisions but not the public list), so nobody new is screened until an admin loads it again.
-async fn current(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
-    ctx.require(Role::Admin)?;
-    let row: Option<(bool, Option<String>, bool)> = sqlx::query_as(
-        "SELECT enabled, list_version, list_id IS NOT NULL FROM screening_settings WHERE company_id = $1",
+/// holds the decisions but not the public list), so nobody new is screened until an admin loads it again. `complete` is
+/// false for one loaded before every name and date of birth of an entry was read: it misses matches until loaded again.
+async fn state(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
+    let row: Option<(bool, Option<String>, Option<Uuid>, Option<bool>, Option<time::OffsetDateTime>)> = sqlx::query_as(
+        "SELECT s.enabled, s.list_version, l.id, l.complete, l.loaded_at FROM screening_settings s \
+         LEFT JOIN sanctions_lists l ON l.id = s.list_id WHERE s.company_id = $1",
     )
     .bind(ctx.id)
     .fetch_optional(&st.db)
     .await?;
-    let (enabled, version, loaded) = row.unwrap_or_default();
-    Ok(Json(json!({ "enabled": enabled, "version": version, "loaded": loaded })))
+    let (enabled, version, id, complete, at) = row.unwrap_or_default();
+    Ok(
+        json!({ "enabled": enabled, "version": version, "loaded": id.is_some(), "complete": complete.unwrap_or_default(),
+               "loaded_at": at.map(crate::rfc3339), "id": id }),
+    )
+}
+
+async fn current(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
+    ctx.require(Role::Admin)?;
+    Ok(Json(state(&st, &ctx).await?))
+}
+
+/// The bell asks owners and admins once (`key`) for a list that has to be loaded again.
+pub async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Value>> {
+    if ctx.role < Role::Admin {
+        return Ok(Vec::new());
+    }
+    let list = state(st, ctx).await?;
+    if list["enabled"] == false || list["complete"] == true {
+        return Ok(Vec::new());
+    }
+    Ok(vec![json!({
+        "code": "sanctions_reload", "key": format!("sanctions_reload:{}", list["id"].as_str().unwrap_or_default()),
+        "tone": "warn", "date": crate::invoices::today().to_string(),
+        "href": format!("/c/{}/settings?tab=compliance", ctx.id),
+    })])
 }
 
 async fn list_hits(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
@@ -675,6 +859,7 @@ async fn list_hits(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
         out.push(json!({
             "id": id, "kind": kind, "contact_id": contact, "name": name,
             "listed_name": r.get::<Option<String>, _>("listed").or(data.listed.map(|(n, _)| n)),
+            "alias": data.alias.as_ref().map(|(n, _)| n), "alias_low": data.alias.as_ref().is_some_and(|(_, low)| *low),
             "list_version": r.get::<String, _>("list_version"), "status": r.get::<String, _>("status"),
             "deadline": r.get::<Option<Date>, _>("deadline").map(|d| d.to_string()),
             "reason": data.reason,
@@ -747,17 +932,13 @@ mod tests {
 
     #[test]
     fn mohamed_and_muhammad_with_the_same_birth_date_match() {
-        let listed = Listed {
-            name: "Muhammad Al-X".into(),
-            name_key: name_key("Muhammad Al-X"),
-            dob: Some(Date::from_calendar_date(1980, time::Month::January, 15).unwrap()),
-            kind: "person".into(),
-        };
+        let born = v::parse_date("1980-01-15");
+        let listed = Listed::new("Muhammad Al-X".into(), &[], born, days("1980-01-15").into_iter().collect(), "person");
         assert_eq!(name_key("Mohamed Al X"), name_key("Muhammad Al-X"));
         let dob = listed.dob;
-        assert!(best_match("Mohamed Al X", dob, std::slice::from_ref(&listed)).is_some());
+        assert!(best_match(&["Mohamed Al X"], dob, std::slice::from_ref(&listed)).is_some());
         let other = Date::from_calendar_date(1981, time::Month::January, 15).unwrap();
-        assert!(best_match("Mohamed Al X", Some(other), &[listed]).is_none());
+        assert!(best_match(&["Mohamed Al X"], Some(other), &[listed]).is_none());
     }
 
     #[test]
@@ -779,6 +960,73 @@ mod tests {
     }
 
     #[test]
+    fn every_name_and_every_date_of_birth_of_an_entry_counts() {
+        let xml = r#"<CONSOLIDATED_LIST><INDIVIDUAL><FIRST_NAME>JAMIL</FIRST_NAME><SECOND_NAME>MUKULU</SECOND_NAME>
+            <NAME_ORIGINAL_SCRIPT>جميل موكولو</NAME_ORIGINAL_SCRIPT>
+            <INDIVIDUAL_ALIAS><QUALITY>Good</QUALITY><ALIAS_NAME>Julius Elius Mashauri</ALIAS_NAME></INDIVIDUAL_ALIAS>
+            <INDIVIDUAL_ALIAS><QUALITY>Low</QUALITY><ALIAS_NAME>Hassan Mutanda; Alirabaki Steven (Kyagulanyi Musisi)</ALIAS_NAME></INDIVIDUAL_ALIAS>
+            <INDIVIDUAL_ALIAS><QUALITY/><ALIAS_NAME/></INDIVIDUAL_ALIAS>
+            <INDIVIDUAL_DATE_OF_BIRTH><TYPE_OF_DATE>EXACT</TYPE_OF_DATE><DATE>1965-03-14</DATE></INDIVIDUAL_DATE_OF_BIRTH>
+            <INDIVIDUAL_DATE_OF_BIRTH><TYPE_OF_DATE>EXACT</TYPE_OF_DATE><YEAR>1974</YEAR></INDIVIDUAL_DATE_OF_BIRTH>
+            <INDIVIDUAL_DATE_OF_BIRTH><TYPE_OF_DATE>BETWEEN</TYPE_OF_DATE><FROM_YEAR>1977</FROM_YEAR><TO_YEAR>1979</TO_YEAR></INDIVIDUAL_DATE_OF_BIRTH>
+            </INDIVIDUAL>
+            <ENTITY><FIRST_NAME>FOREIGN TRADE BANK (FTB)</FIRST_NAME>
+            <ENTITY_ALIAS><QUALITY>a.k.a.</QUALITY><ALIAS_NAME>Army of the Pure and Righteous</ALIAS_NAME></ENTITY_ALIAS></ENTITY>
+            <INDIVIDUAL><FIRST_NAME>Omar Approximate</FIRST_NAME><INDIVIDUAL_DATE_OF_BIRTH><TYPE_OF_DATE>APPROXIMATELY</TYPE_OF_DATE><YEAR>1958</YEAR></INDIVIDUAL_DATE_OF_BIRTH></INDIVIDUAL>
+            <INDIVIDUAL><FIRST_NAME>Saleh Described</FIRST_NAME><INDIVIDUAL_DATE_OF_BIRTH><TYPE_OF_DATE>EXACT</TYPE_OF_DATE><NOTE>Nov. 1973</NOTE></INDIVIDUAL_DATE_OF_BIRTH></INDIVIDUAL>
+            </CONSOLIDATED_LIST>"#;
+        let list = parse_list(xml.as_bytes(), "un.xml");
+        assert_eq!(list.len(), 4);
+        let hit = |names: &[&str], dob: Option<&str>| {
+            best_match(names, dob.and_then(v::parse_date), &list)
+                .map(|f| (f.entry.name.clone(), f.alias.map(|a| (a.name.clone(), a.low))))
+        };
+        let mukulu = |alias: Option<(&str, bool)>| Some(("JAMIL MUKULU".into(), alias.map(|(n, low)| (n.into(), low))));
+        assert_eq!(hit(&["Jamil Mukulu"], None), mukulu(None));
+        assert_eq!(hit(&["Julius Elius Mashauri"], None), mukulu(Some(("Julius Elius Mashauri", false))));
+        assert_eq!(hit(&["جميل موكولو"], None), mukulu(Some(("جميل موكولو", false))));
+        for low in ["Hassan Mutanda", "Alirabaki Steven", "Kyagulanyi Musisi"] {
+            assert_eq!(hit(&[low], None), mukulu(Some((low, true))), "{low}");
+        }
+        for (dob, fits) in [
+            ("1965-03-14", true),
+            ("1965-03-15", false),
+            ("1973-12-31", false),
+            ("1974-01-01", true),
+            ("1974-12-31", true),
+            ("1975-01-01", false),
+            ("1977-01-01", true),
+            ("1979-12-31", true),
+            ("1980-01-01", false),
+        ] {
+            assert_eq!(hit(&["Jamil Mukulu"], Some(dob)).is_some(), fits, "{dob}");
+        }
+        // An entity by its name without the abbreviation, by an alias, and behind another display name.
+        for names in [&["Foreign Trade Bank"][..], &["Client 51", "Army of the Pure and Righteous"]] {
+            assert_eq!(hit(names, None).map(|(n, _)| n).as_deref(), Some("FOREIGN TRADE BANK (FTB)"));
+        }
+        assert_eq!(hit(&["Client 51", "FTB"], None), None);
+        // No bounds are listed for these two dates.
+        assert!(hit(&["Omar Approximate"], Some("1960-05-01")).is_some());
+        assert!(hit(&["Saleh Described"], Some("1973-11-20")).is_some());
+    }
+
+    #[test]
+    fn a_decision_covers_the_names_it_was_made_about() {
+        let list = [Listed::new("Al Barq Trading".into(), &[], None, Vec::new(), "entity")];
+        let kept = names_line(&["Barq", "Al Barq Trading LLC", "البرق"]);
+        assert!(same_names(&kept, &["BARQ", "Al-Barq Trading LLC", "البرق"], None, &list));
+        for changed in [&["Barq", "Al Barq Trading LLC"][..], &["Barq", "Al Barq Trading LLC", "الرعد"], &["Barq"]]
+        {
+            assert!(!same_names(&kept, changed, None, &list), "{changed:?}");
+        }
+        // Kept when only the display name was screened: a legal name that matches nobody leaves it, a listed one does not.
+        assert!(same_names("barq", &["Barq"], None, &list));
+        assert!(same_names("barq", &["Barq", "Nobody Special LLC"], None, &list));
+        assert!(!same_names("barq", &["Barq", "Al Barq Trading"], None, &list));
+    }
+
+    #[test]
     fn arabic_spellings_of_one_name_match() {
         // Hamza and madda forms of alef, taa marbuta, alef maqsura and hamza seats are one letter for screening.
         assert_eq!(name_key("أحمد إبراهيم"), name_key("احمد ابراهيم"));
@@ -787,9 +1035,8 @@ mod tests {
         // Harakat and the tatweel are not letters.
         assert_eq!(name_key("مُحَمَّد السَّالِم"), name_key("محمد السالم"));
         assert_eq!(name_key("محـــمد"), name_key("محمد"));
-        let listed =
-            Listed { name: "آمنة".into(), name_key: name_key("آمنة"), dob: None, kind: "person".into() };
-        assert_eq!(best_match("امنه", None, std::slice::from_ref(&listed)).map(|(_, s)| s), Some(1.0));
+        let listed = Listed::new("آمنة".into(), &[], None, Vec::new(), "person");
+        assert_eq!(best_match(&["امنه"], None, std::slice::from_ref(&listed)).map(|f| f.score), Some(1.0));
         assert_eq!((jaro("", "amna"), jaro("abc", "xyz"), jaro("amna", "amna")), (0.0, 0.0, 1.0));
     }
 
@@ -820,6 +1067,26 @@ mod tests {
             parse_list(&book, "consolidated.xlsx").into_iter().map(|l| (l.name, l.dob)).collect();
         let born = Date::from_calendar_date(1970, time::Month::March, 1).unwrap();
         assert_eq!(got, [("Ivan Petrov".to_string(), Some(born)), ("Acme Front LLC".to_string(), None)]);
+        // Excel leaves an empty cell out of the file: each one stands in the column its reference names.
+        let gaps = br#"<worksheet><sheetData>
+            <row r="1"><c r="A1" t="inlineStr"><is><t>ref</t></is></c><c r="B1" t="inlineStr"><is><t>nationality</t></is></c><c r="C1" t="inlineStr"><is><t>name</t></is></c><c r="D1" t="inlineStr"><is><t>dob</t></is></c></row>
+            <row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>XX</t></is></c><c r="C2" t="inlineStr"><is><t>Zorbak Quillimane</t></is></c><c r="D2" t="inlineStr"><is><t>1970-03-01</t></is></c></row>
+            <row r="3"><c r="A3"><v>2</v></c><c r="C3" t="inlineStr"><is><t>Hubertus Vandermolen</t></is></c><c r="D3" t="inlineStr"><is><t>1971-03-01</t></is></c></row>
+            <row r="4"><c r="C4" t="inlineStr"><is><t>Ferdinand Oxenstierna</t></is></c></row>
+        </sheetData></worksheet>"#;
+        let got: Vec<(String, Option<String>)> = parse_list(&xlsx(&[("xl/worksheets/sheet1.xml", gaps)]), "x.xlsx")
+            .into_iter()
+            .map(|l| (l.name, l.dob.map(|d| d.to_string())))
+            .collect();
+        assert_eq!(
+            got,
+            [
+                ("Zorbak Quillimane".to_string(), Some("1970-03-01".to_string())),
+                ("Hubertus Vandermolen".to_string(), Some("1971-03-01".to_string())),
+                ("Ferdinand Oxenstierna".to_string(), None),
+            ]
+        );
+        assert_eq!((column("A1"), column("C3"), column("AA10"), column("7")), (Some(0), Some(2), Some(26), None));
         // Without a name column, or a sheet, it lists nobody; a part unpacking to more than 64 MB is refused.
         let unnamed =
             br#"<worksheet><sheetData><row><c t="inlineStr"><is><t>Person</t></is></c></row></sheetData></worksheet>"#;

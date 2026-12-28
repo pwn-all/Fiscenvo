@@ -176,6 +176,11 @@ export const en = {
 	'aml.fiu': 'UAE FIU: frequently asked questions',
 	'aml.reason': 'Why it is not reportable',
 	'aml.status.not_reportable': 'Closed, not reportable',
+	'scr.outdated': 'Load the sanctions list again: the one in use was loaded on {date}, before aliases, names in their original script and further dates of birth were read. People and businesses listed under them are not found until you do.',
+	'scr.alias': 'also known as {name}',
+	'scr.alias_low': 'also known as {name} (a weak alias: check carefully)',
+	'notice.sanctions_reload': 'The sanctions list has to be loaded again: until then some listed names are not found.',
+	'notice_cta.sanctions_reload': 'Load the list',
 };
 
 export const ar: Record<keyof typeof en, string> = {
@@ -355,4 +360,9 @@ export const ar: Record<keyof typeof en, string> = {
 	'aml.fiu': 'وحدة المعلومات المالية: الأسئلة الشائعة',
 	'aml.reason': 'سبب عدم وجوب الإبلاغ',
 	'aml.status.not_reportable': 'مغلقة، لا تستوجب الإبلاغ',
+	'scr.outdated': 'أعد تحميل قائمة العقوبات: القائمة المستخدمة حُمِّلت في {date}، قبل قراءة الأسماء المستعارة والأسماء بالكتابة الأصلية وتواريخ الميلاد الإضافية. لن يُعثر على الأشخاص والمنشآت المدرجين بها حتى تقوم بذلك.',
+	'scr.alias': 'يُعرف أيضًا باسم {name}',
+	'scr.alias_low': 'يُعرف أيضًا باسم {name} (اسم مستعار ضعيف الموثوقية: تحقق بعناية)',
+	'notice.sanctions_reload': 'يجب إعادة تحميل قائمة العقوبات: حتى ذلك الحين لن يُعثر على بعض الأسماء المدرجة.',
+	'notice_cta.sanctions_reload': 'تحميل القائمة',
 };

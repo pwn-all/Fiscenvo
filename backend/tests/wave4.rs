@@ -1809,7 +1809,10 @@ async fn sanctions_lists_belong_to_the_company_and_hits_hold_without_them() {
     for name in ["First LLC", "Second LLC"] {
         let base = format!("/api/companies/{}", company(&mut owner, name).await);
         let state = owner.ok("GET", &format!("{base}/screening/lists"), None).await;
-        assert_eq!(state, json!({ "enabled": false, "version": null, "loaded": false }));
+        assert_eq!(
+            state,
+            json!({ "enabled": false, "version": null, "loaded": false, "complete": false, "loaded_at": null, "id": null })
+        );
         for contact in ["Ivan Petrov", "Omar Haddad"] {
             let body = json!({ "kind": "individual", "name": contact,
                                "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } });
@@ -1870,6 +1873,76 @@ async fn sanctions_lists_belong_to_the_company_and_hits_hold_without_them() {
     owner.ok("POST", &format!("{base}/screening/lists"), Some(list(&["Someone Else"]))).await;
     assert!(hit(&mut owner, "Nobody Listed").await.is_null(), "delisted");
     assert!(owner.call("POST", &issue, None).await.0.is_success());
+}
+
+/// A business is screened by the names on its documents, not only the one on screen, and by the aliases of who is listed.
+/// A list loaded before those were read is asked for again, once.
+#[tokio::test]
+async fn legal_names_are_screened_against_every_listed_name() {
+    let Some((db, app)) = boot().await else { return };
+    let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
+    let mut owner = user(&app, "Nora", &format!("scr5-{run}@books.test")).await;
+    let cid = company(&mut owner, "Screen Five LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let list = |version: &str| {
+        let xml = "<CONSOLIDATED_LIST><ENTITY><FIRST_NAME>ZORBAK QUILLIMANE GROUP (ZQG)</FIRST_NAME>\
+            <ENTITY_ALIAS><QUALITY>Low</QUALITY><ALIAS_NAME>Vandermolen Oxenstierna Works</ALIAS_NAME></ENTITY_ALIAS>\
+            <NAME_ORIGINAL_SCRIPT>مجموعة زورباك كيليمان</NAME_ORIGINAL_SCRIPT></ENTITY></CONSOLIDATED_LIST>";
+        let file = data_url("application/xml", xml.as_bytes());
+        json!({ "version": format!("{version} {run}"), "filename": "un.xml", "file": file })
+    };
+    let customer = |name: &str, legal: Value, legal_ar: Value| {
+        json!({ "kind": "business", "name": name, "legal_name": legal, "legal_name_ar": legal_ar,
+                "address": { "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" } })
+    };
+    // Already there when the list is loaded, by the main name without its abbreviation.
+    let old = customer("Client 50", json!("Zorbak Quillimane Group"), Value::Null);
+    let old = owner.ok("POST", &format!("{base}/customers"), Some(old)).await["id"].clone();
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list("v1"))).await;
+    let alias = customer("Client 51", json!("Vandermolen Oxenstierna Works"), Value::Null);
+    let alias = owner.ok("POST", &format!("{base}/customers"), Some(alias)).await["id"].clone();
+    let arabic = customer("Client 52", json!("Nobody Else LLC"), json!("مجموعة زورباك كيليمان"));
+    let arabic = owner.ok("POST", &format!("{base}/customers"), Some(arabic)).await["id"].clone();
+    let free = customer("Client 53", json!("Nobody Special LLC"), Value::Null);
+    let free = owner.ok("POST", &format!("{base}/customers"), Some(free)).await["id"].clone();
+    let hits = owner.ok("GET", &format!("{base}/screening/hits"), None).await;
+    let hit = |id: &Value| hits.as_array().unwrap().iter().find(|h| h["contact_id"] == *id);
+    assert_eq!(hits.as_array().unwrap().len(), 3, "{hits}");
+    let by_alias = hit(&alias).unwrap();
+    assert_eq!(by_alias["listed_name"], "ZORBAK QUILLIMANE GROUP (ZQG)");
+    assert_eq!(
+        (by_alias["alias"].as_str(), by_alias["alias_low"].as_bool()),
+        (Some("Vandermolen Oxenstierna Works"), Some(true))
+    );
+    for (id, held) in [(&old, true), (&alias, true), (&arabic, true), (&free, false)] {
+        let draft = json!({ "kind": "invoice", "customer_id": id, "issue_date": fiscenvo::invoices::today().to_string(),
+                            "currency": "AED", "payment_means": "30", "transaction_flags": "00000000",
+                            "lines": [{ "description": "Goods", "item_type": "G", "quantity": "1", "unit_code": "C62", "unit_price": "100", "tax_category": "Z" }] });
+        let draft = owner.ok("POST", &format!("{base}/invoices"), Some(draft)).await;
+        let issue = format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap());
+        let (status, e) = owner.call("POST", &issue, None).await;
+        assert_eq!(status == StatusCode::CONFLICT && err(&e) == Some("sanctions_hold"), held, "{status} {e}");
+    }
+
+    let asked = async |b: &mut Browser| {
+        let bell = b.ok("GET", &format!("{base}/notifications?notices=true"), None).await;
+        let all = bell["notices"].as_array().unwrap().clone();
+        all.iter().filter(|n| n["code"] == "sanctions_reload").map(|n| n["key"].clone()).collect::<Vec<_>>()
+    };
+    assert!(asked(&mut owner).await.is_empty());
+    let company: uuid::Uuid = cid.parse().unwrap();
+    sqlx::query("UPDATE sanctions_lists SET complete = false WHERE id = (SELECT list_id FROM screening_settings WHERE company_id = $1)")
+        .bind(company)
+        .execute(&db)
+        .await
+        .unwrap();
+    let state = owner.ok("GET", &format!("{base}/screening/lists"), None).await;
+    assert_eq!((state["loaded"].as_bool(), state["complete"].as_bool()), (Some(true), Some(false)));
+    assert!(state["loaded_at"].is_string());
+    let first = asked(&mut owner).await;
+    assert_eq!((first.len(), &asked(&mut owner).await), (1, &first), "one notice, the same each time");
+    owner.ok("POST", &format!("{base}/screening/lists"), Some(list("v2"))).await;
+    assert!(asked(&mut owner).await.is_empty());
 }
 
 /// Copying a template needs each part's area in both companies, and leaves out the folders closed to the member.

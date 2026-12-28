@@ -44,13 +44,14 @@
 		});
 	});
 
-	async function upload(e: Event) {
+	/** `notice`: the document shown, which the provider did not give and this is the XML of. */
+	async function upload(e: Event, notice?: string) {
 		const files = Array.from((e.currentTarget as HTMLInputElement).files ?? []);
 		(e.currentTarget as HTMLInputElement).value = '';
 		busy = 'upload';
 		try {
 			let last: InboundDetail | null = null;
-			for (const f of files) last = await post<InboundDetail>(`${base}/inbound`, { xml: await readText(f), filename: f.name });
+			for (const f of files) last = await post<InboundDetail>(`${base}/inbound`, { xml: await readText(f), filename: f.name, notice });
 			await load();
 			toast(t('inb.uploaded'));
 			if (files.length === 1 && last) await openItem(last.id);
@@ -345,7 +346,15 @@
 				{/if}
 			</div>
 			<!-- The server's English text in English (it may name the XML fault); its code translated otherwise. -->
-			{#if detail.error}<div class="alert danger" role="alert">{(i18n.locale !== 'en' && tc('inberr', detail.error_code)) || detail.error}</div>{/if}
+			{#if detail.error}<div class="alert danger" role="alert">{(i18n.locale !== 'en' && tc('inberr', detail.error_code, { status: /HTTP (\d{3})/.exec(detail.error)?.[1] ?? '' })) || detail.error}</div>{/if}
+			{#if detail.status === 'invalid' && ['no_xml', 'http_error', 'left'].includes(detail.error_code ?? '')}
+				<div class="row">
+					<label class="btn">
+						<Icon name="upload" size={18} />{t('inb.upload_this')}
+						<input class="sr-only" type="file" accept=".xml,text/xml,application/xml" disabled={!!busy} onchange={(e) => upload(e, detail!.id)} />
+					</label>
+				</div>
+			{/if}
 			{#if detail.duplicate_of && detail.status === 'ready'}<div class="alert warn" role="status">{dupText(detail)}</div>{/if}
 			{#if p}
 				{#if shown.checks?.length}
