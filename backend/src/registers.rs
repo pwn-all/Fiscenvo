@@ -51,6 +51,7 @@ impl Particulars {
     /// The same person can own both directly and through another shareholder. Keep only
     /// consistent information across the paths and flag conflicting records for correction.
     fn include(&mut self, other: &Self) {
+        self.conflict |= other.conflict;
         for (field, value) in [
             (&mut self.nationality, &other.nationality),
             (&mut self.birth, &other.birth),
@@ -336,27 +337,35 @@ fn continuity(snapshots: &[Vec<(Identity, Decimal)>]) -> Decimal {
 
 /// Entries saved without an ID number (before particulars were kept) take the document of the one numbered entry of the
 /// same name and kind, as `tenure` follows an owner: adding a passport number to an unchanged holder is no change of
-/// persons (CT Law Art. 39(1)(a)). A name under two numbers stays apart.
+/// persons (CT Law Art. 39(1)(a)). A name under two numbers stays apart. An issuer typed without the number is the
+/// document's when the entry with the number does not say; one that differs is a conflict to correct.
 fn fill_ids(people: &mut [&mut Person]) {
     let key = |p: &Person| (p.kind == "legal", v::fold(&p.name));
     let mut ids: BTreeMap<(bool, String), BTreeMap<Identity, (Option<String>, Option<String>)>> = BTreeMap::new();
+    let mut issuers: BTreeMap<(bool, String), BTreeMap<String, Option<String>>> = BTreeMap::new();
     for p in people.iter_mut() {
         each(p, &mut |q| {
             let k = q.identity();
             if k.numbered {
                 let document = (q.particulars.id_number.clone(), q.particulars.id_country.clone());
                 ids.entry(key(q)).or_default().insert(k, document);
+            } else if !q.issuer().is_empty() {
+                issuers.entry(key(q)).or_default().insert(q.issuer(), q.particulars.id_country.clone());
             }
         });
     }
     for p in people.iter_mut() {
         each(p, &mut |q| {
-            if !q.identity().numbered
-                && let Some(one) = ids.get(&key(q)).filter(|m| m.len() == 1)
-                && let Some((number, country)) = one.values().next().cloned()
+            let Some(one) = ids.get(&key(q)).filter(|m| m.len() == 1) else { return };
+            let Some((document, (number, country))) = one.iter().next() else { return };
+            let (mut issuer, mut country) = (document.issuer.clone(), country.clone());
+            if issuer.is_empty()
+                && let Some((code, name)) = issuers.get(&key(q)).filter(|m| m.len() == 1).and_then(|m| m.iter().next())
             {
-                (q.particulars.id_number, q.particulars.id_country) = (number, country);
+                (issuer, country) = (code.clone(), name.clone());
             }
+            q.particulars.conflict |= !q.issuer().is_empty() && q.issuer() != issuer;
+            (q.particulars.id_number, q.particulars.id_country) = (number.clone(), country);
         });
     }
 }
@@ -826,6 +835,27 @@ fn tenure(history: &[Held], owner: &Beneficial, on: Date) -> Option<(Date, Optio
     period.filter(|(_, end)| end.is_none_or(|d| d > on))
 }
 
+/// The beneficial owners of every register the company had, worked out from its shareholders: the list kept with an
+/// earlier register can miss an owner whose holdings were not joined then.
+fn owners_over_time(holders: &[Held]) -> Vec<Held> {
+    let counted = || holders.iter().filter(|r| r.ended_on != Some(r.effective_on));
+    let days: std::collections::BTreeSet<Date> = counted().map(|r| r.effective_on).collect();
+    let mut out = Vec::new();
+    for day in days {
+        let there: Vec<&Held> = counted().filter(|r| in_force(r, day)).collect();
+        let ended_on = there.iter().filter_map(|r| r.ended_on).min();
+        let people: Vec<Person> = there.iter().map(|r| r.person.clone()).collect();
+        out.extend(beneficial(&people).0.into_iter().map(|b| Held {
+            id: Uuid::nil(),
+            effective_on: day,
+            ended_on,
+            created_at: there[0].created_at,
+            person: Person { name: b.name, kind: "natural".into(), particulars: b.particulars, ..Default::default() },
+        }));
+    }
+    out
+}
+
 /// The register in English or Arabic (`lang=ar`), as a spreadsheet or a PDF (the report font draws Arabic names).
 async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<ExportQuery>) -> AppResult<Response> {
     ctx.require(Role::Admin)?;
@@ -877,7 +907,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
             vec![name.clone(), percent.to_string(), basis]
         }))
         .collect();
-    let history = all_rows(&st, &ctx, "beneficial").await?;
+    let history = owners_over_time(&all_rows(&st, &ctx, "shareholder").await?);
     let mut details = Vec::new();
     let mut incomplete = bos.is_empty() || !open.is_empty();
     for (i, b) in bos.iter().enumerate() {
@@ -991,8 +1021,9 @@ pub async fn continuity_keeps(
     to: Date,
 ) -> AppResult<Vec<Option<bool>>> {
     let mut all = all_rows(st, ctx, "shareholder").await?;
-    // An entry corrected on the day it starts never counted: neither does the ID number it had.
-    all.retain(|r| r.ended_on != Some(r.effective_on));
+    // An entry corrected on the day it starts never counted: neither does the ID number it had. Nor does one after the
+    // period: who joins the register later says nothing about the years before.
+    all.retain(|r| r.ended_on != Some(r.effective_on) && r.effective_on <= to);
     let filled = |any_name: bool| {
         let mut people: Vec<Person> = all.iter().map(|r| r.person.clone()).collect();
         fill_issuers(&mut people.iter_mut().collect::<Vec<_>>(), any_name);
@@ -1300,6 +1331,54 @@ mod tests {
         check_people(&[pct("A", "natural", &max), pct("B", "natural", &max)], &mut e, "people", true);
         let got: Vec<String> = e.0.iter().map(|(f, c)| format!("{f}:{c}")).collect();
         assert_eq!(got, ["people.0.percent:invalid", "people.1.percent:invalid", "people:percent_total"]);
+    }
+
+    /// Amal owns 15% herself and 50% of a company that owns 20%: 15 + 10 = 25%.
+    fn amal(direct: (&str, &str), through: (&str, &str)) -> [Person; 3] {
+        let with = |percent: i64, (number, country): (&str, &str)| {
+            let mut p = n("Amal", percent);
+            let given = |s: &str| Some(s.to_string()).filter(|s| !s.is_empty());
+            (p.particulars.id_number, p.particulars.id_country) = (given(number), given(country));
+            p
+        };
+        let mut holding = pct("Holding", "legal", "20");
+        holding.owners = vec![with(50, through)];
+        [with(15, direct), holding, n("Bader", 65)]
+    }
+
+    #[test]
+    fn what_two_entries_say_of_one_document_is_joined() {
+        let amal_of = |people: &[Person]| {
+            let all: Vec<_> = beneficial(people).0.into_iter().filter(|b| b.name == "Amal").collect();
+            assert_eq!(all.len(), 1, "{all:?}");
+            all.into_iter().next().unwrap()
+        };
+        let b = amal_of(&amal(("P1", ""), ("", "AE")));
+        assert_eq!(b.percent, Decimal::from(25));
+        assert_eq!((b.particulars.id_number.as_deref(), b.particulars.id_country.as_deref()), (Some("P1"), Some("AE")));
+        // Two issuers of one document cannot both be right: nothing of it is shown until it is corrected.
+        let b = amal_of(&amal(("P1", "IN"), ("", "AE")));
+        assert_eq!((b.percent, b.complete, b.particulars.id_country), (Decimal::from(25), false, None));
+    }
+
+    #[test]
+    fn owners_of_an_earlier_register_are_worked_out_anew() {
+        let d = |s: &str| v::parse_date(s).unwrap();
+        let rows = |from: &str, to: Option<&str>| {
+            let (from, to) = (d(from), to.map(d));
+            amal(("P1", "AE"), ("", "")).map(|person| Held {
+                id: Uuid::nil(),
+                effective_on: from,
+                ended_on: to,
+                created_at: OffsetDateTime::UNIX_EPOCH,
+                person,
+            })
+        };
+        let mut holders: Vec<Held> = rows("2026-01-10", Some("2026-02-10")).into();
+        holders.extend(rows("2026-02-10", None));
+        let owner = beneficial(&amal(("P1", "AE"), ("", ""))).0.remove(0);
+        assert_eq!(owner.name, "Amal");
+        assert_eq!(tenure(&owners_over_time(&holders), &owner, d("2026-02-10")), Some((d("2026-01-10"), None)));
     }
 
     #[test]

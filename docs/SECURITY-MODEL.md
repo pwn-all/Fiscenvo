@@ -241,7 +241,7 @@ payroll can also be **totals** (`memberships.access`, migration 0074; code in `b
   area (and of the areas it shows: a delivery note's inventory), a link to a record a member cannot see is
   left out of what they are shown (its label is that area's data) and kept when they save the file, and a
   file linked to an employee or an applicant is People's personal data, shown to no member without People
-  ([FILES.md](FILES.md#links-to-records)). Automation rules reach a member (notice or email) only for records
+  ([FILES.md](FILES.md#links-to-records)). Automation rules reach a member (notice, email or task; the task is listed for nobody else) only for records
   of every area the record shows and, for a file, its folder; a notice leaves the bell when its member no
   longer sees its record.
 - **Folders narrow the files area.** A folder of Files can be limited to members who reach one area (role and

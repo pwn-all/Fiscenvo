@@ -277,7 +277,13 @@ pub async fn list(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json
                     }
                     n.text.chars().take(80).collect()
                 }
-                "task" => open_doc::<crm::TaskData>(&ctx.dek, "crm_tasks", id, &data)?.title,
+                "task" => {
+                    let t: crm::TaskData = open_doc(&ctx.dek, "crm_tasks", id, &data)?;
+                    if !crm::may_see_task(&st, &ctx, &t).await? {
+                        continue;
+                    }
+                    t.title
+                }
                 "contract" => open_doc::<ContractData>(&ctx.dek, "contracts", id, &data)?.title,
                 "file" | "folder" => match crate::files::trash_label(&ctx, &tree, kind, id, &data, r.get("parent")) {
                     Some(label) => label,
@@ -339,6 +345,17 @@ pub async fn restore(
             return Err(AppError::not_found());
         }
     }
+    if kind == "task" {
+        let data: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM crm_tasks WHERE id = $1 AND company_id = $2")
+            .bind(id)
+            .bind(ctx.id)
+            .fetch_optional(&st.db)
+            .await?;
+        let t: crm::TaskData = open_doc(&ctx.dek, "crm_tasks", id, &data.ok_or_else(AppError::not_found)?)?;
+        if !crm::may_see_task(&st, &ctx, &t).await? {
+            return Err(AppError::not_found());
+        }
+    }
     let mut tx = ctx.begin(&st.db).await?;
     if kind == "file" || kind == "folder" {
         crate::files::check_restore(&mut tx, &ctx, &kind, id).await?;
@@ -373,13 +390,16 @@ pub async fn restore(
             ));
         }
         crate::expenses::ensure_open(&st, &ctx, &e.data, e.imported).await?;
+        crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
+        crate::expenses::movements(&mut tx, &ctx, id, None, Some(&e.data)).await?;
+        // In the order a conversion takes them: the purchase's own records, its document, then its order.
+        crate::documents::give_back(&mut tx, &ctx, id).await?;
+        crate::inbound::give_back(&mut tx, &ctx, id).await?;
         if e.approval.as_deref() != Some("rejected") {
             crate::purchasing::put_on(&st, &mut tx, &ctx, &e).await?;
         }
         let effects = crate::items::bill_effects(&mut tx, &ctx, &e).await?;
         crate::items::ensure_effects_open(&st, &ctx, &[], &effects).await?;
-        crate::ledger::hold_lease(&mut tx, &ctx, &e.data).await?;
-        crate::expenses::movements(&mut tx, &ctx, id, None, Some(&e.data)).await?;
     }
     if kind == "invoice" {
         // One brought over and deleted gave up its number (`opening::remove`).

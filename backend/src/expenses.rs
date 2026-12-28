@@ -2425,6 +2425,21 @@ async fn ensure_not_recorded(
     Ok(())
 }
 
+/// `409 document_used` naming the living purchase `other`: a received document belongs to one at a time.
+pub(crate) async fn ensure_gone(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, other: Option<Uuid>) -> AppResult<()> {
+    let Some(id) = other else { return Ok(()) };
+    match load(tx, ctx, None, None, true, Some(&[id])).await?.first() {
+        Some(e) => Err(AppError::conflict(
+            "document_used",
+            format!(
+                "Its receipt or e-invoice belongs to another purchase now ({id}). Delete that one first: {} · {}",
+                e.data.supplier_name, e.data.date
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 /// Takes the per-company lock every save of a numbered purchase takes (manual entry and imports) and reads every
 /// expense on the lock's own connection: saves waiting for the lock may hold every other one of the pool. The lock
 /// ends with the transaction, committed or rolled back.

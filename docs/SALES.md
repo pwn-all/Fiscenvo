@@ -23,7 +23,7 @@ own counter. It never counts as revenue or VAT. `due_date` is the date it is val
 | POST | `/api/companies/:cid/quotes` | `InvoiceInput` (`kind` ignored) | `Quote` (201) |
 | GET/PUT | `/api/companies/:cid/quotes/:id` | `InvoiceInput & { updated_at? }` | `Quote`. PUT only while `draft` or `sent`. The editor sends the original `updated_at`. An intervening edit, conversion or customer answer returns `409 quote_changed`. Without it, the write uses the version current when the request starts. |
 | POST | `/api/companies/:cid/quotes/:id/status` | `{ status: "draft"\|"sent"\|"accepted"\|"declined" }` | `Quote` |
-| POST | `/api/companies/:cid/quotes/:id/convert` | – | `{ quote, invoice_id }`; 409 when not open. The draft and the quote's link to it are one write, so a double click never creates two invoices and a failure leaves the quote as it was |
+| POST | `/api/companies/:cid/quotes/:id/convert` | `{ another? }` (optional body) | `{ quote, invoice_id }`; 409 when not open; `409 deal_invoiced` when the quote's deal has an invoice or a sales order already (`another: true` makes one more). The draft and the quote's link to it are one write, so a double click never creates two invoices and a failure leaves the quote as it was |
 
 ## Customer links (zero-knowledge sharing)
 

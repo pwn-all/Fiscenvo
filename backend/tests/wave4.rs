@@ -489,6 +489,20 @@ async fn corporate_tax_losses_follow_the_shareholder_register() {
     save(&mut owner, &base, "2025-06-01", json!([person("A", "natural", "49.99"), person("D", "natural", "50.01")]))
         .await;
     assert_eq!(ct(&mut owner, &base, "2025").await["losses"]["forfeited"], "100000.00");
+    // Amal held everything without a number in 2024 and with one in 2025; another Amal buys the company in 2026. What the
+    // register learns of the second one says nothing about 2025: 100% stayed, nothing is forfeited, before or after.
+    let named = setup(&mut owner, "Namesake LLC").await;
+    let numbered = |id: &str| {
+        let mut p = person("Amal", "natural", "100");
+        (p["id_number"], p["id_country"]) = (json!(id), json!("AE"));
+        json!([p])
+    };
+    save(&mut owner, &named, "2023-01-01", json!([person("Amal", "natural", "100")])).await;
+    save(&mut owner, &named, "2025-02-01", numbered("784-1")).await;
+    assert_eq!(ct(&mut owner, &named, "2025").await["losses"]["forfeited"], "0.00");
+    save(&mut owner, &named, "2026-03-01", numbered("784-2")).await;
+    assert_eq!(ct(&mut owner, &named, "2025").await["losses"]["forfeited"], "0.00", "the year is over");
+    assert_eq!(ct(&mut owner, &named, "2026").await["losses"]["forfeited"], "100000.00", "nobody stayed in 2026");
     // The same business carried on (Art. 39(1)(b)): the user's answer wins over the register.
     owner
         .ok(
@@ -2351,6 +2365,105 @@ async fn a_receipt_of_a_deleted_purchase_is_used_again() {
     assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
     assert_eq!(owner.ok("GET", &path, None).await["status"], "converted");
     assert_eq!(owner.call("POST", &restore, None).await.0, StatusCode::CONFLICT, "its document number is taken");
+}
+
+/// A receipt without a number belongs to one living purchase at a time, however the others went and come back: AED 100 of
+/// cash is spent once.
+#[tokio::test]
+async fn a_receipt_is_one_purchase_at_a_time() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("one-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Receipts LLC").await;
+    let base = format!("/api/companies/{cid}");
+    let upload = json!({ "filename": "r.pdf", "file": data_url("application/pdf", b"%PDF-1.4\n%%EOF") });
+    let doc = owner.ok("POST", &format!("{base}/documents"), Some(upload)).await;
+    let path = format!("{base}/documents/{}", doc["id"].as_str().unwrap());
+    let convert = format!("{path}/convert");
+    let bought = json!({ "expense": { "date": fiscenvo::invoices::today().to_string(), "supplier_name": "Oasis",
+        "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "0",
+        "treatment": "exempt", "payment_method": "cash" } });
+    let make = async |b: &mut Browser| {
+        b.ok("POST", &convert, Some(bought.clone())).await["expense"]["id"].as_str().unwrap().to_string()
+    };
+    let expense = |id: &str| format!("{base}/expenses/{id}");
+    let restore = |id: &str| format!("{base}/trash/expense/{id}/restore");
+    let spent = async |b: &mut Browser| {
+        let all = b.ok("GET", &format!("{base}/expenses"), None).await;
+        let of = |e: &Value| e["net_amount"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+        all.as_array().unwrap().iter().map(of).collect::<Vec<_>>()
+    };
+    let first = make(&mut owner).await;
+    owner.ok("DELETE", &expense(&first), None).await;
+    let second = make(&mut owner).await;
+    let (status, e) = owner.call("POST", &restore(&first), Some(json!({ "allow_duplicate": true }))).await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("document_used")), "{e}");
+    assert!(e["message"].as_str().unwrap().contains(&second), "it names the purchase that has it: {e}");
+    assert_eq!(spent(&mut owner).await, [rust_decimal::Decimal::from(100)]);
+
+    // Both deleted and both restored at once: one of them has it.
+    owner.ok("DELETE", &expense(&second), None).await;
+    let mut tab = owner.clone();
+    let (one, two) = (restore(&first), restore(&second));
+    let (a, b) = tokio::join!(owner.call("POST", &one, None), tab.call("POST", &two, None));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, [204, 409], "{} / {}", a.1, b.1);
+    let (kept, other) = if a.0 == StatusCode::NO_CONTENT { (&first, &second) } else { (&second, &first) };
+    assert_eq!(owner.ok("GET", &path, None).await["expense_id"], kept.as_str());
+
+    // Deleted, then restored while the receipt is made a purchase again: one of the two.
+    owner.ok("DELETE", &expense(kept), None).await;
+    let back = restore(other);
+    let (a, b) = tokio::join!(owner.call("POST", &back, None), tab.call("POST", &convert, Some(bought.clone())));
+    assert_eq!([a.0, b.0].iter().filter(|s| s.is_success()).count(), 1, "{} / {}", a.1, b.1);
+    assert_eq!(spent(&mut owner).await, [rust_decimal::Decimal::from(100)]);
+    assert_eq!(owner.ok("GET", &path, None).await["status"], "converted");
+}
+
+/// A token books a fee of AED 50, 30 on one account and 20 on another. Reviewed, then split 20/30: AED 10 moved, so it
+/// is to be reviewed again. A line it entered and somebody removed is not.
+#[tokio::test]
+async fn a_reviewed_bank_line_split_another_way_is_open_again() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("split-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Review LLC").await;
+    let base = format!("/api/companies/{cid}");
+    owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = json!({ "name": "Books", "scope": "full", "expires_days": 30 });
+    let token = owner.ok("POST", &format!("{base}/tokens"), Some(token)).await["token"].as_str().unwrap().to_string();
+    let acc = owner.ok("POST", &format!("{base}/bank/accounts"), Some(json!({ "name": "Bank" }))).await;
+    let entries = format!("{base}/bank/accounts/{}/entries", acc["id"].as_str().unwrap());
+    let split = |a: &str, b: &str| json!([{ "account": "6100", "amount": a }, { "account": "6200", "amount": b }]);
+    let by_token = async |lines: Value| {
+        let body = json!({ "date": "2026-12-01", "amount": "-50", "description": "Fee", "lines": lines });
+        let req = Request::post(&entries)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", common::random_ip())
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(res.status(), StatusCode::CREATED);
+        let made: Value = serde_json::from_slice(&res.into_body().collect().await.unwrap().to_bytes()).unwrap();
+        made["id"].as_str().unwrap().to_string()
+    };
+    let open = async |b: &mut Browser| {
+        let list = b.ok("GET", &format!("{base}/review"), None).await.as_array().unwrap().len();
+        (list, b.ok("GET", &format!("{base}/review/count"), None).await["open"].as_u64().unwrap())
+    };
+    let line = by_token(split("30", "20")).await;
+    let reviewed = json!({ "reviewed": true });
+    owner.ok("PUT", &format!("{base}/review/bank_transaction/{line}"), Some(reviewed.clone())).await;
+    assert_eq!(open(&mut owner).await, (0, 0));
+    let again = json!({ "lines": split("20", "30") });
+    owner.ok("POST", &format!("{base}/bank/transactions/{line}/categorise"), Some(again)).await;
+    assert_eq!(open(&mut owner).await, (1, 1));
+    owner.ok("PUT", &format!("{base}/review/bank_transaction/{line}"), Some(reviewed)).await;
+
+    let line = by_token(json!([])).await;
+    assert_eq!(open(&mut owner).await, (1, 1));
+    owner.ok("DELETE", &format!("{base}/bank/transactions/{line}"), None).await;
+    assert_eq!(open(&mut owner).await, (0, 0), "a removed line is nobody's to review");
 }
 
 /// By the FIU's answers a dealer reports a company's transfer from or to another country or through an exchange house, not

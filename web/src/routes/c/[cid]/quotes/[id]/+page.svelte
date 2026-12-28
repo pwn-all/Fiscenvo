@@ -2,8 +2,9 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
+	import { ApiError, downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
 	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money } from '#lib/format.ts';
 	import type { Invoice } from '#lib/types.ts';
@@ -74,10 +75,22 @@
 		}
 	}
 
+	// A deal that has an invoice or a sales order already gets a further one only when confirmed.
+	async function take<T>(path: string, label: string): Promise<T | null> {
+		try {
+			return await post<T>(`${base}/${path}`);
+		} catch (e) {
+			if (!(e instanceof ApiError) || e.error !== 'deal_invoiced') throw e;
+			if (!(await ask({ title: label, body: t('err.deal_invoiced'), confirm: label }))) return null;
+			return await post<T>(`${base}/${path}`, { another: true });
+		}
+	}
+
 	async function convert() {
 		busy = 'convert';
 		try {
-			const r = await post<{ invoice_id: string }>(`${base}/convert`);
+			const r = await take<{ invoice_id: string }>('convert', t('sq.convert'));
+			if (!r) return;
 			toast(t('sq.converted_toast'));
 			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
 		} catch (e) {
@@ -90,7 +103,8 @@
 	async function toOrder() {
 		busy = 'order';
 		try {
-			const r = await post<{ order_id: string }>(`${base}/order`);
+			const r = await take<{ order_id: string }>('order', t('so.convert_quote'));
+			if (!r) return;
 			toast(t('so.from_quote_toast'));
 			await goto(`/c/${cid}/orders/${r.order_id}`);
 		} catch (e) {

@@ -328,7 +328,8 @@ Decision No. 52 of 2017, Art. 71(2)), longer during an audit or a dispute.
 Judgement calls, documented here and in the folder form:
 
 - The law counts from the end of the relevant tax period. Files uses the end of the calendar year in
-  the UAE (UTC+4) of the most recent upload, including a signed copy. This protects the entire version
+  the UAE (UTC+4) of the most recent upload or signature (`files.signed_at`, which a full backup keeps although the
+  signature links are not in it), wherever the signed copy stands. This protects the entire version
   history, even on a file created years earlier. Editing the document date has no effect.
   If the relevant tax period ends later, select a longer retention to cover it. The tax archive does this by itself.
 - Retention blocks deletion; it does not delete anything when it ends. Files stay until a person deletes them.

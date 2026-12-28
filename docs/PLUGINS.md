@@ -479,7 +479,7 @@ one already recorded is refused with `duplicate`: a call repeated after a timeou
 | `payroll.read` | `list_employees`, `get_payroll_summary` (owners and admins only) |
 | `payroll.write` | `create_payroll_run` |
 | `files.read` | `list_files`, `get_file` (`{ id }` → `{ file, data_base64 }`, up to 5 MiB) |
-| `crm.read` | `list_customer_timeline`, `list_deals`, `list_my_tasks` |
+| `crm.read` | `list_customer_timeline`, `list_deals`, `list_my_tasks` (without the tasks automation rules made about payroll, people or attendance) |
 | `crm.write` | `add_customer_note`, `create_task`, `create_deal`, `move_deal_stage` |
 
 `create_invoice_draft`, `create_credit_note_draft` and `create_task` accept an optional

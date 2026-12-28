@@ -1178,6 +1178,9 @@ struct InboundDoc {
     /// Why a blocking check was overridden when booked as a sale (kept here because the sale's notes are printed).
     #[serde(skip_serializing_if = "Option::is_none")]
     confirmed: Option<String>,
+    /// Purchases booked from it before and deleted: one of them restored has it again (`give_back`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    earlier: Vec<Uuid>,
 }
 
 impl InboundDoc {
@@ -1382,10 +1385,11 @@ impl Stored {
     }
 }
 
-/// SQL: the purchase booked from document `i` is in the trash. The document can be booked again, until it is restored.
+/// SQL: the purchase booked from document `i` was deleted. The document can be booked again, until it is restored.
 macro_rules! freed {
     () => {
-        "(i.status = 'converted' AND EXISTS (SELECT 1 FROM expenses x WHERE x.id = i.expense_id AND x.deleted_at IS NOT NULL))"
+        "(i.status = 'converted' AND i.expense_id IS NOT NULL \
+          AND NOT EXISTS (SELECT 1 FROM expenses x WHERE x.id = i.expense_id AND x.deleted_at IS NULL))"
     };
 }
 
@@ -1396,7 +1400,7 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
         freed!(),
         " THEN 'ready' ELSE status END AS status, CASE WHEN ",
         freed!(),
-        " THEN NULL ELSE expense_id END AS expense_id, received_at, data FROM inbound_invoices i \
+        " THEN NULL ELSE expense_id END AS expense_id, expense_id AS booked, received_at, data FROM inbound_invoices i \
          WHERE company_id = $1 AND data IS NOT NULL ORDER BY received_at DESC",
     ))
     .bind(ctx.id)
@@ -1407,7 +1411,7 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
         let (id, status, data): (Uuid, String, Vec<u8>) = (r.get("id"), r.get("status"), r.get("data"));
         let doc = open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, &data)?;
         let stale = doc.stale(&status);
-        let doc = doc.refresh(&status);
+        let mut doc = doc.refresh(&status);
         // Kept as read now, so it is read once: unless it was booked, dismissed or changed meanwhile.
         if stale && !doc.stale(&status) {
             sqlx::query(
@@ -1421,6 +1425,9 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
             .execute(&st.db)
             .await?;
         }
+        if status == "ready" {
+            doc.earlier.extend(r.get::<Option<Uuid>, _>("booked"));
+        }
         out.push(Stored {
             id,
             source: r.get("source"),
@@ -1431,6 +1438,43 @@ async fn load_all(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Stored>> {
         });
     }
     Ok(out)
+}
+
+/// A restored purchase has the received document it was booked from again; `409` when another living one has it by now
+/// (`expenses::ensure_gone`).
+pub(crate) async fn give_back(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, expense: Uuid) -> AppResult<()> {
+    let rows: Vec<(Uuid, Option<Uuid>, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, expense_id, data FROM inbound_invoices WHERE company_id = $1 AND expense_id IS NOT NULL AND data IS NOT NULL",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    for (id, booked, data) in rows {
+        let doc: InboundDoc = open_doc(&ctx.dek, "inbound_invoices", id, &data)?;
+        if booked != Some(expense) && !doc.earlier.contains(&expense) {
+            continue;
+        }
+        // Read again under its lock: a conversion under way holds it.
+        let (booked, data): (Option<Uuid>, Vec<u8>) =
+            sqlx::query_as("SELECT expense_id, data FROM inbound_invoices WHERE id = $1 FOR UPDATE")
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await?;
+        let mut doc: InboundDoc = open_doc(&ctx.dek, "inbound_invoices", id, &data)?;
+        let other = booked.filter(|o| *o != expense);
+        expenses::ensure_gone(tx, ctx, other).await?;
+        doc.earlier.retain(|e| *e != expense);
+        doc.earlier.extend(other);
+        sqlx::query(
+            "UPDATE inbound_invoices SET status = 'converted', expense_id = $2, data = $3, updated_at = now() WHERE id = $1",
+        )
+        .bind(id)
+        .bind(expense)
+        .bind(seal_doc(&ctx.dek, "inbound_invoices", id, &doc))
+        .execute(&mut *tx)
+        .await?;
+    }
+    Ok(())
 }
 
 async fn with_duplicates(st: &AppState, ctx: &CompanyCtx) -> AppResult<(Vec<Stored>, Vec<expenses::StoredExpense>)> {
@@ -2244,12 +2288,8 @@ async fn convert(
     } else {
         None
     };
-    // Kept as it was read with the currency a person named.
-    let resolved = item
-        .doc
-        .parsed
-        .as_ref()
-        .is_some_and(currency_unsure)
+    // Kept as it was read with the currency a person named, and with the deleted purchases booked from it before.
+    let resolved = (!item.doc.earlier.is_empty() || item.doc.parsed.as_ref().is_some_and(currency_unsure))
         .then(|| InboundDoc { parsed: Some(p.clone()), ..item.doc.clone() });
     let (mut expense, mut tx) = expenses::insert_tx(st, ctx, data, date, file, opts.allow_duplicate).await?;
     if let Some(credit) = advance {
@@ -2262,6 +2302,8 @@ async fn convert(
         .await?;
         expense = after;
     }
+    // Locked by a statement of its own: the next one sees a purchase restored meanwhile (`give_back`).
+    sqlx::query("SELECT 1 FROM inbound_invoices WHERE id = $1 FOR UPDATE").bind(id).execute(&mut *tx).await?;
     let done = sqlx::query(concat!(
         "UPDATE inbound_invoices i SET status = 'converted', expense_id = $3, updated_at = now(), data = coalesce($5, data) \
          WHERE id = $1 AND company_id = $2 AND received_at = $4 AND (status = 'ready' OR ",

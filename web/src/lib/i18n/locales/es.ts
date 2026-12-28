@@ -13606,4 +13606,6 @@ export const es: Record<string, string> = {
   "err.mixed_goods": "Esta factura incluye mercancías de un albarán y otras que la propia factura sacó del almacén, por lo que no se puede volver a emitir en un solo paso. Abone las mercancías entregadas con el motivo C y las demás con el motivo A, y después vuelva a facturar ambas.",
   "err.schedule_in_use": "La declaración del mes que empieza el {left} ya está presentada y dedujo bienes de este cálculo de acumulación de existencias: sus cifras cambiarían. Corrija un cálculo aprobado mediante una divulgación voluntaria o en una declaración posterior; introduzca el impuesto de uno nuevo a mano en la casilla 5.",
   "chk.excise_excluded_units_deducted": "Se dedujo impuesto por bienes de un cálculo de acumulación de existencias (EX203D) que excluyó algunas unidades. La aplicación reparte el impuesto del cálculo entre todas las unidades disponibles, porque no sabe cuáles se excluyeron. Si las unidades deducidas aquí son solo las excluidas, o solo las demás, corrija la casilla 7 a mano: las unidades excluidas no pagaron ese impuesto.",
+  "err.document_used": "Su recibo o factura electrónica pertenece ahora a otra compra: {left}. Elimine primero esa otra.",
+  "bank.rules_refused": "Líneas que cumplen una regla que no puede contabilizarlas: {n}. Abra la regla y pruébela para ver el motivo.",
 };

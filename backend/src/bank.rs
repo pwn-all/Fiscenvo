@@ -7080,8 +7080,26 @@ async fn update_rule(
     Ok(Json(out))
 }
 
-/// A dry run (B079): the lines of the last 90 days the rule (saved or not) matches, and what it would post; nothing is
-/// written.
+/// Why categorising refuses what a rule books of its own (`categorise_tx`): a dimension value archived since the rule was
+/// saved, zero-rated income on or after the e-invoicing go-live, which only a person can explain.
+async fn rule_refused(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    dimensions: &[crate::dimensions::Dimension],
+    parts: &[Split],
+    on: Date,
+) -> AppResult<Option<&'static str>> {
+    let mut e = Errors::default();
+    parts.iter().for_each(|x| crate::dimensions::check(dimensions, &x.dims, "dims", None, &mut e));
+    if let Err(AppError::Validation(found)) = e.finish() {
+        return Ok(found.into_iter().next().map(|(_, code)| code));
+    }
+    let zero = parts.iter().any(|x| x.vat.as_deref() == Some("zero"));
+    Ok((zero && on >= crate::filings::einvoicing_golive(st, ctx, on, on).await?).then_some("needs_einvoice"))
+}
+
+/// A dry run (B079): the lines of the last 90 days the rule (saved or not) matches, and what it would post or why it
+/// cannot; nothing is written.
 async fn test_rule(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -7096,19 +7114,21 @@ async fn test_rule(
         .into_iter()
         .filter(|t| t.date >= since && r.matches(&t.data, t.account_id))
         .collect();
-    let list: Vec<Value> = lines
-        .iter()
-        .take(50)
-        .map(|t| {
-            let would = if r.makes_expense() {
-                json!({ "expense": r.supplier })
-            } else {
-                json!({ "parts": r.parts(t.data.amount) })
-            };
+    let dimensions = crate::dimensions::load(&st, &ctx).await?;
+    let mut list = Vec::new();
+    for t in lines.iter().take(50) {
+        let parts = r.parts(t.data.amount);
+        let refused = rule_refused(&st, &ctx, &dimensions, parts.as_deref().unwrap_or_default(), t.date).await?;
+        let would = match refused {
+            Some(_) => Value::Null,
+            None if r.makes_expense() => json!({ "expense": r.supplier }),
+            None => json!({ "parts": parts }),
+        };
+        list.push(
             json!({ "id": t.id, "date": t.date.to_string(), "amount": t.data.amount, "description": t.data.description,
-                    "status": t.data.status(), "would": would })
-        })
-        .collect();
+                    "status": t.data.status(), "would": would, "refused": refused }),
+        );
+    }
     Ok(Json(json!({ "matched": lines.len(), "lines": list })))
 }
 
@@ -7310,8 +7330,10 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     // confirms it, a posting that never pairs would be booked twice. A person may still reconcile it at once.
     open.retain(|t| !t.provisional && !t.data.aggregate);
     let (mut by_rule, mut expenses_made, mut invoices_matched) = (0, 0, 0);
+    // Lines a rule fits and could not book: they wait for a person, who is told why.
+    let mut refused = Vec::new();
     if open.is_empty() {
-        return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0 }));
+        return Ok(json!({ "rules": 0, "expenses": 0, "invoices": 0, "refused": [] }));
     }
     open.reverse();
     let accounts: HashMap<Uuid, AccountData> =
@@ -7347,6 +7369,12 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             };
             if let Err(e) = result {
                 tracing::debug!("bank rule {rid} not applied to {}: {e:?}", t.id);
+                let code: &str = match &e {
+                    AppError::Validation(fields) => fields.first().map_or("invalid", |(_, code)| *code),
+                    AppError::Api { code, .. } => code,
+                    AppError::Internal(_) => "failed",
+                };
+                refused.push(json!({ "transaction_id": t.id, "rule_id": rid, "error": code }));
             }
             continue;
         }
@@ -7368,7 +7396,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             Err(e) => tracing::debug!("bank auto-match of {} failed: {e:?}", t.id),
         }
     }
-    Ok(json!({ "rules": by_rule, "expenses": expenses_made, "invoices": invoices_matched }))
+    Ok(json!({ "rules": by_rule, "expenses": expenses_made, "invoices": invoices_matched, "refused": refused }))
 }
 
 /// Ledger postings for lines categorised straight to an account (in AED).

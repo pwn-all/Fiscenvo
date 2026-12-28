@@ -706,5 +706,48 @@ async fn a_deal_knows_the_invoice_of_its_quote() {
         u.ok("DELETE", &p(&format!("invoices/{}", id.as_str().unwrap())), None).await;
     }
     let deal = u.get(&path).await;
+    assert_eq!(deal["invoice_ids"], json!([]), "a deleted draft is no document of the deal");
     u.post(&format!("{path}/document"), make("invoice", &deal, false)).await;
+}
+
+/// A won deal of AED 1,000 is invoiced once (AED 1,050 with VAT) unless somebody confirms more: not twice by two members
+/// at once, nor directly and then through its quote, as an invoice or as a sales order.
+#[tokio::test]
+async fn a_deal_is_invoiced_once_whichever_way_comes_first() {
+    let Some(mut co) = support::Co::start("Aisha", support::profile("Once LLC", "مرة", "100123456700003")).await
+    else {
+        return;
+    };
+    let mut sam = co.member("Sam", "accountant", None).await;
+    let base = co.base.clone();
+    let p = |path: &str| format!("{base}/{path}");
+    let u = &mut co.owner;
+    let customer = u.post(&p("customers"), individual("Omar")).await["id"].clone();
+    let won = json!({ "title": "Kiosk", "value": "1000", "stage": "won", "customer_id": customer });
+    let make = |kind: &str, deal: &Value| json!({ "kind": kind, "currency": "AED", "updated_at": deal["updated_at"] });
+
+    let deal = u.post(&p("crm/deals"), won.clone()).await;
+    let document = p(&format!("crm/deals/{}/document", support::id(&deal)));
+    let body = make("invoice", &deal);
+    let (a, b) =
+        tokio::join!(u.call("POST", &document, Some(body.clone())), sam.call("POST", &document, Some(body.clone())));
+    let mut outcomes = [a.0.as_u16(), b.0.as_u16()];
+    outcomes.sort_unstable();
+    assert_eq!(outcomes, [200, 409], "{} / {}", a.1, b.1);
+    let drafts = u.get(&p("invoices")).await;
+    let totals: Vec<&str> = drafts.as_array().unwrap().iter().map(|i| i["total"].as_str().unwrap()).collect();
+    assert_eq!(totals, ["1050.00"]);
+
+    let deal = u.post(&p("crm/deals"), won).await;
+    let path = p(&format!("crm/deals/{}", support::id(&deal)));
+    let quote = support::id(&u.post(&format!("{path}/document"), make("quote", &deal)).await["document"]);
+    let deal = u.get(&path).await;
+    u.post(&format!("{path}/document"), make("invoice", &deal)).await;
+    for way in ["convert", "order"] {
+        let way = p(&format!("quotes/{quote}/{way}"));
+        assert_eq!(u.fails(StatusCode::CONFLICT, "POST", &way, None).await["error"], "deal_invoiced");
+    }
+    assert_eq!(u.get(&p(&format!("quotes/{quote}"))).await["status"], "draft", "nothing is left half done");
+    u.post(&p(&format!("quotes/{quote}/convert")), json!({ "another": true })).await;
+    assert_eq!(u.get(&path).await["invoice_ids"].as_array().unwrap().len(), 2);
 }

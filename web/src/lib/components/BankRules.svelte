@@ -60,7 +60,7 @@
 	let form = $state<Form>(blank());
 	let editing = $state<BankRule | null>(null);
 	let errors = $state<Record<string, string>>({});
-	let tried = $state<{ matched: number; lines: { id: string; date: string; amount: string; description: string; status: string }[] } | null>(null);
+	let tried = $state<{ matched: number; lines: { id: string; date: string; amount: string; description: string; status: string; refused?: string | null }[] } | null>(null);
 	let open = $state(false);
 	const FIELDS = ['text', 'description', 'reference', 'counterparty', 'amount'] as const;
 	const opsOf = (field: string) => (field === 'amount' ? ['equals', 'between'] : ['contains', 'equals', 'starts_with', 'ends_with']);
@@ -315,7 +315,7 @@
 					<span class="strong">{t('tr.tried', { n: tried.matched })}</span>
 					<ul class="list">
 						{#each tried.lines.slice(0, 8) as l (l.id)}
-							<li class="row between small"><span class="ellipsis" dir="auto">{date(l.date)} · {l.description}</span><span class="row"><span class="badge">{tc('bank.status', l.status)}</span><Amount value={l.amount} currency="AED" signed /></span></li>
+							<li class="row between small"><span class="ellipsis" dir="auto">{date(l.date)} · {l.description}</span><span class="row">{#if l.refused}<span class="badge danger">{tc('v', l.refused)}</span>{/if}<span class="badge">{tc('bank.status', l.status)}</span><Amount value={l.amount} currency="AED" signed /></span></li>
 						{/each}
 					</ul>
 				</div>

@@ -157,8 +157,7 @@ struct Stored {
 }
 
 const FILES_SQL: &str = "SELECT f.id, f.folder_id, f.data, f.created_at, f.updated_at, f.expires_on, v.id AS version_id, v.mime, v.size, \
-     GREATEST(f.created_at, v.created_at, (SELECT max(l.done_at) FROM file_links l \
-     WHERE l.company_id = f.company_id AND l.kind = 'signature' AND l.file_id = f.id AND l.status = 'signed')) AS evidence_at, \
+     GREATEST(f.created_at, v.created_at, f.signed_at) AS evidence_at, \
      (SELECT count(*) FROM file_versions c WHERE c.file_id = f.id) AS versions FROM files f \
      JOIN LATERAL (SELECT id, mime, size, created_at FROM file_versions WHERE file_id = f.id ORDER BY created_at DESC, id DESC LIMIT 1) v ON true \
      WHERE f.company_id = $1 AND f.deleted_at IS NULL";
@@ -1162,6 +1161,14 @@ async fn add_signed_in(
     data: &VersionData,
 ) -> AppResult<Uuid> {
     let vid = add_version_in(&mut *tx, ctx, file, bytes, "application/pdf", data).await?;
+    // Its retention runs from the signature, wherever the signed copy stands among the versions.
+    sqlx::query(
+        "UPDATE files SET signed_at = GREATEST(signed_at, (SELECT max(done_at) FROM file_links \
+         WHERE file_id = $1 AND kind = 'signature' AND status = 'signed')) WHERE id = $1",
+    )
+    .bind(file)
+    .execute(&mut *tx)
+    .await?;
     let rows = sqlx::query(
         "SELECT id, data, created_at FROM file_versions WHERE file_id = $1 AND company_id = $2 AND id <> $3 \
          ORDER BY created_at, id",

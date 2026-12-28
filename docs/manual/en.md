@@ -330,8 +330,8 @@ justification. Creating an invoice still needs the sales area in full.
 
 **Review queue** (Compliance → Review): a purchase recorded with an API token or by a member below
 accountant waits there for an accountant. Add internal notes (mention a member to give them a task), then
-**Mark reviewed**: the queue records who reviewed it and when. If its amounts, tax, party or dates change
-afterwards, it waits for review again and keeps its notes.
+**Mark reviewed**: the queue records who reviewed it and when. If its amounts, accounts, tax, party or dates
+change afterwards, it waits for review again and keeps its notes.
 
 Notes:
 
@@ -693,7 +693,7 @@ deleted: archive it. Details: [ITEMS.md](../ITEMS.md#price-lists).
 2. Send it by email, or mark it as sent.
 3. Record the customer's answer: accepted or declined.
 4. To bill it, convert it. Fiscenvo creates a draft invoice that shows "From quote QUO-…", or, with
-   **Convert to sales order**, a draft sales order (section 4.10).
+   **Convert to sales order**, a draft sales order (section 4.10). If the quote's deal was invoiced already, it asks first.
 
 A quote is never revenue or VAT. Quotes cannot be deleted: decline them instead.
 
@@ -1398,8 +1398,8 @@ Owners and admins tailor records and routine follow-ups in **Settings → Custom
 - Rules run each time a member opens the company (or a scheduler calls the automation endpoint), with the
   access of the person who last saved them: if that person leaves or loses access, the rule stops. A rule
   never runs on a change it made itself, and a company runs at most 100 rules an hour. There is no
-  scripting language. Emails and bell notices reach only members who may see the record (a delivery note
-  also needs inventory, an employee People, a file its folder).
+  scripting language. Emails, bell notices and tasks reach only members who may see the record (a delivery note
+  also needs inventory, an employee People, a file its folder), and nobody else sees such a task in the lists.
 
 ### 4.12 Getting paid: statements, ageing, credit limits and reminders
 
@@ -2276,7 +2276,8 @@ lines). Values are never deleted: archive one you no longer use, and earlier rec
   to 100%). Lines you leave empty take the defaults of the item, then the customer or supplier, then the stock
   location (so the till's sales take their shop's branch). Employees, fixed assets and leases have defaults too: a pay
   run keeps each employee's values of the day it is made.
-- **Also carrying values.** A bank rule can name the values of the line it posts (each split its own); an expense
+- **Also carrying values.** A bank rule can name the values of the line it posts (each split its own; once a value is
+  archived the rule posts nothing, and **Try on the last 90 days** says so); an expense
   claim's receipt has its own values, which the purchase booked on approval keeps; goods leaving on a delivery note
   post their cost of sales in the order line's values, else the item's, customer's and location's. An e-invoice
   re-issued after its branch was archived takes the defaults instead. With **corrections by adjusting entries only**

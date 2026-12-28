@@ -875,7 +875,14 @@ async fn op(h: &Host, granted: &[String], arg: Value, write: bool) -> AppResult<
     if matches!(name, "create_invoice_draft" | "create_credit_note_draft") {
         crate::agent::plugin_lines(&mut input);
     }
-    let (value, _) = registry::call_with_creation(&h.st, ctx, name, &input, creation.as_deref()).await?;
+    let (mut value, _) = registry::call_with_creation(&h.st, ctx, name, &input, creation.as_deref()).await?;
+    // `crm.read` is no permission for payroll or people: a task a rule made of them quotes their fields.
+    if name == "list_my_tasks"
+        && let Some(tasks) = value["tasks"].as_array_mut()
+    {
+        let closed = |t: &Value| t["about"].as_str().and_then(crate::custom_fields::object_of);
+        tasks.retain(|t| closed(t).is_none_or(|o| o.read_role < Role::Admin));
+    }
     if let Some(key) = own_call {
         note(h, key, &value);
     }

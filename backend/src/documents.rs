@@ -31,6 +31,9 @@ pub struct DocData {
     pub file_id: Option<Uuid>,
     /// Photographed page by page: how many pages the PDF holds (`pdf::scan`).
     pub pages: Option<i32>,
+    /// Purchases made from it before and deleted: one of them restored has it again (`give_back`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub earlier: Vec<Uuid>,
 }
 
 struct Doc {
@@ -92,9 +95,39 @@ async fn free(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, docs: &mut [(Doc,
     for (d, sealed) in docs {
         if d.status == "converted" && d.data.expense_id.is_some_and(|e| !live.contains(&e)) {
             d.status = if d.data.parsed.is_some() { "parsed" } else { "new" }.into();
-            d.data.expense_id = None;
+            d.data.earlier.extend(d.data.expense_id.take());
             d.freed = Some(std::mem::take(sealed));
         }
+    }
+    Ok(())
+}
+
+/// A restored purchase has the document it was made from again; `409` when another living one has it by now
+/// (`expenses::ensure_gone`). Saved anew, so a conversion of the document as it was read before is refused.
+pub(crate) async fn give_back(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, expense: Uuid) -> AppResult<()> {
+    let docs: Vec<(Uuid, Vec<u8>)> =
+        sqlx::query_as("SELECT id, data FROM documents WHERE company_id = $1").bind(ctx.id).fetch_all(&mut *tx).await?;
+    for (id, data) in docs {
+        let d: DocData = open_doc(&ctx.dek, "documents", id, &data)?;
+        if d.expense_id != Some(expense) && !d.earlier.contains(&expense) {
+            continue;
+        }
+        // Read again under its lock: a conversion under way holds it.
+        let locked: Option<Vec<u8>> = sqlx::query_scalar("SELECT data FROM documents WHERE id = $1 FOR UPDATE")
+            .bind(id)
+            .fetch_optional(&mut *tx)
+            .await?;
+        let Some(data) = locked else { continue };
+        let mut d: DocData = open_doc(&ctx.dek, "documents", id, &data)?;
+        let other = d.expense_id.replace(expense).filter(|o| *o != expense);
+        expenses::ensure_gone(tx, ctx, other).await?;
+        d.earlier.retain(|e| *e != expense);
+        d.earlier.extend(other);
+        sqlx::query("UPDATE documents SET status = 'converted', data = $2, updated_at = now() WHERE id = $1")
+            .bind(id)
+            .bind(seal_doc(&ctx.dek, "documents", id, &d))
+            .execute(&mut *tx)
+            .await?;
     }
     Ok(())
 }

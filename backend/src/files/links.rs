@@ -150,6 +150,10 @@ struct NewLink {
     items: Vec<(Uuid, Vec<u8>)>,
 }
 
+fn version_changed() -> AppError {
+    AppError::conflict("version_changed", "The file changed. Review the current version before requesting a signature")
+}
+
 async fn create(st: &AppState, ctx: &CompanyCtx, n: NewLink) -> AppResult<Value> {
     let id = n.id;
     let key = crypto::random_key();
@@ -167,7 +171,11 @@ async fn create(st: &AppState, ctx: &CompanyCtx, n: NewLink) -> AppResult<Value>
     if n.file_id.is_some() || n.folder_id.is_some() {
         let tree = Tree::locked(&mut tx, ctx, false).await?;
         if let Some(file) = n.file_id {
-            super::load_from(&mut *tx, ctx, &tree, file, true).await?;
+            let f = super::load_from(&mut *tx, ctx, &tree, file, true).await?;
+            // Replaced since it was read (a UAE PASS process takes a while to start): that text is not asked for.
+            if n.kind == "signature" && n.data.version_id != Some(f.version_id) {
+                return Err(version_changed());
+            }
         }
         if !tree.reaches(ctx, n.folder_id, true) {
             return Err(AppError::field("folder_id", "not_found"));
@@ -428,10 +436,7 @@ async fn sign(
     let f = super::load(&st, &ctx, &tree, id, true).await?;
     let (vid, mime, ver, bytes) = super::version_bytes(&st, &ctx, id, None).await?;
     if req.version_id.is_some_and(|seen| seen != vid) {
-        return Err(AppError::conflict(
-            "version_changed",
-            "The file changed. Review the current version before requesting a signature",
-        ));
+        return Err(version_changed());
     }
     if !super::previewable(&mime) {
         return Err(AppError::conflict("file_type", "Only a PDF or an image can be signed"));
