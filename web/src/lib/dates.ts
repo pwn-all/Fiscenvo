@@ -46,7 +46,8 @@ export function quarterStart(ymd: string): string {
 /** The date of supply of a draft dated today after its own day: that day, which its VAT period follows; none for a
  * continuous supply (transaction flag 5), taxed on its invoice's day (VAT Decree-Law Art. 26(1)), but for a summary
  * invoice (flag 4), which must state one. */
-export function redatedSupply(inv: { issue_date: string; supply_date?: string | null; transaction_flags: string }, today: string): string | undefined {
+export function redatedSupply(inv: { issue_date: string; supply_date?: string | null; supply_dropped?: string; transaction_flags: string }, today: string): string | undefined {
+	if (inv.supply_dropped && !inv.supply_date) return undefined; // a copy of an invoice of an earlier return: it states that one's day
 	if (inv.transaction_flags[4] === '1') return inv.transaction_flags[3] === '1' ? today : undefined;
 	return inv.supply_date || (inv.issue_date < today ? inv.issue_date : undefined);
 }
@@ -54,4 +55,4 @@ export function redatedSupply(inv: { issue_date: string; supply_date?: string | 
 type Rated = Parameters<typeof redatedSupply>[0] & { kind?: string; exchange_rate?: string | null; credit_note?: unknown; debit_note?: unknown };
 /** Its exchange rate then: of the date of supply (Decree-Law Art. 69), so left to the server when that moves; a note keeps its own. */
 export const redatedRate = (inv: Rated, today: string): string | null | undefined =>
-	inv.kind === 'credit_note' || inv.credit_note || inv.debit_note || (redatedSupply(inv, today) ?? today) === (inv.supply_date || inv.issue_date) ? inv.exchange_rate : undefined;
+	inv.kind === 'credit_note' || inv.credit_note || inv.debit_note || (inv.supply_dropped && !inv.supply_date) || (redatedSupply(inv, today) ?? today) === (inv.supply_date || inv.issue_date) ? inv.exchange_rate : undefined;

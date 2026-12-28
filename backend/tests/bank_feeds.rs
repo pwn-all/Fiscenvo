@@ -1022,7 +1022,7 @@ async fn notify_bridge() -> (String, Notifications) {
             post(move |Json(b): Json<Value>| {
                 let f = f1.lock().unwrap();
                 let page: usize = b["cursor"].as_str().map_or(0, |c| c.parse().unwrap());
-                let next = Some((page + 1).to_string()).filter(|_| !f.later.is_empty() && page < 200);
+                let next = (!f.later.is_empty() && page < 200).then(|| (page + 1).to_string());
                 let lines = match page {
                     0 => f.lines.clone(),
                     200 => f.later.clone(),
@@ -1659,6 +1659,26 @@ async fn a_bank_connected_again_brings_its_late_lines_once() {
         out.sort();
         out
     };
+    // Notified and reconciled the day before the bank booked it, a line stays on its day. The bank connected again under other
+    // ids is taken over after the day it was booked, so the same money is not brought once more.
+    let kept = account(&mut b, "Booked a day later").await;
+    let id = connect(&mut b, &kept).await;
+    fake.lock().unwrap().queue = vec![notified("k1", "ext-aed", &day(3), "250.00", Some("RK"))];
+    b.ok("POST", &format!("{base}/automation/run"), None).await;
+    let shown = b.ok("GET", &format!("{base}/bank/transactions?account_id={kept}"), None).await;
+    let line = shown["items"][0]["id"].as_str().unwrap_or_else(|| panic!("{shown}"));
+    let other = json!({ "account": "4100", "vat": "out_of_scope" });
+    b.ok("POST", &format!("{base}/bank/transactions/{line}/categorise"), Some(other)).await;
+    for id_there in ["k", "renumbered"] {
+        fake.lock().unwrap().lines = vec![booked(id_there, &day(2), "250.00", "RK")];
+        let feed = if id_there == "k" { id.clone() } else { connect(&mut b, &kept).await };
+        sync(&mut b, &feed).await;
+        let shown = b.ok("GET", &format!("{base}/bank/transactions?account_id={kept}"), None).await;
+        let lines: Vec<(&Value, &Value)> =
+            shown["items"].as_array().unwrap().iter().map(|l| (&l["amount"], &l["date"])).collect();
+        assert_eq!(lines, [(&json!("250.00"), &json!(day(3)))], "{id_there}");
+    }
+
     let (a, z) = (booked("a", &day(8), "100.00", "RA"), booked("z", &day(1), "200.00", "RZ"));
     let (late, same_day) = (booked("late", &day(2), "-40.00", "RL"), booked("c", &day(1), "5000.00", "RC"));
 

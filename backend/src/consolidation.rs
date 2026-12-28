@@ -1560,14 +1560,15 @@ impl Eliminations {
                     let Some(pool) = pools.get_mut(&a.pool) else { continue };
                     let (seller, day, cost) = sent_back[&a.source_id];
                     let taken = pool.take(-a.quantity, before).margins();
-                    let mut gone: Decimal = taken.iter().sum();
+                    // They left at the average of the goods they lay with. Their margin is what that is above the seller's
+                    // cost; what else was taken stays with the goods still here, or went with those sold before.
+                    let own = -a.value - cost;
+                    let (gone, rest) = (own, taken.iter().sum::<Decimal>() - own);
+                    let row = receipts.iter().rposition(|r| r.seller == seller).unwrap_or_default();
                     if before + a.quantity > Decimal::ZERO {
-                        // They left at the average of the goods they lay with. Their margin is what that is above the
-                        // seller's cost; what else was taken stays with the goods still here.
-                        let own = -a.value - cost;
-                        let row = receipts.iter().rposition(|r| r.seller == seller).unwrap_or_default();
-                        pool.row(row).0 += gone - own;
-                        gone = own;
+                        pool.row(row).0 += rest;
+                    } else {
+                        self.shift(seller, day.max(a.date), acct::INVENTORY, acct::COST_OF_SALES, rest);
                     }
                     if day > a.date {
                         // Written off before the seller had them back: a loss of the group until then.
@@ -1935,6 +1936,7 @@ pub(crate) async fn eliminations(
             }
         }
     }
+    let dispatched: Vec<HashMap<Uuid, Uuid>> = members.iter().map(|m| invoices::dispatches(m.1.invoices())).collect();
     for (i, buyer) in stock.iter().enumerate() {
         if buyer.bills.is_empty() {
             continue;
@@ -1980,11 +1982,13 @@ pub(crate) async fn eliminations(
                 let cost = sold.get_mut(&product).expect("matched product");
                 items.insert(*id);
                 for a in stock[j].values[&product].history.iter().filter(|a| a.kind == EventKind::Return) {
+                    // On the invoice or on a copy of it, whose goods the first one sent.
+                    let first = |id: Uuid| dispatched[j].get(&id).copied().unwrap_or(id);
                     let of_sale = |n: &invoices::Stored| {
                         n.id == a.source_id
                             && n.doc.input.credit_note.as_ref().is_some_and(|c| {
                                 let others = c.references.iter().filter_map(|r| r.invoice_id);
-                                c.original_invoice_id.into_iter().chain(others).any(|of| of == s.id)
+                                c.original_invoice_id.into_iter().chain(others).any(|of| first(of) == first(s.id))
                             })
                     };
                     let linked = out.links[j].get(&a.source_id) == Some(&(i, true));
@@ -2310,7 +2314,7 @@ mod tests {
         };
         let down = event(3, Value, "0", Some("-80000"), 2);
         let untouched = [d("-100000"), d("0"), d("0"), d("100000")];
-        assert_eq!(effect(&[down.clone()], date!(2026 - 03 - 01)), untouched);
+        assert_eq!(effect(std::slice::from_ref(&down), date!(2026 - 03 - 01)), untouched);
         assert_eq!(effect(&[down.clone(), event(4, Sale, "-10", None, 2)], date!(2026 - 03 - 01)), untouched);
         // One average for both until the 3rd: B holds half of the margin.
         assert_eq!(effect(&[down], date!(2026 - 03 - 03)), [d("-50000"), d("0"), d("-50000"), d("50000")]);
@@ -2396,22 +2400,22 @@ mod tests {
     #[test]
     fn goods_sent_back_from_mixed_stock_leave_the_others_at_their_cost() {
         use crate::items::EventKind::{Adjustment, Receipt, Sale};
-        let events = [
-            event(1, Receipt, "1", Some("100"), 1),
-            event(2, Receipt, "1", Some("60"), 1),
-            event(3, Adjustment, "-1", None, 1),
-            event(4, Sale, "-1", None, 1),
-        ];
-        let run = |n: usize| {
-            let valued = crate::items::value(events[..n].to_vec(), Decimal::ZERO);
-            let sent_back = HashMap::from([(events[2].source_id, (0, events[2].date, d("80")))]);
+        let run = |kinds: &[crate::items::EventKind]| {
+            let mut events = vec![event(1, Receipt, "1", Some("100"), 1), event(2, Receipt, "1", Some("60"), 1)];
+            events.extend((3..).zip(kinds).map(|(n, kind)| event(n, *kind, "-1", None, 1)));
+            let back = events.iter().filter(|e| e.kind == Adjustment);
+            let sent_back = back.map(|e| (e.source_id, (0, e.date, d("80")))).collect();
+            let valued = crate::items::value(events, Decimal::ZERO);
             let mut out = eliminate(&[], HashMap::new());
             let received = Received { margins: margin_of(1, "20", "0"), sent_back, ..Default::default() };
             out.stock_changes(2, &[&valued.history], &received);
             (valued.value, group_effect(&out))
         };
-        assert_eq!(run(3), (d("80"), ["-20", "0", "-80", "20"].map(d)));
-        assert_eq!(run(4), (d("0"), ["0", "-20", "-80", "0"].map(d)));
+        assert_eq!(run(&[Adjustment]), (d("80"), ["-20", "0", "-80", "20"].map(d)));
+        // Whichever goes first, the sale or the return.
+        for both in [[Adjustment, Sale], [Sale, Adjustment]] {
+            assert_eq!(run(&both), (d("0"), ["0", "-20", "-80", "0"].map(d)), "{both:?}");
+        }
     }
 
     /// A unit that cost the group 80 is sold on before its receipt at 100 is recorded, and the customer brings it back: the
@@ -2473,7 +2477,7 @@ mod tests {
         };
         let down = event(3, Value, "0", Some("-10000"), 1);
         assert_eq!(group(&[]), (d("80000"), d("0"), d("0"), d("40000")));
-        assert_eq!(group(&[down.clone()]), (d("80000"), d("0"), d("-10000"), d("10000")));
+        assert_eq!(group(std::slice::from_ref(&down)), (d("80000"), d("0"), d("-10000"), d("10000")));
         // The buyer takes back 30,000, its own 10,000 and the 20,000 of the bill: no gain of the group.
         let up = event(6, Value, "0", Some("30000"), 1);
         assert_eq!(group(&[down, up]), (d("80000"), d("0"), d("20000"), d("40000")));

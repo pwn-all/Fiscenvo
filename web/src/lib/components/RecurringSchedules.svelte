@@ -2,7 +2,7 @@
 	// Recurring bills (Purchases) and recurring journals (Accounting): the schedules, their runs, and a form to set one
 	// up step by step (docs/PURCHASING.md "Recurring bills", docs/LEDGER.md "Recurring journals").
 	import { untrack } from 'svelte';
-	import { del, get, post, put } from '#lib/api.ts';
+	import { del, get, post, put, seen } from '#lib/api.ts';
 	import { changedMeanwhile } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -215,11 +215,13 @@
 		if (!shown) return;
 		if (!(await ask({ title: t('rec.delete_title'), body: t('rec.delete_body'), confirm: t('common.delete'), danger: true }))) return;
 		try {
-			await del(`${url}/${shown.id}`);
+			await del(`${url}/${shown.id}${seen(shown)}`);
 			detailOpen = false;
 			toast(t('rec.deleted'));
 			await load();
 		} catch (e) {
+			const id = shown.id;
+			if (await changedMeanwhile(e, async () => (await load(), (shown = await get<Schedule>(`${url}/${id}`))))) return;
 			toastError(e);
 		}
 	}

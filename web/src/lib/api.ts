@@ -40,7 +40,10 @@ const DRY = /[?&]preview=true|\/(preview|test|check|check-file|inspect|extract|s
 const dry = (path: string, text: string) => DRY.test(path) || /"(dry_run|preview)":true/.test(text);
 /** … and the till's sales, card payments and closing, which find their own way back (offline.ts, pos.ts). */
 const TILL = /\/pos\/(sales|terminal|sessions\/[^/]+\/close)(\/|$)/;
-/** Another write there is another message or file, never the first one corrected: it goes out all the same. */
+/** Another write there is another file, never the first one corrected: it goes out all the same. The same file sent again
+ * from the same page is that file and gets the first answer … */
+const UPLOAD = /\/(files|documents|inbound)$/;
+/** … and so is another message of a chat, where the same words again are a message of their own. */
 const ANOTHER = /\/(chats(\/[^/]+\/messages)?|files|documents|inbound)$/;
 
 let unauthorizedHook: ((reason: string, background: boolean) => boolean) | null = null;
@@ -84,8 +87,7 @@ async function settleFirst(write: string, at: string) {
 		if (w.at !== at || !w.ask || !w.lost || (other === write && !w.over)) continue;
 		const state = await fate(w, false);
 		if (state === 'running') throw new ApiError(0, 'request_running', 'The server is still working on this');
-		// The same file sent again from here is that file and gets the first answer; the same message is another one.
-		if (state === 'done' && !w.over && ANOTHER.test(at) && !at.includes('/chats')) w.ask = false;
+		if (state === 'done' && !w.over && UPLOAD.test(at)) w.ask = false;
 		else unanswered.delete(other);
 		if (state === 'unknown') continue;
 		if (state === 'done') reloadBehind(true);
@@ -235,7 +237,7 @@ async function request<T>(method: string, path: string, body: string | undefined
 		throw lost();
 	}
 	unanswered.delete(write);
-	if (ask) endUnanswered((w) => w.lost && w.at === at);
+	if (ask && !UPLOAD.test(at)) endUnanswered((w) => w.lost && w.at === at);
 	return answer;
 }
 

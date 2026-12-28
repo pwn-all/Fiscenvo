@@ -434,6 +434,7 @@ fn dates(d: &ContractData, today: Date) -> (Option<Date>, Option<Date>) {
 
 /// Moves the stored end and notice date of contracts that renew by themselves on to those that come next, so their
 /// reminders go out too (the reminders have no key to read the terms with).
+#[allow(clippy::type_complexity)]
 pub(crate) async fn renew(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     let today = invoices::today();
     let rows: Vec<(Uuid, Option<Date>, Option<Date>, Vec<u8>)> = sqlx::query_as(

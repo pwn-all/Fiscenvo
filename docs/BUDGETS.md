@@ -52,7 +52,7 @@ All routes are under `/api/companies/:cid`. Reading needs any role; changes need
 | POST | `/budgets` | `BudgetIn` | `201 Budget` |
 | GET | `/budgets/:id` | – | `Budget` |
 | PUT | `/budgets/:id` | `BudgetIn` (without `from_actuals_percent`) | `Budget`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
-| DELETE | `/budgets/:id` | – | `204` |
+| DELETE | `/budgets/:id?updated_at=` | – | `204`; `409 record_changed` when it changed since that version |
 | GET | `/budgets/:id/report?view=&month=&basis=` | – | `BudgetReport` |
 
 ```ts

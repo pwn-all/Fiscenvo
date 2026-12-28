@@ -387,7 +387,7 @@ pub(super) fn take_over(run: &mut super::Run, runs: &[super::Run], employees: &[
             let room = |l: &RunLine| {
                 let d = &employees.iter().find(|e| e.id == l.employee_id)?.data;
                 let earned = d.air_ticket.as_ref()?.earned(v::parse_date(&d.joining_date)?, l.period().1);
-                Some((earned - of(&held.ticket, l)).max(Decimal::ZERO)).filter(|_| !held.settled(&l.employee_id))
+                (!held.settled(&l.employee_id)).then(|| (earned - of(&held.ticket, l)).max(Decimal::ZERO))
             };
             lines.iter().map(|l| room(l).unwrap_or_default()).collect()
         }

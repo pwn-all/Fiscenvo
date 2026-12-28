@@ -339,6 +339,7 @@ fn continuity(snapshots: &[Vec<(Identity, Decimal)>]) -> Decimal {
 /// same name and kind, as `tenure` follows an owner: adding a passport number to an unchanged holder is no change of
 /// persons (CT Law Art. 39(1)(a)). A name under two numbers stays apart. An issuer typed without the number is the
 /// document's when the entry with the number does not say; one that differs is a conflict to correct.
+#[allow(clippy::type_complexity)]
 fn fill_ids(people: &mut [&mut Person]) {
     let key = |p: &Person| (p.kind == "legal", v::fold(&p.name));
     let mut ids: BTreeMap<(bool, String), BTreeMap<Identity, (Option<String>, Option<String>)>> = BTreeMap::new();

@@ -381,11 +381,19 @@ async fn exchange_rates() {
     let vat = owner.ok("GET", &rate("currency=GBP&date=2019-03-13"), None).await;
     assert_eq!(vat["provider"], "cbuae", "VAT stays with the Central Bank");
     // The bank summary values money at the provider's rate of today, not the one kept on the account (IAS 21.23(a)).
+    // What was paid without saying from which account is on the first one's.
+    let main = json!({ "name": "Main", "currency": "AED" });
+    owner.ok("POST", &format!("{base}/bank/accounts"), Some(main)).await;
     let sterling = json!({ "name": "Sterling", "currency": "GBP", "exchange_rate": "5", "opening_balance": "100" });
     owner.ok("POST", &format!("{base}/bank/accounts"), Some(sterling)).await;
     let held = owner.ok("GET", &format!("{base}/bank/balances"), None).await;
-    let [row, total] = [&held["accounts"][0]["balance_aed"], &held["totals"]["bank"]].map(|v| v.as_str());
-    assert_eq!((row, total), (Some("475.55"), Some("475.55")), "100 at 4.755455");
+    let amount = |v: &Value| v.as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    let of = |name: &str| {
+        let row = held["accounts"].as_array().unwrap().iter().find(|a| a["name"] == name).unwrap();
+        amount(&row["balance_aed"])
+    };
+    assert_eq!(of("Sterling"), "475.55".parse().unwrap(), "100 at 4.755455");
+    assert_eq!(amount(&held["totals"]["bank"]), of("Main") + of("Sterling"));
     let before = calls("oxr");
     let test = owner.ok("POST", &format!("{settings}/test"), None).await;
     assert_eq!((test["provider"].as_str(), test["rate"].as_str()), (Some("openexchangerates"), Some("3.6725")));

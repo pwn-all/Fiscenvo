@@ -1109,6 +1109,17 @@ async fn restore(
     apply_rows(st, ctx, job, &mut reader, &m, info).await
 }
 
+/// Another id of the same millisecond and place among those made then (UUID version 7): only its random end is new. What
+/// asks when a record was made reads it off the id (`items::ensure_uncounted`).
+fn renewed(old: Uuid) -> Uuid {
+    if old.get_version_num() != 7 {
+        return Uuid::now_v7();
+    }
+    let mut bytes = old.into_bytes();
+    bytes[12..].copy_from_slice(&crypto::random_bytes::<4>());
+    Uuid::from_bytes(bytes)
+}
+
 /// Writes the backup into this (empty) company in one transaction: new ids for every row, every value
 /// re-encrypted with this company's key, numbering sequences and settings as they were.
 async fn apply_rows(
@@ -1124,7 +1135,7 @@ async fn apply_rows(
     let order = tables::import_order(&fks);
     let skip_plugins: Vec<String> = missing_plugins(st, reader, m).await?;
 
-    // New ids, allocated table by table in the backup's order, so records keep their relative order.
+    // New ids that keep when their records were made (`renewed`), and with it their order.
     // shortcut: the old → new map stays in memory (about 64 bytes a record) and the restore is one
     // transaction; fine for an SME's books, move the map into a temporary table for very large tenants.
     let mut ids: HashMap<Uuid, Uuid> = HashMap::from([(m.company_id, ctx.id)]);
@@ -1137,7 +1148,7 @@ async fn apply_rows(
             for row in lines(&bytes) {
                 let row = row?;
                 if let Some(old) = row.get("id").and_then(Value::as_str).and_then(|s| s.parse::<Uuid>().ok()) {
-                    let new = *ids.entry(old).or_insert_with(Uuid::now_v7);
+                    let new = *ids.entry(old).or_insert_with(|| renewed(old));
                     if *table == "bank_transactions"
                         && let Some(links) =
                             row.get("data").and_then(|d| d.pointer("/json/links")).and_then(Value::as_array)

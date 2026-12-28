@@ -620,13 +620,15 @@ Text,Text LLC,DE811234567,United Arab Emirates`);
 		['811234567', undefined, 'AE']
 	]);
 	// As the customers export writes them: the names a customer is screened by, and the number of its own country.
-	const own = parseCsv(`name,legal_name,kind,trn,country,legal_name_ar,foreign_tax_id
-Client 52,Nobody Else LLC,business,,AE,مجموعة زورباك كيليمان,
-Pearl,Pearl GmbH,business,100222333500003,DE,,DE811234567`);
+	const own = parseCsv(`name,legal_name,kind,trn,country,legal_name_ar,foreign_tax_id,tin
+Client 52,Nobody Else LLC,business,,AE,مجموعة زورباك كيليمان,,
+Pearl,Pearl GmbH,business,100222333500003,DE,,DE811234567,
+Oasis,Oasis LLC,business,100999999900003,AE,,,1001111111`);
 	const back = autoMap(own.headers, 'customers');
-	assert.deepEqual(own.rows.map((r) => mapCustomer(r.cells, back)).map((c) => [c.legal_name_ar, c.trn, c.foreign_tax_id]), [
-		['مجموعة زورباك كيليمان', undefined, undefined],
-		[undefined, '100222333500003', 'DE811234567']
+	assert.deepEqual(own.rows.map((r) => mapCustomer(r.cells, back)).map((c) => [c.legal_name_ar, c.trn, c.foreign_tax_id, c.tin]), [
+		['مجموعة زورباك كيليمان', undefined, undefined, undefined],
+		[undefined, '100222333500003', 'DE811234567', undefined],
+		[undefined, '100999999900003', undefined, '1001111111'] // a member of a VAT group: its own TIN beside the group's TRN
 	]);
 	const bought = (supplier_trn: string, country = '') => {
 		const e = mapExpense(['2026-12-01', 'X', supplier_trn, country, '100'], { date: 0, supplier_name: 1, supplier_trn: 2, supplier_country: 3, net: 4 }, 'YMD');
@@ -657,15 +659,15 @@ test('a purchase file keeps what is owed, what was paid and the category', () =>
 		['supplier_advance', undefined, '500.00', undefined, '2026-12-06', undefined]
 	]);
 	// The rest of what the export says: the rate and means of the payment, what an advance settled, and the days that place the VAT.
-	const more = parseCsv(`date,currency,net_amount,vat_amount,treatment,due_date,paid,paid_at,paid_rate,payment_method,applied,received_on,vat_date,attribution
-2026-03-30,EUR,1000,0,out_of_scope,2026-04-30,1000,2026-04-20,4.100001,cheque,,2026-04-02,,taxable
-2026-03-30,AED,1000,50,standard,2026-04-30,0,,,mixed,500,,2026-07-01,residual
-2026-03-30,AED,1000,50,standard,,1050,2026-03-30,,Visa 1234,,,,`);
+	const more = parseCsv(`date,currency,net_amount,vat_amount,treatment,due_date,paid,paid_at,paid_rate,payment_method,applied,received_on,vat_date,attribution,intended_payment_method,paid_in_cash
+2026-03-30,EUR,1000,0,out_of_scope,2026-04-30,1000,2026-04-20,4.100001,cheque,,2026-04-02,,taxable,,
+2026-03-30,AED,1000,50,standard,2026-04-30,0,,,mixed,500,,2026-07-01,residual,cash,
+2026-03-30,AED,1000,50,standard,,1050,2026-03-30,,Visa 1234,,,,,,true`);
 	const all = autoMap(more.headers, 'expenses');
-	assert.deepEqual(more.rows.map((r) => mapExpense(r.cells, all, '')).map((e) => [e.paid_rate, e.payment_method, e.applied, e.received_on, e.vat_date, e.attribution]), [
-		['4.100001', 'cheque', undefined, '2026-04-02', undefined, 'taxable'],
-		[undefined, 'mixed', '500.00', undefined, '2026-07-01', 'residual'],
-		[undefined, undefined, undefined, undefined, undefined, undefined]
+	assert.deepEqual(more.rows.map((r) => mapExpense(r.cells, all, '')).map((e) => [e.paid_rate, e.payment_method, e.applied, e.received_on, e.vat_date, e.attribution, e.intended_payment_method, e.paid_in_cash]), [
+		['4.100001', 'cheque', undefined, '2026-04-02', undefined, 'taxable', undefined, undefined],
+		[undefined, 'mixed', '500.00', undefined, '2026-07-01', 'residual', 'cash', undefined],
+		[undefined, undefined, undefined, undefined, undefined, undefined, undefined, true]
 	]);
 	// Another app's bills: what is left of the total, and one that says nothing.
 	const bills = parseCsv(`Bill Date,Due Date,Vendor Name,Category,SubTotal,Tax Amount,Total,Balance
@@ -3721,6 +3723,9 @@ test('an e-invoice dated today keeps its date of supply, but for a continuous su
 	// The rate of 30 September stays with a supply of that day only.
 	const rate = (flags: string, more = {}) => calendar.redatedRate({ ...inv(flags), exchange_rate: '4', ...more }, '2027-10-01');
 	assert.deepEqual([rate('00000000'), rate('00001000'), rate('00001000', { kind: 'credit_note' })], ['4', undefined, '4']);
+	// The copy of an invoice of an earlier VAT return: no day of supply of its own, and the rate of that invoice's.
+	const copy = { ...inv('00000000'), supply_dropped: '2027-08-31', exchange_rate: '4' };
+	assert.deepEqual([calendar.redatedSupply(copy, '2027-10-01'), calendar.redatedRate(copy, '2027-10-01')], [undefined, '4']);
 });
 
 import { wholeInput } from './calc.ts';

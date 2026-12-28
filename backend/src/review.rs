@@ -192,8 +192,12 @@ fn material(before: &Value, after: &Value) -> bool {
         };
         // The same amount written another way ("100", "100.00") is no change.
         let same = amount(&c["old"]).is_some_and(|a| amount(&c["new"]) == Some(a));
-        // Recording a payment fills these in; another way or account it was paid from moves the money.
-        let repaid = ["payment_method", "paid_account"].contains(&field) && !c["old"].is_null() && !c["new"].is_null();
+        // Recording a payment fills these in; another way or account it was paid from moves the money. A purchase that does
+        // not say how it was paid was paid by the bank (`ledger::paid_from`).
+        let elsewhere = c["new"].as_str().is_some_and(|m| ["cash", "employee", "marketplace"].contains(&m));
+        let repaid = ["payment_method", "paid_account"].contains(&field)
+            && !c["new"].is_null()
+            && (!c["old"].is_null() || field == "payment_method" && elsewhere);
         (MATERIAL.contains(&field) || repaid) && !same
     })
 }

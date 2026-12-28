@@ -5506,6 +5506,7 @@ fn purchase_rows(csv: &[u8]) -> Vec<Value> {
             for (key, cell) in head.iter().zip(cells(l)).filter(|(_, c)| !c.is_empty()) {
                 match key.as_str() {
                     "document_type" => out["credit_note"] = json!(cell == "credit_note"),
+                    "paid_in_cash" => out[key] = json!(cell == "true"),
                     "net_aed" | "recoverable_vat_aed" | "total_aed" => {} // not mapped
                     _ => out[key] = json!(cell),
                 }
@@ -5547,7 +5548,7 @@ async fn purchases_survive_a_round_trip_through_a_file() {
     let line =
         |d: &str| json!({ "description": d, "category": "office", "net_amount": "100", "treatment": "standard" });
     // Each purchase as typed, and its payment.
-    let typed: [(Value, Option<Value>); 7] = [
+    let typed: [(Value, Option<Value>); 10] = [
         // VAT left out: 50.
         (
             json!({ "date": "2026-03-02", "document_number": "R-1", "net_amount": "1000", "treatment": "standard", "due_date": due }),
@@ -5583,6 +5584,24 @@ async fn purchases_survive_a_round_trip_through_a_file() {
             json!({ "date": "2026-03-08", "document_number": "R-6", "net_amount": "100", "treatment": "standard", "payment_method": "cash" }),
             None,
         ),
+        // Paid by an employee in cash and not paid back yet.
+        (
+            json!({ "date": "2026-03-09", "document_number": "R-7", "net_amount": "100", "treatment": "standard",
+                    "payment_method": "employee", "paid_in_cash": true }),
+            None,
+        ),
+        // A bill of 1,050 paid in part in cash, the rest to be paid in cash as well.
+        (
+            json!({ "date": "2026-03-10", "document_number": "R-8", "net_amount": "1000", "treatment": "standard", "due_date": due,
+                    "intended_payment_method": "cash" }),
+            Some(json!({ "date": "2026-03-20", "amount": "200", "method": "cash" })),
+        ),
+        // Steel to be paid in cash above the limit of 2027: none of its 6,000 is recovered.
+        (
+            json!({ "date": "2027-01-05", "document_number": "R-9", "net_amount": "120000", "treatment": "standard", "due_date": due,
+                    "intended_payment_method": "cash" }),
+            None,
+        ),
     ];
     let mut ids = std::collections::HashMap::new();
     for (mut purchase, payment) in typed {
@@ -5590,7 +5609,7 @@ async fn purchases_survive_a_round_trip_through_a_file() {
         purchase["description"] = purchase["document_number"].clone();
         let made = b.ok("POST", &format!("{base}/expenses"), Some(purchase)).await;
         if let Some(mut p) = payment {
-            p["method"] = json!("bank_transfer");
+            p.as_object_mut().unwrap().entry("method").or_insert(json!("bank_transfer"));
             b.ok("POST", &format!("{base}/expenses/{}/payments", id(&made)), Some(p)).await;
         }
         ids.insert(made["document_number"].as_str().unwrap().to_string(), id(&made));
@@ -5605,25 +5624,38 @@ async fn purchases_survive_a_round_trip_through_a_file() {
     let said = |n: &str, k: &str| rows.iter().find(|r| r["document_number"] == n).unwrap()[k].clone();
     // Only money that moved is paid; the rate is the payment's; what the advance settled has its own column.
     assert_eq!((said("R-3", "paid"), said("R-3", "paid_rate")), (json!("1000"), json!("4.1")));
-    assert_eq!((said("R-4", "paid"), said("R-4", "applied")), (json!("0"), json!("500")));
+    assert_eq!((said("R-4", "paid"), said("R-4", "applied")), (json!("0"), json!("500.00")));
     assert_eq!((said("ADV", "paid"), said("ADV", "applied")), (json!("500"), Value::Null));
     assert_eq!((said("R-5", "received_on"), said("R-6", "payment_method")), (json!("2026-04-02"), json!("cash")));
+    // No day for what the employee waits for.
+    assert_eq!((said("R-7", "paid_at"), said("R-7", "paid_in_cash")), (Value::Null, json!(true)));
 
     let done = other.ok("POST", &format!("{copy}/import/expenses"), Some(json!({ "rows": rows }))).await;
-    assert_eq!((done["created"]["expenses"].as_u64(), &done["errors"]), (Some(7), &json!([])), "{done}");
+    assert_eq!((done["created"]["expenses"].as_u64(), &done["errors"]), (Some(10), &json!([])), "{done}");
     let at = rows.iter().position(|r| r["document_number"] == "R-4").unwrap();
-    assert_eq!(done["applied"], json!([{ "row": at, "amount": "500", "currency": "AED" }]));
+    assert_eq!(done["applied"], json!([{ "row": at, "amount": "500.00", "currency": "AED" }]));
 
-    // Before the advance is applied (today): 600 + 160 + 4,100 + 500 out of the bank and 105 out of the till; 450 + 50 +
-    // 1,050 + 1,050 owed; 500 advanced; 100 lost on the euros.
+    // Before the advance is applied (today): 600 + 160 + 4,100 + 500 out of the bank and 105 + 200 out of the till; 450 + 50 +
+    // 1,050 + 1,050 + 850 owed to suppliers and 105 to the employee; 500 advanced; 100 lost on the euros.
     let june = balances(&mut b, &base, "2026-06-30").await;
     assert_eq!(
-        ["1010", "1000", "2000", "1450", "7300"].map(|c| on(&june, c)),
-        [-5360.0, -105.0, -2600.0, 500.0, 100.0]
+        ["1010", "1000", "2000", "2210", "1450", "7300"].map(|c| on(&june, c)),
+        [-5360.0, -305.0, -3450.0, -105.0, 500.0, 100.0]
     );
     assert_eq!(june, balances(&mut other, &copy, "2026-06-30").await);
-    // Box 9: 1,000 + 200 + 1,000 + 100 at 5% in the first quarter, R-5's 1,000 in the second.
-    for (quarter, net, vat) in [("2026-01-01", "2300.00", "115.00"), ("2026-04-01", "1000.00", "50.00")] {
+    // On the cash basis nothing of the employee's purchase is in the books yet: 5,360 and 305 less the 500 advanced.
+    let spent = async |b: &mut Browser, base: &str| {
+        let url = format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30&basis=cash");
+        b.ok("GET", &url, None).await["rows"].clone()
+    };
+    let cash = spent(&mut b, &base).await;
+    assert!(cash.as_array().unwrap().iter().all(|r| r["code"] != "2210"), "{cash}");
+    assert_eq!(cash, spent(&mut other, &copy).await);
+    // Box 9: 1,000 + 200 + 1,000 + 100 + 100 + 1,000 at 5% in the first quarter, R-5's 1,000 in the second, and nothing for the
+    // steel in 2027.
+    for (quarter, net, vat) in
+        [("2026-01-01", "3400.00", "170.00"), ("2026-04-01", "1000.00", "50.00"), ("2027-01-01", "0.00", "0.00")]
+    {
         for (b, base) in [(&mut b, &base), (&mut other, &copy)] {
             let f = b.ok("GET", &format!("{base}/filings/vat/{quarter}"), None).await;
             assert_eq!(vat_box(&f, "9"), (net.into(), vat.into()), "{quarter} of {base}");
@@ -5642,11 +5674,11 @@ async fn purchases_survive_a_round_trip_through_a_file() {
     // Lines of different VAT cannot be said in one row: refused, not read as if they were alike.
     let mut books = line("Books");
     books["treatment"] = json!("zero");
-    let mixed = json!({ "date": "2026-03-09", "supplier_name": "Gulf Paper", "document_number": "R-7", "description": "Two rates",
+    let mixed = json!({ "date": "2026-03-09", "supplier_name": "Gulf Paper", "document_number": "R-10", "description": "Two rates",
                         "lines": [line("Paper"), books] });
     b.ok("POST", &format!("{base}/expenses"), Some(mixed)).await;
     let rows = purchase_rows(&download(&b, &format!("{base}/export/expenses.csv")).await);
-    let row = rows.iter().find(|r| r["document_number"] == "R-7").unwrap();
+    let row = rows.iter().find(|r| r["document_number"] == "R-10").unwrap();
     let r = other.ok("POST", &format!("{copy}/import/expenses"), Some(json!({ "rows": [row], "dry_run": true }))).await;
     assert_eq!(
         (r["created"]["expenses"].as_u64(), r["errors"][0]["fields"]["treatment"].as_str()),
@@ -5677,14 +5709,23 @@ async fn a_balance_in_a_purchase_file_is_of_the_whole_document() {
         row("B-7", "1000", json!({ "open": "1050.01" })), // more than it comes to
         row("B-8", "1000", json!({ "paid": "#VALUE!" })),
         row("B-9", "1000", json!({ "paid": "100", "payment_method": "employee" })),
+        // 300 of the 1,050 credited, 550 left: 200 was paid.
+        row("B-10", "1000", json!({ "applied": "300", "open": "550", "due_date": "2026-04-10" })),
+        // An advance is what was given: 500 of which 200 is no advance of 500.
+        row("B-11", "500", json!({ "category": "supplier_advance", "treatment": "out_of_scope", "paid": "200" })),
+        row("B-12", "500", json!({ "category": "supplier_advance", "treatment": "out_of_scope", "paid": "500" })),
     ]);
     let done = b.ok("POST", &import, Some(json!({ "rows": rows }))).await;
-    assert_eq!(done["created"]["expenses"], 6, "{done}");
+    assert_eq!(done["created"]["expenses"], 8, "{done}");
     let errors: Vec<(u64, &Value)> =
         done["errors"].as_array().unwrap().iter().map(|e| (e["row"].as_u64().unwrap(), &e["fields"])).collect();
-    let expected =
-        [json!({ "open": "out_of_range" }), json!({ "paid": "invalid" }), json!({ "payment_method": "invalid" })];
-    assert_eq!(errors, [(7, &expected[0]), (8, &expected[1]), (9, &expected[2])]);
+    let expected = [
+        json!({ "open": "out_of_range" }),
+        json!({ "paid": "invalid" }),
+        json!({ "payment_method": "invalid" }),
+        json!({ "paid": "out_of_range" }),
+    ];
+    assert_eq!(errors, [(7, &expected[0]), (8, &expected[1]), (9, &expected[2]), (11, &expected[3])]);
     let list = b.ok("GET", &format!("{base}/expenses"), None).await;
     let got = |n: &str| {
         let e = list.as_array().unwrap().iter().find(|e| e["document_number"] == n).unwrap();
@@ -5700,6 +5741,38 @@ async fn a_balance_in_a_purchase_file_is_of_the_whole_document() {
     assert_eq!(got("B-4"), bill("2026-04-10", "0.00", Some(("1050.00", "2026-03-10"))));
     assert_eq!(got("B-5"), bill("2026-03-10", "1050.00", None));
     assert_eq!(got("B-6"), (None, None, None));
+    assert_eq!(got("B-10"), bill("2026-04-10", "850.00", Some(("200.00", "2026-03-10"))));
+}
+
+/// Two members of a VAT group share its TRN and have a TIN each, which the customers file says: both come back.
+#[tokio::test]
+async fn members_of_a_vat_group_survive_a_round_trip_through_a_file() {
+    let Some((_, mut b, base, _)) = setup(true).await else { return };
+    let Some((_, mut other, copy, _)) = setup(true).await else { return };
+    let address = json!({ "street": "1", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    for (name, tin) in [("Oasis LLC", "1001111111"), ("Palm LLC", "1002222222")] {
+        let member = json!({ "kind": "business", "name": name, "legal_name": name, "trn": "100999999900003", "tin": tin, "address": address });
+        b.ok("POST", &format!("{base}/customers"), Some(member)).await;
+    }
+    let file = String::from_utf8(download(&b, &format!("{base}/export/customers.csv")).await).unwrap();
+    let mut lines = file
+        .trim_start_matches('\u{feff}')
+        .lines()
+        .map(|l| l.split(',').map(|c| c.trim_matches('"')).collect::<Vec<_>>());
+    let head = lines.next().unwrap();
+    let rows: Vec<Value> = lines
+        .map(|cells| {
+            let at = |k: &str| cells[head.iter().position(|h| *h == k).unwrap()];
+            json!({ "kind": "business", "name": at("name"), "legal_name": at("legal_name"), "trn": at("trn"), "tin": at("tin"), "address": address })
+        })
+        .filter(|r| r["trn"] == "100999999900003")
+        .collect();
+    let done = other.ok("POST", &format!("{copy}/import/customers"), Some(json!({ "rows": rows }))).await;
+    assert_eq!((done["created"]["customers"].as_u64(), done["skipped"].as_u64()), (Some(2), Some(0)), "{done}");
+    let list = other.ok("GET", &format!("{copy}/customers"), None).await;
+    let mut tins: Vec<&str> = list.as_array().unwrap().iter().filter_map(|c| c["tin"].as_str()).collect();
+    tins.sort();
+    assert_eq!(tins, ["1001111111", "1002222222"]);
 }
 
 /// Two businesses of one name in two countries are told apart by their own tax numbers, as two in the UAE are by their TRNs;
@@ -5709,7 +5782,7 @@ async fn foreign_tax_numbers_tell_customers_of_one_name_apart() {
     let Some((_, mut b, base, _)) = setup(true).await else { return };
     let row = |country: &str, number: Option<&str>| {
         json!({ "kind": "business", "name": "Pearl", "legal_name": "Pearl", "foreign_tax_id": number,
-                "address": { "street": "1", "city": "X", "country": country } })
+                "address": { "street": "1", "city": "X", "region": "X", "country": country } })
     };
     let import = format!("{base}/import/customers");
     let both = json!({ "rows": [row("DE", Some("DE811234567")), row("LU", Some("LU26888617"))] });

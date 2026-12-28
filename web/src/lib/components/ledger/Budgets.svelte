@@ -2,7 +2,7 @@
 	// Budgets: planned P&L by account and month, against the actual figures from the books (docs/BUDGETS.md).
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
-	import { get, post, put, del, downloadBlob } from '#lib/api.ts';
+	import { get, post, put, del, downloadBlob, seen } from '#lib/api.ts';
 	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -185,12 +185,13 @@
 	async function remove() {
 		if (!budget || !(await ask({ title: t('bud.delete_confirm'), body: budget.name, confirm: t('common.delete'), danger: true }))) return;
 		try {
-			await del(`/api/companies/${cid}/budgets/${budget.id}`);
+			await del(`/api/companies/${cid}/budgets/${budget.id}${seen(budget)}`);
 			toast(t('bud.deleted'));
 			selected = '';
 			report = null;
 			await loadList();
 		} catch (err) {
+			if (await changedMeanwhile(err, loadList)) return;
 			toastError(err);
 		}
 	}

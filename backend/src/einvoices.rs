@@ -1059,6 +1059,11 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     input.lines.iter_mut().for_each(|l| crate::dimensions::without_archived(&dims, &mut l.dims));
     let (mut copy, customer) = invoices::insert_draft(st, ctx, input, false, None).await?;
     (copy.doc.replaces, copy.doc.rate_unchecked, copy.doc.supply_dropped) = (Some(id), unchecked, dropped);
+    // The same export; its excise was deducted with the goods' own release, if at all.
+    copy.doc.export_evidence = orig.doc.export_evidence.clone();
+    if let Some(e) = &mut copy.doc.export_evidence {
+        e.excise_deducted = false;
+    }
     let mut tx = ctx.begin(&st.db).await?;
     invoices::save_in(&mut tx, ctx, &mut [&mut copy]).await?;
     crate::projects::copy_links(&mut tx, ctx, id, copy.id).await?;

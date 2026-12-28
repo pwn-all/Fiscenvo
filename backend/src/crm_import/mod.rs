@@ -701,6 +701,7 @@ struct Plan {
     deals: Vec<(Uuid, DealData, OffsetDateTime)>,
     notes: Vec<(Uuid, NoteData, OffsetDateTime)>,
     /// (id, data, assignee, due date, due time, done)
+    #[allow(clippy::type_complexity)]
     tasks: Vec<(Uuid, TaskData, Uuid, Option<Date>, Option<OffsetDateTime>, bool)>,
     records: Vec<(&'static str, String, Uuid)>,
 }

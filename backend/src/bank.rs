@@ -293,6 +293,11 @@ fn parts_aed(parts: &[Decimal], rate: Decimal, total: Decimal) -> Vec<Decimal> {
 }
 
 impl TxData {
+    /// The day the bank booked the line, which stands on `date`.
+    fn booked(&self, date: Date) -> Date {
+        self.booked_on.as_deref().and_then(v::parse_date).unwrap_or(date)
+    }
+
     /// Earlier splits retain the rounding already used in closed books, returns and audit files.
     fn shares_aed(&self, parts: &[Decimal], rate: Decimal, total: Decimal) -> Vec<Decimal> {
         if self.keep_split_signs {
@@ -3053,6 +3058,7 @@ fn feed_key(salt: &str, source: &str, id: &str) -> Vec<u8> {
 /// elsewhere than feed `source` (a statement file, another feed): where a live feed takes over. A notified line does not
 /// count (its statement still has to bring it, and the postings the bank did not notify), nor does one entered by hand or
 /// dated ahead: the statement brings those days whole.
+/// The day is the bank's: a line reconciled as notified keeps its own when the statement books it on another.
 // shortcut: a line of a feed that did not keep its source counts as this one's until the feed's keys say otherwise.
 pub(crate) async fn last_line_dates(
     st: &AppState,
@@ -3076,13 +3082,14 @@ pub(crate) async fn last_line_dates(
     }
     let today = crate::filings::today();
     let mut txs = load_txs(st, ctx, Some(id), None).await?;
-    txs.retain(|t| !t.provisional && !t.data.manual && t.date <= today);
+    txs.retain(|t| !t.provisional && !t.data.manual && t.data.booked(t.date) <= today);
     let other = |t: &&Tx| match &t.data.feed {
         Some(feed) => feed != source,
         None => t.import_id.is_some_and(|i| elsewhere.contains(&i)),
     };
-    let other = txs.iter().filter(other).map(|t| t.date).max();
-    Ok((txs.iter().map(|t| t.date).max(), other))
+    let booked = |t: &Tx| t.data.booked(t.date);
+    let other = txs.iter().filter(other).map(booked).max();
+    Ok((txs.iter().map(booked).max(), other))
 }
 
 /// Whether one of the feed's `lines` is a line the account already has on `day`: the feed that brought it, read again
@@ -3097,16 +3104,21 @@ pub(crate) async fn fed_on(
 ) -> AppResult<bool> {
     let a = load_account(st, ctx, id).await?;
     let keys: Vec<Vec<u8>> = lines.iter().map(|l| feed_key(&a.salt, source, &l.id)).collect();
-    Ok(sqlx::query_scalar(
-        "SELECT EXISTS (SELECT 1 FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND date = $3 \
-         AND dedupe = ANY($4) AND NOT provisional AND voided_at IS NULL)",
+    let rows: Vec<(Uuid, Date, Vec<u8>)> = sqlx::query_as(
+        "SELECT id, date, data FROM bank_transactions WHERE account_id = $1 AND company_id = $2 AND dedupe = ANY($3) \
+         AND NOT provisional AND voided_at IS NULL",
     )
     .bind(id)
     .bind(ctx.id)
-    .bind(day)
     .bind(keys)
-    .fetch_one(&st.db)
-    .await?)
+    .fetch_all(&st.db)
+    .await?;
+    for (id, date, data) in rows {
+        if open_doc::<TxData>(&ctx.dek, "bank_transactions", id, &data)?.booked(date) == day {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 /// A line categorised to `account` (a tax payable account: `tax_account`), its amount in AED, signed (money in
@@ -5315,7 +5327,7 @@ async fn matched_json(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<Valu
 
 /// The document line `t` created and is matched to, still in the books: what its undo asks about.
 enum Created {
-    Purchase(expenses::StoredExpense),
+    Purchase(Box<expenses::StoredExpense>),
     Invoice(Box<invoices::Stored>),
 }
 
@@ -5373,7 +5385,7 @@ async fn created_document(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<
     };
     let Some(id) = id.filter(|id| linked("expense", *id)) else { return Ok(None) };
     match expenses::load_one(st, ctx, id).await {
-        Ok(e) => Ok(e.data.reversal.is_none().then_some(Created::Purchase(e))),
+        Ok(e) => Ok(e.data.reversal.is_none().then(|| Created::Purchase(Box::new(e)))),
         Err(AppError::Api { code: "not_found", .. }) => Ok(None),
         Err(e) => Err(e),
     }

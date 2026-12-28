@@ -635,6 +635,20 @@ async fn a_button_of_a_version_changed_since_is_refused() {
         u.post(&url, with(&body, &json!({ "updated_at": now["updated_at"] }))).await;
     }
 
+    // A record somebody changed since is not deleted from the old page either.
+    let budget = json!({ "name": "Plan", "start": "2027-01-01", "lines": {} });
+    for (path, make, change) in
+        [("recurring", &schedule, &dearer), ("budgets", &budget, &json!({ "name": "Revised plan" }))]
+    {
+        let rid = id(&u.post(&p(path), make.clone()).await);
+        let opened = changed_since(u, &base, path, &rid, make, change).await;
+        let url = |at: &Value| p(&format!("{path}/{rid}?updated_at={}", at.as_str().unwrap().replace('+', "%2B")));
+        let err = u.fails(StatusCode::CONFLICT, "DELETE", &url(&opened), None).await;
+        assert_eq!(err["error"], "record_changed", "{path}: {err}");
+        let now = read(u, &base, path, &rid).await;
+        u.ok("DELETE", &url(&now["updated_at"]), None).await;
+    }
+
     // What needs more of a record before it works is refused first all the same.
     let sent = id(&u.post(&p("purchase-orders"), order.clone()).await);
     let opened = changed_since(u, &base, "purchase-orders", &sent, &order, &json!({ "lines": goods("10") })).await;

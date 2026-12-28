@@ -2306,6 +2306,8 @@ pub(crate) fn cash_vat_shares(e: &StoredExpense, amount: Decimal, credits: &Cred
 pub(crate) struct PaidAhead {
     pub payment: Uuid,
     pub day: Date,
+    /// When the money was given, where that is known.
+    pub paid: Option<Date>,
     /// What it was paid at above or below what it settles, by line of the bill.
     pub added: Vec<Decimal>,
     /// The part of the bill it settles.
@@ -2328,11 +2330,13 @@ pub(crate) fn paid_ahead(e: &StoredExpense) -> Vec<PaidAhead> {
     d.paid()
         .iter()
         .zip(bill_values(e, total, None))
-        .filter(|(p, _)| advance(p) && p.paid_on.as_deref().and_then(v::parse_date).is_none_or(|on| on <= billed))
+        .filter(|(p, _)| advance(p))
         .filter_map(|(p, (aed, money))| {
+            let paid = p.paid_on.as_deref().and_then(v::parse_date);
             let day = v::parse_date(&p.date).filter(|day| e.rules_from.is_none_or(|from| *day >= from))?;
             let added = crate::assembly::shares(money - aed, &weights);
-            Some(PaidAhead { payment: p.id, day, added, part: aed.checked_div(total)? })
+            let part = aed.checked_div(total)?;
+            paid.is_none_or(|on| on <= billed).then_some(PaidAhead { payment: p.id, day, paid, added, part })
         })
         .collect()
 }
@@ -3826,13 +3830,26 @@ pub(crate) struct Rules {
 }
 
 pub(crate) async fn rules(st: &AppState, ctx: &CompanyCtx) -> AppResult<Rules> {
-    let (settled, credited): (Option<Date>, Option<Date>) =
+    let (settled, mut credited): (Option<Date>, Option<Date>) =
         sqlx::query_as("SELECT ledger_rules_from, ledger_rules2_from FROM companies WHERE id = $1")
             .bind(ctx.id)
             .fetch_one(&st.db)
             .await?;
-    // The columns know the company's own returns and closed books; a year its Tax Group filed is in the group's record.
-    Ok(Rules { settled, credited: credited.max(crate::tax_group::filed_before_credited(st, ctx).await?) })
+    // The column knows the company's own returns and closed books; a year its Tax Group filed is in the group's sealed
+    // record, and comes into the column with the first look at the books. A row somebody holds now is left to the next one.
+    let filed = crate::tax_group::filed_before_credited(st, ctx).await?;
+    if filed > credited {
+        credited = filed;
+        sqlx::query(
+            "UPDATE companies SET ledger_rules2_from = $2 WHERE id = \
+             (SELECT id FROM companies WHERE id = $1 FOR NO KEY UPDATE SKIP LOCKED)",
+        )
+        .bind(ctx.id)
+        .bind(filed)
+        .execute(&st.db)
+        .await?;
+    }
+    Ok(Rules { settled, credited })
 }
 
 /// The source data the books are derived from, loaded once for any number of bases.
@@ -3880,6 +3897,7 @@ pub(crate) async fn sources_in_group(
     ctx: &CompanyCtx,
     group: Option<InGroup<'_>>,
 ) -> AppResult<Sources> {
+    let rules = rules(st, ctx).await?; // first: what is loaded below reads its day from the company
     let LedgerSettings { accounts: custom, closed_capital_vat, .. } = settings(st, ctx).await?;
     // Input VAT deferred until verified sits in 1310 until released (B177; `filings::deferrals`). The representative's
     // own periods in the group are its own.
@@ -3897,7 +3915,7 @@ pub(crate) async fn sources_in_group(
     let mut module = registry::module_postings(st, ctx).await?;
     module.extend(leases::postings(st, ctx, &custom).await?.into_iter().map(|p| (Some(Basis::Accrual), p)));
     let mut src = Sources {
-        rules: rules(st, ctx).await?,
+        rules,
         filing_day: (st.filing_day)(),
         residual: Default::default(),
         group: false,
@@ -5023,6 +5041,7 @@ fn untagged_corporate_tax(p: &Posting, chart: &Chart, cost: Decimal) -> Decimal 
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tax_summary(
     postings: &[Posting],
     chart: &Chart,

@@ -427,26 +427,34 @@ async fn link(
 }
 
 /// A dealer's bank transfers with companies inside the UAE of the last three months that reach the threshold within the
-/// window. One between two banks of the UAE is not reported; whether its account is abroad or it went through an exchange
-/// house the app cannot see.
+/// window, with what else counts there. One between two banks of the UAE is not reported; whether its account is abroad or
+/// it went through an exchange house the app cannot see.
 async fn transfers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Vec<Value>>> {
     ctx.require(Role::Viewer)?;
     ctx.need(crate::access::Area::Aml, false)?;
     let window = settings(&st.db, &ctx).await?.window();
+    let since = crate::invoices::today() - Duration::days(92);
     let rows = sqlx::query(
-        "SELECT id, contact_id, occurred_on, data FROM aml_events WHERE company_id = $1 AND method = $2 \
-         AND case_id IS NULL AND occurred_on > $3 ORDER BY occurred_on DESC, id DESC",
+        "SELECT id, contact_id, occurred_on, data, method = $2 AND case_id IS NULL AND occurred_on > $3 AS asked \
+         FROM aml_events WHERE company_id = $1 AND method <> 'cheque' AND occurred_on > $4 AND NOT EXISTS \
+         (SELECT 1 FROM aml_cases c WHERE c.id = case_id AND c.status = 'not_reportable') \
+         ORDER BY occurred_on DESC, id DESC",
     )
     .bind(ctx.id)
     .bind(LOCAL)
-    .bind(crate::invoices::today() - Duration::days(92))
+    .bind(since)
+    .bind(since - window)
     .fetch_all(&st.db)
     .await?;
     let mut all: Vec<(Uuid, Option<Uuid>, Date, Decimal)> = Vec::with_capacity(rows.len());
+    let mut asked = std::collections::HashSet::new();
     for r in &rows {
         let id: Uuid = r.get("id");
         let a: Amount = open_doc(&ctx.dek, "aml_events", id, r.get::<Vec<u8>, _>("data").as_slice())?;
         all.push((id, r.get("contact_id"), r.get("occurred_on"), a.amount));
+        if r.get("asked") {
+            asked.insert(id);
+        }
     }
     let large = |x: &&(Uuid, Option<Uuid>, Date, Decimal)| match x.1 {
         None => x.3 >= threshold(),
@@ -457,7 +465,7 @@ async fn transfers(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
     };
     let names = names(&st, &ctx).await?;
     let row = |x: &(Uuid, Option<Uuid>, Date, Decimal)| json!({ "id": x.0, "name": x.1.and_then(|c| names.get(&c)), "date": x.2.to_string(), "amount": x.3 });
-    Ok(Json(all.iter().filter(large).map(row).collect()))
+    Ok(Json(all.iter().filter(|x| asked.contains(&x.0)).filter(large).map(row).collect()))
 }
 
 /// Somebody says that a transfer's account is abroad or that it went through an exchange house: it counts like cash.

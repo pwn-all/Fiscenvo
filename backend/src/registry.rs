@@ -173,9 +173,10 @@ fn read_value(schema: &Value, value: &mut Value, path: &str, e: &mut Errors) {
         }
         Some("number") => value.is_number() || text.is_some_and(|t| t.parse::<rust_decimal::Decimal>().is_ok()),
         Some("string") => match schema["enum"].as_array() {
-            Some(list) => list
-                .iter()
-                .any(|x| x.as_str() == text.as_deref() || value.to_string() == x.as_str().unwrap_or_default()),
+            Some(list) => {
+                let typed = value.to_string();
+                list.iter().any(|x| x.as_str() == text.as_deref() || x.as_str() == Some(typed.as_str()))
+            }
             None => value.is_string() || value.is_number(),
         },
         _ => true,

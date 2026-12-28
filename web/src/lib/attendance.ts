@@ -29,6 +29,8 @@ export type Person = {
 	user_id: string | null;
 	/** The version of the employee read, which an edit sends back: another link is saved only over it. */
 	updated_at: string;
+	/** Of the settings below as read, sent back with an edit: somebody else's change of them is not undone. */
+	revision?: string;
 	schedule_id: string | null;
 	probation_end: string | null;
 	/** The end set on the People profile: it counts when none is set here. */

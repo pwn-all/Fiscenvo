@@ -564,10 +564,12 @@ fn credited(docs: &[Stored]) -> Vec<Back> {
                 // One order line can be billed on several lines: the one the credit note copied goes first.
                 lines.sort_by_key(|x| (x.line.project_id != l.project_id, price(x.line) != price(l)));
                 for x in lines {
-                    // At the price of the invoice: with no discount on the whole note, or one that leaves what is asked for
-                    // these units (to the roundings of a line and its share).
+                    // At the price of the invoice: with no discount or charge on the whole note, or one that leaves what is
+                    // asked for these units (to the roundings of a line and its share). A service credited for more than
+                    // its units cost comes back by the amount.
+                    let (cost, near) = (x.asked * units / x.quantity, Decimal::new(2, 2));
                     let billed = price(l) == price(x.line)
-                        && (plain || value + Decimal::new(2, 2) >= x.asked * units / x.quantity);
+                        && (plain || value + near >= cost && (goods(x.line) || value <= cost + near));
                     let (quantity, net, taken) = if goods(x.line) {
                         // Of more units than this line has, its part; an amount alone goes as far as it reaches.
                         let share = if units > x.quantity { round2(value * x.quantity / units) } else { value };
@@ -1298,6 +1300,7 @@ pub async fn request_deposit(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: Dep
     let mut tx = ctx.begin(&st.db).await?;
     lock(&mut tx, ctx, &[id]).await?;
     let o = load_order(st, ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, o.updated_at)?;
     if !["draft", "confirmed"].contains(&o.status.as_str()) {
         return Err(AppError::conflict("status", "Advances are asked on draft or confirmed orders"));
     }
@@ -2026,7 +2029,7 @@ fn settle_retention(s: &mut Stored, o: &Order, docs: &[Stored]) {
         input.lines.extend(lines);
         input.discount_before_retention();
     }
-    input.retention = Some(r).filter(|_| !left.is_zero());
+    input.retention = (!left.is_zero()).then_some(r);
 }
 
 /// The certificate an invoice of order `o` billing `lines` makes: the order's net its issued invoices billed before, less
@@ -2524,6 +2527,8 @@ struct StatusIn {
     /// Cancelling: its draft invoices go to the trash with it.
     #[serde(default)]
     delete_drafts: bool,
+    /// The draft invoices the person was asked about: another one made since is asked about first.
+    drafts: Option<Vec<Uuid>>,
 }
 
 /// What the order still holds that no invoice bills: an advance credited is asked for again, and what credit notes gave
@@ -2620,6 +2625,11 @@ async fn change_status_with(
             if from == "draft" || !delivers(&o, &b) && !mine().any(Stored::issued) =>
         {
             let drafts: Vec<&Stored> = mine().filter(|s| !s.issued() && s.kind == "invoice").collect();
+            if let Some(shown) = &req.drafts
+                && (shown.len() != drafts.len() || drafts.iter().any(|d| !shown.contains(&d.id)))
+            {
+                return Err(v::record_changed());
+            }
             if !drafts.is_empty() && !delete_drafts {
                 let name = |s: &&Stored| {
                     let (i, t) = (&s.doc.input, s.doc.totals());
@@ -4727,6 +4737,11 @@ mod tests {
         let of = issued(1, &[pumps], None);
         let note = off(issued(2, &[pumps], Some((of.id, c))), "400");
         check("a discount on the note for goods", copy(&of), vec![note], none, none);
+        // Ten days at 100: four credited with 100 on top for the trouble are five.
+        let of = issued(1, &[(w, "S", "10", "100")], None);
+        let mut note = off(issued(2, &[(w, "S", "4", "100")], Some((of.id, c))), "100");
+        note.doc.input.adjustments[0].charge = true;
+        check("a charge on the note", copy(&of), vec![note], none, ("5", "500"));
         // 200 off an invoice of 2,000: 900 each. A copy gives back all, four pumps less their 40 are four, and half of the
         // work less its 50 is half.
         let of = off(issued(1, &[pumps, works], None), "200");

@@ -2564,4 +2564,23 @@ async fn a_re_issued_invoice_releases_nothing_again() {
     assert_eq!(line(&bs["liabilities"], "2150"), d("50"));
     let item = w.b.ok("GET", &format!("{}/items/{}", w.base, w.energy), None).await;
     assert_eq!(num(&item["stock"]["on_hand"]), d("90"));
+
+    // Ten more go to Toronto on 10 February. Its invoice is corrected on paper too, on two lines, and the proof entered on the
+    // copy, with the day they left: no excise is due on them.
+    let export = w.export("2026-02-10", &w.energy, "10", &w.zone);
+    let path = w.issue(export).await;
+    let mut copy = w.b.ok("POST", &format!("{path}/reissue"), Some(json!({}))).await["draft"].clone();
+    let line = copy["lines"][0].clone();
+    copy["lines"] = json!([line, line]);
+    for half in [0, 1] {
+        copy["lines"][half]["quantity"] = json!("5");
+    }
+    let url = format!("{}/invoices/{}", w.base, copy["id"].as_str().unwrap());
+    w.b.ok("PUT", &url, Some(copy)).await;
+    let issued = w.b.ok("POST", &format!("{url}/issue"), None).await;
+    assert_eq!(issued["moves_goods"], json!(false), "{issued}");
+    assert_eq!(issued["export_deadline"], "2026-05-11", "90 days from the first one");
+    assert_eq!(boxed(&w.period("2026-02").await, "3").1, d("50"));
+    w.proof(&url, "2026-02-12").await;
+    assert_eq!(boxed(&w.period("2026-02").await, "3").1, d("0"));
 }

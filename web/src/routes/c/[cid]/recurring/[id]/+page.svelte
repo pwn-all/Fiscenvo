@@ -2,7 +2,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
-	import { del, get, post } from '#lib/api.ts';
+	import { del, get, post, seen } from '#lib/api.ts';
 	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -59,10 +59,11 @@
 		if (!ok) return;
 		busy = 'delete';
 		try {
-			await del(base);
+			await del(`${base}${seen(r)}`);
 			toast(t('rec.deleted'));
 			await goto(`/c/${cid}/recurring`);
 		} catch (e) {
+			if (await changedMeanwhile(e, reload)) return;
 			toastError(e);
 		} finally {
 			busy = null;

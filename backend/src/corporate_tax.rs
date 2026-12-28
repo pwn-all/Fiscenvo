@@ -114,7 +114,7 @@ impl BasisHistory {
     }
 
     /// What a company on the cash basis so far brings into its first period of a Tax Group, always on the accrual basis.
-    pub fn into_accrual(&self) -> Decimal {
+    pub fn accrual_brought_in(&self) -> Decimal {
         if self.previous == Some(Basis::Cash) { round2(self.accrual_less_cash) } else { Decimal::ZERO }
     }
 

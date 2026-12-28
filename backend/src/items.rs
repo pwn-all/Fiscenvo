@@ -604,16 +604,20 @@ impl ReceiptBill {
 
     /// What each advance paid before `bill` (`ledger::paid_ahead`) does to the units' cost, from the day they are in, the
     /// bill is booked and the advance is applied: what it adds to the bill's cost of them, and its part of `exchange`, which
-    /// goes: units paid ahead cost what was paid and were never owed at the bill's rate (IFRIC 22.8).
+    /// goes: units paid ahead cost what was paid and were never owed at the bill's rate (IFRIC 22.8). Money given once the
+    /// units were in settles what was owed for them: what it adds is an exchange difference too (IAS 21.28).
     pub(crate) fn ahead(&self, bill: &StoredExpense, received: Date) -> Vec<(Date, Decimal, Decimal)> {
         let Some(from) = bill.data.tax_point() else { return Vec::new() };
         let exchange = self.exchange(bill, received).map_or(Decimal::ZERO, |x| x.1);
         let (mut part, mut gone) = (Decimal::ZERO, Decimal::ZERO);
         let list = ledger::paid_ahead(bill).into_iter().map(|a| {
+            let (day, added) = (a.day.max(from).max(received), self.of_lines(bill, &a.added));
+            if a.paid.is_some_and(|on| on > received) {
+                return (day, added, -added);
+            }
             part += a.part;
             let through = round2(exchange * part);
-            let back = through - std::mem::replace(&mut gone, through);
-            (a.day.max(from).max(received), self.of_lines(bill, &a.added), back)
+            (day, added, through - std::mem::replace(&mut gone, through))
         });
         list.filter(|x| !x.1.is_zero() || !x.2.is_zero()).collect()
     }
@@ -2369,7 +2373,7 @@ pub(crate) async fn valuations_with(
                 }
             }
             let day = v::parse_date(&a.doc.date);
-            made.cost = Some(cost.max(Decimal::ZERO)).filter(|_| day.is_some_and(|d| links.current(d)));
+            made.cost = day.is_some_and(|d| links.current(d)).then_some(cost.max(Decimal::ZERO));
             links.made.insert(a.id, made);
         }
         list.extend(later.into_values());
@@ -3489,6 +3493,7 @@ pub(crate) async fn follow_bill(
 /// The receipts (their places in `links`) of one item at one price that together cost what exactly one line of `bill`
 /// does (`costs`), with that line: one of the cost account and dimensions they are cleared from (`alike`). A price typed to
 /// four decimals can miss it by its rounding.
+#[allow(clippy::type_complexity)]
 fn whole_lines(
     links: &[StoredMovement],
     bill: Uuid,
@@ -5394,9 +5399,10 @@ mod tests {
     }
 
     /// EUR 10,000 of goods billed at 4.10, received at 4.00, and an advance of EUR 4,000 at 3.90 applied on 20 March, in every
-    /// order of the three. What was paid ahead of the bill costs what was paid, 15,600; the other 6,000 the rate of the day the
-    /// goods were first in the books, 24,000 at the receipt or 24,600 at the bill, and the rate's move since is on 7300. The
-    /// goods and 7300 always come to the 15,600 paid and the 24,600 still owed.
+    /// order of the three. What was paid before the goods and their bill costs what was paid, 15,600; the rest the rate of the
+    /// day the goods were first in the books, 4.00 at the receipt or 4.10 at the bill, and the rate's move since is on 7300:
+    /// paid the day after the receipt, 4,000 owed at 4.00 cost 3.90 and 6,000 are owed at 4.10, a loss of 200. The goods and
+    /// 7300 always come to the 15,600 paid and the 24,600 still owed.
     #[test]
     fn goods_cost_what_was_paid_ahead_in_any_order() {
         let day = |n: u8| Date::from_calendar_date(2026, time::Month::March, n).unwrap();
@@ -5434,7 +5440,8 @@ mod tests {
         // The days of the advance, the receipt and the bill.
         for (days, books) in [
             ([1, 2, 3], ["39600", "600"]),
-            ([2, 1, 3], ["39600", "600"]),
+            ([2, 2, 3], ["39600", "600"]),
+            ([2, 1, 3], ["40000", "200"]),
             ([1, 3, 2], ["40200", "0"]),
             ([2, 3, 1], ["41000", "-800"]),
             ([3, 2, 1], ["41000", "-800"]),
@@ -5446,12 +5453,14 @@ mod tests {
             assert_eq!(got[0] + got[1], d("40200"));
         }
         // Entered by hand at the bill's price, there is no other rate.
-        for days in [[1, 2, 3], [2, 1, 3], [1, 3, 2]] {
+        for days in [[1, 2, 3], [1, 3, 2]] {
             assert_eq!(run(days, Some("3.9"), true), ["40200", "0"].map(d), "{days:?}");
         }
-        assert_eq!(run([3, 2, 1], Some("3.9"), true), ["41000", "-800"].map(d));
+        for days in [[3, 2, 1], [2, 1, 3]] {
+            assert_eq!(run(days, Some("3.9"), true), ["41000", "-800"].map(d), "{days:?}");
+        }
         // Paid at the bill's own rate: 4,000 x 4.10 + 6,000 x 4.00.
-        assert_eq!(run([2, 1, 3], None, false), ["40400", "600"].map(d));
+        assert_eq!(run([1, 2, 3], None, false), ["40400", "600"].map(d));
     }
 
     /// Goods written down bring their loss back with them: it can be reversed, and a dearer bill raises it (IAS 2.9, 2.33).

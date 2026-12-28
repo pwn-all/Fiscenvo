@@ -91,6 +91,7 @@ export const SYNONYMS = {
 		phone: ['phone', 'mobile', 'workphone', 'mobilephone', 'phonenumber', 'telephone'],
 		trn: ['trn', 'taxregistrationnumber', 'vatnumber', 'taxnumber', 'taxid', 'vatregistrationnumber'],
 		foreign_tax_id: ['foreigntaxid', 'foreigntaxnumber'],
+		tin: ['tin'],
 		street: ['billingaddress', 'billingstreet', 'address', 'addressline1', 'poaddressline1', 'street', 'billingaddressline1'],
 		city: ['billingcity', 'city', 'pocity'],
 		region: ['billingstate', 'state', 'region', 'emirate', 'poregion', 'province'],
@@ -127,7 +128,9 @@ export const SYNONYMS = {
 		received_on: ['receivedon', 'datereceived', 'receiveddate'],
 		vat_date: ['vatdate'],
 		recoverable_percent: ['recoverablepercent'],
-		attribution: ['attribution']
+		attribution: ['attribution'],
+		intended_payment_method: ['intendedpaymentmethod'],
+		paid_in_cash: ['paidincash']
 	},
 	// A payroll register from another payroll system (one line per employee for the month). The labour
 	// card number is deliberately not matched to a generic "employee id": that is the other system's code.
@@ -325,6 +328,8 @@ export function mapCustomer(cells: string[], map: Mapping): CustomerInput {
 		legal_name_ar: opt(legalAr),
 		trn,
 		foreign_tax_id: opt(get('foreign_tax_id')) ?? (ae || trn ? undefined : opt(get('trn'))),
+		// A member of a VAT group has the group's TRN and a TIN of its own.
+		tin: idOf(get('tin')),
 		email: opt(get('email').toLowerCase()),
 		phone: opt(normalizeDigits(get('phone')).replace(/[\s()-]/g, '')),
 		address: {
@@ -609,6 +614,8 @@ export function mapExpense(cells: string[], map: Mapping, fmt: DateFormat | '', 
 		received_on: opt(day('received_on')),
 		vat_date: opt(day('vat_date')),
 		attribution: opt(get('attribution').toLowerCase()) as ExpenseInput['attribution'],
+		intended_payment_method: methodOf(get('intended_payment_method')) as ExpenseInput['intended_payment_method'],
+		paid_in_cash: /^(true|yes|1)$/i.test(get('paid_in_cash')) || undefined,
 		recoverable_percent: normDecimal(get('recoverable_percent')) ?? (get('recoverable_percent') ? INVALID_CELL : '')
 	};
 }

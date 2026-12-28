@@ -1363,3 +1363,29 @@ async fn intercompany_goods_invoiced_again_keep_the_group_cost() {
     assert_eq!(g.account(&today, "1200").await, dec("80"));
     assert_eq!(g.profit("2026-03-01", &today).await, Decimal::ZERO);
 }
+
+/// The seller's invoice is corrected on paper while the buyer's bill keeps the first number, and the goods then come back on a
+/// credit note of the copy: the group earned and lost nothing, and its scanner costs 80 again.
+#[tokio::test]
+async fn intercompany_goods_come_back_on_a_copy_of_their_invoice() {
+    let Some(mut g) = InternalSale::new(&["80"], false, "2026-03-02").await else { return };
+    let (buyer, today) = (g.buyer.clone(), fiscenvo::invoices::today().to_string());
+    let invoices = format!("{}/invoices", g.co.base);
+    let u = &mut g.co.owner;
+    let sale = u.get(&invoices).await[0].clone();
+    let copy = id(&u.post(&format!("{invoices}/{}/reissue", id(&sale)), json!({})).await["draft"]);
+    u.post(&format!("{invoices}/{copy}/issue"), json!({})).await;
+    let gone = json!({"date":today,"kind":"adjustment","quantity":"-1","reason":"Sent back"});
+    u.post(&format!("{buyer}/items/{}/movements", g.items[0]), gone).await;
+    let mut note = u.post(&format!("{invoices}/{copy}/credit-note"), json!({})).await;
+    let path = format!("{invoices}/{}", id(&note));
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    u.put(&path, note).await;
+    let note = u.post(&format!("{path}/issue"), json!({})).await["number"].clone();
+    let credit = json!({"date":today,"supplier_trn":"100123456700003","supplier_country":"AE","supplier_name":"Seller LLC",
+        "document_number":note,"original_document":sale["number"],"credit_note":true,"description":"Scanner returned","category":"cost_of_sales",
+        "currency":"AED","net_amount":"100","vat_amount":"5","treatment":"standard","recoverable_percent":"100"});
+    u.post(&format!("{buyer}/expenses"), credit).await;
+    assert_eq!(g.account(&today, "1200").await, dec("80"));
+    assert_eq!(g.profit("2026-03-01", &today).await, Decimal::ZERO);
+}

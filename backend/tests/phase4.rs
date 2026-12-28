@@ -1156,11 +1156,11 @@ async fn a_hold_stops_money_in_and_out() {
         json!({ "id": format!("cs_{n}"), "payment_link": format!("plink_{n}"), "payment_status": "paid", "currency": "aed",
                 "amount_total": 105000, "payment_intent": format!("pi_{n}"), "created": 1_796_000_000 })
     };
-    for i in &invoices[..2] {
-        ceo.ok("POST", &format!("{base}/invoices/{i}/payment-link"), None).await;
-    }
+    let link = |i: &str| format!("{base}/invoices/{i}/payment-link");
+    ceo.ok("POST", &link(&invoices[0]), None).await;
     stripe.lock().unwrap().paid.push(card(1));
     assert_eq!(ceo.ok("POST", &format!("{base}/payments/sync"), None).await["recorded"], 1);
+    ceo.ok("POST", &link(&invoices[1]), None).await; // after it: the provider is asked about a link once a minute
     let paid = ceo.ok("GET", &format!("{base}/invoices/{}", invoices[0]), None).await;
     assert!(paid.get("sanctions_hold").is_none());
     let note = id(&ceo.ok("POST", &format!("{base}/invoices/{}/credit-note", invoices[0]), None).await);

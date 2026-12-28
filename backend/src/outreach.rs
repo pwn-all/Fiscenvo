@@ -978,19 +978,20 @@ async fn add_targets(
         pairs.push((d, Some(deal)));
     }
     let start = (c.status == "active").then(OffsetDateTime::now_utc);
-    let added = insert_targets(&st, &ctx, id, &pairs, start).await?;
+    let mut tx = ctx.begin(&st.db).await?;
+    let added = insert_targets(&mut tx, &ctx, id, &pairs, start).await?;
+    tx.commit().await?;
     Ok(Json(json!({ "added": added, "targets": targets_json(&st, &ctx, id).await? })))
 }
 
 async fn insert_targets(
-    st: &AppState,
+    tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
     campaign: Uuid,
     pairs: &[(Uuid, Option<Uuid>)],
     start: Option<OffsetDateTime>,
 ) -> AppResult<usize> {
     let mut added = 0;
-    let mut tx = ctx.begin(&st.db).await?;
     for (customer, deal) in pairs {
         let id = Uuid::now_v7();
         let r = sqlx::query(
@@ -1009,7 +1010,6 @@ async fn insert_targets(
         .await?;
         added += r.rows_affected() as usize;
     }
-    tx.commit().await?;
     Ok(added)
 }
 
@@ -1033,6 +1033,7 @@ async fn set_status(
     if !["active", "paused", "ended"].contains(&req.status.as_str()) || c.status == "ended" {
         return Err(AppError::field("status", "invalid"));
     }
+    let mut overdue: Vec<(Uuid, Option<Uuid>)> = Vec::new();
     if req.status == "active" {
         let on: bool = sqlx::query_scalar("SELECT agent_enabled FROM companies WHERE id = $1")
             .bind(ctx.id)
@@ -1046,7 +1047,7 @@ async fn set_status(
         }
         if let Some(days) = c.data.overdue_days {
             let today = invoices::today();
-            let mut overdue: Vec<(Uuid, Option<Uuid>)> = invoices::load_all(&st, &ctx)
+            overdue = invoices::load_all(&st, &ctx)
                 .await?
                 .into_iter()
                 .filter(|s| {
@@ -1060,15 +1061,9 @@ async fn set_status(
                 .collect();
             overdue.sort();
             overdue.dedup();
-            insert_targets(&st, &ctx, id, &overdue, None).await?;
         }
-        sqlx::query(
-            "UPDATE outreach_targets SET next_at = now() WHERE campaign_id = $1 AND state = 'pending' AND next_at IS NULL",
-        )
-        .bind(id)
-        .execute(&st.db)
-        .await?;
     }
+    let mut tx = ctx.begin(&st.db).await?;
     let done = sqlx::query(
         "UPDATE outreach_campaigns SET status = $2, updated_at = now() \
          WHERE id = $1 AND ($3::timestamptz IS NULL OR updated_at = $3)",
@@ -1076,11 +1071,21 @@ async fn set_status(
     .bind(id)
     .bind(&req.status)
     .bind(seen)
-    .execute(&st.db)
+    .execute(&mut *tx)
     .await?;
     if done.rows_affected() == 0 {
         return Err(v::record_changed());
     }
+    if req.status == "active" {
+        insert_targets(&mut tx, &ctx, id, &overdue, None).await?;
+        sqlx::query(
+            "UPDATE outreach_targets SET next_at = now() WHERE campaign_id = $1 AND state = 'pending' AND next_at IS NULL",
+        )
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    }
+    tx.commit().await?;
     ctx.audit(&st.db, "outreach.campaign_status", json!({ "campaign": id, "status": req.status })).await;
     Ok(Json(campaign_json(&st, &load_campaign(&st, &ctx, id).await?).await?))
 }

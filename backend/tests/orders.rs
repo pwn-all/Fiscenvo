@@ -1470,7 +1470,12 @@ async fn a_cancelled_order_issues_no_advance() {
         assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("open_drafts")), "{err}");
         assert!(err["message"].as_str().unwrap().contains("AED 105.00"), "names the draft: {err}");
         assert_eq!(b.ok("GET", &order, None).await["invoices"].as_array().unwrap().len(), 1);
-        let gone = b.ok("POST", &status, Some(json!({ "status": "cancelled", "delete_drafts": true }))).await;
+        let agreed = |drafts: Value| json!({ "status": "cancelled", "delete_drafts": true, "drafts": drafts });
+        for other in [json!([]), json!([so]), json!([dep, so])] {
+            let (code, err) = b.call("POST", &status, Some(agreed(other))).await;
+            assert_eq!((code, err["error"].as_str()), (StatusCode::CONFLICT, Some("record_changed")), "{err}");
+        }
+        let gone = b.ok("POST", &status, Some(agreed(json!([dep])))).await;
         assert_eq!((gone["status"].as_str(), gone["invoices"].as_array().unwrap().len()), (Some("cancelled"), 0));
         let (code, _) = b.call("GET", &format!("{base}/invoices/{dep}"), None).await;
         assert_eq!(code, StatusCode::NOT_FOUND);

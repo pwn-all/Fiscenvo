@@ -6,7 +6,7 @@
 	import { toast, toastError } from '#lib/state.svelte.ts';
 	import Field from './Field.svelte';
 
-	type Hit = { id: string; kind: string; name: string | null; listed_name: string | null; alias: string | null; alias_low: boolean; status: string; deadline: string | null; reason: string | null; revision: string; cleared: { listed_name: string; reason: string | null }[] };
+	type Hit = { id: string; kind: string; name: string | null; listed_name: string | null; listed_born: string | null; alias: string | null; alias_low: boolean; status: string; deadline: string | null; reason: string | null; revision: string; cleared: { listed_name: string; reason: string | null }[] };
 
 	let { cid }: { cid: string } = $props();
 	let version = $state('');
@@ -92,8 +92,8 @@
 				<li class="row between wrap">
 					<span class="stack tiny">
 						<span><strong>{h.name ?? '—'}</strong> · {tc('scr.kind', h.kind)} · {tc('scr.status', h.status)}{#if h.deadline}{' · '}<bdi>{date(h.deadline)}</bdi>{/if}</span>
-						{#if h.listed_name}<span class="small muted">{t('scr.listed', { name: h.listed_name })}{#if h.alias}{' · '}{t(h.alias_low ? 'scr.alias_low' : 'scr.alias', { name: h.alias })}{/if}</span>{/if}
-						{#each h.cleared as c (c.listed_name)}<span class="small muted">{t('scr.cleared', { name: c.listed_name, reason: c.reason ?? '' })}</span>{/each}
+						{#if h.listed_name}<span class="small muted">{t('scr.listed', { name: h.listed_name })}{#if h.listed_born}{' · '}{t('scr.born', { when: h.listed_born })}{/if}{#if h.alias}{' · '}{t(h.alias_low ? 'scr.alias_low' : 'scr.alias', { name: h.alias })}{/if}</span>{/if}
+						{#each h.cleared as c, i (i)}<span class="small muted">{t('scr.cleared', { name: c.listed_name, reason: c.reason ?? '' })}</span>{/each}
 					</span>
 					<span class="row">
 						<button class="btn sm" type="button" disabled={busy} onclick={() => decide(h, 'false_positive')}>{t('scr.clear')}</button>

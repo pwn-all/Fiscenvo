@@ -734,7 +734,10 @@ pub(crate) async fn invoice_print(st: &AppState, ctx: &CompanyCtx, s: &Stored) -
         draft: !s.issued(),
         number: s.number.clone().unwrap_or_default(),
         type_code: s.doc.type_code.clone(),
-        input: s.doc.input.clone(),
+        input: InvoiceInput {
+            supply_date: s.doc.input.supply_date.clone().or_else(|| s.doc.supply_dropped.clone()),
+            ..s.doc.input.clone()
+        },
         seller,
         pay_url: s
             .doc
@@ -2746,10 +2749,13 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
         }
     }
     // Nor does a price announced for a later day come on an earlier one: the next invoice bills the new prices whole.
-    if let Some(day) = before.data.subscription.as_ref().and_then(crate::subscriptions::Subscription::announced)
+    // The invoice a difference waits for bills the days before the change apart, also taken up again after the schedule ended.
+    if let Some(sub) = before.data.subscription.as_ref()
+        && let Some(day) = sub.announced()
         && let Some(next) = next_run(&mut tx, id, &data).await?
         && next < day
         && before.next_run.is_none_or(|b| next < b)
+        && (period || sub.adjustments_on(next).is_empty())
     {
         return Err(pending_start());
     }
@@ -2837,18 +2843,13 @@ async fn pause_recurring(
 }
 
 /// Deletes the schedule only; what it made stays.
-async fn delete_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, kind: &str) -> AppResult<StatusCode> {
+async fn delete_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, kind: &str, shown: &v::Shown) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
-    let done = sqlx::query("DELETE FROM recurring WHERE id = $1 AND company_id = $2 AND kind = $3")
-        .bind(id)
-        .bind(ctx.id)
-        .bind(kind)
-        .execute(&st.db)
-        .await?
-        .rows_affected();
-    if done == 0 {
-        return Err(AppError::not_found());
-    }
+    let mut tx = ctx.begin(&st.db).await?;
+    let before = lock_recurring(&mut tx, ctx, id, kind).await?;
+    v::check_seen(v::version(&shown.updated_at)?, before.updated_at)?;
+    sqlx::query("DELETE FROM recurring WHERE id = $1").bind(id).execute(&mut *tx).await?;
+    tx.commit().await?;
     ctx.audit(&st.db, "recurring.deleted", json!({ "recurring_id": id })).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -2857,8 +2858,9 @@ async fn delete_recurring(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
-    delete_kind(&st, &ctx, id, "invoice").await
+    delete_kind(&st, &ctx, id, "invoice", &shown).await
 }
 
 // Recurring bills (Purchases, `/recurring-bills`) and journals (Accounting, `/ledger/recurring-journals`): the
@@ -2909,8 +2911,9 @@ async fn delete_k<const K: usize>(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
-    delete_kind(&st, &ctx, id, KINDS[K]).await
+    delete_kind(&st, &ctx, id, KINDS[K], &shown).await
 }
 
 async fn pause_k<const K: usize>(

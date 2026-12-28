@@ -5189,10 +5189,13 @@ async fn an_employee_is_not_overwritten_from_an_old_copy() {
     assert_eq!(saved["personal"]["phone"], "+971501234567");
     assert_eq!(w.ceo.ok("GET", &hr, None).await["personal"]["email"], "ravi.new@falcon.ae");
 
-    // The hours of a person whose login stays need no version of the profile.
+    // The hours of a person whose login stays need no version of the profile, but the two days of leave another admin added
+    // are not undone from a page opened before.
+    changed(w.ceo.call("PUT", &time, Some(with(&old, "user_id", me.clone()))).await);
     let now = in_time(&mut w.ceo).await;
     assert_eq!(dec(&now["annual_adjustment"]), d("2"));
-    w.ceo.ok("PUT", &time, Some(with(&old, "user_id", me.clone()))).await;
+    w.ceo.ok("PUT", &time, Some(with(&now, "overtime_exempt", json!(true)))).await;
+    let now = in_time(&mut w.ceo).await;
     w.ceo.ok("PUT", &time, Some(with(&now, "user_id", Value::Null))).await;
     let profile = w.ceo.ok("GET", &hr, None).await;
     let link = json!({ "user_id": me, "overtime_exempt": false, "annual_adjustment": "0" });

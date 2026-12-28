@@ -320,6 +320,21 @@ test('A file whose answer was lost is sent again after others and gets the first
 	const asked = `/api/idempotency/${first}`;
 	assert.deepEqual(seen(sent), [asked, { name: 'c.pdf' }, { name: 'd.pdf' }, { name: 'b.pdf' }, { name: 'b.pdf' }]);
 	assert.deepEqual([keys(sent)[3], keys(sent)[4] === first, state.toasts.length], [first, false, told + 1]);
+
+	// Two at once: the answer of one is lost before the other is there.
+	const held: Record<string, [(v: unknown) => void, (e: Error) => void]> = {};
+	const both = knows('done', (r) => new Promise((give, fail) => (held[(r.json as { name: string }).name] = [give, fail])));
+	const [lost, other] = [assert.rejects(api.post(DOCS, { name: 'e.pdf' }), { error: 'network' }), api.post(DOCS, { name: 'f.pdf' })];
+	await until(() => !!held['e.pdf'] && !!held['f.pdf']);
+	held['e.pdf'][1](new TypeError());
+	await lost;
+	held['f.pdf'][0]({ id: 'd6' });
+	await other;
+	const again = api.post(DOCS, { name: 'e.pdf' });
+	await until(() => both.length === 3);
+	held['e.pdf'][0]({ id: 'd5' });
+	await again;
+	assert.equal(keys(both)[2], keys(both)[0], 'sent again under its key');
 });
 
 test('Previews, the till’s sales and routes without a session are never asked about', async () => {

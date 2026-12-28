@@ -80,6 +80,14 @@ pub struct Person {
     pub annual_adjustment: Decimal,
 }
 
+impl Person {
+    /// Changes with any of them.
+    fn revision(&self) -> String {
+        let of = Self { annual_adjustment: self.annual_adjustment.normalize(), ..self.clone() };
+        crate::crypto::hex(&crate::crypto::sha256(&serde_json::to_vec(&of).expect("serialises"))[..8])
+    }
+}
+
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
 #[serde(default)]
 pub struct Settings {
@@ -1444,6 +1452,7 @@ async fn settings_json(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             let link = links.get(&e.id);
             o["user_id"] = json!(link.and_then(|l| l.0));
             o["updated_at"] = json!(link.map(|l| rfc3339(l.1)));
+            o["revision"] = json!(s.people.get(&e.id).cloned().unwrap_or_default().revision());
             o["people_probation_end"] = json!(probation.get(&e.id));
             o
         })
@@ -1541,6 +1550,8 @@ struct PersonIn {
     user_id: Option<Uuid>,
     /// Of the employee as read: another link is saved only over that version (`payroll::unchanged`).
     updated_at: Option<String>,
+    /// Of these settings of the person as read ([`Person::revision`]). Left out: the last write wins.
+    revision: Option<String>,
     #[serde(flatten)]
     person: Person,
 }
@@ -1575,6 +1586,9 @@ async fn put_person(
     let mut s = settings_for_update(&mut tx, &ctx, None).await?;
     if req.person.schedule_id.is_some_and(|x| !s.schedules.iter().any(|y| y.id == x)) {
         return Err(AppError::field("schedule_id", "not_found"));
+    }
+    if req.revision.is_some_and(|seen| seen != s.people.get(&id).cloned().unwrap_or_default().revision()) {
+        return Err(crate::payroll::employee_changed());
     }
     s.people.insert(id, req.person);
     store_settings(&mut tx, &ctx, &s).await?;

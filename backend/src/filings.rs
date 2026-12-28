@@ -831,7 +831,7 @@ async fn cut_over(st: &AppState, ctx: &CompanyCtx, p: &Period) -> AppResult<Opti
                         .await?
                         .iter()
                         .any(|s| s.issued() && v::parse_date(&s.doc.input.issue_date).is_some_and(|d| d <= day));
-                Some(day).filter(|_| !bought && !sold)
+                (!bought && !sold).then_some(day)
             }
             None => None,
         },
@@ -4046,6 +4046,7 @@ fn pass_impairments(
 /// (`pass_impairments`; `changed`: the accounts of the group's election are not those of a filed period's return).
 /// shortcut: a member that left since and is out of the user's reach is left out, keep the balances with the filed return
 /// if holdings that qualify only together with one appear in practice.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn impairments_into(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -4099,7 +4100,7 @@ pub(crate) async fn joins_from_cash(
     let corrected = ct_disclosed(st, ctx, None).await?;
     let derived = qfzp_postings(profile, books);
     let replay = Box::pin(ct_replay(st, ctx, (&s, profile, books, &derived), &corrected, &[], since)).await?;
-    Ok(replay.basis.into_accrual())
+    Ok(replay.basis.accrual_brought_in())
 }
 
 /// Every Tax Period before `before`, oldest first, back to the first one (none before CT started): a loss is kept
@@ -10889,8 +10890,7 @@ mod tests {
         let on = date!(2026 - 08 - 31);
         let opening = vec![L::debit("1000", d("4900")), L::debit("1300", d("200")), L::credit("2100", d("5100"))];
         let new = vec![L::debit("1100", d("2100")), L::credit("4000", d("2000")), L::credit("2100", d("100"))];
-        let books =
-            vec![post(on, "journal", Uuid::now_v7(), opening), post(date!(2026 - 09 - 10), "invoice", sale, new)];
+        let books = [post(on, "journal", Uuid::now_v7(), opening), post(date!(2026 - 09 - 10), "invoice", sale, new)];
         let period = (date!(2026 - 07 - 01), date!(2026 - 09 - 30));
         let reconciled = |figures: &Value| {
             let cut = [CutOver { company: Uuid::nil(), from: period.0, on, within: true }];

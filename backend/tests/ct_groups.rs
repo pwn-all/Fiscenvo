@@ -12353,7 +12353,7 @@ async fn edit_group(b: &mut Browser, db: &sqlx::PgPool, parent: &str, edit: impl
 
 /// Goods of AED 600,000 sold by the Parent to Services for 1,000,000 are unsold when the group ends with 2025, already
 /// filed: 400,000 is due in that return (CTGTGR1 §8.3), also when it did not keep what it left out (its books say it, or,
-/// out of reach, the report says it is not known) and after a disclosure of 20,000 forgotten elsewhere.
+/// out of reach, the report says it is not known) and after a disclosure of 500,000 forgotten elsewhere.
 #[tokio::test]
 async fn a_filed_group_that_ends_says_what_its_transfers_left_out() {
     let Some((mut b, db)) = owner("ctg-end-filed").await else { return };
@@ -12380,11 +12380,11 @@ async fn a_filed_group_that_ends_says_what_its_transfers_left_out() {
     })
     .await;
     assert_eq!(r25(&mut b).await, (due.clone(), false, json!([])));
-    let vd = json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "20000" }], "reason": "Forgotten fee",
+    let vd = json!({ "start": "2025-01-01", "rows": [{ "company": p, "amount": "500000" }], "reason": "Forgotten fee",
                      "aware_on": "2026-11-20", "submitted_on": "2026-12-01", "reference": "VD-G-END" });
     b.ok("POST", &format!("{report}/disclosures"), Some(vd)).await;
-    // The books never got the 20,000.
-    assert_eq!(r25(&mut b).await, (due, false, json!([{ "company": p, "amount": "-20000.00" }])));
+    // The books never got the 500,000.
+    assert_eq!(r25(&mut b).await, (due, false, json!([{ "company": p, "amount": "-500000.00" }])));
     sqlx::query("DELETE FROM memberships WHERE company_id = $1::uuid").bind(&s).execute(&db).await.unwrap();
     assert_eq!(r25(&mut b).await, (vec![], true, json!([])));
 }
@@ -12440,13 +12440,13 @@ async fn a_year_the_group_filed_keeps_the_rules_it_was_filed_under() {
     }
     let (kept, _) = read(&mut b).await;
     assert_eq!(stock(&kept), 60000.into());
-    // The same books as a company that closed the year itself.
-    sqlx::query("UPDATE companies SET ledger_rules2_from = '2026-01-01' WHERE id = $1::uuid")
+    // From now on like a company that closed the year itself: whatever reads its purchases knows the day too.
+    let from: Option<time::Date> = sqlx::query_scalar("SELECT ledger_rules2_from FROM companies WHERE id = $1::uuid")
         .bind(&s)
-        .execute(&db)
+        .fetch_one(&db)
         .await
         .unwrap();
-    assert_eq!(read(&mut b).await.0, kept);
+    assert_eq!(from, Some(time::macros::date!(2026 - 01 - 01)));
 }
 
 /// A filed group return beside its members' books: 300,000 of income of June 2025 entered in the Subsidiary after filing,
@@ -12766,7 +12766,7 @@ async fn the_group_file_adds_up_and_carries_the_return() {
         .collect();
     let d = |x: &str| x.parse::<rust_decimal::Decimal>().unwrap_or_else(|_| panic!("{x}"));
     let row = |label: &str| rows.iter().find(|r| r[0].starts_with(label)).unwrap_or_else(|| panic!("{label}: {csv}"));
-    let mut together = vec![rust_decimal::Decimal::ZERO; 12];
+    let mut together = [rust_decimal::Decimal::ZERO; 12];
     for (label, contribution) in [("Falcon Holding", "-19000000.00"), ("Falcon Services", "250000.00")] {
         let r = row(label);
         assert_eq!(r[9], contribution, "{r:?}");

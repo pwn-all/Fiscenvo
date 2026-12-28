@@ -429,8 +429,8 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
   (`DELETE /expenses/:id/payments/:pid`) takes back both; payments a bank line or a batch recorded (`by`) are undone
   there. While linked, both documents keep their supplier, document numbers and exchange rates. To correct
   a rate, remove and reapply the credit so both records and the realised exchange difference agree
-  (IAS 21.28). An advance applied keeps its date too (`422 date: has_payments`): whether it was paid before the bill decides
-  what the bill costs. Matching its bank line may date it earlier: its bills follow, unless that changes a closed period
+  (IAS 21.28). An advance applied keeps its date too (`422 date: has_payments`): whether it was paid before the goods and the bill decides
+  what they cost. Matching its bank line may date it earlier: its bills follow, unless that changes a closed period
   (`409 period_locked`, also for applying or removing an advance that changes the cost of goods sold or of an asset there).
 - **Self-billed credit notes** (Executive Regulation Art. 59(9)): one raised for a bill still owed is applied to it
   in the same transaction, so only the rest is paid, whenever and however the bill is paid.

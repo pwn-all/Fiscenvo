@@ -256,7 +256,8 @@ A reset or recovery removes your passkeys and authenticator app. Set up two-step
   copy from it first. This goes for every record with a form: orders, schedules, price lists, projects, bank rules, fixed
   assets, budgets, tasks and the rest. A button that sends, accepts, converts, delivers, receives, bills, cancels or posts
   what the page shows is refused the same way when somebody changed the record after you opened it: look at the present
-  version, then press it again.
+  version, then press it again. An employee's record is the exception: close it and open it again to
+  see the change.
 - **Amounts** can be typed as `1500.50`, `1,500.50`, `1500,50` or `1 500,50`; when you leave the field you see how the amount
   was read. In Russian and Spanish `1,500` and `15.000` could mean two amounts, so the app asks you to write them another
   way: `15000`, or `15,0`.
@@ -430,7 +431,7 @@ Rules:
 The person loses access at once. Fiscenvo then rotates the company key and re-encrypts all data, so an
 old copy of their key no longer works. Pending invitations must be sent again.
 
-To give someone a different role, open **Team**, choose **Role** next to the member, pick the new role and choose
+An owner gives someone a different role: open **Team**, choose **Role** next to the member, pick the new role and choose
 **Change role**.
 
 To make a member change their password, for example after a suspected compromise:
@@ -816,7 +817,7 @@ If your provider refuses an e-invoice because it validates the other version, ch
 
 The dashboard and the bell remind you of the day to appoint your provider (for your phase: AED 50 million or more,
 under AED 50 million, or a Government Entity) until you record it, and of your mandatory date. Owners and admins are
-also emailed 90, 30 and 7 days before each date, once each, unless **Settings → Tax & filing → Email reminders** is off.
+also emailed 90, 30 and 7 days before each date, once each, unless the email reminders in **Settings → Tax & filing** are off.
 
 To connect your ASP (owner or admin):
 
@@ -874,9 +875,9 @@ that **failed** while its delivery to the buyer or its report to the FTA is stil
 provider has finished with both: until then it can be neither corrected nor sent again. If the provider still
 holds the number with the version sent before, the corrected invoice is marked refused and says so: then use
 **Credit and re-issue**. If the buyer already has the e-invoice, choose **Credit and re-issue** instead: a
-credit note cancels it and a copy opens as a new draft to correct and issue. The copy keeps the date of supply; if that day
-belongs to an earlier VAT return or the books are closed, it is left off and the draft says so (a summary invoice then becomes
-an ordinary one that states its period). Issued with the same goods, the copy moves no stock: they left with the first
+credit note cancels it and a copy opens as a new draft to correct and issue. The copy keeps the date of supply and its
+exchange rate; if that day belongs to an earlier VAT return or the books are closed, the copy counts on its own date and says so
+(a summary invoice then becomes an ordinary one that states its period). Issued with the same goods, the copy moves no stock: they left with the first
 invoice. If you change an item, quantity, location, batch or serial number, the old goods come back and the new ones leave. If the first invoice was paid,
 undo its match in **Bank** and match the same line to the new invoice: it counts on the day the money came, without a second
 VAT. The copy of a sales order's invoice bills the order in its place, without moving stock. For invoices that sell a fixed
@@ -1728,8 +1729,8 @@ there.
 a supplier**: it is held as an asset (no VAT, no cost) and applied to the supplier's bill when it comes, from the
 bill's **Payments**. If you report on the cash basis, it is a cost of the day you pay it, under Other expenses; when you
 apply it, it moves to the accounts and VAT of the bill. In a foreign currency, the part of the bill you paid ahead costs what
-you paid for it: the goods, the asset or the expense take the rate of the advance, and only what you pay after the bill makes
-an exchange difference.
+you paid for it: the goods, the asset or the expense take the rate of the advance. Only what you pay after the goods or the bill came
+makes an exchange difference.
 
 Photos of receipts can be read on your device to fill the form. Nothing is saved until you check the
 fields and save.
@@ -1854,7 +1855,7 @@ Goods of an order in another currency enter stock at the Central Bank's rate of 
 moved when the bill comes, the difference is booked as an exchange difference, not as a price of the goods.
 A purchase order does not affect VAT or Corporate Tax until it is billed. Only drafts can be edited.
 When recording a partial delivery or bill, check the remaining quantities. The form accepts four decimal places.
-The supplier portal shows the original bill total, your credit notes and advances not used yet, and what is still to be
+The supplier portal shows the original bill total, the credit notes and advances not used yet, and what is still to be
 paid, as on your statement of the supplier. Payment vouchers document money
 paid. Withholding retention or applying an earlier advance creates no new payment voucher.
 

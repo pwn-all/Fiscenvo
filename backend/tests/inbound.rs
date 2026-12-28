@@ -937,7 +937,8 @@ async fn a_document_is_over_only_when_the_provider_or_a_member_says_so() {
     let buyer = company(&mut ceo, "Oasis Retail LLC", "100765432100003").await;
     let fetch = format!("{buyer}/inbound/fetch");
     fake.lock().unwrap().receipt = Some("2026-03-31T12:00:00Z".into());
-    for provider in ["acube", "http"] {
+    // The third time the provider lists the document that was uploaded in error by itself, before the one it stood in for.
+    for (provider, by_itself) in [("acube", false), ("http", false), ("http", true)] {
         let xml = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Steel", "1000", "S")]).await;
         let other = sale(&mut ceo, &seller, "100765432100003", "2026-03-30", "AED", &[("Copper", "700", "S")]).await;
         let (a, b) = (uuid::Uuid::new_v4().to_string(), uuid::Uuid::new_v4().to_string());
@@ -980,6 +981,10 @@ async fn a_document_is_over_only_when_the_provider_or_a_member_says_so() {
         assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 1), "{provider}");
         // Uploaded again, and then the provider gives its own: that is the document, and the upload one of its day.
         let up = ceo.ok("POST", &format!("{buyer}/inbound"), Some(wrong)).await;
+        if by_itself {
+            give(vec![(uuid::Uuid::new_v4().to_string(), other.clone())]);
+            assert_eq!(ceo.ok("POST", &fetch, None).await, count(0, 0), "it is here");
+        }
         give(vec![(a.clone(), xml.clone())]);
         assert_eq!(ceo.ok("POST", &fetch, None).await, count(1, 0), "{provider}");
         let rows = ceo.ok("GET", &format!("{buyer}/inbound"), None).await;
@@ -990,7 +995,7 @@ async fn a_document_is_over_only_when_the_provider_or_a_member_says_so() {
             assert!(steel["received_at"].as_str().unwrap().starts_with("2026-03-31T12:00:00"), "{steel}");
             assert!(up["received_at"].as_str().unwrap().starts_with("2026-03-31T12:00:00"), "{up}");
         }
-        assert!(!copper["received_at"].as_str().unwrap().starts_with("2026-03-31"), "{copper}");
+        assert_eq!(copper["received_at"].as_str().unwrap().starts_with("2026-03-31"), by_itself, "{copper}");
         for id in [steel["id"].clone(), copper["id"].clone(), json!(says(&mut ceo, &b).await.unwrap().1)] {
             ceo.call("POST", &format!("{buyer}/inbound/{}/dismiss", id.as_str().unwrap()), None).await;
         }

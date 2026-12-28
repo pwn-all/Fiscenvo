@@ -1052,7 +1052,8 @@ pub fn to_xml_with(number: &str, doc: &InvoiceDoc, files: &[Attachment]) -> AppR
     let prepaid = doc.prepaid.filter(|p| !credit && *p > Decimal::ZERO);
     let payable = totals.tax_inclusive - prepaid.unwrap_or_default();
     // The tax point date must be strictly before the issue date (ibr-141-ae) and is not allowed on credit notes.
-    let tax_point = input.supply_date.as_deref().filter(|d| !credit && *d < input.issue_date.as_str());
+    let supplied = input.supply_date.as_deref().or(doc.supply_dropped.as_deref());
+    let tax_point = supplied.filter(|d| !credit && *d < input.issue_date.as_str());
     if credit {
         x.leaf("cbc:CreditNoteTypeCode", doc.type_code.as_deref().unwrap_or("381"));
     } else {
@@ -2158,6 +2159,12 @@ pub mod tests {
             ..Default::default()
         };
         assert!(to_xml("T", &doc).unwrap().contains("<cbc:IssueTime>10:15:00+04:00</cbc:IssueTime>"));
+        // A copy of an invoice of an earlier VAT return states that one's day of supply; its own comes first.
+        doc.supply_dropped = Some("2026-11-30".into());
+        assert!(to_xml("T", &doc).unwrap().contains("<cbc:TaxPointDate>2026-11-30</cbc:TaxPointDate>"));
+        doc.input.supply_date = Some("2027-01-10".into());
+        assert!(to_xml("T", &doc).unwrap().contains("<cbc:TaxPointDate>2027-01-10</cbc:TaxPointDate>"));
+        (doc.supply_dropped, doc.input.supply_date) = (None, None);
         // Issued at 22:30 UTC on the 14th: the 15th in Gulf time, its date.
         doc.issued_at = Some("2027-01-14T22:30:00Z".into());
         assert!(to_xml("T", &doc).unwrap().contains("<cbc:IssueTime>02:30:00+04:00</cbc:IssueTime>"));
@@ -2574,10 +2581,9 @@ pub mod tests {
         assert!(!incomplete(&issued) && to_xml("T-1", &issued).is_ok());
         // A document issued before that was recorded keeps its XML.
         assert!(!incomplete(&goods));
-        // The company's TIN, the licence of a buyer without a TRN, the delivery address of an online sale and the IBAN are
-        // the e-invoice's.
-        let licence = CustomerData { trn: None, legal_id: None, legal_id_type: None, ..buyer().data };
-        let mut shop = doc_for(licence, "00000010", vec![l("x", "S", None, "1", "100", None, "S")]);
+        // Both TINs, the delivery address of an online sale and the IBAN are the e-invoice's.
+        let unregistered = CustomerData { trn: None, tin: None, ..buyer().data };
+        let mut shop = doc_for(unregistered, "00000010", vec![l("x", "S", None, "1", "100", None, "S")]);
         shop.input.payment_means = "30".into();
         let us = shop.seller.as_mut().unwrap();
         (us.tin, us.bank) = (None, None);
@@ -2585,7 +2591,7 @@ pub mod tests {
             issue(&shop, true),
             [
                 "company.tin=required",
-                "customer.legal_id=required",
+                "customer.tin=required",
                 "delivery.address.street=required",
                 "payment_means=requires_iban"
             ]

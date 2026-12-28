@@ -183,10 +183,10 @@
 	const kinds = $derived((['customers', 'expenses'] as const).map((k) => ({ value: k, label: tc('io.kind', k) })));
 	const previewCols = $derived(
 		kind === 'customers'
-			? ['name', 'legal_name', ...['legal_name_ar'].filter((f) => mapping[f] >= 0), 'trn', 'email', 'city', 'country']
+			? ['name', 'legal_name', ...['legal_name_ar'].filter((f) => mapping[f] >= 0), 'trn', ...['tin'].filter((f) => mapping[f] >= 0), 'email', 'city', 'country']
 			: [
 				'date', 'supplier_name', 'document_number', 'credit_note', 'net_amount', 'vat_amount', 'treatment', 'category', 'due_date', 'paid',
-				...['open', 'paid_at', 'paid_rate', 'payment_method', 'applied', 'currency', 'exchange_rate', 'import_value', 'customs', 'permit_no', 'supply_date', 'received_on', 'vat_date', 'recoverable_percent', 'attribution'].filter((f) => mapping[f] >= 0)
+				...['open', 'paid_at', 'paid_rate', 'payment_method', 'applied', 'currency', 'exchange_rate', 'import_value', 'customs', 'permit_no', 'supply_date', 'received_on', 'vat_date', 'recoverable_percent', 'attribution', 'intended_payment_method', 'paid_in_cash'].filter((f) => mapping[f] >= 0)
 			]
 	);
 	function cell(r: Record<string, any>, k: string) {

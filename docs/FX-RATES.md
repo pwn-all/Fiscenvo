@@ -151,7 +151,7 @@ schedule that issues automatically leaves the draft, and one that books bills le
 A bill made from a purchase order by a person is booked with the mark.
 
 Credit notes keep the original rate. **Credit and re-issue** keeps the date of supply and its rate on the
-replacement draft; where that date had to be left off, the draft takes the rate of today. A retention release clears the original carrying amount in 1105 even when its own VAT
+replacement draft, also where the replacement counts on its own date (`supply_dropped`). A retention release clears the original carrying amount in 1105 even when its own VAT
 uses a new rate. The realised differences report includes the release and its correcting credit as `retention_release` at the amounts posted to 7300.
 
 | Where | Rate | Recorded |

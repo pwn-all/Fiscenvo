@@ -116,15 +116,15 @@ fn months_of(start: Date) -> Vec<(Date, Date)> {
     (0..12).map(|i| month_range(start, i)).collect()
 }
 
-/// For each month of a budget starting on `start`, the same month of the financial year before it: of one longer than
-/// twelve months its last twelve; the months a shorter one does not have are empty (`from` after `to`).
+/// For each month of a budget starting on `start`, the same month of the financial year before the one `start` is in: of one
+/// longer than twelve months its last twelve; the months a shorter one does not have are empty (`from` after `to`).
 fn months_before(start: Date, years: &ledger::Years) -> Vec<(Date, Date)> {
-    let last = start - Duration::days(1);
-    let since = years.start(last);
+    let (since, last) = years.before(start);
     (0..12)
         .map(|i| {
-            // The days before a start within a month are of that same month.
-            let month = Some(add_months(start, i)).filter(|m| *m <= last).unwrap_or_else(|| add_months(start, i - 12));
+            // Its latest of that name; the days before a start within a month are of that same month.
+            let month =
+                (0..).map(|year| add_months(start, i - 12 * year)).find(|m| *m <= last).expect("a month before");
             (month.max(since), (add_months(month, 1) - Duration::days(1)).min(last))
         })
         .collect()
@@ -498,9 +498,11 @@ async fn delete(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    Query(shown): Query<v::Shown>,
 ) -> AppResult<StatusCode> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "budgets", ctx.id, id, v::version(&shown.updated_at)?).await?;
     let done = sqlx::query("DELETE FROM budgets WHERE id = $1 AND company_id = $2")
         .bind(id)
         .bind(ctx.id)
@@ -715,6 +717,11 @@ mod tests {
         let long = ledger::Years::with(12, Some((date!(2025 - 09 - 01), date!(2026 - 12 - 31))), &[]);
         let last = taken(date!(2027 - 01 - 01), &long);
         assert_eq!(ends(&last), (12, date!(2026 - 01 - 01), date!(2026 - 12 - 31)));
+        // July 2026 to June 2027, the last twelve of a year of eighteen: calendar 2025, not that year's own first half.
+        let eighteen = ledger::Years::with(6, None, &[(date!(2026 - 01 - 01), date!(2027 - 06 - 30))]);
+        let second = taken(date!(2026 - 07 - 01), &eighteen);
+        assert_eq!(second[0], (0, date!(2025 - 07 - 01), date!(2025 - 07 - 31)));
+        assert_eq!((second.len(), second[11]), (12, (11, date!(2025 - 06 - 01), date!(2025 - 06 - 30))));
         let first = ledger::Years::with(12, Some((date!(2026 - 03 - 15), date!(2026 - 12 - 31))), &[]);
         assert_eq!(
             taken(date!(2026 - 03 - 15), &first),

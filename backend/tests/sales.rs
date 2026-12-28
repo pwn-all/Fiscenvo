@@ -2677,6 +2677,39 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
 }
 
+/// 1,000 a month, dearer by 500 from the middle of the next one. The schedule is ended before that month by mistake and taken up
+/// again: its invoice still charges the days before the change apart, and it is not taken up under another period.
+#[tokio::test]
+async fn a_schedule_taken_up_again_keeps_the_waiting_difference() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subterm").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let (this, next) = (month_start(0), month_start(1));
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), this, None).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let path = format!("{base}/recurring/{id}");
+    let change =
+        json!({ "lines": [plan_line("1500", "S")], "date": (next + Duration::days(14)).to_string(), "prorate": true });
+    let changed = ceo.ok("POST", &format!("{path}/change"), Some(change)).await;
+    let (due, pending) = (changed["next_run"].clone(), changed["subscription"]["pending"].clone());
+    assert_eq!(
+        (due.as_str(), pending.as_array().map(Vec::len)),
+        (Some(next.to_string().as_str()), Some(1)),
+        "{changed}"
+    );
+    let mut ended = changed;
+    ended["end_date"] = json!((next - Duration::days(1)).to_string());
+    let ended = ceo.ok("PUT", &path, Some(ended)).await;
+    assert_eq!(ended["next_run"], Value::Null, "{ended}");
+    let mut other = ended.clone();
+    (other["end_date"], other["frequency"]) = (Value::Null, json!("yearly"));
+    let (status, err) = ceo.call("PUT", &path, Some(other)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
+    let mut again = ended;
+    again["end_date"] = Value::Null;
+    let again = ceo.ok("PUT", &path, Some(again)).await;
+    assert_eq!((&again["next_run"], &again["subscription"]["pending"]), (&due, &pending), "{again}");
+}
+
 /// What an accountant's schedule makes follows the company's approval rules as the accountant would, whoever opens the
 /// company: the recurring invoice waits as an unnumbered draft, the booked recurring bill and the journal wait unposted
 /// (nothing reaches the books) until approved; a journal without a reversal posts once. A recurring bill is never a

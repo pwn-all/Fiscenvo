@@ -1977,7 +1977,7 @@ async fn legal_names_are_screened_against_every_listed_name() {
 /// before the contact changed is refused: it was about somebody else.
 #[tokio::test]
 async fn a_decision_is_about_one_listed_person_as_it_was_seen() {
-    let Some((_db, app)) = boot().await else { return };
+    let Some((db, app)) = boot().await else { return };
     let run = fiscenvo::crypto::hex(&fiscenvo::crypto::random_bytes::<4>());
     let mut owner = user(&app, "Nora", &format!("scr6-{run}@books.test")).await;
     let base = format!("/api/companies/{}", company(&mut owner, "Screen Six LLC").await);
@@ -1986,6 +1986,10 @@ async fn a_decision_is_about_one_listed_person_as_it_was_seen() {
             format!("<INDIVIDUAL><FIRST_NAME>{name}</FIRST_NAME><INDIVIDUAL_ALIAS><QUALITY>Good</QUALITY><ALIAS_NAME>Abubakar Ahmed</ALIAS_NAME></INDIVIDUAL_ALIAS></INDIVIDUAL>")
         })
         .concat();
+    let karims = ["1970", "1980"].map(|year| {
+        format!("<INDIVIDUAL><FIRST_NAME>Karim Omar</FIRST_NAME><INDIVIDUAL_DATE_OF_BIRTH><YEAR>{year}</YEAR></INDIVIDUAL_DATE_OF_BIRTH></INDIVIDUAL>")
+    });
+    let xml = xml + &karims.concat();
     let file = data_url("application/xml", format!("<CONSOLIDATED_LIST>{xml}</CONSOLIDATED_LIST>").as_bytes());
     let list = json!({ "version": format!("v1 {run}"), "filename": "un.xml", "file": file });
     owner.ok("POST", &format!("{base}/screening/lists"), Some(list)).await;
@@ -2044,6 +2048,30 @@ async fn a_decision_is_about_one_listed_person_as_it_was_seen() {
         )
         .await;
     assert_eq!((status, e["fields"]["revision"].as_str()), (StatusCode::UNPROCESSABLE_ENTITY, Some("required")));
+
+    // A list loaded since that has not reached the contact yet: the match is looked at as that one has it.
+    sqlx::query("UPDATE screening_hits SET list_version = 'earlier' WHERE contact_id = $1::text::uuid")
+        .bind(b["id"].as_str().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    let old = hit(&mut owner, &b).await;
+    let (status, e) = clear(&mut owner, &old, "Not him").await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("screening_changed")));
+    let now = hit(&mut owner, &b).await;
+    assert_eq!(now["list_version"], format!("v1 {run}"));
+    assert_eq!(clear(&mut owner, &now, "Not him").await.1["status"], "false_positive");
+
+    // Two of one name, each listed with a year of birth: two decisions.
+    let karim = customer(&mut owner, "Karim Omar").await;
+    let mut years = Vec::new();
+    for left in ["potential", "false_positive"] {
+        let one = hit(&mut owner, &karim).await;
+        years.push(one["listed_born"].as_str().unwrap().to_string());
+        assert_eq!(clear(&mut owner, &one, "Born in 1991").await.1["status"], left);
+    }
+    years.sort();
+    assert_eq!(years, ["1970", "1980"]);
 }
 
 /// Copying a template needs each part's area in both companies, and leaves out the folders closed to the member.
@@ -2396,6 +2424,34 @@ async fn a_review_is_of_the_revision_looked_at() {
     assert_eq!(change("intended_payment_method", "cash").await, rust_decimal::Decimal::ZERO);
     let again = owner.ok("GET", &list, None).await[0].clone();
     assert_eq!((&again["open"], &again["revision"], &again["reviewed_by"]), (&json!(true), &json!(2), &Value::Null));
+
+    // A purchase that does not say how it was paid was paid by the bank: saying so changes nothing, cash moves the money.
+    let taxi = json!({ "date": "2026-11-10", "supplier_name": "Taxi", "description": "Taxi", "category": "travel", "currency": "AED",
+                       "net_amount": "100", "vat_amount": "5", "treatment": "standard" });
+    for (method, revision) in [("bank_transfer", 0), ("cash", 1)] {
+        let req = Request::post(format!("{base}/expenses"))
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .header("x-forwarded-for", common::random_ip())
+            .body(Body::from(taxi.to_string()))
+            .unwrap();
+        assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::CREATED);
+        let new = owner.ok("GET", &format!("{base}/review"), None).await;
+        let new = new.as_array().unwrap().iter().find(|r| r["record_id"] != id.as_str()).unwrap().clone();
+        let rid = new["record_id"].as_str().unwrap().to_string();
+        owner.ok("PUT", &format!("{base}/review/expense/{rid}"), Some(done(&new))).await;
+        let path = format!("{base}/expenses/{rid}");
+        let mut e = owner.ok("GET", &path, None).await;
+        assert_eq!(e["payment_method"], Value::Null);
+        e["payment_method"] = json!(method);
+        owner.ok("PUT", &path, Some(e)).await;
+        let all = owner.ok("GET", &list, None).await;
+        let now = all.as_array().unwrap().iter().find(|r| r["record_id"] == rid.as_str()).unwrap().clone();
+        assert_eq!((&now["revision"], &now["open"]), (&json!(revision), &json!(revision > 0)), "{method}");
+        if revision > 0 {
+            owner.ok("PUT", &format!("{base}/review/expense/{rid}"), Some(done(&now))).await;
+        }
+    }
 }
 
 /// 70% of the company is held by a company without owners: the register and its spreadsheet name it. Amal's share through
@@ -2664,7 +2720,8 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
     assert!(pack.contains(",56000") && !pack.contains(",30000"), "the other one went from bank to bank: {pack}");
     let (status, _) = owner.call("POST", &counted(&list[0].0), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "once");
-    assert!(listed(&mut owner).await.is_empty(), "30,000 are left there");
+    let left = list[1].clone();
+    assert_eq!(listed(&mut owner).await, [left.clone()], "the other one may have gone the same way");
     let mut noted = owner.ok("GET", &format!("{expenses}/{}", bought["id"].as_str().unwrap()), None).await;
     noted["notes"] = json!("Paid at the exchange house");
     owner.ok("PUT", &format!("{expenses}/{}", bought["id"].as_str().unwrap()), Some(noted)).await;
@@ -2683,13 +2740,23 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
     let path = format!("{suppliers}/{}", huda["id"].as_str().unwrap());
     assert_eq!(owner.ok("GET", &path, None).await["ask_kind"], true);
     owner.ok("POST", &expenses, Some(buy(&huda, "H-1", "56000", "bank_transfer"))).await;
-    assert_eq!(listed(&mut owner).await.len(), 1, "taken for a company until it is said");
+    assert_eq!(listed(&mut owner).await.len(), 2, "taken for a company until it is said");
     owner.ok("PUT", &path, Some(json!({ "name": "Huda Saleh", "country": "AE", "kind": "individual" }))).await;
-    assert!(listed(&mut owner).await.is_empty());
+    assert_eq!(listed(&mut owner).await.len(), 1);
     owner.ok("POST", &expenses, Some(buy(&huda, "H-2", "60000", "bank_transfer"))).await;
-    assert_eq!((cases(&mut owner).await.len(), listed(&mut owner).await.len()), (2, 0));
+    assert_eq!((cases(&mut owner).await.len(), listed(&mut owner).await.len()), (2, 1));
     owner.ok("POST", &expenses, Some(buy(&huda, "H-3", "55000", "cash"))).await;
     assert_eq!(cases(&mut owner).await.len(), 3);
+
+    // 25,000 in cash and 30,000 by transfer: 55,000 to report, if the transfer went through an exchange house.
+    let karama = json!({ "name": "Karama Gold LLC", "trn": "100333444555003", "country": "AE" });
+    let karama = owner.ok("POST", &suppliers, Some(karama)).await;
+    owner.ok("POST", &expenses, Some(buy(&karama, "K-1", "25000", "cash"))).await;
+    owner.ok("POST", &expenses, Some(buy(&karama, "K-2", "30000", "bank_transfer"))).await;
+    let list = listed(&mut owner).await;
+    assert_eq!((cases(&mut owner).await.len(), list.len()), (3, 2));
+    owner.ok("POST", &counted(&list.iter().find(|x| **x != left).unwrap().0), None).await;
+    assert_eq!(cases(&mut owner).await.len(), 4);
 
     let case = format!("{base}/aml/cases/{}", open[0]["id"].as_str().unwrap());
     let close = |reason: Value| json!({ "status": "not_reportable", "reason": reason });
@@ -2702,7 +2769,7 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
         (Some("not_reportable"), Some("Transfer inside one group"))
     );
     owner.ok("POST", &expenses, Some(buy(&deira, "D-4", "100", "cash"))).await;
-    assert_eq!(cases(&mut owner).await.len(), 3, "100 beside what was not to be reported");
+    assert_eq!(cases(&mut owner).await.len(), 4, "100 beside what was not to be reported");
     let (status, e) = owner.call("DELETE", &case, None).await;
     assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("aml_retained")), "kept like a filed one");
     owner.ok("PUT", &case, Some(json!({ "status": "open" }))).await;

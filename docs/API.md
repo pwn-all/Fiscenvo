@@ -321,7 +321,7 @@ that sends back everything it read must therefore read again before each save.
 | Record | Code |
 | ------ | ---- |
 | customers, items, suppliers, invoices, quotes, purchases, deals, time entries | `customer_changed`, `item_changed`, `supplier_changed`, `invoice_changed`, `quote_changed`, `expense_changed`, `deal_changed`, `time_changed` |
-| employees (`PUT /employees/:id`, `PUT /people/:id`, `PUT /people/me` and another login in `PUT /attendance/people/:id`: one record) | `employee_changed` |
+| employees (`PUT /employees/:id`, `PUT /people/:id`, `PUT /people/me` and another login in `PUT /attendance/people/:id`: one record). The person's hours and leave in Time have a `revision` of their own, sent back the same way | `employee_changed` |
 | a recurring invoice that is a [subscription](SALES.md) (`updated_at` is required) | `recurring_changed` |
 | sales orders, delivery notes, purchase orders, recurring invoices, bills and journals, price lists, projects, contracts, tasks, bank accounts and rules, facilities, cheques, fixed assets, new terms of a lease (`POST /ledger/leases/:id/modify`), forecast items, budgets, tracking dimensions, custom reports, report packs, automation rules, stock locations and transfers, salary advances and loans, supplier checks, files and folders, positions and applicants, outreach campaigns, the till's settings (`settings.updated_at` of `GET /pos`) | `record_changed` |
 
@@ -336,7 +336,8 @@ sent, posted, moved or made. Without it they act on the record as it is.
 | delivery notes | `deliver`, `cancel`, `invoice`, `email`, `share`, `whatsapp` |
 | purchase orders | `email`, `mark-sent`, `receive`, `receipts/take-back`, `bill`, `close`, `cancel`, `PUT …/supplier` |
 | stock transfers | `send`, `receive`, `cancel` |
-| recurring invoices, bills and journals | `pause`; of a subscription also `change`, `cancel` |
+| recurring invoices, bills and journals | `pause`; of invoices and bills also their deletion; of a subscription also `change`, `cancel` |
+| budgets | their deletion |
 | cheques | every action, `replace` |
 | fixed assets, outreach campaigns, report packs | `reverse`; `status`; `email` |
 | invoices, purchases, approvals, claims, pay runs, stock counts | as their own sections say |
@@ -948,8 +949,9 @@ type Invoice = {
   einvoice: EInvoice;             // its transmission (E-INVOICING.md "Transmission"), below
   replaces?: string;              // credit and re-issue: the invoice this draft replaces,
   reissued_as?: string;           // and on that invoice its replacement
-  supply_dropped?: string;        // on that draft: the replaced invoice's date of supply, left off because it belongs to an
-                                  // earlier VAT return or the books are closed over it
+  supply_dropped?: string;        // on such a copy without a supply_date: the replaced invoice's date of supply, of an earlier
+                                  // VAT return or with the books closed over it. The PDF and XML state it; the copy counts
+                                  // on its own date
   moves_goods?: boolean;          // set on issue: it moves stock and excise goods (EXCISE.md)
   dispatched_by?: string;         // on a copy issued with the same goods, and on the credit note between: the invoice whose
                                   // dispatch stands for all three (E-INVOICING.md "Credit and re-issue")

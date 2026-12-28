@@ -1956,6 +1956,7 @@ async fn reject_doc(
 async fn read_me(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Json<Value>> {
     let me = load_mine(&st, &ctx).await?;
     let mut out = me.to_json();
+    out["updated_at"] = json!(rfc3339(me.updated_at));
     // HR's own notes on the person: the on/offboarding checklist and a planned end date (an exit not yet
     // announced), the admin-only custom fields, Payroll's readiness.
     if let Some(o) = out.as_object_mut() {

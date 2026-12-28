@@ -293,7 +293,8 @@ entry would land in a closed period, `409 ct_return_approved` when an approved C
 | The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
 | The bill changes the price of units written down: the share still in stock, up to their loss when it charges less | 5100 Stock adjustments / 2000 | 2000 Payables / 5100 |
 | An advance paid before the bill at a lower rate (the other way round at a higher one), from the day it is applied: as a bill that charges less; its clearing, on both bases | 2000 / the line's account | 1200, 5000 or 5100 / 2000 |
-| The same on goods that came in before their bill: the exchange difference of the part paid ahead goes, as nothing was owed for it (the other way round when the rate fell) | 1200, 5000 or 5100 | 7300 Exchange differences |
+| The same on goods that came in after the advance and before their bill: the exchange difference of the part paid ahead goes, as nothing was owed for it (the other way round when the rate fell) | 1200, 5000 or 5100 | 7300 Exchange differences |
+| An advance paid once the goods were in, and before their bill: it settles what is owed for them, so what it was paid at above or below the bill's rate is an exchange difference (IAS 21.28); its clearing as above | 2000 | 7300 Exchange differences |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
 | Sale (one posting per invoice and item) | 5000 Cost of sales | 1200 Inventory |
 | Delivery on a delivery note (one posting per note and item, source `delivery`) | 5000 Cost of sales | 1200 Inventory |
@@ -333,13 +334,14 @@ in full under the earlier cash method keep that posting. See [Ministerial Decisi
 cash accounting and eligibility. A supplier credit note applied to the bill settles its part of the goods: once nothing is
 left to pay, the whole receipt is cleared.
 
-**Goods paid ahead in another currency** cost what was paid for the part paid before the bill, and for the rest the rate of the day
+**Goods paid ahead in another currency** cost what was paid for the part paid before they and their bill came, and for the rest the rate of the day
 they were first in the books: the receipt's, or the bill's when it came first (IAS 21.21-22, IFRIC 22.8). EUR 10,000 with 4,000 paid
 at 3.90, received at 4.00 and billed at 4.10:
 
 | First to last | Goods | 7300 |
 | ------------- | ----- | ---- |
-| Advance and receipt in either order, then the bill | 15,600 + 24,000 = 39,600 | 600 |
+| Advance, receipt, bill | 15,600 + 24,000 = 39,600 | 600 |
+| Receipt, advance, bill | 40,000 | 600 - 400 = 200 |
 | Advance, bill, receipt | 15,600 + 24,600 = 40,200 | – |
 | Receipt, bill, advance | 40,000 | 1,000 - 800 = 200 |
 | Bill, then the advance and the receipt in either order | 41,000 | -800 |
@@ -534,7 +536,8 @@ happened ([POS.md](POS.md)).
 
 A credit note that takes goods back names the batches and serials that come back (a credit note made from an
 invoice starts with the invoice line's); units it does not name come back without one (sold before tracking, or
-offline), but a serial still in stock never comes back twice. A serial comes in once and a batch has one expiry
+offline), but a serial still in stock never comes back twice, and one named on a credit note is one its invoice sold and that did
+not come back since (`422 …lot: not_sold`; not asked of an invoice that sold units without a number). A serial comes in once and a batch has one expiry
 date across all lines of one document (a purchase order receipt, a credit note), as in stock already. A partial
 refund at the till brings back by default the sold line's batches and serials that earlier refunds did not.
 

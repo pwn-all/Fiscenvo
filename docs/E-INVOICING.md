@@ -1300,9 +1300,8 @@ once (reason `DL8.61.1.A` by default: the supply as invoiced is cancelled and in
 draft copy dated today, to correct and issue. The copy keeps the invoice's date of supply (Executive Regulation Art.
 59(1)(f)) and its rate while that day lies in the VAT return of today: its VAT and revenue then count on that day, those of
 the credit note on the day it is issued. When the day belongs to an earlier VAT return, or a return with it is approved or the
-books are closed over it, the copy states no date of
-supply and says which one it left off (`supply_dropped`); its exchange rate stays that of the supply (VAT Law Art. 69), so a
-paper correction moves no dirham. Without a filing calendar each month counts as a return of its own.
+books are closed over it, the copy counts on its own date (it has no `supply_date` of its own); its PDF and XML still state the day of
+supply (`supply_dropped`), and its exchange rate stays that of the supply (VAT Law Art. 69), so a paper correction moves no dirham. Without a filing calendar each month counts as a return of its own.
 Such a copy counts wholly on its own date, as the credit note does: a service period it states is for the reader, and the
 replaced invoice keeps the revenue of that period. It is no summary invoice, which must state its date of supply. The
 copy is not counted as issued late for a supply the first invoice declared: its deadline runs from its own date. The two are linked (`replaces`, `reissued_as`); an invoice is re-issued once: it is

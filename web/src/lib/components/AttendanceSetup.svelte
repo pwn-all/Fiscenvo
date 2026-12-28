@@ -146,10 +146,10 @@
 		} catch (e) {
 			personErrors[p.employee_id] = fieldErrors(e);
 			toastError(e);
-			// Linked in People since: the login there now, beside what was typed here.
+			// Changed here or in People since: what is saved now, to change again.
 			if (e instanceof ApiError && e.error === 'employee_changed') {
 				const now = (await get<Settings>(`${base}/settings`).catch(() => null))?.people.find((x) => x.employee_id === p.employee_id);
-				if (now) Object.assign(p, { user_id: now.user_id, updated_at: now.updated_at });
+				if (now) Object.assign(p, now);
 			}
 		} finally {
 			busy = false;

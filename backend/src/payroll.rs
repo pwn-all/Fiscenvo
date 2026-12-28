@@ -1287,9 +1287,13 @@ pub(crate) async fn unchanged(
             .await?
             .ok_or_else(AppError::not_found)?;
     if now != read {
-        return Err(AppError::conflict("employee_changed", "This employee was changed meanwhile; reload it"));
+        return Err(employee_changed());
     }
     Ok(())
+}
+
+pub(crate) fn employee_changed() -> AppError {
+    AppError::conflict("employee_changed", "This employee was changed meanwhile; reload it")
 }
 
 pub(crate) async fn load_employee(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Employee> {

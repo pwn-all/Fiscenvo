@@ -10,6 +10,7 @@ export const en = {
 	'items.mv.price': 'Price on the supplier’s bill',
 	'notice.expiring_stock': '{n} batches have expired or expire soon, with stock on hand.',
 	'v.not_in_stock': 'Not in stock here',
+	'v.not_sold': 'Not sold on the invoice this credit note is for, or already back',
 	'v.short': 'Not enough in stock',
 	'v.mismatch': 'Does not add up to the quantity',
 
@@ -192,6 +193,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'items.mv.price': 'السعر في فاتورة المورّد',
 	'notice.expiring_stock': 'دفعات انتهت صلاحيتها أو ستنتهي قريبًا ولها مخزون متوفر: {n}.',
 	'v.not_in_stock': 'غير متوفر هنا',
+	'v.not_sold': 'لم يُبع بالفاتورة التي يخصها هذا الإشعار الدائن، أو أُعيد من قبل',
 	'v.short': 'المخزون غير كافٍ',
 	'v.mismatch': 'لا تتطابق مع الكمية',
 

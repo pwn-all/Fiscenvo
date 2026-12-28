@@ -811,7 +811,7 @@
 						<Field id="inv-fx" field="exchange_rate" label={t('ed.exchange_rate')} bind:value={inv.exchange_rate} inputmode="decimal" dir="ltr" hint={t('ed.exchange_hint', { cur: inv.currency })} error={errors.exchange_rate} />
 					{:else}
 						<!-- The Central Bank's rate on the date of supply (docs/FX-RATES.md); a credit note keeps its invoice's. -->
-						<FxRate {cid} id="inv-fx" label={t('ed.exchange_rate')} currency={inv.currency} date={inv.supply_date || inv.issue_date} bind:value={inv.exchange_rate} error={errors.exchange_rate} />
+						<FxRate {cid} id="inv-fx" label={t('ed.exchange_rate')} currency={inv.currency} date={inv.supply_date || invoice?.supply_dropped || inv.issue_date} bind:value={inv.exchange_rate} error={errors.exchange_rate} />
 					{/if}
 				{/if}
 				{#if !flags[DEEMED]}

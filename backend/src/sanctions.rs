@@ -556,11 +556,33 @@ struct Cleared {
     reason: Option<String>,
 }
 
-/// Who is listed: the main name's key and the date of birth.
+/// Who is listed: the main name's key and the date of birth, or without a full one the days listed instead (`Listed::born`).
 type Person = (String, Option<String>);
 
 fn person(p: &Listed) -> Person {
-    (p.name_key.clone(), p.dob.map(|d| d.to_string()))
+    let days = || p.born.iter().map(|(from, to)| format!("{from}..{to}")).collect::<Vec<_>>().join(",");
+    (p.name_key.clone(), p.dob.map(|d| d.to_string()).or_else(|| (!p.born.is_empty()).then(days)))
+}
+
+/// Whether `who` is `p`. One kept without any day is each one of that name without a full date of birth.
+fn is(who: &Person, p: &Listed) -> bool {
+    *who == person(p) || who.1.is_none() && p.dob.is_none() && who.0 == p.name_key
+}
+
+/// A listed person's days of birth ([`Person`]) as somebody reads them: "1970-05-01", "1970", "1970-1975".
+fn born_text(days: &str) -> Option<String> {
+    let said = days.split(',').filter_map(|span| {
+        let (from, to) = span.split_once("..").unwrap_or((span, span));
+        let (year, last) = (from.get(..4)?, to.get(..4)?);
+        match (from == to, year == last) {
+            _ if last == "9999" => None, // described only
+            (true, _) => Some(from.to_string()),
+            (_, true) => Some(year.to_string()),
+            _ => Some(format!("{year}-{last}")),
+        }
+    });
+    let said = said.collect::<Vec<_>>().join(", ");
+    (!said.is_empty()).then_some(said)
 }
 
 /// A stored hit.
@@ -738,7 +760,7 @@ fn judge<'a>(list: &'a List, names: &[&str], dob: Option<Date>, hit: Option<&Hit
     let as_then = |key: &str, day: &Option<String>| *day == born && same_names(key, names, dob, people);
     let same_contact = h.data.name_key.as_deref().is_some_and(|k| as_then(k, &h.data.dob));
     let same_version = h.version == list.version;
-    let listed = |who: &Person| people.iter().find(|p| person(p) == *who);
+    let listed = |who: &Person| people.iter().find(|p| is(who, p));
     let on_list = h.matched.as_ref().and_then(listed);
     if h.status == "confirmed" && (on_list.is_some() || h.matched.is_none()) {
         return match on_list {
@@ -755,8 +777,7 @@ fn judge<'a>(list: &'a List, names: &[&str], dob: Option<Date>, hit: Option<&Hit
     }
     let cleared = h.cleared();
     let skip = |p: &Listed| {
-        let who = person(p);
-        cleared.iter().any(|c| c.listed == who && c.version == list.version && as_then(&c.name_key, &c.dob))
+        cleared.iter().any(|c| is(&c.listed, p) && c.version == list.version && as_then(&c.name_key, &c.dob))
     };
     let Some(found) = best_other(names, dob, people, skip) else {
         // The decisions about others are worth keeping only where nothing is held.
@@ -765,7 +786,7 @@ fn judge<'a>(list: &'a List, names: &[&str], dob: Option<Date>, hit: Option<&Hit
         let delisted = if h.matched.is_some() { !someone } else { same_contact };
         return if delisted { Verdict::Gone } else { Verdict::Same };
     };
-    let same_person = same_version && h.matched == Some(person(found.entry));
+    let same_person = same_version && h.matched.as_ref().is_some_and(|m| is(m, found.entry));
     if h.status == "potential" && same_person && same_contact {
         return Verdict::Same;
     }
@@ -806,7 +827,7 @@ async fn screen_against(
         score: format!("{score:.3}"),
         name_key: Some(names_line(names)),
         dob: dob.map(|d| d.to_string()),
-        listed: Some((entry.name.clone(), entry.dob.map(|d| d.to_string()))),
+        listed: Some((entry.name.clone(), person(entry).1)),
         alias: alias.map(|a| (a.name.clone(), a.low)),
         cleared: Vec::new(),
     };
@@ -815,7 +836,7 @@ async fn screen_against(
     let told = hit.as_ref().is_none_or(|h| h.status != status);
     let written = if let Some(h) = hit {
         data.cleared = h.cleared();
-        if h.matched == Some(person(entry)) {
+        if h.matched.as_ref().is_some_and(|m| is(m, entry)) {
             data.reason = h.data.reason;
         }
         if status == "confirmed" {
@@ -1096,6 +1117,7 @@ async fn rescreen_company(st: &AppState, ctx: &CompanyCtx, list: Arc<List>, unti
 /// The company's list: `loaded` is false when screening is on without its list (a company restored from a backup, which
 /// holds the decisions but not the public list), so nobody new is screened until an admin loads it again. `complete` is
 /// false for one loaded before every name and date of birth of an entry was read: it misses matches until loaded again.
+#[allow(clippy::type_complexity)]
 async fn state(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
     let row: Option<(bool, Option<String>, Option<Uuid>, Option<bool>, Option<time::OffsetDateTime>)> = sqlx::query_as(
         "SELECT s.enabled, s.list_version, l.id, l.complete, l.loaded_at FROM screening_settings s \
@@ -1151,6 +1173,7 @@ async fn list_hits(State(st): State<AppState>, ctx: CompanyCtx) -> AppResult<Jso
         out.push(json!({
             "id": hit.id, "kind": kind, "contact_id": contact, "name": name, "revision": revision,
             "listed_name": r.get::<Option<String>, _>("name").or(data.listed.as_ref().map(|(n, _)| n.clone())),
+            "listed_born": hit.matched.as_ref().and_then(|(_, days)| born_text(days.as_deref()?)),
             "alias": data.alias.as_ref().map(|(n, _)| n), "alias_low": data.alias.as_ref().is_some_and(|(_, low)| *low),
             "list_version": hit.version, "status": hit.status, "deadline": hit.deadline.map(|d| d.to_string()),
             "reason": data.reason,
@@ -1167,6 +1190,15 @@ struct DecisionIn {
     reason: String,
     /// The hit's `revision` as the person saw it.
     revision: String,
+}
+
+async fn locked_hit(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, id: Uuid) -> AppResult<Option<Hit>> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!("{HIT} AND h.id = $2 FOR UPDATE OF h")))
+        .bind(ctx.id)
+        .bind(id)
+        .fetch_optional(tx)
+        .await?;
+    Ok(row.map(|r| Hit::read(ctx, &r)))
 }
 
 async fn decide(
@@ -1199,19 +1231,21 @@ async fn decide(
     // The contact first, then its hit, as saving the contact locks them.
     let now = contact_now(&mut tx, &ctx, &kind, contact).await?;
     let list = company_list(&mut tx, &ctx).await?;
-    let mut hit = sqlx::query(sqlx::AssertSqlSafe(format!("{HIT} AND h.id = $2 FOR UPDATE OF h")))
-        .bind(ctx.id)
-        .bind(id)
-        .fetch_optional(&mut *tx)
-        .await?
-        .map(|r| Hit::read(&ctx, &r))
-        .ok_or_else(AppError::not_found)?;
-    if hit.revision() != req.revision {
+    let mut hit = locked_hit(&mut tx, &ctx, id).await?;
+    // A list loaded since that has not reached this contact yet does now: the match as it is on that one is decided.
+    if let (Some(list), Some((names, dob)), Some(h)) = (&list, &now, &hit)
+        && h.version != list.version
+    {
+        screen_against(&mut tx, &ctx, list, &kind, contact, &refs(names), *dob).await?;
+        hit = locked_hit(&mut tx, &ctx, id).await?;
+    }
+    let Some(mut hit) = hit.filter(|h| h.revision() == req.revision) else {
+        tx.commit().await?;
         return Err(AppError::conflict(
             "screening_changed",
             "The contact, the list or the decision changed meanwhile: look at the match again",
         ));
-    }
+    };
     // Hits made before the names were kept: what they are now.
     if let (None, Some((names, dob))) = (&hit.data.name_key, &now) {
         (hit.data.name_key, hit.data.dob) = (Some(names_line(&refs(names))), dob.map(|d| d.to_string()));
@@ -1219,9 +1253,9 @@ async fn decide(
     hit.data.cleared.retain(|c| Some(&c.listed) != hit.matched.as_ref());
     hit.data.reason = Some(req.reason.trim().to_string());
     hit.status = req.decision.clone();
-    if let Some(list) = list.as_ref().filter(|l| l.people.iter().any(|p| Some(person(p)) == hit.matched)) {
-        hit.version = list.version.clone(); // decided while this one is in force
-        hit.entry_id = list.people.iter().position(|p| Some(person(p)) == hit.matched).map(|i| list.ids[i]);
+    let about = |p: &Listed| hit.matched.as_ref().is_some_and(|m| is(m, p));
+    if let Some((list, at)) = list.as_ref().and_then(|l| Some((l, l.people.iter().position(about)?))) {
+        (hit.version, hit.entry_id) = (list.version.clone(), Some(list.ids[at])); // decided while this one is in force
     }
     hit.data.cleared = hit.cleared();
     sqlx::query("UPDATE screening_hits SET status = $2, data = $3, list_version = $4, entry_id = $5 WHERE id = $1")

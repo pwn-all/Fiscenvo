@@ -1160,7 +1160,12 @@ async fn a_summary_invoice_of_an_earlier_return_is_re_issued() {
         (&draft["transaction_flags"], &draft["supply_date"], &draft["supply_dropped"], &draft["period_end"]),
         (&json!("00000000"), &Value::Null, &json!(last), &json!(last))
     );
-    b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    let copy = b.ok("POST", &format!("{base}/invoices/{}/issue", draft["id"].as_str().unwrap()), None).await;
+    assert_eq!(
+        (&copy["supply_date"], &copy["supply_dropped"]),
+        (&Value::Null, &json!(last)),
+        "stated, not counted there"
+    );
     for day in [&last, &ahead(0)] {
         assert_eq!(balance(&mut b, &base, day, "4000").await, dec("-1000"), "{day}");
         assert_eq!(balance(&mut b, &base, day, "2100").await, dec("-50"), "{day}");

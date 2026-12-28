@@ -1549,6 +1549,48 @@ async fn freight_follows_the_serial_that_came_back() {
     assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("140"), d("100")));
 }
 
+/// One scanner of a model sold on each of two invoices, the first of them corrected on paper: what comes back on a credit note
+/// of the copy is the one sold there, not the other customer's.
+#[tokio::test]
+async fn a_serial_comes_back_on_the_invoice_that_sold_it() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "serialown").await;
+    let cust = customer(&mut ceo, &base).await;
+    let main = main_location(&mut ceo, &base).await;
+    let body = json!({ "name": "Scanner", "item_type": "G", "unit_code": "H87", "price": "50", "hs_code": "847190",
+                       "track_stock": true, "tracking": "serial" });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(body)).await["id"].as_str().unwrap().to_string();
+    let serial = |s: &str| json!([{ "lot": s, "quantity": "1" }]);
+    let invoices = format!("{base}/invoices");
+    let mut sold = Vec::new();
+    for s in ["S1", "S2"] {
+        let receipt = json!({ "kind": "receipt", "date": from_today(-20), "quantity": "1", "unit_cost": "100", "location_id": main,
+                              "lots": serial(s) });
+        ceo.ok("POST", &format!("{base}/items/{item}/movements"), Some(receipt)).await;
+        let sale = draft(&mut ceo, &base, &cust, &from_today(-10), &main, (&item, "1", serial(s))).await;
+        ceo.ok("POST", &format!("{invoices}/{sale}/issue"), None).await;
+        sold.push(sale);
+    }
+    let copy = ceo.ok("POST", &format!("{invoices}/{}/reissue", sold[0]), Some(json!({}))).await["draft"].clone();
+    let copy = copy["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{invoices}/{copy}/issue"), None).await;
+    let mut note = ceo.ok("POST", &format!("{invoices}/{copy}/credit-note"), None).await;
+    let path = format!("{invoices}/{}", note["id"].as_str().unwrap());
+    note["credit_note"]["reason_code"] = json!("DL8.61.1.D");
+    note["lines"][0]["lots"] = serial("S2");
+    let note = ceo.ok("PUT", &path, Some(note)).await;
+    let (status, err) = ceo.call("POST", &format!("{path}/issue"), None).await;
+    let found = (status, err["fields"]["lines.0.lots.0.lot"].as_str());
+    assert_eq!(found, (StatusCode::UNPROCESSABLE_ENTITY, Some("not_sold")), "{err}");
+    let mut own = note;
+    own["lines"][0]["lots"] = serial("S1");
+    ceo.ok("PUT", &path, Some(own)).await;
+    ceo.ok("POST", &format!("{path}/issue"), None).await;
+    returned(&mut ceo, &base, &sold[1], &from_today(0), "1", serial("S2")).await;
+    let item = ceo.ok("GET", &format!("{base}/items/{item}"), None).await;
+    assert_eq!(num(&item["stock"]["on_hand"]), d("2"));
+}
+
 /// 1.01 of freight for two units: 0.51 and 0.50, whoever holds them, and a credit note of the next month changes nothing.
 #[tokio::test]
 async fn an_odd_fils_is_shared_once() {

@@ -560,7 +560,7 @@ area; review needs the record's area (writes: accountant). API tokens need the `
 | GET | `/aml/cases/:id/goaml.xml`, `/aml/cases/:id/pack` | – | the data pack (XML or CSV) |
 | GET | `/screening/lists` | – | `{enabled, version, loaded, complete, loaded_at, id}`: `loaded: false` with `enabled: true` in a company restored without its list, `complete: false` for a list to load again |
 | POST | `/screening/lists` | `{version, filename, file: dataUrl}` | `201 {version, entries}` (`422 file: empty`). `409 key_rotated` when the company key was rotated while contacts were screened: the next visit finishes it |
-| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, alias, alias_low, list_version, status, deadline, reason, revision, cleared: [{listed_name, reason}]}]` |
+| GET | `/screening/hits` | – | `[{id, kind, contact_id, name, listed_name, listed_born, alias, alias_low, list_version, status, deadline, reason, revision, cleared: [{listed_name, reason}]}]` |
 | PUT | `/screening/hits/:id` | `{decision: "false_positive"\|"confirmed"\|"potential", reason, revision}` | `{id, status}`: `potential` after a false positive when the contact is like somebody else listed too. `409 screening_changed` when the match is not the one of `revision` any more |
 | GET/PUT | `/uaepass/settings`; public POST `/api/file-links/:id/uaepass` | see [FILES.md](FILES.md#api) | |
 

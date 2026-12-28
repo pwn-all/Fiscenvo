@@ -174,8 +174,8 @@ pub(super) fn instalments<'a>(
 
 /// The deductions of a line made again, and what its loans were offered at. `due`: its instalments of now; `was`: the line
 /// before. An instalment left as it was offered then is the one of now, and a loan not offered then is added; one changed
-/// or taken out by hand stays so, as do the other deductions. What such a loan was offered at is kept while it is not due
-/// (another draft has its rest), or it would come back as a new one once it is due again.
+/// or taken out by hand stays so, as do the other deductions. What such a loan was offered at is kept: it can be due at
+/// another amount, or not at all, while another draft has its rest, and would pass for untouched later.
 fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> (Vec<Deduction>, Vec<Deduction>) {
     let of = |items: &[Deduction], loan: Option<Uuid>| -> Vec<Deduction> {
         items.iter().filter(|d| d.loan_id.is_some() && d.loan_id == loan).cloned().collect()
@@ -197,8 +197,9 @@ fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> (Vec<Deduction>, Vec<
     }
     let rest = was.deduction_items.iter().filter(|d| !left_half_pay(d) && !untouched(d.loan_id));
     out.extend(rest.filter(|d| of(&due, d.loan_id).is_empty()).cloned());
-    let kept = was.offered.iter().filter(|d| !untouched(d.loan_id) && of(&due, d.loan_id).is_empty());
-    let offered = due.iter().chain(kept).cloned().collect();
+    let changed = |loan: Option<Uuid>| !of(&was.offered, loan).is_empty() && !untouched(loan);
+    let kept = was.offered.iter().filter(|d| changed(d.loan_id));
+    let offered = due.iter().filter(|d| !changed(d.loan_id)).chain(kept).cloned().collect();
     (out, offered)
 }
 
@@ -414,7 +415,8 @@ mod tests {
         let due = of(&[(1, 500), (2, 1000), (3, 1000), (5, 200)]);
         let (made, offered) = typed_deductions(due.clone(), &was);
         assert_eq!(made, [of(&[(1, 500), (2, 700), (5, 200), (6, 300)]), vec![other]].concat());
-        assert_eq!(offered, [due, of(&[(6, 1000)])].concat(), "the sixth was changed, the fourth left as offered");
+        let kept = of(&[(1, 500), (5, 200), (2, 1000), (3, 1000), (6, 1000)]);
+        assert_eq!(offered, kept, "what was changed keeps its offer; the fourth was left as offered");
         (was.offered, was.deduction_items) = (Vec::new(), of(&[(1, 1000)]));
         assert_eq!(typed_deductions(of(&[(1, 500), (5, 200)]), &was).0, of(&[(1, 1000), (5, 200)]));
     }
@@ -436,6 +438,12 @@ mod tests {
         }
         l.deduction_items = vec![loan(1000)];
         assert_eq!(typed_deductions(vec![loan(500)], &l).0, [loan(500)]);
+        // Reduced to 500 by hand: 500 while another draft leaves that much of the loan, and when 1,000 is due again.
+        l.deduction_items = vec![loan(500)];
+        for due in [500, 1000] {
+            (l.deduction_items, l.offered) = typed_deductions(vec![loan(due)], &l);
+            assert_eq!((&l.deduction_items, &l.offered), (&vec![loan(500)], &vec![loan(1000)]));
+        }
     }
 
     /// Two unpaid days a settlement had left to the run and one typed beside them: with the settlement there are three

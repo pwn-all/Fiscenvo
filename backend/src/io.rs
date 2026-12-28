@@ -191,7 +191,12 @@ impl Settled {
     fn of(e: &expenses::StoredExpense) -> Self {
         let d = &e.data;
         if !e.is_bill() {
-            let (paid, on, method) = (d.gross(), d.paid_date(), d.payment_method.clone());
+            // One an employee paid has a day only once the company paid it back.
+            let on = match d.payment_method.as_deref() {
+                Some("employee") => d.paid_at.as_deref().and_then(v::parse_date),
+                _ => d.paid_date(),
+            };
+            let (paid, method) = (d.gross(), d.payment_method.clone());
             return Self { paid, on, rate: None, method, applied: Decimal::ZERO };
         }
         let mut out = Self { paid: Decimal::ZERO, on: None, rate: None, method: None, applied: Decimal::ZERO };
@@ -256,6 +261,7 @@ async fn export_csv(
                         "rc_declarations",
                         "legal_name_ar",
                         "foreign_tax_id",
+                        "tin",
                     ],
                     &extra,
                 ),
@@ -291,6 +297,7 @@ async fn export_csv(
                             json!(declarations.join("; ")),
                             json!(d.legal_name_ar),
                             json!(d.foreign_tax_id),
+                            json!(d.tin),
                         ],
                         more,
                     ]
@@ -391,6 +398,8 @@ async fn export_csv(
                         "received_on",
                         "vat_date",
                         "attribution",
+                        "intended_payment_method",
+                        "paid_in_cash",
                     ],
                     &extra,
                 ),
@@ -441,6 +450,8 @@ async fn export_csv(
                             json!(d.received_on),
                             json!(d.vat_date),
                             json!(d.attribution),
+                            json!(d.intended_payment_method),
+                            json!(d.paid_in_cash.then_some(true)),
                         ],
                         more,
                     ]
@@ -849,8 +860,8 @@ fn amount_in(row: &Value, key: &str) -> AppResult<Option<Decimal>> {
 }
 
 /// What a purchase file says was paid, against what the purchase comes to: all its lines together, with the VAT the file left
-/// out. `paid` is the money, or `open` what is still owed of the total; `owed` is what a person said of a purchase that
-/// says neither. One not paid in full is a bill, due on its own date when the file names no other day; its payment is
+/// out. `paid` is the money, or `open` what is still owed of the total after `applied`; `owed` is what a person said of a
+/// purchase that says neither. One not paid in full is a bill, due on its own date when the file names no other day; its payment is
 /// of `paid_at`, at `paid_rate`, by `payment_method`.
 fn paid_in_file(row: &Value, d: &mut ExpenseData) -> AppResult<()> {
     let (paid, open, rate) = (amount_in(row, "paid")?, amount_in(row, "open")?, amount_in(row, "paid_rate")?);
@@ -858,17 +869,28 @@ fn paid_in_file(row: &Value, d: &mut ExpenseData) -> AppResult<()> {
         return Ok(()); // nothing said: `due_date` and `payments` as they are
     }
     let mut whole = d.clone();
+    // How a bill was paid is its payment's (below), not the bill's.
+    whole.payment_method.take_if(|_| whole.due_date.is_some());
     whole.normalize();
     whole.validate()?;
     let gross = whole.gross();
+    let applied = amount_in(row, "applied")?.unwrap_or_default();
     let paid = match (paid, open) {
-        (None, Some(open)) => Some(gross.checked_sub(open).ok_or_else(|| AppError::field("open", "out_of_range"))?),
+        (None, Some(open)) => {
+            let left = gross.checked_sub(open).and_then(|x| x.checked_sub(applied));
+            Some(left.ok_or_else(|| AppError::field("open", "out_of_range"))?)
+        }
         (paid, _) => paid,
     };
     let rate = rate.filter(|_| whole.currency != "AED");
     // Paid when bought, a purchase has no other rate than its own.
     let at_once = paid.map_or(row["owed"] != true, |p| p == gross && rate.is_none_or(|r| r == whole.fx()));
-    if d.due_date.is_none() && !at_once && d.category != "supplier_advance" {
+    let said = if row["paid"].is_null() { "open" } else { "paid" };
+    if d.due_date.is_none() && !at_once {
+        // An advance is the money given: one paid in part is another amount.
+        if d.category == "supplier_advance" {
+            return Err(AppError::field(said, "out_of_range"));
+        }
         d.due_date = Some(d.date.clone());
     }
     if d.due_date.is_none() {
@@ -881,7 +903,7 @@ fn paid_in_file(row: &Value, d: &mut ExpenseData) -> AppResult<()> {
         return Err(AppError::field("payment_method", "invalid"));
     }
     if amount < Decimal::ZERO || amount > gross {
-        return Err(AppError::field(if row["paid"].is_null() { "open" } else { "paid" }, "out_of_range"));
+        return Err(AppError::field(said, "out_of_range"));
     }
     let date = day.unwrap_or_else(|| d.date.clone());
     d.payments = Some(vec![expenses::BillPayment { date, amount, rate, method, ..Default::default() }]);
@@ -1298,6 +1320,7 @@ async fn purchase_import(
 /// The exchange rate of a foreign-currency row (Decree-Law Art. 69), as for a purchase typed in: the file's, else the
 /// Central Bank's for its date of supply, which is returned to be shown; `published` keeps what was looked up. A row
 /// never says itself where its rate came from.
+#[allow(clippy::type_complexity)]
 async fn row_rate(
     st: &AppState,
     ctx: &CompanyCtx,

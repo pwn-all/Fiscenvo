@@ -1086,8 +1086,9 @@ pub struct InvoiceDoc {
     /// and nothing left again (`moves_goods`), and the copy releases no excise goods a second time (`excise::invoice_kind`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatched_by: Option<Uuid>,
-    /// On that draft: the date of supply of the invoice it replaces, left off because its VAT return is approved or filed or
-    /// the books are closed over it.
+    /// On such a copy without a date of supply of its own: the day of the invoice it replaces, whose VAT return is an earlier
+    /// one, approved or filed, or the books are closed over it. The copy counts on its own date, and its PDF and XML state
+    /// the day of supply (Executive Regulation Art. 59(1)(f)).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supply_dropped: Option<String>,
     /// A deemed supply booked as its VAT only (docs/LEDGER.md "Deemed supplies"): no revenue and nothing to collect.
@@ -1252,10 +1253,15 @@ pub fn goods_export(s: &Stored) -> bool {
         && i.lines.iter().any(|l| l.tax_category == "Z" && l.item_type != "S")
 }
 
+/// The day `s` was supplied on: its tax date, or for a copy that counts on its own date the day of the invoice it replaces.
+pub(crate) fn supplied_on(s: &Stored) -> Option<Date> {
+    s.doc.supply_dropped.as_deref().and_then(v::parse_date).or_else(|| crate::filings::tax_date(s))
+}
+
 /// The last day an export may leave: 90 days after its date of supply, or the extension the FTA allowed (Art. 30(1),
 /// (7)). Supplied on 10 January 2027, by 10 April.
 pub fn export_deadline(s: &Stored) -> Option<Date> {
-    let by = crate::filings::tax_date(s)? + Duration::days(90);
+    let by = supplied_on(s)? + Duration::days(90);
     let extended = s.doc.export_evidence.as_ref().and_then(|e| e.extension_until.as_deref()).and_then(v::parse_date);
     Some(extended.map_or(by, |x| x.max(by)))
 }
@@ -3664,7 +3670,9 @@ async fn ready(
     }
     pint_ae::check_issue(&s.doc, live)?;
     s.doc.before_einvoicing = !live && pint_ae::check(&s.doc).is_err();
-    s.doc.supply_dropped = None;
+    if s.doc.input.supply_date.is_some() {
+        s.doc.supply_dropped = None;
+    }
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -3733,7 +3741,7 @@ async fn ready(
         s.doc.input.location_id = Some(crate::inventory::location_for(st, ctx, s.doc.input.location_id).await?);
         // The same goods billed again on a copy: they came back, if at all, with the credit note, so they are there from
         // its day on.
-        let paper = crate::lots::on_paper(st, ctx, &mut tx, &s).await?;
+        let paper = crate::lots::on_paper(st, ctx, &mut tx, &mut s).await?;
         if let Some((note, sent)) = &paper {
             s.doc.dispatched_by = Some(*sent);
             s.doc.input.stock_release_date =

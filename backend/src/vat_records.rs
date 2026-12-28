@@ -51,7 +51,7 @@ pub(crate) fn writable(s: &Stored) -> AppResult<()> {
 /// The day after which a supply's unpaid consideration may be written off for VAT: six months after its date of
 /// supply (Art. 64(1)(c), "more than 6 months"; supplied on 15 January, the relief starts on 16 July).
 pub fn relief_from(s: &Stored) -> Option<Date> {
-    crate::sales::add_months(crate::filings::tax_date(s)?, 6)
+    crate::sales::add_months(invoices::supplied_on(s)?, 6)
 }
 
 /// The amount `asked` (default: all that is still owed, `open`): more than nothing and at most what is due
@@ -450,7 +450,13 @@ async fn export_evidence(
     for (field, value) in [("exported_on", &req.exported_on), ("extension_until", &req.extension_until)] {
         e.opt(field, value, |d| v::parse_date(d).is_some(), "invalid_date");
     }
-    let supplied = crate::filings::tax_date(&s);
+    // Goods a copy bills again left with the first invoice, whose release the evidence is about as well.
+    let mut first = match s.doc.dispatched_by {
+        Some(sent) => Some(invoices::load(&st, &ctx, sent).await?),
+        None => None,
+    };
+    let sent = first.as_ref().unwrap_or(&s);
+    let supplied = invoices::supplied_on(&s).min(invoices::supplied_on(sent));
     if req.exported_on.as_deref().and_then(v::parse_date).zip(supplied).is_some_and(|(x, s)| x < s) {
         e.add("exported_on", "out_of_range");
     }
@@ -477,14 +483,14 @@ async fn export_evidence(
     }
     // The excise deduction follows the evidence while the release day's excise period and books are
     // open; after, a deduction already counted stays, and one completed late is claimed in a later return's box 7.
-    let deducted = s.doc.export_evidence.as_ref().is_some_and(|b| b.excise_deducted);
+    let deducted = sent.doc.export_evidence.as_ref().is_some_and(|b| b.excise_deducted);
     req.excise_deducted = req.complete();
     // Changing the proof from physical export to suspension can remove an Art. 16 deduction
     // even if both sets of documents suffice for the VAT zero rate.
-    let was_suspended = s.doc.export_evidence.as_ref().is_some_and(|e| e.suspension);
+    let was_suspended = sent.doc.export_evidence.as_ref().is_some_and(|e| e.suspension);
     if req.excise_deducted != deducted || (deducted && req.suspension != was_suspended) {
-        let items: Vec<Uuid> = s.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
-        let released = v::parse_date(invoices::stock_day(&s)).unwrap_or_else(invoices::today);
+        let items: Vec<Uuid> = sent.doc.input.lines.iter().filter_map(|l| l.item_id).collect();
+        let released = v::parse_date(invoices::stock_day(sent)).unwrap_or_else(invoices::today);
         let mut open = crate::excise::ensure_open(&st, &ctx, released, &items).await;
         if open.is_ok() && !items.is_empty() {
             open = crate::filings::ensure_unlocked(&st.db, ctx.id, released).await;
@@ -495,9 +501,13 @@ async fn export_evidence(
             Err(_) => req.excise_deducted = false,
         }
     }
+    if let Some(first) = &mut first {
+        first.doc.export_evidence = Some(req.clone());
+    }
     s.doc.export_evidence = Some(req);
     let details = json!({ "invoice_id": id });
-    invoices::save_with(&st, &ctx, &mut [&mut s], "invoice.export_evidence_updated", details).await?;
+    let mut docs: Vec<&mut Stored> = std::iter::once(&mut s).chain(&mut first).collect();
+    invoices::save_with(&st, &ctx, &mut docs, "invoice.export_evidence_updated", details).await?;
     Ok(Json(s.to_json(None)))
 }
 
@@ -509,7 +519,7 @@ pub(crate) fn exports_due(all: &[Stored], today: Date) -> Option<(usize, Date, b
         .iter()
         .filter(|s| invoices::goods_export(s) && !charged.contains(&s.id) && !invoices::export_evidenced(s))
         .filter_map(|s| {
-            let day = (today - crate::filings::tax_date(s)?).whole_days();
+            let day = (today - invoices::supplied_on(s)?).whole_days();
             (day >= 60).then(|| (invoices::export_deadline(s), day >= 80))
         })
         .filter_map(|(deadline, late)| Some((deadline?, late)))

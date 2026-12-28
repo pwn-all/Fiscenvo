@@ -564,12 +564,13 @@ fn goods(s: &invoices::Stored, catalogue: &[Item]) -> BTreeMap<(Uuid, Option<Str
 
 /// "Credit and re-issue" with the same goods is a correction on paper: for the copy `s` of a re-issued invoice, being
 /// issued, that bills the items, units, batches and serial numbers its credit note takes back, at the same location, that
-/// credit note and the invoice whose dispatch stands. `None`: other goods, which come back and leave again.
+/// credit note and the invoice whose dispatch stands. `None`: other goods, which come back and leave again. The copy then
+/// names the goods as they went out ([`take_over`]).
 pub(crate) async fn on_paper(
     st: &AppState,
     ctx: &CompanyCtx,
     conn: &mut sqlx::PgConnection,
-    s: &invoices::Stored,
+    s: &mut invoices::Stored,
 ) -> AppResult<Option<(invoices::Stored, Uuid)>> {
     let Some(old) = s.doc.replaces.filter(|_| s.kind == "invoice" && s.doc.input.debit_note.is_none()) else {
         return Ok(None);
@@ -585,15 +586,88 @@ pub(crate) async fn on_paper(
         .filter(|n| n.issued() && n.kind == "credit_note" && invoices::credits::references(n) == [old])
         .max_by_key(crate::orders::issued_in_order);
     let catalogue = items::load_items(st, ctx).await?;
-    Ok(note.filter(|n| same_goods(n, s, &catalogue)).map(|n| (n, sent)))
+    let Some(note) = note.filter(|n| same_goods(n, s, &catalogue)) else { return Ok(None) };
+    take_over(s, &note, &catalogue);
+    Ok(Some((note, sent)))
 }
 
+/// A batch or serial number the copy names is one the credit note took back; units it names none for are any of the others.
 fn same_goods(note: &invoices::Stored, copy: &invoices::Stored, catalogue: &[Item]) -> bool {
-    let back = goods(note, catalogue);
+    let (back, again) = (goods(note, catalogue), goods(copy, catalogue));
+    let units = |of: &BTreeMap<(Uuid, Option<String>), Decimal>| {
+        let mut out = BTreeMap::<Uuid, Decimal>::new();
+        of.iter().for_each(|((item, _), q)| *out.entry(*item).or_default() += q);
+        out
+    };
     crate::excise::moves_goods(note)
         && !back.is_empty()
         && note.doc.input.location_id == copy.doc.input.location_id
-        && back == goods(copy, catalogue)
+        && units(&back) == units(&again)
+        && again.iter().all(|(k, q)| k.1.is_none() || back.get(k).is_some_and(|had| q <= had))
+}
+
+/// Lines of the copy `s` without a batch or serial number get those its credit note took back, and a kit the components it
+/// was sold with, whatever its recipe is now.
+fn take_over(s: &mut invoices::Stored, note: &invoices::Stored, catalogue: &[Item]) {
+    let mut left = goods(note, catalogue);
+    let mut kits: Vec<SoldKit> = SoldKit::of(note).collect();
+    for l in &s.doc.input.lines {
+        for x in l.lots.iter().filter(|x| x.lot.is_some()) {
+            let Some(q) = l.item_id.and_then(|item| left.get_mut(&(item, x.lot.clone()))) else { continue };
+            *q -= x.quantity;
+        }
+    }
+    for l in s.doc.input.lines.iter_mut() {
+        let Some(item) = l.item_id else { continue };
+        if kits.iter().any(|k| k.item == item) {
+            let mut parts = Vec::new();
+            take_kits(&mut kits, &[note.id], item, None, l.quantity, None, &mut parts);
+            l.freeze_kits(parts);
+        } else if l.lots.is_empty() {
+            let mut open = l.quantity;
+            for ((_, lot), q) in left.iter_mut().filter(|((i, lot), _)| *i == item && lot.is_some()) {
+                let quantity = open.min(*q);
+                if quantity > Decimal::ZERO {
+                    l.lots.push(LotLine { lot: lot.clone(), bin: None, quantity, expiry: None });
+                    (open, *q) = (open - quantity, *q - quantity);
+                }
+            }
+        }
+    }
+}
+
+/// The serial numbers the invoices `ids` sent and no credit note took back yet, by item, of `items`; an item one of them sold
+/// without its numbers is left out.
+async fn serials_left(
+    conn: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+    items: &BTreeSet<Uuid>,
+) -> AppResult<BTreeMap<Uuid, BTreeSet<String>>> {
+    let mut docs = invoices::load_kinds(conn, ctx, false).await?;
+    docs.retain(|d| d.issued());
+    let sent = invoices::dispatches(&docs);
+    let mut left = BTreeMap::<Uuid, BTreeSet<String>>::new();
+    let mut unnamed = BTreeSet::new();
+    for (d, l) in docs.iter().flat_map(|d| d.doc.input.lines.iter().map(move |l| (d, l))) {
+        let Some(item) = l.item_id.filter(|i| items.contains(i) && ids.contains(&d.id)) else { continue };
+        let named = l.lots.iter().filter_map(|x| x.lot.clone());
+        if Decimal::from(named.clone().count()) < l.quantity {
+            unnamed.insert(item);
+        }
+        left.entry(item).or_default().extend(named);
+    }
+    let of = |n: &invoices::Stored| {
+        invoices::credits::references(n).iter().any(|id| ids.contains(sent.get(id).unwrap_or(id)))
+    };
+    for n in docs.iter().filter(|n| n.kind == "credit_note" && crate::excise::moves_goods(n) && of(n)) {
+        for l in &n.doc.input.lines {
+            let Some(out) = l.item_id.and_then(|item| left.get_mut(&item)) else { continue };
+            l.lots.iter().filter_map(|x| x.lot.as_ref()).for_each(|lot| _ = out.remove(lot));
+        }
+    }
+    left.retain(|item, _| !unnamed.contains(item));
+    Ok(left)
 }
 
 /// The lots of an invoice or credit note being issued (`invoices::issue_in_series`): a sale takes its units
@@ -619,6 +693,24 @@ pub async fn resolve_invoice(
             originals.push(id);
         }
     }
+    // A serial number comes back from whom it was sold to. One brought in while the network was away stays as scanned.
+    let serial = |id: &Uuid| catalogue.iter().any(|i| i.id == *id && i.data.tracking == "serial");
+    let numbered = |l: &&invoices::Line| l.lots.iter().any(|x| x.lot.is_some());
+    let named: BTreeSet<Uuid> =
+        s.doc.input.lines.iter().filter(numbered).filter_map(|l| l.item_id).filter(serial).collect();
+    if !named.is_empty() && !originals.is_empty() && !s.doc.offline {
+        let left = serials_left(conn, ctx, &originals, &named).await?;
+        let mut e = v::Errors::default();
+        for (i, l) in s.doc.input.lines.iter().enumerate() {
+            let Some(out) = l.item_id.and_then(|item| left.get(&item)) else { continue };
+            for (k, x) in l.lots.iter().enumerate() {
+                if x.lot.as_ref().is_some_and(|number| !out.contains(number)) {
+                    e.add(format!("lines.{i}.lots.{k}.lot"), "not_sold");
+                }
+            }
+        }
+        e.finish()?;
+    }
     let mut sold = kits_left(conn, ctx, &originals).await?;
     // Delivered goods an invoice bills left with their delivery note, which froze their lots and components
     // (`orders::check_invoice`): the invoice moves nothing.
@@ -636,7 +728,10 @@ pub async fn resolve_invoice(
             }
             l.freeze_kits(parts);
         } else if let Some(kit) = catalogue.iter().find(|i| i.id == item && i.data.is_kit()) {
-            l.components.clone_from(&kit.data.components);
+            // A copy of a re-issued invoice has those of the first sale already (`take_over`).
+            if l.kit_units().all(|(_, components)| components.is_empty()) {
+                l.components.clone_from(&kit.data.components);
+            }
         } else {
             continue;
         }
@@ -1180,6 +1275,14 @@ mod tests {
         let note = serials("S1", "S2", "credit_note");
         assert!(same_goods(&note, &serials("S2", "S1", "invoice"), &catalogue));
         assert!(!same_goods(&note, &serials("S1", "S3", "invoice"), &catalogue));
+        // Typed anew without their numbers, on one line or beside one that names its own: the two that went out.
+        for lamps in [serde_json::json!([["2", null]]), serde_json::json!([["1", null], ["1", "S2"]])] {
+            let mut copy = doc("invoice", lamps, "1");
+            assert!(same_goods(&note, &copy, &catalogue));
+            take_over(&mut copy, &note, &catalogue);
+            assert_eq!(goods(&copy, &catalogue), goods(&note, &catalogue));
+        }
+        assert!(!same_goods(&note, &doc("invoice", serde_json::json!([["3", null]]), "1"), &catalogue));
         let mut price = serials("S1", "S2", "credit_note");
         price.doc.moves_goods = Some(false);
         assert!(!same_goods(&price, &serials("S1", "S2", "invoice"), &catalogue), "nothing came back with it");

@@ -151,7 +151,7 @@
 			{#if !isQuote && invoice.type_code}<dt>{@render L('view.type_code')}</dt><dd class="mono">{invoice.type_code}</dd>{/if}
 			<dt>{@render L('ed.currency')}</dt><dd class="mono">{invoice.currency}</dd>
 			{#if invoice.due_date}<dt>{@render L(isOrder ? 'p.deliver_by' : isQuote ? 'p.valid_until' : 'p.due_date')}</dt><dd>{day(invoice.due_date)}</dd>{/if}
-			{#if invoice.supply_date}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date)}</dd>{/if}
+			{#if invoice.supply_date || invoice.supply_dropped}<dt>{@render L('p.supply_date')}</dt><dd>{day(invoice.supply_date || invoice.supply_dropped!)}</dd>{/if}
 			{#if invoice.purchase_order}<dt>{@render L('p.po')}</dt><dd class="mono">{invoice.purchase_order}</dd>{/if}
 			{#if invoice.delivery?.date}<dt>{@render L('p.delivered')}</dt><dd>{day(invoice.delivery.date)}</dd>{/if}
 			{#if beneficiary}<dt>{@render L('p.beneficiary')}</dt><dd>{[beneficiary.name, beneficiary.id].filter(Boolean).join(' · ')}</dd>{/if}

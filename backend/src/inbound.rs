@@ -1900,14 +1900,15 @@ async fn fetch_held(st: &AppState, ctx: &CompanyCtx, settings: &crate::company::
             .fetch_optional(&mut *tx)
             .await?;
             received = received.into_iter().chain(notice.as_ref().map(|n| n.1)).min();
-            // Another document was uploaded as this one: that one came on the day it was uploaded.
+            // Another document was uploaded as this one: that one came on the day it was uploaded, unless the provider
+            // gave it meanwhile with a day of its own.
             if let Some((id, _, was)) = notice
                 && let Some(by) = open_doc::<InboundDoc>(&ctx.dek, "inbound_invoices", id, &was)?.uploaded
                 && seen.get(&identity) != Some(&by)
             {
                 sqlx::query(
                     "UPDATE inbound_invoices SET received_at = updated_at WHERE id = $1 AND company_id = $2 \
-                     AND status = 'ready'",
+                     AND status = 'ready' AND asp_ref IS NULL",
                 )
                 .bind(by)
                 .bind(ctx.id)

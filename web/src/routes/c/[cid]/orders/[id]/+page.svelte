@@ -90,7 +90,7 @@
 			});
 			if (!ok) return;
 		}
-		const body = { status, delete_drafts: drafts.length ? true : undefined, updated_at };
+		const body = { status, delete_drafts: drafts.length ? true : undefined, drafts: status === 'cancelled' ? drafts.map((d) => d.id) : undefined, updated_at };
 		const o = await run(status, () => overCredit((reason) => post<Order>(`${base}/status`, { ...body, credit_override_reason: reason }), isAdmin(), creditPrompt()));
 		if (o) {
 			order = o;
