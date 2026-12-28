@@ -14,15 +14,12 @@
 	let order = $state<Order | null>(null);
 	let error = $state('');
 
+	async function load() {
+		order = await get<Order>(`/api/companies/${cid}/sales-orders/${id}`);
+	}
 	$effect(() => {
-		const path = `/api/companies/${cid}/sales-orders/${id}`;
-		untrack(async () => {
-			try {
-				order = await get<Order>(path);
-			} catch (e) {
-				error = errorText(e);
-			}
-		});
+		void [cid, id];
+		untrack(() => load().catch((e) => (error = errorText(e))));
 	});
 
 	// The server allows edits while draft, or confirmed with nothing delivered or invoiced yet.
@@ -34,7 +31,7 @@
 		// A confirmed order raised past the customer's credit limit or hold: an owner or admin may go ahead with a reason.
 		const prompt = { title: t('rcv.override_title'), reason: t('rcv.override_reason'), confirm: t('common.confirm') };
 		const path = `/api/companies/${cid}/sales-orders/${id}`;
-		if (!(await overCredit((reason) => put<Order>(path, { ...input, credit_override_reason: reason }), isAdmin(), prompt))) return undefined;
+		if (!(await overCredit((reason) => put<Order>(path, { ...input, updated_at: order?.updated_at, credit_override_reason: reason }), isAdmin(), prompt))) return undefined;
 		toast(t('so.saved'));
 		return `/c/${cid}/orders/${id}`;
 	}
@@ -56,6 +53,6 @@
 	{:else if !editable}
 		<div class="alert warn">{t('so.locked')}</div>
 	{:else}
-		<InvoiceEditor {cid} invoice={order as unknown as Invoice} mode="order" onsave={save} />
+		{#key order.updated_at}<InvoiceEditor {cid} invoice={order as unknown as Invoice} mode="order" onsave={save} onreload={load} />{/key}
 	{/if}
 </div>

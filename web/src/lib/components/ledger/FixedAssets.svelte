@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { decimalInput, sumAmounts } from '#lib/calc.ts';
 	import { downloadBlob, getBlob, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { isAdmin, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
@@ -157,12 +158,14 @@
 		};
 		try {
 			if (editing && correcting) await post(`${base}/${editing.id}/reverse`, { replacement: body });
-			else if (editing) await put(`${base}/${editing.id}`, body);
+			else if (editing) await put(`${base}/${editing.id}`, { ...body, updated_at: editing.updated_at });
 			else await post(base, body);
 			open = false;
 			toast(t('lg.asset_saved'));
 			await load();
 		} catch (err) {
+			const id = editing?.id;
+			if (id && !correcting && (await changedMeanwhile(err, async () => (await load(), edit(present(list, id)))))) return;
 			errors = fieldErrors(err);
 			toastError(err);
 		} finally {

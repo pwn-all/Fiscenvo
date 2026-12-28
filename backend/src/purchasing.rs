@@ -28,7 +28,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{self, ExpenseData, PurchaseLine, StoredExpense};
 use crate::mail::{self, Outgoing};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, invoices, items, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[
@@ -969,10 +969,11 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(input): Input<PoInput>,
+    Edit(input, seen): Edit<PoInput>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
+    v::check_seen(seen, po.updated_at)?;
     if !allowed(&po.status, "edit") {
         return Err(not_allowed(&po.status));
     }

@@ -32,7 +32,7 @@ use crate::error::{AppError, AppResult};
 use crate::expenses::{ExpenseData, StoredExpense};
 use crate::registry::Rotated;
 use crate::suppliers::Profile;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, rfc3339};
 
 pub const ROTATED: &[Rotated] = &[
@@ -1355,7 +1355,7 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id, check)): Path<(Uuid, Uuid, Uuid)>,
-    Input(d): Input<CheckData>,
+    Edit(d, seen): Edit<CheckData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let p = crate::suppliers::load(&st, &ctx, id).await?;
@@ -1366,6 +1366,7 @@ async fn update(
         (d.supplier_name, d.supplier_trn) = (old.data.supplier_name, old.data.supplier_trn);
     }
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "supplier_checks", ctx.id, check, seen).await?;
     crate::revisions::track(&mut tx, &ctx, "supplier_checks", check, &d).await?;
     // A correction may move its date: its expiry is reminded of again (`remind`).
     let (created_at, updated_at): (OffsetDateTime, OffsetDateTime) = sqlx::query_as(

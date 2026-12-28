@@ -154,7 +154,7 @@ A list a customer or register uses cannot be deleted (`409 in_use`): archive it.
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET / POST | `/price-lists` | `{ name, currency, percent?, items: [{ item_id, min_quantity, price }], valid_from?, valid_to?, archived }` | lists / `201 PriceList` |
-| GET / PUT / DELETE | `/price-lists/:id` | as POST | `PriceList` / `204` |
+| GET / PUT / DELETE | `/price-lists/:id` | as POST | `PriceList` / `204`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | GET | `/items/:id/price?customer&quantity&date` | – | `{ price, currency, list: { id, name } \| null }` |
 
 ## Valuation
@@ -336,7 +336,7 @@ there.
 | ------ | ---- | ---- | - |
 | GET | `/stock/locations` | viewer | `{ locations: Location[], default_location_id }` (this member's default), main first |
 | POST | `/stock/locations` | admin | `{ name, code?, address?, emirate?, designated_zone?, zone_customs? }` → `201 Location` |
-| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, emirate?, designated_zone?, zone_customs?, archived }`; `422 archived` for the main location; `409 excise_filed` when the designated-zone status would change after an excise return was filed |
+| PUT | `/stock/locations/:id` | admin | `{ name, code?, address?, emirate?, designated_zone?, zone_customs?, archived }`; `422 archived` for the main location; `409 excise_filed` when the designated-zone status would change after an excise return was filed. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 
 `emirate` (`AUH`, `DXB`, …; `422 emirate: invalid`) is the emirate of the establishment: invoices issued with
 the location and no `emirate` of their own take it, so their standard-rated sales go in its VAT 201 box 1a–1g
@@ -363,7 +363,7 @@ units a landed cost finds in stock.
 | Method | Path | Role | |
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity, lots?, to_bin? }], notes?, fta_reference? }` (1–200 lines, stock items, two different active locations; `fta_reference` ≤ 50: the FTA's reference of a movement in or out of a designated zone, [EXCISE.md](EXCISE.md#transfers-and-the-ftas-reference)) |
-| GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft; on a sent or received transfer only `fta_reference` can change (anything else: `409 status`) |
+| GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft; on a sent or received transfer only `fta_reference` can change (anything else: `409 status`). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/stock/transfers/:id/send` · `/receive` · `/cancel` | accountant | `{ date? }` (default today); `409 status` when not possible |
 
 ## Stock counts

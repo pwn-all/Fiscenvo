@@ -3,6 +3,7 @@
 	// signed consent, the instalments pay runs took and what is left. Without the consent nothing is deducted
 	// (Federal Decree-Law No. 33 of 2021, Art. 25(1)(a)).
 	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -22,7 +23,7 @@
 	let open = $state(false);
 	let busy = $state(false);
 	let errors = $state<Record<string, string>>({});
-	let form = $state<LoanInput & { id?: string; employee_id: string }>(blank());
+	let form = $state<LoanInput & { id?: string; updated_at?: string; employee_id: string }>(blank());
 	let consent = $state<File | null>(null);
 	let current = $state<Loan | null>(null);
 	/** The chosen consent as kept in Files: uploaded once per file and worker, however often Save is pressed. */
@@ -79,6 +80,8 @@
 			const i = list.findIndex((x) => x.id === saved.id);
 			loans = i >= 0 ? list.with(i, saved) : [...list, saved];
 		} catch (err) {
+			const { id } = form;
+			if (id && (await changedMeanwhile(err, async () => edit(await get<Loan>(`${base}/payroll/loans/${id}`))))) return;
 			errors = fieldErrors(err);
 			toastError(err);
 		} finally {

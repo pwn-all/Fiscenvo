@@ -2914,6 +2914,7 @@ mod dimensions {
             values,
             required_on: vec!["sales".into()],
             archived: false,
+            updated_at: None,
         };
         vec![dimension(1, vec![value(10), value(11)]), dimension(2, vec![value(20)])]
     }

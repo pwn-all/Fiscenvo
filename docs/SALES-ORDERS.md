@@ -311,7 +311,7 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | Method | Path | Body | Returns |
 | ------ | ---- | ---- | ------- |
 | GET / POST | `/sales-orders` | `InvoiceInput` | `OrderSummary[]` / `201 Order` |
-| GET / PUT | `/sales-orders/:id` | `InvoiceInput & { credit_override_reason? }` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh); a confirmed order raised past the credit limit: `409 credit_limit_exceeded \| credit_hold` |
+| GET / PUT | `/sales-orders/:id` | `InvoiceInput & { credit_override_reason? }` | `Order`; PUT while nothing is delivered or invoiced (a new customer: both portals refresh); a confirmed order raised past the credit limit: `409 credit_limit_exceeded \| credit_hold`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/sales-orders/:id/status` | `{ status: "confirmed" \| "draft" \| "closed" \| "cancelled", credit_override_reason?, delete_drafts?: boolean }` | `Order`; `409 open_drafts`: cancelling an order with draft invoices needs `delete_drafts: true` |
 | POST | `/sales-orders/:id/deliver` | `{ date?, location_id?, lines?: [{ line, quantity, lots? }], notes?, deliver?: boolean, custom_fields? }` | `201 Delivery` (a draft, or delivered at once) |
 | POST | `/sales-orders/:id/invoice` | – or `{ percent? } \| { lines: [{ line, percent? \| quantity? \| amount? }] }` (a progress certificate, cumulative) | `201 { invoice_id }` (draft); `409 nothing_to_invoice`; `422 …: out_of_range \| below_billed \| not_delivered \| invalid_decimal \| not_representable` |
@@ -325,7 +325,7 @@ Reading needs any role, changes need accountant or above. Every write applies to
 | GET | `/sales-orders/report?view=open\|backlog\|progress\|uninvoiced&format=csv\|xlsx\|pdf` | – | `{ view, rows, total_aed }` or a download |
 | POST | `/quotes/:id/order` | – | `{ quote, order_id }` |
 | GET / POST | `/delivery-notes?filter=to_invoice` | `NoteIn` (standalone) | `DeliverySummary[]` / `201 Delivery` |
-| GET / PUT | `/delivery-notes/:id` | `NoteIn` (drafts) | `Delivery` |
+| GET / PUT | `/delivery-notes/:id` | `NoteIn` (drafts) | `Delivery`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/delivery-notes/:id/deliver` | `{ date? }` | `Delivery`; `409 period_locked` |
 | POST | `/delivery-notes/:id/cancel` | – | `Delivery`; `409 invoiced` |
 | POST / GET | `/delivery-notes/:id/proof` | `{ received_by, received_at?, file?: data URL (PNG/JPEG/WebP ≤ 2 MB) }` | `Delivery` (once: `409 proof_recorded`) / the image |

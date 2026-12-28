@@ -31,7 +31,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::filings::CtCalendar;
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, crypto, rfc3339};
 
 /// One upload. shortcut: a file is one request body (base64 under the 8 MiB limit), like receipts and
@@ -105,6 +105,7 @@ pub struct Folder {
     pub parent_id: Option<Uuid>,
     pub data: FolderData,
     pub deleted: bool,
+    pub updated_at: OffsetDateTime,
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, Default)]
@@ -258,7 +259,7 @@ impl Tree {
 
     async fn read(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, with_deleted: bool) -> AppResult<Tree> {
         let rows = sqlx::query(
-            "SELECT f.id, f.parent_id, f.data, f.deleted_at IS NOT NULL AS deleted, c.ct_year_end_month, \
+            "SELECT f.id, f.parent_id, f.data, f.updated_at, f.deleted_at IS NOT NULL AS deleted, c.ct_year_end_month, \
                     c.ct_first_period_start, c.ct_first_period_end, c.ct_transitions \
              FROM file_folders f JOIN companies c ON c.id = f.company_id \
              WHERE f.company_id = $1 AND ($2 OR f.deleted_at IS NULL)",
@@ -272,7 +273,8 @@ impl Tree {
         for r in rows {
             let id: Uuid = r.get("id");
             let data = open_doc(&ctx.dek, "file_folders", id, r.get::<Vec<u8>, _>("data").as_slice())?;
-            map.insert(id, Folder { id, parent_id: r.get("parent_id"), data, deleted: r.get("deleted") });
+            let (parent_id, deleted, updated_at) = (r.get("parent_id"), r.get("deleted"), r.get("updated_at"));
+            map.insert(id, Folder { id, parent_id, data, deleted, updated_at });
         }
         Ok(Tree(map, calendar))
     }
@@ -1239,12 +1241,13 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut req): Input<FileIn>,
+    Edit(mut req, seen): Edit<FileIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     req.normalize()?;
     let tree = Tree::load(&st, &ctx, false).await?;
     let f = load(&st, &ctx, &tree, id, true).await?;
+    v::check_seen(seen, f.updated_at)?;
     let mut links = resolve(&st, &ctx, &req.links, &f.data.links).await?;
     let fields = crate::custom_fields::check(&st, &ctx, "file", Some(id), &mut req.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -1458,6 +1461,7 @@ fn folder_json(tree: &Tree, ctx: &CompanyCtx, f: &Folder) -> Value {
         "area": f.data.area, "members": f.data.members, "retention_years": f.data.retention_years,
         "managed_archive": f.data.managed_archive,
         "keep_years": tree.retention(Some(f.id)), "can_write": can_write(ctx, tree, Some(f.id)),
+        "updated_at": rfc3339(f.updated_at),
     })
 }
 
@@ -1570,7 +1574,7 @@ async fn update_folder(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut req): Input<FolderIn>,
+    Edit(mut req, seen): Edit<FolderIn>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -1582,6 +1586,7 @@ async fn update_folder(
         return Err(crate::access::restricted());
     }
     let old = tree.get(id).ok_or_else(AppError::not_found)?.clone();
+    v::check_seen(seen, old.updated_at)?;
     check_folder(&mut tx, &ctx, &mut req, Some(&old.data)).await?;
     if old.data.managed_archive {
         if req.name != old.data.name
@@ -2160,7 +2165,16 @@ mod tests {
 
     fn folder(id: u128, parent: Option<u128>, d: FolderData) -> (Uuid, Folder) {
         let id = Uuid::from_u128(id);
-        (id, Folder { id, parent_id: parent.map(Uuid::from_u128), data: d, deleted: false })
+        (
+            id,
+            Folder {
+                id,
+                parent_id: parent.map(Uuid::from_u128),
+                data: d,
+                deleted: false,
+                updated_at: OffsetDateTime::UNIX_EPOCH,
+            },
+        )
     }
 
     #[test]

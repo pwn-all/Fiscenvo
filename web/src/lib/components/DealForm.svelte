@@ -1,7 +1,8 @@
 <script lang="ts">
 	// Create or edit a deal; a won deal can become a quote or a draft invoice. The server repeats every check.
 	import { goto } from '$app/navigation';
-	import { del, post, put } from '#lib/api.ts';
+	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, level, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -51,8 +52,13 @@
 		};
 	};
 	const saved = initial();
-	const original = JSON.stringify(saved);
+	let original = $state(JSON.stringify(saved));
 	let d = $state(saved);
+	async function reload() {
+		deal = await get<Deal>(`/api/companies/${cid}/crm/deals/${deal!.id}`);
+		[d, error] = [initial(), ''];
+		original = JSON.stringify(d);
+	}
 	// The server makes documents from the saved deal: an unsaved change would be priced at a rate for another currency.
 	const edited = $derived(JSON.stringify(d) !== original);
 	let rate = $state('');
@@ -79,6 +85,7 @@
 		try {
 			onsaved(deal ? await put<Deal>(`/api/companies/${cid}/crm/deals/${deal.id}`, body) : await post<Deal>(`/api/companies/${cid}/crm/deals`, body));
 		} catch (err) {
+			if (deal && (await changedMeanwhile(err, reload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {
@@ -99,6 +106,7 @@
 			toast(t(kind === 'quote' ? 'crm.quote_created' : 'crm.invoice_created'));
 			await goto(kind === 'quote' ? `/c/${cid}/quotes/${res.document.id}` : `/c/${cid}/invoices/${res.document.id}/edit`);
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

@@ -3,6 +3,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
@@ -57,6 +58,7 @@
 		errors = {};
 		try {
 			pos = await put<PosState>(`/api/companies/${cid}/pos/settings`, {
+				updated_at: pos?.settings.updated_at,
 				prefix: prefix.trim(),
 				cashier_max_discount: maxDiscount.trim() || '0',
 				cashier_refunds: refunds,
@@ -67,6 +69,7 @@
 			});
 			toast(t('pos.settings_saved'));
 		} catch (err) {
+			if (await changedMeanwhile(err, () => load(cid))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {

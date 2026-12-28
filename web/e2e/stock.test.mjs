@@ -288,6 +288,27 @@ test('a price list gives partners less, by quantity and dates', async () => {
 	assert.equal(Number(await p.locator('#l0-price').inputValue()), 150);
 });
 
+test('of two people on one record the second is told, keeps what was typed and loads the present one on a click', async () => {
+	expected(/409 .*\/price-lists\//);
+	const list = await co('POST', 'price-lists', { name: 'Two people', currency: 'AED', percent: '-10' });
+	await go(p, co.at('/items/price-lists'));
+	await press(p, 'Edit', main.locator('li').filter({ hasText: 'Two people' }));
+	await fill(p, { '#pl-name': 'Two people, renamed' });
+	await co('PUT', `price-lists/${list.id}`, { name: 'Two people', currency: 'AED', percent: '-5' }); // the other one was first
+	await submit(p);
+	await sees(p, 'Changed by someone else');
+	await press(p, 'Cancel');
+	assert.equal(await p.locator('#pl-name').inputValue(), 'Two people, renamed');
+	await submit(p);
+	await press(p, 'Load the present version');
+	assert.deepEqual([await p.locator('#pl-name').inputValue(), Number(await p.locator('#pl-percent').inputValue())], ['Two people', -5]);
+	await fill(p, { '#pl-name': 'Two people, renamed' });
+	await submit(p);
+	await closed(p);
+	const saved = await co('GET', `price-lists/${list.id}`);
+	assert.deepEqual([saved.name, Number(saved.percent)], ['Two people, renamed', -5]);
+});
+
 test('batches and serials are picked when goods go out', async () => {
 	const [oil, machine] = [await item('Olive oil'), await item('Coffee machine')];
 	const order = await co('POST', 'sales-orders', doc(who.gulf, [goods(oil, '40', '4'), goods(machine, '1500', '1')]));

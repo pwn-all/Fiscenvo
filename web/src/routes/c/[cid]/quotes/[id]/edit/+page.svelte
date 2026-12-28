@@ -13,15 +13,12 @@
 	let quote = $state<Quote | null>(null);
 	let error = $state('');
 
+	async function load() {
+		quote = await get<Quote>(`/api/companies/${cid}/quotes/${id}`);
+	}
 	$effect(() => {
-		const path = `/api/companies/${cid}/quotes/${id}`;
-		untrack(async () => {
-			try {
-				quote = await get<Quote>(path);
-			} catch (e) {
-				error = errorText(e);
-			}
-		});
+		void [cid, id];
+		untrack(() => load().catch((e) => (error = errorText(e))));
 	});
 
 	async function save(input: InvoiceInput) {
@@ -48,6 +45,6 @@
 	{:else if !['draft', 'sent', 'expired'].includes(quote.status)}
 		<div class="alert warn">{t('sq.locked')}</div>
 	{:else}
-		<InvoiceEditor {cid} invoice={quote as unknown as Invoice} mode="quote" onsave={save} />
+		{#key quote.updated_at}<InvoiceEditor {cid} invoice={quote as unknown as Invoice} mode="quote" onsave={save} onreload={load} />{/key}
 	{/if}
 </div>

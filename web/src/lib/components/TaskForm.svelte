@@ -1,6 +1,8 @@
 <script lang="ts">
 	// Create or edit a follow-up task. The server repeats every check.
-	import { del, post, put } from '#lib/api.ts';
+	import { untrack } from 'svelte';
+	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -47,6 +49,11 @@
 		};
 	};
 	let d = $state(initial());
+	let version = untrack(() => task?.updated_at);
+	async function reload() {
+		task = present(await get<Task[]>(`/api/companies/${cid}/crm/tasks?scope=all&include_done=true`), task!.id);
+		[d, version, error] = [initial(), task.updated_at, ''];
+	}
 	let busy = $state(false);
 	let error = $state('');
 	let errors = $state<Record<string, string>>({});
@@ -81,8 +88,9 @@
 		error = '';
 		errors = {};
 		try {
-			onsaved(task ? await put<Task>(`/api/companies/${cid}/crm/tasks/${task.id}`, body) : await post<Task>(`/api/companies/${cid}/crm/tasks`, body));
+			onsaved(task ? await put<Task>(`/api/companies/${cid}/crm/tasks/${task.id}`, { ...body, updated_at: version }) : await post<Task>(`/api/companies/${cid}/crm/tasks`, body));
 		} catch (err) {
+			if (task && (await changedMeanwhile(err, reload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

@@ -135,6 +135,7 @@ export type FxReport = {
 export type AssetClass = { id: string; name: string; useful_life_months: number; method: string; rate: string | null; total_units: string | null; };
 export type AssetChange = { date: string; amount: string; };
 export type FixedAsset = {
+	updated_at?: string;
 	/** Tracking dimension values of its depreciation (B115). */
 	dims?: Record<string, string>;
 	class_id?: string;

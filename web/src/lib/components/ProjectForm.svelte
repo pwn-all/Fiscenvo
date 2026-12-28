@@ -1,7 +1,8 @@
 <script lang="ts">
 	// Create or edit a project. The server repeats every check.
-	import { onMount } from 'svelte';
+	import { onMount, untrack } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { app, errorText, fieldErrors } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { isDecimal } from '#lib/validators.ts';
@@ -44,6 +45,11 @@
 		};
 	};
 	let d = $state<ProjectData>(initial());
+	let version = untrack(() => project?.updated_at);
+	async function reload() {
+		project = await get<ProjectDetail>(`/api/companies/${cid}/projects/${project!.id}`);
+		[d, version, error] = [initial(), project.updated_at, ''];
+	}
 	let customers = $state<Customer[]>([]);
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
@@ -101,8 +107,9 @@
 		busy = true;
 		error = '';
 		try {
-			onsaved(project ? await put<ProjectDetail>(`/api/companies/${cid}/projects/${project.id}`, body) : await post<ProjectDetail>(`/api/companies/${cid}/projects`, body));
+			onsaved(project ? await put<ProjectDetail>(`/api/companies/${cid}/projects/${project.id}`, { ...body, updated_at: version }) : await post<ProjectDetail>(`/api/companies/${cid}/projects`, body));
 		} catch (err) {
+			if (project && (await changedMeanwhile(err, reload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

@@ -131,7 +131,7 @@ All under `/api/companies/:cid`.
 |---|---|---|---|
 | GET | `/dimensions` | any member | `Dimension[]`: `{ id, name, values: [{ id, name, archived? }], required_on?, archived? }` |
 | POST | `/dimensions` | admin | `{ name, values: [{ name }], required_on?: ["sales" \| "purchases" \| "journals" \| "bank"] }` → `201 Dimension`; `422 name: taken` (any case), `name: too_many` (four in use) |
-| PUT | `/dimensions/:id` | admin | `{ name, values: [{ id?, name, archived? }], required_on?, archived? }` (values without `id` are new; values left out are kept) → `Dimension`; `404` for another company's id |
+| PUT | `/dimensions/:id` | admin | `{ name, values: [{ id?, name, archived? }], required_on?, archived? }` (values without `id` are new; values left out are kept) → `Dimension`; `404` for another company's id. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | GET | `/ledger/reports/by-dimension?dimension&report&from&to&as_of&basis` | viewer | `{ dimension, report, from, to, basis, columns: [{ value_id, name, archived, report }], total }` |
 
 `dimension` and `value` on `/ledger/reports/profit-and-loss`, `/balance-sheet`, `/trial-balance`, `/general-ledger` and

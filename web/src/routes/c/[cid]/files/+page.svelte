@@ -5,6 +5,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, get, getBlob, post } from '#lib/api.ts';
+	import { present } from '#lib/changed.ts';
 	import { latest } from '#lib/latest.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
@@ -623,7 +624,7 @@
 </Modal>
 
 <Modal bind:open={folderOpen} title={editing ? t('fl.edit_folder') : t('fl.new_folder')}>
-	{#key editing?.id ?? 'new'}<FolderForm {cid} folder={editing} {folders} parent={here?.id ?? null} {members} onsaved={folderSaved} />{/key}
+	{#key `${editing?.id} ${editing?.updated_at}`}<FolderForm {cid} folder={editing} {folders} parent={here?.id ?? null} {members} onsaved={folderSaved} onreload={async () => (await loadFolders(), (editing = present(folders, editing!.id)))} />{/key}
 </Modal>
 
 <Modal bind:open={shareOpen} title={t('fl.share_folder')}>

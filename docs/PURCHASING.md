@@ -281,7 +281,7 @@ or folder resets the read position. Each message and its read position are saved
 | GET | `/api/companies/:cid/purchase-orders` | viewer | Summaries, newest first |
 | POST | `/api/companies/:cid/purchase-orders` | accountant | Create a draft (`PoInput`) |
 | GET | `/api/companies/:cid/purchase-orders/suppliers` | viewer | Suppliers seen on orders and purchases |
-| GET / PUT / DELETE | `/api/companies/:cid/purchase-orders/:id` | viewer / accountant | Read, edit a draft, delete a draft or cancelled order (`DELETE ?updated_at=`: `409 purchase_order_changed` when it changed since that version) |
+| GET / PUT / DELETE | `/api/companies/:cid/purchase-orders/:id` | viewer / accountant | Read, edit a draft, delete a draft or cancelled order (`DELETE ?updated_at=`: `409 purchase_order_changed` when it changed since that version). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | PUT | `/api/companies/:cid/purchase-orders/:id/supplier` | accountant | `{ supplier_id }`: which supplier profile an order in any status belongs to, when several fit it (`422 supplier_id: invalid` for one that does not); only that supplier's portal shows it. `409 order_answered` once a supplier has answered it: make a new order for another supplier. `supplier_id` in `PoInput` says the same on a draft |
 | POST | `/api/companies/:cid/purchase-orders/:id/email` | accountant | `{ to?, cc?, message? }`; draft → sent |
 | GET | `/api/companies/:cid/purchase-orders/:id/pdf` | viewer | `application/pdf` copy of the order |
@@ -518,7 +518,7 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
 | POST | `/api/companies/:cid/invoices/:id/approve`, `…/reject` | admin | `{ comment?, updated_at?, credit_override_reason? }`: a sales invoice or credit note waiting for approval: approving issues it (`409 credit_limit_exceeded \| credit_hold` without a reason, as issuing) |
 | POST | `/api/companies/:cid/ledger/journals/:id/approve`, `…/reject` | admin | A manual journal waiting for approval: approving posts it |
 | GET / POST | `/api/companies/:cid/recurring-bills` | viewer / accountant | Schedules; `{ name?, frequency, interval, start_date, end_date?, max_runs?, book, bill: ExpenseInput }` |
-| GET / PUT / DELETE | `/api/companies/:cid/recurring-bills/:id` | viewer / accountant | With `upcoming` dates and `history` (`run_date`, `document_id`, `status`: expected, pending, booked, rejected, deleted) |
+| GET / PUT / DELETE | `/api/companies/:cid/recurring-bills/:id` | viewer / accountant | With `upcoming` dates and `history` (`run_date`, `document_id`, `status`: expected, pending, booked, rejected, deleted). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/api/companies/:cid/recurring-bills/:id/pause` | accountant | `{ paused }` |
 | POST | `/api/companies/:cid/expenses/:id/confirm` | accountant | An expected bill confirmed by the supplier's invoice |
 | GET / PUT / DELETE | `/api/companies/:cid/smtp/bills-mailbox` | admin (session) | `{ host, port, username, password?, folder, senders }`; GET adds `state: { checked_at, last_result }` |

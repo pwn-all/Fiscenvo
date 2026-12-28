@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { downloadBlob, get, getBlob, logoUrl, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -152,8 +153,18 @@
 		const item = stockOf(itemId);
 		return !!item && ((item.tracking ?? 'none') !== 'none' || bins.length > 0);
 	};
+	async function reopenEdit() {
+		await load();
+		if (note?.status === 'draft') await openEdit();
+		else editOpen = false;
+	}
 	async function saveForm(body: object) {
-		note = await put<Delivery>(base, body);
+		try {
+			note = await put<Delivery>(base, { ...body, updated_at: note?.updated_at });
+		} catch (e) {
+			if (await changedMeanwhile(e, reopenEdit)) return;
+			throw e;
+		}
 		editOpen = false;
 		toast(t('dlv.saved_toast'));
 	}
@@ -165,10 +176,11 @@
 			const lines = note.lines
 				.map((l) => ({ line: l.line, quantity: (qty[l.line ?? 0] ?? '').trim(), lots: $state.snapshot(lots[l.line ?? 0] ?? []) }))
 				.filter((l) => !(Number(l.quantity) <= 0)); // what is no number is refused, not left out
-			note = await put<Delivery>(base, { date: note.date, location_id: note.location_id ?? undefined, notes: note.notes ?? undefined, lines, custom_fields: $state.snapshot(custom) });
+			note = await put<Delivery>(base, { date: note.date, location_id: note.location_id ?? undefined, notes: note.notes ?? undefined, lines, custom_fields: $state.snapshot(custom), updated_at: note.updated_at });
 			editOpen = false;
 			toast(t('dlv.saved_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, reopenEdit)) return;
 			editErrors = fieldErrors(err);
 			if (!Object.keys(editErrors).length) toastError(err);
 		} finally {
@@ -316,7 +328,7 @@
 				{#if note.status !== 'draft'}
 					<SendShare {cid} kind="delivery-note" id={note.id} number={note.number} customerEmail={note.customer?.email ?? null} />
 				{/if}
-				<CustomValues {cid} object="delivery_note" id={note.id} values={note.custom_fields} editable={canWrite()} onsaved={(v) => note && (note.custom_fields = v)} />
+				<CustomValues {cid} object="delivery_note" id={note.id} values={note.custom_fields} editable={canWrite()} onsaved={load} />
 				<LinkedFiles {cid} kind="delivery_note" id={note.id} />
 			</aside>
 		</div>
@@ -377,7 +389,7 @@
 					</div>
 				</form>
 			{:else if editOpen}
-				<DeliveryForm {cid} {note} onsave={saveForm} />
+				{#key note.updated_at}<DeliveryForm {cid} {note} onsave={saveForm} />{/key}
 			{/if}
 		</Modal>
 	{/if}

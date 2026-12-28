@@ -25,7 +25,7 @@ use crate::error::{AppError, AppResult};
 use crate::io::{self, Sheet};
 use crate::ledger::{self, AccountType, Books};
 use crate::registry::Rotated;
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, expenses, filings, invoices, payroll, pdf, projects, rfc3339};
 
 /// Rows a run or an export returns at most; the builder's preview shows fewer.
@@ -1232,8 +1232,18 @@ async fn validate(st: &AppState, def: &mut Def, ctx: &CompanyCtx) -> AppResult<(
     check(def, ctx.role, &crate::custom_fields::load(st, ctx).await?, &dims).map(|_| ())
 }
 
-async fn store(st: &AppState, ctx: &CompanyCtx, id: Uuid, def: &Def, new: bool) -> AppResult<()> {
+async fn store(
+    st: &AppState,
+    ctx: &CompanyCtx,
+    id: Uuid,
+    def: &Def,
+    new: bool,
+    seen: Option<OffsetDateTime>,
+) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
+    if !new {
+        v::hold_seen(&mut tx, "custom_reports", ctx.id, id, seen).await?;
+    }
     let data = seal_doc(&ctx.dek, "custom_reports", id, def);
     let done = if new {
         sqlx::query("INSERT INTO custom_reports (id, company_id, data) VALUES ($1, $2, $3)")
@@ -1284,7 +1294,7 @@ async fn create(State(st): State<AppState>, ctx: CompanyCtx, Input(mut def): Inp
     ctx.require(Role::Accountant)?;
     validate(&st, &mut def, &ctx).await?;
     let id = Uuid::now_v7();
-    store(&st, &ctx, id, &def, true).await?;
+    store(&st, &ctx, id, &def, true, None).await?;
     ctx.audit(&st.db, "custom_report.created", json!({ "report_id": id })).await;
     Ok((StatusCode::CREATED, Json(load(&st, &ctx, id).await?.to_json())).into_response())
 }
@@ -1301,12 +1311,12 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut def): Input<Def>,
+    Edit(mut def, seen): Edit<Def>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     load(&st, &ctx, id).await?;
     validate(&st, &mut def, &ctx).await?;
-    store(&st, &ctx, id, &def, false).await?;
+    store(&st, &ctx, id, &def, false, seen).await?;
     ctx.audit(&st.db, "custom_report.updated", json!({ "report_id": id })).await;
     Ok(Json(load(&st, &ctx, id).await?.to_json()))
 }

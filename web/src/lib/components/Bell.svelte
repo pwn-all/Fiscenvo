@@ -7,6 +7,7 @@
 	import { onMount, untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { del, get, poll, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { answerPasskeyOffer, offerPasskey } from '#lib/passkeys.ts';
 	import { showReminder, SETUP_STEPS, unfinished, type SetupStatus } from '#lib/setup.ts';
 	import { app, canWrite, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
@@ -202,6 +203,7 @@
 			toast(message);
 			refresh(false);
 		} catch (e) {
+			if (await changedMeanwhile(e, () => refresh(false))) return;
 			toastError(e);
 		}
 	}

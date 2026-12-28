@@ -2,6 +2,7 @@
 	// Create or edit a catalogue item. The server repeats every check.
 	import { onMount } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { app, errorText, fieldErrors, level } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { clean, isDecimal, length } from '#lib/validators.ts';
@@ -23,8 +24,9 @@
 		cid,
 		item = null,
 		onsaved,
-		oncancel
-	}: { cid: string; item?: Item | null; onsaved: (i: Item) => void; oncancel?: () => void } = $props();
+		oncancel,
+		onreload
+	}: { cid: string; item?: Item | null; onsaved: (i: Item) => void; oncancel?: () => void; onreload?: () => Promise<unknown> } = $props();
 
 	const initial = (): ItemData => {
 		if (!item) return emptyItem(app.company?.profile.vat_registered ?? true);
@@ -222,6 +224,7 @@
 			const edit = item && { ...body, updated_at: item.updated_at };
 			onsaved(item ? await put<Item>(`/api/companies/${cid}/items/${item.id}`, edit) : await post<Item>(`/api/companies/${cid}/items`, body));
 		} catch (err) {
+			if (item && onreload && (await changedMeanwhile(err, onreload))) return;
 			error = errorText(err);
 			errors = fieldErrors(err);
 		} finally {

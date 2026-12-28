@@ -24,7 +24,7 @@ use crate::company::{CompanyCtx, Role, open_doc, seal_doc};
 use crate::error::{AppError, AppResult};
 use crate::invoices::{self, InvoiceInput, Line};
 use crate::registry::{Access, Rotated, Tool, ToolOutput, ToolResult};
-use crate::validate::{self as v, Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, customers, expenses, items, rfc3339};
 
 pub const BILLING: [&str; 4] = ["project_rate", "member_rate", "fixed_fee", "non_billable"];
@@ -1862,7 +1862,7 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut data): Input<ProjectData>,
+    Edit(mut data, seen): Edit<ProjectData>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     data.normalize();
@@ -1870,6 +1870,7 @@ async fn update(
     check_links(&st, &ctx, &data).await?;
     let changed = crate::custom_fields::check(&st, &ctx, "project", Some(id), &mut data.custom_fields).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "projects", ctx.id, id, seen).await?;
     let stored: Vec<u8> = sqlx::query_scalar("SELECT data FROM projects WHERE id=$1 AND company_id=$2 FOR UPDATE")
         .bind(id)
         .bind(ctx.id)

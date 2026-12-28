@@ -2,7 +2,8 @@
 	// One management pack, step by step (contents, schedule, recipients), with its delivery history.
 	// Rules: docs/REPORTS.md. The server validates everything again.
 	import { untrack } from 'svelte';
-	import { del, post, put } from '#lib/api.ts';
+	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -56,6 +57,12 @@
 	// The editor is mounted per opened pack: its draft starts from the pack as it was then.
 	let form = $state<PackDef>(untrack(initial));
 	let emailsText = $state(untrack(() => form.emails.join('\n')));
+	let version = untrack(() => pack?.updated_at);
+	async function reload() {
+		pack = await get<Pack>(`/api/companies/${cid}/report-packs/${pack!.id}`);
+		[form, version] = [initial(), pack.updated_at];
+		emailsText = form.emails.join('\n');
+	}
 	let step = $state(1);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -69,11 +76,13 @@
 		const body = { ...$state.snapshot(form), emails: emailsText.split(/[\s,;]+/).filter(Boolean), schedule: { ...form.schedule, day: Number(form.schedule.day), weekday: Number(form.schedule.weekday), month: Number(form.schedule.month ?? 1) } };
 		try {
 			const url = `/api/companies/${cid}/report-packs`;
-			const saved = pack ? await put<Pack>(`${url}/${pack.id}`, body) : await post<Pack>(url, body);
+			const saved = pack ? await put<Pack>(`${url}/${pack.id}`, { ...body, updated_at: version }) : await post<Pack>(url, body);
 			toast(t('mp.saved'));
 			errs = {};
+			version = saved.updated_at;
 			onsaved(saved);
 		} catch (e) {
+			if (pack && (await changedMeanwhile(e, reload))) return;
 			errs = fieldErrors(e);
 			const keys = Object.keys(errs);
 			if (keys.length) step = Math.min(...keys.map(FIELD_STEP));

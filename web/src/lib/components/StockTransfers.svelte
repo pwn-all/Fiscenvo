@@ -3,6 +3,7 @@
 	import { onMount } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
@@ -84,6 +85,7 @@
 		editing = true;
 	}
 
+	const read = async (id: string) => upsert(await get<Transfer>(`/api/companies/${cid}/stock/transfers/${id}`));
 	function upsert(x: Transfer) {
 		const at = (list ?? []).findIndex((y) => y.id === x.id);
 		list = at >= 0 ? list!.with(at, x) : [x, ...(list ?? [])];
@@ -113,12 +115,14 @@
 				fta_reference: zoneMove(f.from_location_id, f.to_location_id) ? f.fta_reference.trim() || undefined : undefined
 			};
 			const x = current
-				? await put<Transfer>(`/api/companies/${cid}/stock/transfers/${current.id}`, body)
+				? await put<Transfer>(`/api/companies/${cid}/stock/transfers/${current.id}`, { ...body, updated_at: current.updated_at })
 				: await post<Transfer>(`/api/companies/${cid}/stock/transfers`, body);
 			upsert(x);
 			editing = false;
 			toast(t('stk.saved'));
 		} catch (err) {
+			const id = current?.id;
+			if (id && (await changedMeanwhile(err, async () => (await read(id), current!.status === 'draft' ? edit() : show(current!))))) return;
 			errs = fieldErrors(err);
 			toastError(err);
 		} finally {
@@ -132,10 +136,11 @@
 		busy = true;
 		errs = {};
 		try {
-			const body = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines, notes: x.notes ?? undefined, fta_reference: ref.trim() || undefined };
+			const body = { from_location_id: x.from_location_id, to_location_id: x.to_location_id, lines: x.lines, notes: x.notes ?? undefined, fta_reference: ref.trim() || undefined, updated_at: x.updated_at };
 			upsert(await put<Transfer>(`/api/companies/${cid}/stock/transfers/${x.id}`, body));
 			toast(t('stk.fta_reference_saved'));
 		} catch (e) {
+			if (await changedMeanwhile(e, async () => (await read(x.id), show(current!)))) return;
 			errs = fieldErrors(e);
 			toastError(e);
 		} finally {

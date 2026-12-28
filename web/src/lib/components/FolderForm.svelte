@@ -1,6 +1,7 @@
 <script lang="ts">
 	// A folder: its name and place, who sees it (an area, named members) and how long it keeps files (docs/FILES.md).
 	import { post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { fieldErrors, isAdmin, toastError } from '#lib/state.svelte.ts';
 	import { AREAS } from '#lib/access.ts';
@@ -15,8 +16,9 @@
 		folders,
 		parent,
 		members,
-		onsaved
-	}: { cid: string; folder: Folder | null; folders: Folder[]; parent: string | null; members: Member[]; onsaved: (f: Folder) => void } = $props();
+		onsaved,
+		onreload
+	}: { cid: string; folder: Folder | null; folders: Folder[]; parent: string | null; members: Member[]; onsaved: (f: Folder) => void; onreload: () => Promise<unknown> } = $props();
 
 	// svelte-ignore state_referenced_locally
 	const start = folder;
@@ -65,9 +67,10 @@
 		errors = {};
 		const body = { name, parent_id: parentId || null, area: area || null, members: chosen, retention_years: retention ? Number(retention) : null };
 		try {
-			const saved = start ? await put<Folder>(`/api/companies/${cid}/files/folders/${start.id}`, body) : await post<Folder>(`/api/companies/${cid}/files/folders`, body);
+			const saved = start ? await put<Folder>(`/api/companies/${cid}/files/folders/${start.id}`, { ...body, updated_at: start.updated_at }) : await post<Folder>(`/api/companies/${cid}/files/folders`, body);
 			onsaved(saved);
 		} catch (err) {
+			if (start && (await changedMeanwhile(err, onreload))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {

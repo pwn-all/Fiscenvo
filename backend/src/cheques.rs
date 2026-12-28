@@ -219,6 +219,7 @@ impl Cheque {
         o.insert("status".into(), json!(self.status));
         o.insert("cheque_date".into(), json!(self.cheque_date.to_string()));
         o.insert("book_id".into(), json!(self.book_id));
+        o.insert("updated_at".into(), json!(crate::rfc3339(self.updated_at)));
         o.insert("days".into(), json!((self.cheque_date - today).whole_days()));
         o.insert("stale".into(), json!(self.stale(today)));
         if let Some(paid) = self.data.paid {
@@ -295,16 +296,17 @@ async fn insert(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Cheque) -> Ap
     Ok(())
 }
 
-async fn update(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &Cheque) -> AppResult<()> {
-    sqlx::query(
-        "UPDATE cheques SET status = $3, cheque_date = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2",
+async fn update(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, c: &mut Cheque) -> AppResult<()> {
+    c.updated_at = sqlx::query_scalar(
+        "UPDATE cheques SET status = $3, cheque_date = $4, data = $5, updated_at = now() WHERE id = $1 AND company_id = $2 \
+         RETURNING updated_at",
     )
     .bind(c.id)
     .bind(ctx.id)
     .bind(&c.status)
     .bind(c.cheque_date)
     .bind(seal_doc(&ctx.dek, "cheques", c.id, &c.data))
-    .execute(&mut *tx)
+    .fetch_one(&mut *tx)
     .await?;
     Ok(())
 }
@@ -1223,7 +1225,7 @@ async fn change(st: &AppState, ctx: &CompanyCtx, id: Uuid, action: &str, req: Ac
         amount,
     ));
     c.status = status;
-    update(&mut tx, ctx, &c).await?;
+    update(&mut tx, ctx, &mut c).await?;
     ctx.audit_tx(&mut tx, &format!("cheque.{action}"), json!({ "cheque_id": c.id })).await?;
     tx.commit().await?;
     touched.finish(st, ctx).await;
@@ -1249,6 +1251,7 @@ struct EditIn {
     party: Option<String>,
     memo: Option<String>,
     cheque_date: Option<String>,
+    updated_at: Option<String>,
 }
 
 /// Corrects what was typed while the cheque waits (its number, bank, party, note, date); nothing posts on these. A
@@ -1263,6 +1266,7 @@ async fn edit(
     let mut tx = ctx.begin(&st.db).await?;
     let mut c = lock(&mut tx, &ctx, id).await?;
     ctx.need(c.area(), true)?;
+    v::check_seen(v::version(&req.updated_at)?, c.updated_at)?;
     if !["held", "in_hand", "deposited", "issued"].contains(&c.status.as_str()) {
         return Err(wrong_status(&c.status));
     }
@@ -1297,7 +1301,7 @@ async fn edit(
     }
     e.finish()?;
     c.data.history.push(event(&ctx, "edited", invoices::today(), None, None));
-    update(&mut tx, &ctx, &c).await?;
+    update(&mut tx, &ctx, &mut c).await?;
     ctx.audit_tx(&mut tx, "cheque.edited", json!({ "cheque_id": c.id })).await?;
     tx.commit().await?;
     Ok(Json(c.to_json(invoices::today())))
@@ -1367,7 +1371,7 @@ async fn replace(
     old.data.replaced_by = Some(c.id);
     old.data.history.push(event(&ctx, "replaced", day, None, None));
     old.status = "replaced".into();
-    update(&mut tx, &ctx, &old).await?;
+    update(&mut tx, &ctx, &mut old).await?;
     // The old one no longer counts: another cheque still open is the paper that settles once.
     if !req.allow_duplicate {
         refuse_repeated(&mut tx, &ctx, &[&c]).await?;
@@ -1498,7 +1502,7 @@ pub(crate) async fn clear_by_line(
     c.data.account_id = Some(account_id);
     c.data.history.push(event(ctx, "cleared", date, None, Some(held)));
     c.status = "cleared".into();
-    update(tx, ctx, &c).await?;
+    update(tx, ctx, &mut c).await?;
     // The invoices' portals change once the caller commits.
     Ok((format!("Cheque {} · {}", c.data.number, c.data.party), touched))
 }
@@ -1547,7 +1551,7 @@ pub(crate) async fn unclear(
     }
     let today = invoices::today();
     c.data.history.push(event(ctx, "bank_match_undone", today, None, None));
-    update(tx, ctx, &c).await
+    update(tx, ctx, &mut c).await
 }
 
 // ---------------------------------------------------------------------------
@@ -2090,7 +2094,7 @@ async fn print(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Pr
         });
         let printed_before = c.data.history.iter().any(|e| e.status == "printed");
         c.data.history.push(event(&ctx, "printed", today, reason.clone().filter(|_| printed_before), None));
-        update(&mut tx, &ctx, &c).await?;
+        update(&mut tx, &ctx, &mut c).await?;
     }
     let print = move || match leaves.iter().find_map(crate::pdf::cheque_overflow) {
         Some("words") => Err(AppError::conflict(

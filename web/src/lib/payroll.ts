@@ -278,6 +278,7 @@ export type PayrollSettings = {
 /** An employee loan or salary advance (docs/PAYROLL.md "Loans and advances"). */
 export type LoanInput = { employee_id?: string; kind: 'loan' | 'advance'; date: string; amount: string; paid_from?: string; instalment: string; start_month: string; consent_file?: string | null; note?: string };
 export type Loan = LoanInput & {
+	updated_at?: string;
 	id: string;
 	employee_id: string;
 	employee_name?: string | null;

@@ -2,6 +2,7 @@
 	// Settings → Accounting → Tracking dimensions (B115, docs/DIMENSIONS.md): admins name the dimensions and their values,
 	// archive what is no longer used (never delete: earlier records keep it) and choose where a value is required.
 	import { get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { errorText, fieldErrors, isAdmin, toast } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dimensionsOf, KINDS, type Dimension } from '#lib/dimensions.ts';
@@ -16,7 +17,7 @@
 	let open = $state(false);
 	let busy = $state(false);
 	let errors = $state<Record<string, string>>({});
-	let form = $state<{ id?: string; name: string; values: { id?: string; name: string; archived: boolean }[]; required_on: string[]; archived: boolean }>({ name: '', values: [], required_on: [], archived: false });
+	let form = $state<{ id?: string; updated_at?: string; name: string; values: { id?: string; name: string; archived: boolean }[]; required_on: string[]; archived: boolean }>({ name: '', values: [], required_on: [], archived: false });
 	const active = $derived(list.filter((d) => !d.archived).length);
 
 	async function load() {
@@ -33,7 +34,7 @@
 	function edit(d?: Dimension) {
 		errors = {};
 		form = d
-			? { id: d.id, name: d.name, values: d.values.map((v) => ({ id: v.id, name: v.name, archived: !!v.archived })), required_on: [...(d.required_on ?? [])], archived: !!d.archived }
+			? { id: d.id, updated_at: d.updated_at, name: d.name, values: d.values.map((v) => ({ id: v.id, name: v.name, archived: !!v.archived })), required_on: [...(d.required_on ?? [])], archived: !!d.archived }
 			: { name: '', values: [{ name: '', archived: false }, { name: '', archived: false }], required_on: [], archived: false };
 		open = true;
 	}
@@ -52,6 +53,8 @@
 			await dimensionsOf(cid, true);
 			await load();
 		} catch (err) {
+			const { id } = form;
+			if (id && (await changedMeanwhile(err, async () => (await load(), edit(present(list, id)))))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) error = errorText(err);
 		} finally {

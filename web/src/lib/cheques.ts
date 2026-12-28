@@ -29,6 +29,7 @@ export type ChequeStatus =
 export type ChequeLink = { kind: 'invoice' | 'expense'; id: string; amount: string; label: string };
 export type ChequeEvent = { status: string; date: string; at: string; by: string; reason?: string; amount?: string };
 export type Cheque = {
+	updated_at?: string;
 	id: string;
 	direction: 'in' | 'out';
 	status: ChequeStatus;

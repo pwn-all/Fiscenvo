@@ -32,7 +32,7 @@ use crate::custom_fields::{self as cf, Object};
 use crate::error::{AppError, AppResult};
 use crate::mail::Outgoing;
 use crate::registry::Rotated;
-use crate::validate::{Errors, Input};
+use crate::validate::{self as v, Edit, Errors, Input};
 use crate::{AppState, orders, rfc3339};
 
 /// Events each object offers. `updated` also queues `field_changed` when custom fields changed.
@@ -153,6 +153,7 @@ pub struct Rule {
     pub created_by: Option<Uuid>,
     pub next_run: Option<Date>,
     pub def: RuleDef,
+    pub updated_at: time::OffsetDateTime,
 }
 
 pub const ROTATED: &[Rotated] = &[
@@ -640,7 +641,7 @@ pub(crate) async fn on_webhook_event(
 
 async fn load_rules(st: &AppState, ctx: &CompanyCtx, only_active: bool) -> AppResult<Vec<Rule>> {
     let rows = sqlx::query(
-        "SELECT id, created_by, next_run, data FROM automation_rules WHERE company_id = $1 AND (active OR NOT $2) \
+        "SELECT id, created_by, next_run, data, updated_at FROM automation_rules WHERE company_id = $1 AND (active OR NOT $2) \
          ORDER BY created_at",
     )
     .bind(ctx.id)
@@ -655,6 +656,7 @@ async fn load_rules(st: &AppState, ctx: &CompanyCtx, only_active: bool) -> AppRe
                 created_by: r.get("created_by"),
                 next_run: r.get("next_run"),
                 def: open_doc(&ctx.dek, "automation_rules", id, &r.get::<Vec<u8>, _>("data"))?,
+                updated_at: r.get("updated_at"),
             })
         })
         .collect()
@@ -1151,6 +1153,7 @@ async fn names(st: &AppState, company: Uuid) -> AppResult<HashMap<Uuid, String>>
 fn rule_json(r: &Rule, names: &HashMap<Uuid, String>) -> Value {
     let mut out = json!(r.def);
     out["id"] = json!(r.id);
+    out["updated_at"] = json!(crate::rfc3339(r.updated_at));
     out["saved_by"] = json!(r.created_by);
     out["saved_by_name"] = json!(r.created_by.and_then(|u| names.get(&u)));
     out["next_run"] = json!(r.next_run.map(|d| d.to_string()));
@@ -1243,11 +1246,12 @@ async fn update(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(mut def): Input<RuleDef>,
+    Edit(mut def, seen): Edit<RuleDef>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     check(&st, &ctx, &mut def).await?;
     let mut tx = ctx.begin(&st.db).await?;
+    v::hold_seen(&mut tx, "automation_rules", ctx.id, id, seen).await?;
     let ran: Option<(Option<Date>, String, String)> = sqlx::query_as(
         "SELECT next_run, event, object FROM automation_rules WHERE id = $1 AND company_id = $2 FOR UPDATE",
     )

@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onMount } from 'svelte';
 	import { del, get, post } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { decimalInput } from '#lib/calc.ts';
@@ -16,6 +17,7 @@
 	type Terms = { start: string; monthly: boolean; payment: string; annual_rate: string; options?: string; };
 	type Lease = Terms & {
 		id: string;
+		updated_at?: string;
 		name: string;
 		exemption: string | null;
 		modifications: Terms[];
@@ -23,7 +25,7 @@
 	};
 	let list = $state<Lease[]>([]);
 	let open = $state(false);
-	let changing = $state('');
+	let changing = $state<Lease | null>(null);
 	let busy = $state(false);
 	let errors = $state<Record<string, string>>({});
 	function blank() { return { name: '', start: today().slice(0, 8) + '01', term_months: '60', payment: '', annual_rate: '', incentive: '', monthly: false, exemption: '', options: '', dims: {} as Record<string, string> }; }
@@ -46,7 +48,7 @@
 	}
 	function edit(l?: Lease) {
 		f = { ...blank(), ...(l && nextTerms(l)) };
-		changing = l?.id ?? '';
+		changing = l ?? null;
 		errors = {};
 		open = true;
 	}
@@ -59,9 +61,14 @@
 	async function save(e: SubmitEvent) {
 		e.preventDefault(); busy = true;
 		try {
-			await post(changing ? `${url}/${changing}/modify` : url, { ...f, term_months: Number(f.term_months), payment: decimalInput(f.payment), annual_rate: decimalInput(f.annual_rate) || '0', incentive: decimalInput(f.incentive) || '0', exemption: f.exemption || null });
+			await post(changing ? `${url}/${changing.id}/modify` : url, { ...f, updated_at: changing?.updated_at, term_months: Number(f.term_months), payment: decimalInput(f.payment), annual_rate: decimalInput(f.annual_rate) || '0', incentive: decimalInput(f.incentive) || '0', exemption: f.exemption || null });
 			open = false; await load();
-		} catch (e) { errors = fieldErrors(e); toastError(e); } finally { busy = false; }
+		} catch (e) {
+			const id = changing?.id;
+			if (id && (await changedMeanwhile(e, async () => (await load(), edit(present(list, id)))))) return;
+			errors = fieldErrors(e);
+			toastError(e);
+		} finally { busy = false; }
 	}
 </script>
 

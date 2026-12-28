@@ -33,6 +33,7 @@ export type Deal = {
 };
 
 export type Task = {
+	updated_at?: string;
 	id: string;
 	title: string;
 	notes: string | null;
@@ -79,6 +80,7 @@ export type ContractTerms = {
 };
 
 export type Contract = ContractTerms & {
+	updated_at?: string;
 	id: string;
 	title: string;
 	filename: string;

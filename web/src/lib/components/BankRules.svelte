@@ -4,6 +4,7 @@
 	// amount or the rest) or made a purchase. Tried on the last 90 days before saving.
 	import { untrack } from 'svelte';
 	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { canWrite, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date } from '#lib/format.ts';
@@ -56,7 +57,7 @@
 	});
 	let rules = $state<BankRule[]>([]);
 	let form = $state<Form>(blank());
-	let editing = $state<string | null>(null);
+	let editing = $state<BankRule | null>(null);
 	let errors = $state<Record<string, string>>({});
 	let tried = $state<{ matched: number; lines: { id: string; date: string; amount: string; description: string; status: string }[] } | null>(null);
 	let open = $state(false);
@@ -104,7 +105,7 @@
 				}))
 			};
 		// Linked to a supplier's record (made by a tool, say), it stays so while the supplier is the same.
-		const was = rules.find((r) => r.id === editing);
+		const was = editing;
 		return { ...base, supplier: f.supplier, supplier_id: f.supplier === was?.supplier ? was.supplier_id : undefined, category: f.category, treatment: f.treatment };
 	}
 
@@ -131,12 +132,14 @@
 		if (busy || !complete()) return;
 		busy = true;
 		try {
-			if (editing) await put(`${api}/${editing}`, body());
+			if (editing) await put(`${api}/${editing.id}`, { ...body(), updated_at: editing.updated_at });
 			else await post(api, body());
 			rules = await get<BankRule[]>(api);
 			toast(t('bank.rule_saved'));
 			close();
 		} catch (err) {
+			const id = editing?.id;
+			if (id && (await changedMeanwhile(err, async () => ((rules = await get<BankRule[]>(api)), edit(present(rules, id)))))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {
@@ -145,7 +148,7 @@
 	}
 
 	function edit(r: BankRule | null) {
-		editing = r?.id ?? null;
+		editing = r;
 		form = r
 			? {
 					contains: r.contains,

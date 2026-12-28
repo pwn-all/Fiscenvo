@@ -311,6 +311,22 @@ and the same operations of plugins, answer the error `duplicate` and take `allow
 is questioned: bank matches, direct debits, marketplace settlements, payment batches, online payments and the point of
 sale recognise their own records. Customer imports skip a customer that exists.
 
+### Concurrent edits
+
+A `PUT` that replaces a whole record takes `updated_at` as it was read with the record. When somebody saved the record
+since, nothing is written and the answer is a `409` whose code ends in `_changed`: read the record again, make the change on
+it and send it with the new `updated_at`. The web app always sends it. Without `updated_at` the last write wins. A client
+that sends back everything it read must therefore read again before each save.
+
+| Record | Code |
+| ------ | ---- |
+| customers, items, suppliers, invoices, quotes, purchases, deals, time entries | `customer_changed`, `item_changed`, `supplier_changed`, `invoice_changed`, `quote_changed`, `expense_changed`, `deal_changed`, `time_changed` |
+| a recurring invoice that is a [subscription](SALES.md) (`updated_at` is required) | `recurring_changed` |
+| sales orders, delivery notes, purchase orders, recurring invoices, bills and journals, price lists, projects, contracts, tasks, bank accounts and rules, facilities, cheques, fixed assets, new terms of a lease (`POST /ledger/leases/:id/modify`), forecast items, budgets, tracking dimensions, custom reports, report packs, automation rules, stock locations and transfers, salary advances and loans, supplier checks, files and folders, positions and applicants, outreach campaigns, the till's settings (`settings.updated_at` of `GET /pos`) | `record_changed` |
+
+An asset made from a purchase has one version for both: a change of the purchase counts as a change of the asset. Tax
+returns, groups and disclosures name what was shown with `revision` ([Revisions](#revisions)).
+
 ### Repeating a request safely
 
 A connection that breaks after the server did the work loses only the answer. Send every write (`POST`, `PUT`, `PATCH`,
@@ -639,8 +655,8 @@ projects, deals, employees) carries `custom_fields`, its values of the company's
 
 `PUT` takes the customer as read, with its `updated_at`: if the customer changed since, nothing is saved
 and the answer is `409 customer_changed` (reload and retry). Without `updated_at` the last write wins (both
-versions are kept in the history). Items (`PUT /items/:id`, `409 item_changed`) and expenses
-(`PUT /expenses/:id`, `409 expense_changed`) work the same way.
+versions are kept in the history). Every other record with a form works the same way
+([Concurrent edits](#concurrent-edits)).
 
 A customer's `payment_terms: { days: 0..365, end_of_month }` (optional) sets the due date of its invoices when
 they are issued, also on recurring runs without days of their own. The invoice editor previews this date and
@@ -1176,7 +1192,7 @@ type Contact = { do_not_contact: boolean; dncr: boolean; call_consent: boolean; 
 | GET | `/outreach/campaigns` | – | `Campaign[]` |
 | POST | `/outreach/campaigns` | `CampaignIn` | `201 Campaign` (draft). Owner/admin |
 | GET | `/outreach/campaigns/:id` | – | `Campaign` with `targets` |
-| PUT | `/outreach/campaigns/:id` | `CampaignIn` | `Campaign`. Owner/admin; `409 campaign_ended` |
+| PUT | `/outreach/campaigns/:id` | `CampaignIn` | `Campaign`. Owner/admin; `409 campaign_ended`. `PUT` takes `updated_at` ([concurrent edits](#concurrent-edits)) |
 | DELETE | `/outreach/campaigns/:id` | – | `204`. Owner/admin; `409 campaign_active` |
 | POST | `/outreach/campaigns/:id/targets` | `{customer_ids?, deal_ids?}` (up to 1000) | `{added, targets}`. Owner/admin; a customer is in a campaign once |
 | POST | `/outreach/campaigns/:id/status` | `{status: "active" \| "paused" \| "ended"}` | `Campaign`. Owner/admin; starting needs the assistant (`409 agent_disabled`) and adds the `overdue_days` filter's customers |

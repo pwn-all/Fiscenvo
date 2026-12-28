@@ -13268,4 +13268,7 @@ export const es: Record<string, string> = {
   "err.charge_not_issued": "Una nota de crédito retiró la venta para facturarla de nuevo con esta nota de débito. Emítala; si no se debe nada, abónela después.",
   "err.correction_limit": "Otra declaración presentada desde entonces corrige la misma declaración anterior, y juntas las correcciones superan los 10.000 AED. Vuelva a abrir esta declaración, quite las correcciones y haga una divulgación voluntaria. Si la FTA ya la tiene como se aprobó, confírmelo al marcarla como presentada.",
   "fw.accept_limit": "Ya se presentó en EmaraTax con estas correcciones",
+  "err.record_changed": "Otra persona modificó este registro después de que usted lo abriera, por lo que no se guardó nada. Lo que escribió sigue aquí. Cargue la versión actual para ver sus cambios y haga después los suyos: sustituirá lo que escribió.",
+  "changed.title": "Modificado por otra persona",
+  "changed.load": "Cargar la versión actual",
 };

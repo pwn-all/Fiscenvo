@@ -1,6 +1,7 @@
 <script lang="ts">
 	import { onDestroy, onMount } from 'svelte';
 	import { ApiError, get, getBlob, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -49,6 +50,7 @@
 		bankKind,
 		save,
 		onsaved,
+		onreload,
 		oncancel,
 		ondelete,
 		correcting = false,
@@ -63,6 +65,8 @@
 		/** Custom persistence (document inbox converts instead of creating); hides the scan and attachment UI. */
 		save?: (body: ExpenseInput) => Promise<Expense>;
 		onsaved: (e: Expense) => void;
+		/** Opens the form again on the purchase as it is now, when somebody else saved it meanwhile. */
+		onreload?: () => Promise<unknown>;
 		oncancel?: () => void;
 		ondelete?: () => void;
 		/** The corrected copy of `expense`, entered with its reversal (`save` posts both). */
@@ -573,6 +577,7 @@
 			}
 			onsaved(saved);
 		} catch (err) {
+			if (expense && onreload && (await changedMeanwhile(err, onreload))) return;
 			error = errorText(err);
 			// The document inbox wraps this form in an expense object.
 			errors = Object.fromEntries(Object.entries(fieldErrors(err)).map(([key, code]) => [key.replace(/^expense\./, ''), code]));

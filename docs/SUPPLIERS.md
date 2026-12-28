@@ -438,7 +438,7 @@ Checks before input tax (FTA Decision 13/2026; viewer reads; accountant records)
 | ------ | ---- | ---- | ------- |
 | GET | `/api/companies/:cid/suppliers/:id/checks` | – | `{ checks: Check[], state, changes: { address, staff } }` (changes in the last 12 months) |
 | POST | `/api/companies/:cid/suppliers/:id/checks` | `{ performed_on, person: "legal" \| "natural", incorporation, identity_document, met, premises?: "electronic" \| "visit", premises_fit, risk_address, risk_staff, risk_volume, risk_explanation?, bank_confirmation, public_review, notes? }` | `201 Check`; `409 supplier_address_missing`, `422 performed_on: out_of_range` (in the future) |
-| PUT | `/api/companies/:cid/suppliers/:id/checks/:check` | as POST | `Check` (the earlier answers in `history/supplier_checks/:check`) |
+| PUT | `/api/companies/:cid/suppliers/:id/checks/:check` | as POST | `Check` (the earlier answers in `history/supplier_checks/:check`). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | GET | `/api/companies/:cid/suppliers/checks/export?format=pdf\|csv\|xlsx` | – | the register, sealed |
 | GET | `/api/companies/:cid/suppliers/:id/iban-check` | – | `{ iban, available, sandbox, provider, last: IbanCheck \| null }`: the supplier's UAE IBAN (else `null`), whether the bank connection verifies IBANs, and the latest check of that IBAN |
 | POST | `/api/companies/:cid/suppliers/:id/iban-check` | – | `IbanCheck` (with `cached: true` when the same IBAN and name were checked within 24 hours); accountant; tokens need `full`; `409 iban_not_verifiable \| bank_not_supported \| sync_running`, `bank_*` errors |

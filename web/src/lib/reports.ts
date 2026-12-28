@@ -47,7 +47,7 @@ export type Delivery = {
 	period_end: string;
 };
 export type PackDef = { name: string; reports: string[]; standard: string[]; period: string; schedule: Schedule; members: string[]; emails: string[]; formats: string[] };
-export type Pack = PackDef & { id: string; next_run: string; deliveries: Delivery[] };
+export type Pack = PackDef & { id: string; updated_at?: string; next_run: string; deliveries: Delivery[] };
 
 export const STANDARD = ['profit_and_loss', 'balance_sheet', 'cash_flow', 'changes_in_equity', 'cash_forecast', 'aged_receivables', 'aged_payables', 'vat_summary'];
 export const PACK_PERIODS = ['last_month', 'last_quarter', 'year_to_date', 'last_year'];

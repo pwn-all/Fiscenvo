@@ -404,10 +404,10 @@ Everything is under `/api/companies/:cid`. Owners and admins only, area `people`
 | `POST /people/me/documents`, `GET /people/me/documents/:doc/file` | Upload a renewed document (`pending`, file required); read own files. |
 | `GET /people/me/payslips/:run_id` | Own salary slip (PDF) of an approved or paid run; `404` otherwise. `GET /people/me` lists them (`payslips`). |
 | `POST /people/me/certificates`, `GET /people/me/certificates/:id` | Ask for a certificate (`{kind, addressee?}`, `409 already_requested`; 10 an hour); download an issued one. `GET /people/me` lists them (`certificates`). |
-| `GET`, `POST /recruitment/jobs`, `PUT`, `DELETE /recruitment/jobs/:id` | Positions: `title`, `status`, `department`, `location`, `contract_type`, `description`. |
+| `GET`, `POST /recruitment/jobs`, `PUT`, `DELETE /recruitment/jobs/:id` | Positions: `title`, `status`, `department`, `location`, `contract_type`, `description`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | `GET`, `POST`, `DELETE /recruitment/careers` | The careers page: `{enabled, active, url, refreshed_at}`; `POST` publishes; `DELETE` takes it offline. |
 | `GET`, `POST /recruitment/applicants` | The pipeline (opens sealed applications first); add one by hand (`cv` optional). |
-| `GET`, `PUT`, `DELETE /recruitment/applicants/:id` | One applicant with notes, interviews, offer; edit (active only); erase. |
+| `GET`, `PUT`, `DELETE /recruitment/applicants/:id` | One applicant with notes, interviews, offer; edit (active only); erase. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | `GET /recruitment/applicants/:id/cv` | The CV, as an attachment. |
 | `POST /recruitment/applicants/:id/notes` | `{text}` |
 | `POST /recruitment/applicants/:id/interviews` | `{at: "YYYY-MM-DDTHH:MM", minutes, location, interviewers: [user ids], notify}`; answers `emailed`. Letters to applicants count toward the company's 200 letters an hour to customers (`429 rate_limited`, nothing saved). |

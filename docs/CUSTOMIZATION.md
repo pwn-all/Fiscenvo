@@ -265,7 +265,7 @@ All under `/api/companies/:cid`.
 | PUT | `/custom-fields/values/:object/:id` | the record's write role and areas (a file: its folder, `403 area_restricted` when the member only reads it; `404` for objects without fields) | `{values: {key: value \| null}}` → `{custom_fields}`; `422 custom_fields.<key>: invalid \| required \| invalid_choice \| invalid_number \| invalid_date \| invalid_email \| invalid_url \| too_long \| out_of_range \| not_found \| locked` |
 | GET | `/automation-rules` | owner, admin | `{rules: Rule[], runs: Run[]}` (the company's last 50 runs) |
 | POST | `/automation-rules` | owner, admin | `RuleDef` → `201 Rule`; `409 too_many` past 50 |
-| GET / PUT / DELETE | `/automation-rules/:id` | owner, admin | `Rule` with its last 50 `runs` / `RuleDef` → `Rule` / `204` |
+| GET / PUT / DELETE | `/automation-rules/:id` | owner, admin | `Rule` with its last 50 `runs` / `RuleDef` → `Rule` / `204`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/automation-rules/test` | owner, admin | `{rule: RuleDef, record_id}` → `{matched, trigger, conditions: [{field, op, value, actual, ok}], actions: [{kind, recipients, subject, text, field, value}]}` |
 | DELETE | `/notifications/:id` | the member | dismisses a rule's bell notice → `204` |
 

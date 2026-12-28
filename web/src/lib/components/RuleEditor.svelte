@@ -3,7 +3,8 @@
 	// record, with its run log (docs/CUSTOMIZATION.md). The server checks everything again, including that
 	// the person saving reaches what the rule reads and changes.
 	import { untrack } from 'svelte';
-	import { del, post, put } from '#lib/api.ts';
+	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
@@ -63,10 +64,16 @@
 
 	function initial(): RuleDef {
 		if (!rule) return emptyRule();
-		const { id: _i, saved_by: _s, saved_by_name: _n, next_run: _r, runs: _l, ...def } = $state.snapshot(rule) as Rule;
+		const { id: _i, saved_by: _s, saved_by_name: _n, next_run: _r, runs: _l, updated_at: _u, ...def } = $state.snapshot(rule) as Rule;
 		return def;
 	}
 	let form = $state<RuleDef>(untrack(initial));
+	let version = untrack(() => rule?.updated_at);
+	async function reload() {
+		rule = await get<Rule>(`/api/companies/${cid}/automation-rules/${rule!.id}`);
+		[form, version] = [initial(), rule.updated_at];
+		loadRecords();
+	}
 	let step = $state(1);
 	let errs = $state<Record<string, string>>({});
 	let busy = $state(false);
@@ -149,10 +156,12 @@
 		if (Object.keys(errs).length) return void (step = 2);
 		busy = true;
 		try {
-			const saved = rule ? await put<Rule>(`/api/companies/${cid}/automation-rules/${rule.id}`, body()) : await post<Rule>(`/api/companies/${cid}/automation-rules`, body());
+			const saved = rule ? await put<Rule>(`/api/companies/${cid}/automation-rules/${rule.id}`, { ...body(), updated_at: version }) : await post<Rule>(`/api/companies/${cid}/automation-rules`, body());
 			toast(t('rl.saved'));
+			version = saved.updated_at;
 			onsaved(saved);
 		} catch (e) {
+			if (rule && (await changedMeanwhile(e, reload))) return;
 			errs = fieldErrors(e);
 			const first = Object.keys(errs)[0];
 			if (first) step = stepOf(first);

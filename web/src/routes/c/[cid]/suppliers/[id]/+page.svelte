@@ -7,6 +7,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { del, get, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { trackEdits } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
@@ -141,6 +142,7 @@
 			edits.edited = false;
 			toast(t('sup.saved'));
 		} catch (err) {
+			if (await changedMeanwhile(err, () => load(`/api/companies/${cid}/suppliers/${id}`))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {

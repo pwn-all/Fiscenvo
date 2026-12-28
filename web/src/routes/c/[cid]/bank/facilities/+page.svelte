@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { del, downloadBlob, get, getBlob, post, put } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -195,12 +196,14 @@
 		};
 		busy = true;
 		try {
-			const saved = editing ? await put<Facility>(`${api}/${editing.id}`, body) : await post<Facility>(api, body);
+			const saved = editing ? await put<Facility>(`${api}/${editing.id}`, { ...body, updated_at: editing.updated_at }) : await post<Facility>(api, body);
 			formOpen = false;
 			toast(t('tr.f_saved'));
 			await load();
 			if (current?.id === saved.id) current = saved;
 		} catch (err) {
+			const id = editing?.id;
+			if (id && (await changedMeanwhile(err, async () => edit(await get<Facility>(`${api}/${id}`))))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {

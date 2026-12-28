@@ -6,6 +6,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { del, get, getBlob, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -111,12 +112,14 @@
 			const offer = Object.values(form.offer).some(Boolean) ? form.offer : null;
 			const body = { name: form.name, email: form.email, phone: form.phone, message: form.message, job_id: form.job_id || null, stage: form.stage, rating: form.rating ? Number(form.rating) : null, offer };
 			const saved = current
-				? await put<Applicant>(`${rec}/applicants/${current.id}`, body)
+				? await put<Applicant>(`${rec}/applicants/${current.id}`, { ...body, updated_at: current.updated_at })
 				: await post<Applicant>(`${rec}/applicants`, { ...body, ...(cvFile ? { cv: await dataUrl(cvFile), cv_name: cvFile.name } : {}) });
 			show(saved);
 			toast(t('rcr.saved'));
 			reload();
 		} catch (err) {
+			const id = current?.id;
+			if (id && (await changedMeanwhile(err, async () => show(await get<Applicant>(`${rec}/applicants/${id}`))))) return;
 			errors = fieldErrors(err);
 			toastError(err);
 		} finally {
@@ -261,6 +264,8 @@
 			jobOpen = false;
 			toast(t('rcr.job_saved'));
 		} catch (err) {
+			const { id } = job;
+			if (id && (await changedMeanwhile(err, async () => ((jobs = await get<Job[]>(`${rec}/jobs`)), editJob(present(jobs as (Job & { id: string })[], id)))))) return;
 			jobErrors = fieldErrors(err);
 			toastError(err);
 		} finally {

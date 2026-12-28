@@ -324,6 +324,7 @@
 			{profiles}
 			save={correcting ? correct : undefined}
 			onsaved={saved}
+			onreload={async () => edit(await get<Expense>(`/api/companies/${cid}/expenses/${editing!.id}`))}
 			oncancel={() => (open = false)}
 			ondelete={editing && canWrite() && !editing.locked && !editing.reversal && !editing.adjusting_only ? () => remove(editing!) : undefined}
 		/>

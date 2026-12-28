@@ -106,11 +106,12 @@ export type PeopleSettings = {
 	stages: Stage[];
 	emiratisation: { band: 'large' | 'small' | null; listed_sector: boolean; fine: string | null };
 };
-export type Job = { id?: string; title: string; department?: string | null; location?: string | null; contract_type?: string | null; description?: string | null; status: 'draft' | 'open' | 'closed' };
+export type Job = { id?: string; updated_at?: string; title: string; department?: string | null; location?: string | null; contract_type?: string | null; description?: string | null; status: 'draft' | 'open' | 'closed' };
 export type Note = { at: string; by: string; text: string };
 export type Interview = { at: string; minutes: number; location: string | null; interviewers: string[]; by: string };
 export type Offer = { start_date?: string | null; salary?: string | null; note?: string | null };
 export type Applicant = {
+	updated_at?: string;
 	id: string;
 	job_id: string | null;
 	status: 'active' | 'hired' | 'rejected';

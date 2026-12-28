@@ -25,6 +25,7 @@ const format = await import('./format.ts');
 const { DIRHAM } = await import('./dirham.ts');
 const { accountName, toCsv } = await import('./ledger.ts');
 const { overCredit } = await import('./overcredit.ts');
+const { changedMeanwhile, present } = await import('./changed.ts');
 const receivables = await import('./receivables.ts');
 const reports = await import('./reports.ts');
 const { settingsTabs } = await import('./settings.ts');
@@ -276,6 +277,23 @@ test('Past a credit limit an owner gives a reason and it goes on; others, and ot
 	assert.equal(dialog.current!.body, t('err.credit_hold'));
 	await assert.rejects(overCredit(send, false, words), { error: 'credit_hold' });
 	await assert.rejects(overCredit(async () => { throw new ApiError(422, 'validation', ''); }, true, words), { error: 'validation' });
+});
+
+test('A record someone else saved meanwhile is loaded on a click; what was typed stays until then', async () => {
+	let loads = 0;
+	const load = () => void loads++;
+	const stale = new ApiError(409, 'record_changed', 'Someone else changed this');
+	const answer = (v: boolean) => setImmediate(() => dialog.current!.resolve(v));
+	answer(false);
+	assert.deepEqual([await changedMeanwhile(stale, load), loads], [true, 0]);
+	assert.deepEqual([dialog.current!.body, dialog.current!.confirm], [t('err.record_changed'), t('changed.load')]);
+	answer(true);
+	assert.deepEqual([await changedMeanwhile(new ApiError(409, 'customer_changed', ''), load), loads], [true, 1]);
+	// Any other refusal is the form's to show.
+	assert.equal(await changedMeanwhile(new ApiError(409, 'duplicate', ''), load), false);
+	assert.equal(await changedMeanwhile(new ApiError(422, 'validation', ''), load), false);
+	assert.equal(present([{ id: 'a' }, { id: 'b' }], 'b').id, 'b');
+	assert.throws(() => present([{ id: 'a' }], 'b'), { error: 'not_found' });
 });
 
 test('A document goes by WhatsApp in the tab opened on the click, else by the share sheet, else to the clipboard', async () => {

@@ -4,6 +4,7 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { del, get, post, put } from '#lib/api.ts';
+	import { changedMeanwhile, present } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -19,6 +20,7 @@
 	type Break = { item_id: string; min_quantity: string; price: string };
 	type PriceList = {
 		id: string;
+		updated_at?: string;
 		name: string;
 		currency: string;
 		percent?: string;
@@ -53,6 +55,7 @@
 	});
 
 	const blank = (): PriceList => ({ id: '', name: '', currency: 'AED', percent: '', items: [], valid_from: '', valid_to: '', archived: false });
+	const edit = (l: PriceList) => ((errors = {}), (editing = $state.snapshot(l) as PriceList));
 	const opt = (v?: string) => (v?.trim() ? v.trim() : undefined);
 
 	async function save(e: SubmitEvent) {
@@ -69,7 +72,8 @@
 			items: l.items.map((b) => ({ item_id: b.item_id, min_quantity: decimalInput(b.min_quantity || '0').trim(), price: decimalInput(b.price).trim() })),
 			valid_from: opt(l.valid_from),
 			valid_to: opt(l.valid_to),
-			archived: l.archived
+			archived: l.archived,
+			updated_at: l.updated_at
 		};
 		try {
 			if (l.id) await put(`${base}/${l.id}`, body);
@@ -78,6 +82,7 @@
 			editing = null;
 			await load();
 		} catch (err) {
+			if (await changedMeanwhile(err, async () => (await load(), edit(present(lists, l.id))))) return;
 			errors = fieldErrors(err);
 			if (!Object.keys(errors).length) toastError(err);
 		} finally {
@@ -134,7 +139,7 @@
 						</span>
 						{#if canWrite()}
 							<span class="row">
-								<button class="btn sm" onclick={() => ((errors = {}), (editing = $state.snapshot(l) as PriceList))}><Icon name="edit" size={16} />{t('common.edit')}</button>
+								<button class="btn sm" onclick={() => edit(l)}><Icon name="edit" size={16} />{t('common.edit')}</button>
 								<button class="btn sm ghost" onclick={() => remove(l)} aria-label={t('common.delete')}><Icon name="trash" size={16} /></button>
 							</span>
 						{/if}
