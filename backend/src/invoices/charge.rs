@@ -302,7 +302,7 @@ async fn charge(
 async fn chargeable(st: &AppState, ctx: &CompanyCtx, orig: &Stored, charge: &Stored) -> AppResult<()> {
     let customer = orig.doc.input.customer_id.ok_or_else(|| AppError::field("customer_id", "required"))?;
     let mut doc = charge.doc.clone();
-    doc.seller = Some(ctx.profile(&st.db).await?);
+    doc.seller = Some(Box::new(ctx.profile(&st.db).await?));
     doc.customer = Some(customers::of_document(&st.db, ctx, customer).await?);
     (doc.b2c, doc.type_code) = (orig.doc.b2c, Some("380".into()));
     let on = today();
