@@ -2,6 +2,7 @@
 	// Warehouses and shops with their bins, where each member's sales and receipts go by default, and the
 	// inventory options: per-location average cost and the expiry warning window (admins edit).
 	import { onMount } from 'svelte';
+	import { wholeInput } from '#lib/calc.ts';
 	import { get, post, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -108,10 +109,11 @@
 
 	async function saveOptions(e: SubmitEvent) {
 		e.preventDefault();
-		optErrs = /^\d{1,3}$/.test(opt.days.trim()) ? {} : { expiry_warning_days: 'invalid' };
+		const days = wholeInput(opt.days, 999);
+		optErrs = days ? {} : { expiry_warning_days: 'invalid' };
 		if (optErrs.expiry_warning_days) return;
 		try {
-			showOptions(await put<StockOptions>(`/api/companies/${cid}/stock/options`, { location_costing_from: opt.from || null, expiry_warning_days: Number(opt.days) }));
+			showOptions(await put<StockOptions>(`/api/companies/${cid}/stock/options`, { location_costing_from: opt.from || null, expiry_warning_days: Number(days) }));
 			toast(t('stk.saved'));
 		} catch (err) {
 			optErrs = fieldErrors(err);

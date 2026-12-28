@@ -51,7 +51,7 @@ The law needs some decisions the software cannot make. Fiscenvo asks for them in
 | Question | Where | Why |
 | -------- | ----- | --- |
 | Do you keep proof of export? | Excise settings | Excise paid on exported goods is deductible only with the evidence the Executive Regulation (Art. 16) asks for. Invoices issued from 14 December 2026 on are decided one by one by their own export evidence (below); the switch decides only for invoices issued before, so filed returns keep their figures. Off: those exports are listed in the return checks, not deducted. |
-| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a [natural shortage](#natural-shortage) that meets the FTA's conditions; destruction needs FTA approval (Executive Regulation Art. 12). A stock count difference in a zone is recorded as `lost`: record an excused shortage as a `destroyed` adjustment before approving the count. |
+| Is a shortage excused? | The movement's excise event (`lost` or `destroyed`) | A shortage in a zone is a release unless the FTA was notified within 30 days with a cause, or it is a [natural shortage](#natural-shortage) that meets the FTA's conditions; destruction needs FTA approval (Executive Regulation Art. 12). What a stock count finds short in a zone is recorded as `lost`, less what it finds of the same item under another batch or bin there: record an excused shortage as a `destroyed` adjustment before approving the count. |
 | Does the zone release through customs? | The location | EX200 box 4 (with customs clearance) or box 3 (without). |
 | How much was stockpiled? | Each return, box 5 | Tax on stockpiling is due only on excess stock: above the average monthly stock of the last 12 months, or above two months of average sales (Executive Regulation Art. 11, form EX203D). |
 | Sugar content | The item | From an accepted laboratory report. Left empty (no accepted report), the highest band applies (Cabinet Decision No. 197 of 2025, Art. 13(4)). The ready-to-drink volume is always required for drinks. |
@@ -172,6 +172,13 @@ Notes:
   identifying the same goods. Opening stock takes the same declaration for the duty paid on it before the books
   started here. Unsupported units contribute zero and trigger `excise_deduction_evidence_missing`.
   Check the declaration and continued availability of evidence before claiming.
+- The tax of an approved EX203D joins the duty paid on the units of its item on hand as that day began, those on their way between
+  warehouses included, an even share each (`stockpile_tax` in `paid_layers`). A later export, entry into a zone or use in other
+  excise goods gives it back with the duty of the receipt (Executive Regulation Art. 16(2): "the Tax previously paid on the same
+  goods"). 500 units imported at AED 3, AED 2,100 of box 5 when the tax rose to AED 10, all exported: 1,500 + 2,100 = AED 3,600 in box 7.
+  The return holding the schedule counts it as saved, later returns once it is approved. A schedule corrected by a voluntary
+  disclosure keeps its approved figures here: enter the difference in manual box 7. Units bought before the excise registration have no recorded
+  duty and give nothing back by themselves. Deductions of days before a company's `ledger_rules2_from` keep the receipts' duty alone.
 - Manual box 7 remains available for price or rate falls and the additional sugar transition relief
   (FTA Decision 11/2025 Arts. 2–3, including the laboratory report and January–June 2026 window).
   Check prior claims before entering adjustments. The resulting box cannot be negative.
@@ -363,7 +370,8 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
   takes no `expense_id`. Production recorded by earlier versions stays in 2000 Payables: move it with a journal, Dr 2000 /
   Cr 5180, in an open period.
 - Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
-  them.
+  them. What box 7 gives back of an approved EX203D is posted (Dr 2150 / Cr 5150) and never lowers the cost of stock,
+  so debit box 5 to 5150.
 
 ## Digital tax stamps
 

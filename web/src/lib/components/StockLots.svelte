@@ -3,7 +3,7 @@
 	// off), downloads, and a search that opens the full history of one batch or serial.
 	import { onMount } from 'svelte';
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
-	import { sumAmounts } from '#lib/calc.ts';
+	import { sumAmounts, wholeInput } from '#lib/calc.ts';
 	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -30,7 +30,8 @@
 
 	const query = (format?: string) => {
 		const p = new URLSearchParams();
-		if (/^\d{1,3}$/.test(days.trim())) p.set('days', days.trim());
+		const within = wholeInput(days, 999);
+		if (within) p.set('days', within);
 		if (location) p.set('location', location);
 		if (format) p.set('format', format);
 		return `/api/companies/${cid}/stock/expiry?${p}`;

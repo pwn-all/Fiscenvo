@@ -381,7 +381,12 @@ afterwards (`422 lines.<i>.lots.0.lot: short | not_in_stock`); units without one
 people counting different shelves never overwrite each other. Save only changed lines. Send the original count
 as `previous_counted` (blank by default) when changing or clearing a quantity. A stale change receives
 `409 count_changed`. Each status action also accepts the `updated_at` of the sheet reviewed and refuses a
-changed sheet. Unsent notes stay in place. Admins can send a submitted count back. A count difference is not a supply and carries no VAT; goods
+changed sheet. Unsent notes stay in place. Admins can send a submitted count back. A count difference is not a supply and carries no VAT, except in a designated
+zone: goods short there on which no VAT was paid are treated as imported into the State (Executive Regulation Art. 51(9)(b)), so record their
+import ([TAX-FILING.md](TAX-FILING.md#imported-goods)). The count sheet of a zone and the VAT return
+(`designated_zone_shortage`) say so. In a zone, units of an item found under another batch or bin make up for those missing under
+theirs: the adjustments say "found under another batch or bin", and only the rest is a shortage, for Excise Tax a release
+([EXCISE.md](EXCISE.md#taxable-events-and-deductions)). Goods
 given away rather than lost can be a deemed supply (Federal Decree-Law No. 8 of 2017, Art. 11): issue a deemed-supply
 invoice for them, at cost (Art. 37), instead of writing them off; only its VAT is booked
 ([E-INVOICING.md](E-INVOICING.md#deemed-supplies)).

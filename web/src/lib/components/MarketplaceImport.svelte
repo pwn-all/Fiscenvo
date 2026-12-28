@@ -7,7 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date as day, money, today } from '#lib/format.ts';
 	import { columnCells, dateOrder, mapSettlement, normDecimal, parseCsv, presetKind, readText, readXlsx, ROW_KINDS, SETTLEMENT_KINDS, settlementMapping, type Csv, type Marketplace, type SettlementMapping, type SettlementPayout } from '#lib/importers.ts';
-	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, type ImportBody, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
+	import { MARKETPLACES, settlementForm, presetsFor, restoreMapping, saveMapping, soldBefore, type ImportBody, type RefundedOrder, type Overview, type Settlement, type SettlementPlan } from '#lib/marketplaces.ts';
 	import { lacking } from '#lib/validators.ts';
 	import DateOrder from './DateOrder.svelte';
 	import Field from './Field.svelte';
@@ -36,6 +36,8 @@
 	let payoutErrs = $state<Record<string, string>>({});
 	let plan = $state<SettlementPlan | null>(null);
 	let planError = $state('');
+	// Refunds the last check asked about: were they sold before the VAT registration?
+	let asked = $state<RefundedOrder[]>([]);
 	let busy = $state(false);
 
 	const profile = $derived(overview.profiles[marketplace]);
@@ -57,6 +59,7 @@
 		fileError = '';
 		plan = null;
 		planError = '';
+		asked = [];
 		form = settlementForm();
 	}
 	$effect(() => {
@@ -146,6 +149,7 @@
 			orders_invoiced: ordersInvoiced,
 			overlap_ok: form.overlapOk,
 			allow_duplicate: form.otherDocument,
+			before_registration: soldBefore(asked, form.sold),
 			mapping: file ? saveMapping(read, file.headers, preset) : undefined
 		};
 	}
@@ -177,7 +181,10 @@
 		planError = '';
 		try {
 			const result = await post<SettlementPlan>(`${base}/preview`, request);
-			if (current()) plan = result;
+			if (current()) {
+				plan = result;
+				asked = result.refunds_to_date;
+			}
 		} catch (e) {
 			if (!current()) return;
 			plan = null;
@@ -205,7 +212,8 @@
 
 	const locked = $derived((plan?.warnings ?? []).filter((w) => w.startsWith('period_locked:')));
 	const bookedAlready = $derived(plan?.duplicate?.status === 'booked');
-	const ready = $derived(!!plan && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate) && (!plan.fee_document || plan.fee_document.pays));
+	const answered = $derived(!asked.length || !!plan?.duplicate || !!soldBefore(asked, form.sold));
+	const ready = $derived(!!plan && answered && !locked.length && !bookedAlready && (!plan.overlaps.length || form.overlapOk || !!plan.duplicate) && (!plan.fee_document || plan.fee_document.pays));
 	const warning = (w: string) => (w.startsWith('period_locked:') ? t('mkt.w.period_locked', { date: day(w.slice(14)) }) : tc('mkt.w', w));
 	const canNext = $derived(step === 1 ? !!file : step === 2 ? mapping.date.length > 0 && mapping.amounts.length > 0 && !!mapped?.rows.length && (!order.sample || !!read.date_format) : true);
 	function jump(n: number) {
@@ -368,6 +376,24 @@
 							<label class="check"><input type="checkbox" bind:checked={form.otherDocument} disabled={busy} onchange={check} /><span>{t('mkt.fee_other_document')}</span></label>
 						</div>
 					{/if}
+					{#if asked.length && !plan.duplicate}
+						<div class="alert warn stack tight">
+							<span id="mkt-sold">{t('mkt.sold_before')}</span>
+							<ul class="stack tight plain">
+								{#each asked as r (r.order)}
+									<li class="row between">
+										<span class="grow"><bdi>{r.order || t('mkt.sold_no_order')}</bdi> · {money(r.amount)}</span>
+										<select class="sold" aria-describedby="mkt-sold" aria-label={r.order || t('mkt.sold_no_order')} disabled={busy} bind:value={() => form.sold[r.order] ?? '', (v) => (form.sold[r.order] = v)} onchange={() => soldBefore(asked, form.sold) && check()}>
+											<option value="">{t('common.select')}</option>
+											<option value="before">{t('mkt.sold.before')}</option>
+											<option value="after">{t('mkt.sold.after')}</option>
+										</select>
+									</li>
+								{/each}
+							</ul>
+							{#if !answered}<div><button type="button" class="btn sm" disabled={busy} onclick={() => { for (const r of asked) form.sold[r.order] ||= 'after'; check(); }}>{t('mkt.sold_rest_after')}</button></div>{/if}
+						</div>
+					{/if}
 					{#each plan.warnings.filter((w) => w !== 'no_payout' || !payouts.length) as w (w)}
 						<div class="alert {w.startsWith('period_locked') ? 'danger' : 'warn'} small">{warning(w)}</div>
 					{/each}
@@ -452,5 +478,8 @@
 	}
 	select {
 		width: 100%;
+	}
+	select.sold {
+		width: auto;
 	}
 </style>

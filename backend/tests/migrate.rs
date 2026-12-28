@@ -469,7 +469,8 @@ async fn moving_from_other_apps() {
         "3000"
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/invoices"), None).await.as_array().unwrap().len(), 0);
-    // A changed mapping that breaks the source total must not fabricate a prior payment.
+    // A changed mapping that breaks the source total neither stops the move nor makes up a prior payment: the invoice comes
+    // over by its total, and is listed.
     let bad_tax = ceo
         .ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({"dry_run":true, "taxes":{"ZERO":"S"}})))
         .await;
@@ -561,7 +562,10 @@ async fn moving_from_other_apps() {
     let first = ceo.ok("GET", &format!("{base}/invoices/{}", inv("INV-0001")["id"].as_str().unwrap()), None).await;
     assert!(first["payments"].as_array().unwrap().is_empty(), "the imported discount must leave the sale unpaid");
     assert_eq!(first["totals"]["tax_inclusive"], "2100.00");
-    assert!(!bad_tax["report"]["blocking"].as_array().unwrap().is_empty());
+    let report = &bad_tax["report"];
+    assert_eq!(report["blocking"], json!([]), "{report}");
+    let listed = report["problems"].as_array().unwrap().iter().find(|p| p["code"] == "document_by_total").unwrap();
+    assert_eq!((&listed["count"], &listed["numbers"]), (&json!(1), &json!(["INV-0001"])));
     let (status, err) = ceo.call("POST", &format!("{base}/invoices/{second}/submit"), None).await;
     assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("imported")));
     let (status, err) = ceo
@@ -783,6 +787,239 @@ async fn moving_from_other_apps() {
         StatusCode::CONFLICT
     );
     assert_eq!(ceo.ok("GET", &format!("{base}/ledger/journals"), None).await.as_array().unwrap().len(), 2);
+}
+
+/// A company with this source app's data, read from `fake` changed by `answer` (a path and its query → another answer).
+async fn moving(source: &str, answer: fn(&str, &str) -> Option<Value>) -> Option<(Browser, String, String, Value)> {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return None };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let db = fiscenvo::db::connect(&url).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let fake_url = format!("http://{}", listener.local_addr().unwrap());
+    let router = axum::Router::new().fallback(move |uri: Uri| async move {
+        match answer(uri.path(), &decode(uri.query().unwrap_or_default())) {
+            Some(v) => axum::Json(v),
+            None => fake(uri).await,
+        }
+    });
+    tokio::spawn(async move { axum::serve(listener, router).await.unwrap() });
+    let mut cfg = test_config(url);
+    let own = || Some(migrate::OAuthApp { client_id: "client".into(), client_secret: "secret".into() });
+    cfg.migrate = migrate::MigrateConfig { zoho: own(), qbo: own(), xero: own(), test_base: Some(fake_url) };
+    let app = app(AppState::new(db, cfg));
+    let mut ceo = Browser::new(&app);
+    ceo.register("Aisha", &format!("lines-{}@falcon.ae", uuid::Uuid::new_v4()), PW).await;
+    let base = format!("/api/companies/{}", company(&mut ceo, "Falcon Lines LLC").await);
+    let options = match source {
+        "zoho" => json!({ "zoho_dc": "eu", "cutover": fiscenvo::invoices::today().to_string() }),
+        "tally" => {
+            let started = json!({ "source": "tally", "cutover": "2026-06-30" });
+            let started = ceo.ok("POST", &format!("{base}/migrate"), Some(started)).await;
+            return Some((ceo, base, started["id"].as_str().unwrap().to_string(), Value::Null));
+        }
+        _ => json!({ "sandbox": true }),
+    };
+    let (id, ready) = connect(&mut ceo, &base, source, options).await;
+    Some((ceo, base, id, ready["report"].clone()))
+}
+
+/// The total, the VAT and the lines (category, net) of an imported invoice.
+async fn brought_over(b: &mut Browser, base: &str, number: &str) -> (String, String, Vec<(String, Decimal)>) {
+    let list = b.ok("GET", &format!("{base}/invoices?kind=invoice"), None).await;
+    let id = list.as_array().unwrap().iter().find(|i| i["number"] == number).expect(number)["id"].clone();
+    let inv = b.ok("GET", &format!("{base}/invoices/{}", id.as_str().unwrap()), None).await;
+    let t = |k: &str| inv["totals"][k].as_str().unwrap().to_string();
+    let num = |v: &Value| v.as_str().unwrap().parse::<Decimal>().unwrap();
+    let line = |l: &Value| {
+        (l["tax_category"].as_str().unwrap().to_string(), (num(&l["quantity"]) * num(&l["unit_price"])).round_dp(2))
+    };
+    assert_eq!(inv["totals"]["due"], inv["totals"]["tax_inclusive"], "nothing was paid on {number}");
+    (t("tax_inclusive"), t("tax_total"), inv["lines"].as_array().unwrap().iter().map(line).collect())
+}
+
+/// Ordinary invoices of a UAE company in Tally: rounded down by 0.29, less a discount, with government fees that bear no VAT,
+/// with VAT rounded item by item (0.51 on each 10.10: 1.02 where 5% of 20.20 is 1.01) and at a price with many decimals.
+/// Each comes over with its total. Accounts only named "receivable" or "payable" stay what they are.
+#[tokio::test]
+async fn an_invoices_roundings_discounts_and_fees_never_stop_a_move() {
+    let Some((mut ceo, base, id, _)) = moving("tally", |_, _| None).await else { return };
+    let ledger = |name: &str, group: &str, opening: &str| {
+        format!("<LEDGER NAME=\"{name}\"><PARENT>{group}</PARENT><OPENINGBALANCE>{opening}</OPENINGBALANCE></LEDGER>")
+    };
+    let entry = |name: &str, amount: &str, bill: &str| {
+        format!(
+            "<ALLLEDGERENTRIES.LIST><LEDGERNAME>{name}</LEDGERNAME><AMOUNT>{amount}</AMOUNT>{bill}</ALLLEDGERENTRIES.LIST>"
+        )
+    };
+    let sale = |number: &str, total: &str, entries: &[(&str, &str)], goods: &[(&str, &str, &str)]| {
+        let bill = format!(
+            "<BILLALLOCATIONS.LIST><NAME>{number}</NAME><BILLTYPE>New Ref</BILLTYPE><AMOUNT>-{total}</AMOUNT></BILLALLOCATIONS.LIST>"
+        );
+        let party = entry("Oasis", &format!("-{total}"), &bill);
+        let entries: String = entries.iter().map(|(name, amount)| entry(name, amount, "")).collect();
+        let goods: String = goods.iter().map(|(name, quantity, amount)| format!(
+            "<ALLINVENTORYENTRIES.LIST><STOCKITEMNAME>{name}</STOCKITEMNAME><ACTUALQTY>{quantity} Nos</ACTUALQTY><AMOUNT>{amount}</AMOUNT></ALLINVENTORYENTRIES.LIST>"
+        )).collect();
+        format!(
+            "<VOUCHER VCHTYPE=\"Sales\"><DATE>20260610</DATE><VOUCHERNUMBER>{number}</VOUCHERNUMBER><PARTYLEDGERNAME>Oasis</PARTYLEDGERNAME>{party}{entries}{goods}</VOUCHER>"
+        )
+    };
+    let xml = [
+        ledger("Bank", "Bank Accounts", "-10000.00"),
+        ledger("Capital", "Capital Account", "10000.00"),
+        ledger("VAT Receivable", "Current Assets", "-5000.00"),
+        ledger("Retention receivable", "Current Assets", "-35000.00"),
+        ledger("Loan payable to director", "Current Liabilities", "40000.00"),
+        ledger("Oasis", "Sundry Debtors", "0"),
+        ledger("Sales", "Sales Accounts", "0"),
+        ledger("Government fees", "Indirect Incomes", "0"),
+        ledger("Discount allowed", "Indirect Expenses", "0"),
+        ledger("Round off", "Indirect Expenses", "0"),
+        ledger("Output VAT 5%", "Duties &amp; Taxes", "0"),
+        sale("B1", "1296.00", &[("Sales", "1234.56"), ("Output VAT 5%", "61.73"), ("Round off", "-0.29")], &[]),
+        sale("C1", "945.00", &[("Sales", "1000.00"), ("Discount allowed", "-100.00"), ("Output VAT 5%", "45.00")], &[]),
+        sale("D1", "1550.00", &[("Sales", "1000.00"), ("Government fees", "500.00"), ("Output VAT 5%", "50.00")], &[]),
+        sale(
+            "E1",
+            "21.22",
+            &[("Sales", "20.20"), ("Output VAT 5%", "1.02")],
+            &[("Pen", "1", "10.10"), ("Pad", "1", "10.10")],
+        ),
+        sale("F1", "1050.00", &[("Sales", "1000.00"), ("Output VAT 5%", "50.00")], &[("Screw", "1200", "1000.00")]),
+    ];
+    let xml = format!("<ENVELOPE>{}</ENVELOPE>", xml.concat());
+    let ready = ceo.ok("POST", &format!("{base}/migrate/{id}/tally"), Some(json!({ "xml": xml }))).await;
+    let report = &ready["report"];
+    assert_eq!(report["blocking"], json!([]), "{report}");
+    let suggested = |name: &str| {
+        let rows = report["accounts"].as_array().unwrap();
+        rows.iter().find(|a| a["name"] == name).unwrap()["suggested"].as_str().unwrap().to_string()
+    };
+    assert_eq!(
+        ["VAT Receivable", "Retention receivable", "Loan payable to director", "Sundry Debtors"].map(suggested),
+        ["1300", "1105", "new", "1100"]
+    );
+    let problems = json!([{ "code": "document_by_total", "count": 1, "numbers": ["E1"] }]);
+    assert_eq!(report["problems"], problems, "only the VAT rounded item by item is looked at");
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let s = |net: &str| ("S".to_string(), d(net));
+    let o = |net: &str| ("O".to_string(), d(net));
+    for (number, total, vat, lines) in [
+        ("B1", "1296.00", "61.73", vec![s("1234.56"), o("-0.29")]),
+        ("C1", "945.00", "45.00", vec![s("1000"), s("-100")]),
+        ("D1", "1550.00", "50.00", vec![s("1000"), o("500")]),
+        // The VAT of a tax category is 5% of its net: a fil of the 1.02 stays in the total.
+        ("E1", "21.22", "1.01", vec![s("20.21")]),
+        ("F1", "1050.00", "50.00", vec![s("1000")]),
+    ] {
+        let got = brought_over(&mut ceo, &base, number).await;
+        assert_eq!(got, (total.to_string(), vat.to_string(), lines), "{number}");
+    }
+    let tb = ceo.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-06-30"), None).await;
+    // 1,296 + 945 + 1,550 + 21.22 + 1,050 owed by customers, and nothing else among it.
+    assert_eq!(tb_row(&tb, "1100"), (d("4862.22"), Decimal::ZERO), "{tb}");
+    assert_eq!((tb_row(&tb, "1300"), tb_row(&tb, "1105")), ((d("5000"), Decimal::ZERO), (d("35000"), Decimal::ZERO)));
+    assert_eq!(tb_row(&tb, "2000"), (Decimal::ZERO, Decimal::ZERO));
+    let loan = tb["rows"].as_array().unwrap().iter().find(|r| r["name"] == "Loan payable to director").unwrap();
+    assert_eq!(loan["credit"], "40000.00");
+}
+
+/// Zoho: 10% off the line of 1,000, and 100 off a whole invoice of 1,000 with 50 of shipping and an adjustment of -0.50. An
+/// invoice open for more than its total is the one thing that stops the move.
+#[tokio::test]
+async fn zohos_discounts_shipping_and_adjustments_are_read() {
+    fn answer(path: &str, _: &str) -> Option<Value> {
+        let row = |id: &str, total: &str, balance: &str| {
+            json!({ "invoice_id": id, "invoice_number": id, "date": "2026-05-01", "customer_id": "zc1", "customer_name": "Falcon Client",
+                    "currency_code": "AED", "total": total, "balance": balance, "status": "sent" })
+        };
+        let line = |discount: &str, net: &str| {
+            json!([{ "name": "Design", "quantity": 1, "rate": 1000, "discount": discount, "item_total": net, "tax_percentage": 5,
+                     "tax_name": "VAT" }])
+        };
+        Some(match path.strip_prefix("/zoho-api/books/v3/invoices")? {
+            "" => {
+                json!({ "invoices": [row("z1", "945", "945"), row("z2", "997", "997"), row("z3", "100", "105")], "page_context": {} })
+            }
+            "/z1" => {
+                json!({ "invoice": { "discount_type": "item_level", "discount": 100, "tax_total": 45, "line_items": line("10%", "900") } })
+            }
+            "/z2" => {
+                json!({ "invoice": { "discount_type": "entity_level", "discount": 100, "is_discount_before_tax": true, "tax_total": 47.5,
+                "shipping_charge": 50, "shipping_charge_tax_percentage": 5, "shipping_charge_tax_name": "VAT", "adjustment": -0.5,
+                "line_items": line("", "1000") } })
+            }
+            _ => json!({ "invoice": { "line_items": [] } }),
+        })
+    }
+    let Some((mut ceo, base, id, report)) = moving("zoho", answer).await else { return };
+    let blocking = report["blocking"].as_array().unwrap();
+    assert!(blocking.len() == 1 && blocking[0].as_str().unwrap().contains("z3"), "{report}");
+    assert_eq!(ceo.call("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await.0, StatusCode::CONFLICT);
+
+    fn mended(path: &str, query: &str) -> Option<Value> {
+        let mut v = answer(path, query)?;
+        if let Some(list) = v["invoices"].as_array_mut() {
+            list.pop();
+        }
+        Some(v)
+    }
+    let Some((mut ceo, base, id, report)) = moving("zoho", mended).await else { return };
+    let listed = report["problems"].as_array().unwrap().iter().any(|p| p["code"] == "document_by_total");
+    assert!(!listed, "the lines give both totals: {report}");
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let s = |net: &str| ("S".to_string(), d(net));
+    let got = brought_over(&mut ceo, &base, "z1").await;
+    assert_eq!(got, ("945.00".into(), "45.00".into(), vec![s("900")]));
+    // 5% of 1,000 - 100 + 50 is 47.50.
+    let got = brought_over(&mut ceo, &base, "z2").await;
+    assert_eq!(got, ("997.00".into(), "47.50".into(), vec![s("1000"), s("-100"), s("50"), ("O".into(), d("-0.5"))]));
+}
+
+/// QuickBooks: a discount line is deducted, and each line has the rate of its own tax code.
+#[tokio::test]
+async fn quickbooks_discounts_and_tax_codes_are_read() {
+    fn answer(path: &str, query: &str) -> Option<Value> {
+        if path != "/qbo-api/v3/company/123/query" {
+            return None;
+        }
+        let sold = |amount: i64, code: &str| {
+            json!({ "Amount": amount, "Description": "Work", "DetailType": "SalesItemLineDetail",
+                    "SalesItemLineDetail": { "Qty": 1, "TaxCodeRef": { "value": code } } })
+        };
+        let off = json!({ "Amount": 100, "DetailType": "DiscountLineDetail", "DiscountLineDetail": { "PercentBased": false } });
+        let invoice = |id: &str, total: i64, tax: i64, lines: Value| {
+            json!({ "Id": id, "DocNumber": id, "TxnDate": "2026-04-20", "CustomerRef": { "value": "7", "name": "Amy" },
+                    "CurrencyRef": { "value": "AED" }, "TotalAmt": total, "Balance": total, "TxnTaxDetail": { "TotalTax": tax },
+                    "GlobalTaxCalculation": "TaxExcluded", "Line": lines })
+        };
+        let code = |id: &str, name: &str, rate: &str| json!({ "Id": id, "Name": name, "SalesTaxRateList": { "TaxRateDetail": [{ "TaxRateRef": { "value": rate } }] } });
+        let (entity, rows) = match query.split("FROM ").nth(1)?.split_whitespace().next()? {
+            "TaxRate" => ("TaxRate", json!([{ "Id": "1", "RateValue": 5 }, { "Id": "2", "RateValue": 0 }])),
+            "TaxCode" => ("TaxCode", json!([code("20", "5% Standard", "1"), code("21", "Zero rated", "2")])),
+            "Invoice" => (
+                "Invoice",
+                json!([
+                    invoice("q1", 945, 45, json!([sold(1000, "20"), off])),
+                    invoice("q2", 1550, 50, json!([sold(1000, "20"), sold(500, "21")])),
+                    // Its codes are not in the lists: 50 is 5% of 1,000 alone.
+                    invoice("q3", 1550, 50, json!([sold(1000, "98"), sold(500, "99")]))
+                ]),
+            ),
+            _ => return None,
+        };
+        Some(json!({ "QueryResponse": { entity: rows } }))
+    }
+    let Some((mut ceo, base, id, report)) = moving("qbo", answer).await else { return };
+    assert_eq!(report["blocking"], json!([]), "{report}");
+    ceo.ok("POST", &format!("{base}/migrate/{id}/import"), Some(json!({}))).await;
+    let s = |net: &str| ("S".to_string(), d(net));
+    let got = brought_over(&mut ceo, &base, "q1").await;
+    assert_eq!(got, ("945.00".into(), "45.00".into(), vec![s("1000"), s("-100")]));
+    let got = brought_over(&mut ceo, &base, "q2").await;
+    assert_eq!(got, ("1550.00".into(), "50.00".into(), vec![s("1000"), ("Z".into(), d("500"))]));
+    let got = brought_over(&mut ceo, &base, "q3").await;
+    assert_eq!(got, ("1550.00".into(), "50.00".into(), vec![s("1000"), ("O".into(), d("500"))]));
 }
 
 /// Two members of a VAT group with one TRN, here with a TIN each: 100 of Oasis's and 200 of Palm's stay apart in a move. A

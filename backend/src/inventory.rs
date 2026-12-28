@@ -1195,6 +1195,34 @@ async fn put_count(
     Ok(Json(count_json(&st, &ctx, c).await?))
 }
 
+/// Ends the reason of units a count found under another batch or bin of the same designated zone.
+const REBATCHED: &str = ": found under another batch or bin";
+
+/// Units that went missing from the company's designated zones in `[from, to]`, or were used up there: the item of each
+/// (VAT treats them as imported, Executive Regulation Art. 51(9)).
+pub(crate) async fn zone_shortages(st: &AppState, ctx: &CompanyCtx, from: Date, to: Date) -> AppResult<Vec<Uuid>> {
+    let locations = load_locations(st, ctx).await?;
+    if locations.iter().all(|l| l.data.designated_zone.is_none()) {
+        return Ok(Vec::new());
+    }
+    let main = main_location(&locations);
+    let zoned =
+        |id: Option<Uuid>| locations.iter().any(|l| l.id == id.unwrap_or(main) && l.data.designated_zone.is_some());
+    let gone = |m: &items::MovementData| {
+        m.kind == "adjustment"
+            && m.quantity < Decimal::ZERO
+            && !matches!(m.excise.as_deref(), Some("input" | "destroyed"))
+            && !m.reason.as_ref().is_some_and(|r| r.ends_with(REBATCHED))
+            && v::parse_date(&m.date).is_some_and(|d| from <= d && d <= to)
+            && zoned(m.location_id)
+    };
+    let mut out: Vec<Uuid> =
+        items::load_movements(st, ctx).await?.iter().filter(|m| gone(&m.data)).map(|m| m.item_id).collect();
+    out.sort();
+    out.dedup();
+    Ok(out)
+}
+
 fn count_changed() -> AppError {
     AppError::conflict("count_changed", "Someone changed the count. Reopen the sheet before changing it again")
 }
@@ -1251,37 +1279,59 @@ async fn count_action(
             crate::lots::lock(&mut t, &ctx).await?;
             let (book, avg) = book_at(&st, &ctx, &catalogue, c.doc.location_id, date).await?;
             let mut adjustments = Vec::new();
+            // Units of an item found under another batch or bin of the zone never left it: only the rest is short.
+            let mut found: HashMap<Uuid, Decimal> = HashMap::new();
+            for l in c.doc.lines.iter().filter(|_| zone) {
+                let over = l.counted.unwrap_or_default() - book.get(&line_key(l)).copied().unwrap_or_default();
+                if l.counted.is_some() && over > Decimal::ZERO {
+                    *found.entry(l.item_id).or_default() += over;
+                }
+            }
             for (i, l) in c.doc.lines.iter_mut().enumerate() {
                 l.expected = book.get(&line_key(l)).copied().unwrap_or_default();
                 let Some(variance) = l.counted.map(|n| n - l.expected).filter(|d| !d.is_zero()) else { continue };
                 if !avg.contains_key(&l.item_id) {
                     continue; // stock tracking was turned off meanwhile
                 }
-                // The difference is at the line's bin and batch or serial.
-                let lots = if l.lot.is_some() || l.bin.is_some() {
-                    vec![items::LotLine {
-                        lot: l.lot.clone(),
-                        bin: l.bin.clone(),
-                        quantity: variance.abs(),
-                        expiry: None,
-                    }]
-                } else {
-                    Vec::new()
+                let kept = match found.get_mut(&l.item_id).filter(|_| variance < Decimal::ZERO) {
+                    Some(found) => {
+                        let kept = (*found).min(-variance);
+                        *found -= kept;
+                        -kept
+                    }
+                    None => Decimal::ZERO,
                 };
-                let m = items::MovementData {
-                    kind: "adjustment".into(),
-                    date: c.doc.date.clone(),
-                    quantity: variance,
-                    reason: Some(format!("Stock count {}", c.number)),
-                    location_id: Some(c.doc.location_id),
-                    excise: (zone
-                        && variance < Decimal::ZERO
-                        && catalogue.iter().any(|i| i.id == l.item_id && i.data.excise.is_some()))
-                    .then(|| "lost".into()),
-                    lots,
-                    ..Default::default()
-                };
-                adjustments.push((i, l.item_id, m));
+                for (quantity, moved) in [(kept, true), (variance - kept, false)] {
+                    if quantity.is_zero() {
+                        continue;
+                    }
+                    // The difference is at the line's bin and batch or serial.
+                    let lots = if l.lot.is_some() || l.bin.is_some() {
+                        vec![items::LotLine {
+                            lot: l.lot.clone(),
+                            bin: l.bin.clone(),
+                            quantity: quantity.abs(),
+                            expiry: None,
+                        }]
+                    } else {
+                        Vec::new()
+                    };
+                    let m = items::MovementData {
+                        kind: "adjustment".into(),
+                        date: c.doc.date.clone(),
+                        quantity,
+                        reason: Some(format!("Stock count {}{}", c.number, if moved { REBATCHED } else { "" })),
+                        location_id: Some(c.doc.location_id),
+                        excise: (zone
+                            && !moved
+                            && quantity < Decimal::ZERO
+                            && catalogue.iter().any(|i| i.id == l.item_id && i.data.excise.is_some()))
+                        .then(|| "lost".into()),
+                        lots,
+                        ..Default::default()
+                    };
+                    adjustments.push((i, l.item_id, m));
+                }
             }
             // Units found are checked like any receipt (a serial once, in a unit of one; a batch item names its
             // batch) and a named batch or serial short must be there to leave; units without one stay at their

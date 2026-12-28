@@ -2,7 +2,7 @@
 	// Partial exemption, step by step: exempt supplies or not, an FTA-approved percentage, tax years that end early
 	// and the actual use of a year, review (docs/TAX-FILING.md "Partial exemption"). Admins edit; everyone else reads
 	// the status.
-	import { decimalInput } from '#lib/calc.ts';
+	import { decimalInput, wholeInput } from '#lib/calc.ts';
 	import { onMount } from 'svelte';
 	import { get, put } from '#lib/api.ts';
 	import { fieldErrors, isAdmin, level, toast, toastError } from '#lib/state.svelte.ts';
@@ -81,7 +81,7 @@
 		const e: Record<string, string> = {};
 		if (n === 2 && special) {
 			if (!form.reference.trim()) e['special.reference'] = 'required';
-			if (!/^\d{1,3}$/.test(form.percent.trim()) || Number(form.percent) > 100) e['special.percent'] = 'out_of_range';
+			if (wholeInput(form.percent, 100) === null) e['special.percent'] = 'out_of_range';
 			if (!isDate(form.from)) e['special.from'] = form.from ? 'invalid_date' : 'required';
 			else if (!form.from.endsWith('-01')) e['special.from'] = 'invalid';
 			if (form.until && (!isDate(form.until) || form.until < form.from)) e['special.until'] = 'out_of_range';
@@ -93,7 +93,7 @@
 			if (form.exempt === 'yes')
 				actualUse.forEach((a, i) => {
 					if (!isDate(a.year_end)) e[`actual_use.${i}.year_end`] = a.year_end ? 'invalid_date' : 'required';
-					if (a.percent.trim() ? !/^\d{1,3}$/.test(a.percent.trim()) || Number(a.percent) > 100 : a.method !== 'outputs') e[`actual_use.${i}.percent`] = a.percent.trim() ? 'out_of_range' : 'required';
+					if (a.percent.trim() ? wholeInput(a.percent, 100) === null : a.method !== 'outputs') e[`actual_use.${i}.percent`] = a.percent.trim() ? 'out_of_range' : 'required';
 				});
 		}
 		errs = e;
@@ -117,12 +117,12 @@
 				exempt_supplies: form.exempt === 'yes',
 				ecommerce: years.map((y) => ({ ...y, taxable: decimalInput(y.taxable) })),
 				special: special
-					? { kind: form.kind as 'specified' | 'alternative', reference: form.reference.trim(), percent: form.percent.trim(), from: form.from, until: form.until || null }
+					? { kind: form.kind as 'specified' | 'alternative', reference: form.reference.trim(), percent: decimalInput(form.percent), from: form.from, until: form.until || null }
 					: null,
 				earlier_special: earlier,
 				year_ends: yearEnds,
 				// Actual use only adjusts the recovery of a company with exempt supplies.
-				actual_use: form.exempt === 'yes' ? actualUse.map((a) => ({ ...a, percent: a.percent.trim() || null })) : []
+				actual_use: form.exempt === 'yes' ? actualUse.map((a) => ({ ...a, percent: decimalInput(a.percent) || null })) : []
 			};
 			saved = await put<VatRecoverySettings>(`/api/companies/${cid}/tax-settings/recovery`, body);
 			reset(saved);
@@ -227,7 +227,7 @@
 								<dt>{t('vr.reference')}</dt>
 								<dd class="mono" dir="ltr">{form.reference}</dd>
 								<dt>{t('vr.percent')}</dt>
-								<dd>{form.percent}%</dd>
+								<dd>{decimalInput(form.percent)}%</dd>
 								<dt>{t('vr.from')}</dt>
 								<dd>{date(form.from)}{#if form.until}{' – '}{date(form.until)}{/if}</dd>
 							{/if}
@@ -239,7 +239,7 @@
 						{#if form.exempt === 'yes'}
 							{#each actualUse as a, i (i)}
 								<dt>{t('vr.au_title')}</dt>
-								<dd>{date(a.year_end)} · {t(`vr.au.${a.method}`)}{#if a.percent.trim()}{' · '}{a.percent.trim()}%{/if}</dd>
+								<dd>{date(a.year_end)} · {t(`vr.au.${a.method}`)}{#if a.percent.trim()}{' · '}{decimalInput(a.percent)}%{/if}</dd>
 							{/each}
 						{/if}
 						{#each years as y, i (i)}

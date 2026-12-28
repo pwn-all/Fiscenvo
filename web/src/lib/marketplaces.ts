@@ -41,6 +41,7 @@ type Sums = {
 	documents: SettlementDoc[];
 };
 export type Settlement = Sums & { id: string; status: 'importing' | 'booked'; created_at: string; fee_invoice?: string | null; payments: number };
+export type RefundedOrder = { order: string; amount: string };
 type Brief = { id: string; reference?: string | null; start: string; end: string; status: string };
 export type SettlementPlan = Sums & {
 	supplier_trn?: string | null;
@@ -48,6 +49,9 @@ export type SettlementPlan = Sums & {
 	warnings: string[];
 	/** The purchase recorded under the fee invoice's number already, and whether this settlement can pay it. */
 	fee_document?: { id: string; date: string; number?: string | null; open: string; pays: boolean } | null;
+	/** Per refunded order (none: ''), what came back, while sales billed without VAT before the registration can still be
+	 * credited: the import asks which of them were sold then. */
+	refunds_to_date: RefundedOrder[];
 	duplicate: Brief | null;
 	overlaps: Brief[];
 };
@@ -70,8 +74,12 @@ export type Profile = { supplier_name?: string | null; supplier_trn?: string | n
 export type Overview = { settlements: Settlement[]; profiles: Record<Marketplace, Profile>; amazon_plugin: boolean };
 /** Evidence and approval belong to one file. Only the mapping and supplier profile are reusable. */
 export function settlementForm() {
-	return { feeInvoice: '', feeExpense: '', overlapOk: false, otherDocument: false };
+	return { feeInvoice: '', feeExpense: '', overlapOk: false, otherDocument: false, sold: {} as Record<string, 'before' | 'after' | ''> };
 }
+
+/** The refunded orders said to be sold before the VAT registration; undefined while one of them has no answer. */
+export const soldBefore = (refunds: RefundedOrder[], sold: Record<string, string>): string[] | undefined =>
+	refunds.length && refunds.every((r) => sold[r.order]) ? refunds.filter((r) => sold[r.order] === 'before').map((r) => r.order) : undefined;
 
 export type ImportBody = {
 	marketplace: Marketplace;
@@ -86,6 +94,8 @@ export type ImportBody = {
 	overlap_ok?: boolean;
 	/** The fee invoice's number is recorded on another document: book this one too. */
 	allow_duplicate?: boolean;
+	/** The refunded orders sold before the VAT registration (`soldBefore`). */
+	before_registration?: string[];
 	mapping?: SavedMapping;
 };
 

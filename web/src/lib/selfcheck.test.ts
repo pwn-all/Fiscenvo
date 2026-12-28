@@ -3611,3 +3611,25 @@ test('a budget starts with a financial year as the tax settings have it', () => 
 	const start = (day: string) => calendar.financialYear(day, moved)[0];
 	assert.deepEqual(['2025-12-31', '2026-06-30', '2026-07-01'].map(start), ['2025-01-01', '2026-01-01', '2026-07-01']);
 });
+
+import { wholeInput } from './calc.ts';
+test('percentages and days of the settings take Arabic digits, and only whole numbers up to their limit', () => {
+	assert.equal(wholeInput('٤٠', 100), '40');
+	assert.equal(wholeInput(' 100 ', 100), '100');
+	for (const bad of ['101', '40.5', '-1', '', 'x']) assert.equal(wholeInput(bad, 100), null, bad);
+});
+
+import { soldBefore } from './marketplaces.ts';
+import { NO_LINK_CHECKS } from './types.ts';
+test('a report is booked once every refund says whether its order was sold before the VAT registration', () => {
+	const refunds = [{ order: 'M2', amount: '2100.00' }, { order: '', amount: '50.00' }];
+	assert.equal(soldBefore(refunds, { M2: 'before' }), undefined, 'one is not answered');
+	assert.deepEqual(soldBefore(refunds, { M2: 'before', '': 'after' }), ['M2']);
+	assert.deepEqual(soldBefore(refunds, { M2: 'after', '': 'after' }), []);
+	assert.equal(soldBefore([], {}), undefined, 'nothing was asked');
+});
+
+test('a shortage in a designated zone opens its item, and what is owned at the end of a registration opens nothing', () => {
+	assert.deepEqual(checkLinks('designated_zone_shortage', ['i1'], () => 'c1'), ['/c/c1/items?open=i1']);
+	assert.ok(NO_LINK_CHECKS.includes('goods_owned_at_deregistration'));
+});

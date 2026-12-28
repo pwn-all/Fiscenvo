@@ -482,15 +482,42 @@ struct PaidLayer {
     lot: Option<String>,
     quantity: Decimal,
     tax: Decimal,
+    /// Its part of the tax an approved EX203D charged on the units on hand the day a rate rose (`Raised`).
+    #[serde(skip_serializing_if = "Decimal::is_zero")]
+    stockpile_tax: Decimal,
     file: Option<Uuid>,
     #[serde(skip_serializing_if = "Option::is_none")]
     version_id: Option<Uuid>,
     supported: bool,
 }
 
+/// A line of an approved EX203D: the tax it charged on `units` of an item on hand as `date` began.
+#[derive(Clone, Debug)]
+pub struct Raised {
+    date: Date,
+    item_id: Uuid,
+    units: Decimal,
+    tax: Decimal,
+}
+
+impl Raised {
+    /// The lines of a schedule as `schedule` writes them.
+    pub fn of(lines: &[Value]) -> impl Iterator<Item = Self> + '_ {
+        let num = |v: &Value| v.as_str()?.parse::<Decimal>().ok();
+        lines.iter().filter_map(move |l| {
+            Some(Self {
+                date: v::parse_date(l["date"].as_str()?)?,
+                item_id: l["item_id"].as_str()?.parse().ok()?,
+                units: num(&l["on_hand"])?,
+                tax: num(&l["tax"])?,
+            })
+        })
+    }
+}
+
 /// A transfer owns its layers between dispatch and arrival. A local sale reserves its own layers
 /// for a possible return. Neither makes paid units available to another warehouse.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 enum Place {
     Warehouse(Uuid),
     InTransit(Uuid),
@@ -504,18 +531,48 @@ fn take_layers(pool: &mut Vec<PaidLayer>, lot: &Option<String>, qty: &mut Decima
         }
         let n = (*qty).min(layer.quantity);
         // Keep a balance in fils so the last part receives precisely the remaining duty.
-        let amount = if n == layer.quantity { layer.tax } else { round2(layer.tax * n / layer.quantity) };
+        let part = |tax: Decimal| if n == layer.quantity { tax } else { round2(tax * n / layer.quantity) };
+        let (amount, stockpile_tax) = (part(layer.tax), part(layer.stockpile_tax));
         layer.tax -= amount;
+        layer.stockpile_tax -= stockpile_tax;
         layer.quantity -= n;
         *qty -= n;
-        out.push(PaidLayer { tax: amount, quantity: n, ..layer.clone() });
+        out.push(PaidLayer { tax: amount, stockpile_tax, quantity: n, ..layer.clone() });
     }
     pool.retain(|l| l.quantity > Decimal::ZERO);
 }
 
+/// Shares the tax of a schedule over the units of its item on hand, those on their way between warehouses too: the goods
+/// it was charged on bear it from then on, and an export of them gives it back (Excise ER Art. 16(2)). Units the layers do
+/// not hold (bought before the registration) keep theirs.
+fn raise(stock: &mut HashMap<(Uuid, Place), Vec<PaidLayer>>, r: &Raised) {
+    let held = |k: &&(Uuid, Place)| k.0 == r.item_id && !matches!(k.1, Place::Sold(_));
+    let mut places: Vec<_> = stock.keys().filter(held).copied().collect();
+    places.sort();
+    let (mut units, mut tax) = (r.units, r.tax);
+    for place in places {
+        for l in stock.get_mut(&place).into_iter().flatten().filter(|l| l.quantity > Decimal::ZERO) {
+            let n = l.quantity.min(units);
+            if n <= Decimal::ZERO {
+                return;
+            }
+            let part = if n == units { tax } else { round2(tax * n / units) };
+            l.stockpile_tax += part;
+            (units, tax) = (units - n, tax - part);
+        }
+    }
+}
+
 /// Excise ER Art. 16(2)–(4): only duty previously paid on the same goods. Allocation also follows
 /// untaxed transfers and sales, omitted from the declarations once their layers have moved.
-fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, invoices: &[Stored]) {
+/// `raised`: the approved schedules, by day, and the day from which a deduction gives their tax back.
+fn replay_layers(
+    events: &mut [Ev],
+    paid_from: Option<Date>,
+    locations: bool,
+    invoices: &[Stored],
+    (raised, raised_from): (&[Raised], Option<Date>),
+) {
     let returns: HashMap<_, _> =
         invoices.iter().filter_map(|s| Some((s.id, s.doc.input.credit_note.as_ref()?))).collect();
     let mut stock: HashMap<(Uuid, Place), Vec<PaidLayer>> = HashMap::new();
@@ -532,7 +589,11 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
         // The legs of transfers in the order they took place, as stock costing replays them (`items::value_with`).
         (e.date, rank, e.leg.filter(|_| locations), e.source_id)
     });
+    let mut raised = raised.iter().peekable();
     for e in events.iter_mut() {
+        while let Some(r) = raised.next_if(|r| r.date <= e.date) {
+            raise(&mut stock, r);
+        }
         let incoming = e.incoming();
         let here = Place::Warehouse(if locations { e.location_id } else { Uuid::nil() });
         let transit = Place::InTransit(e.source_id);
@@ -562,6 +623,7 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
                     lot,
                     quantity: qty,
                     tax: if supported { part } else { Decimal::ZERO },
+                    stockpile_tax: Decimal::ZERO,
                     file: e.file,
                     version_id: if locations { e.version_id } else { None },
                     supported,
@@ -593,6 +655,7 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
                         lot,
                         quantity: qty,
                         tax: Decimal::ZERO,
+                        stockpile_tax: Decimal::ZERO,
                         file: None,
                         version_id: None,
                         supported: false,
@@ -603,9 +666,13 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
         if let Some(dest) = target {
             stock.entry((e.item_id, dest)).or_default().append(&mut e.paid);
         } else if e.box_id == "7" {
+            // Deductions of days closed or approved before the rule keep the receipts' duty alone.
+            if raised_from.is_some_and(|d| e.date < d) {
+                e.paid.iter_mut().for_each(|l| l.stockpile_tax = Decimal::ZERO);
+            }
             if paid_from.is_none_or(|d| e.date >= d) {
                 e.missing |= e.paid.iter().any(|l| !l.supported);
-                e.tax = -e.paid.iter().map(|l| l.tax).sum::<Decimal>();
+                e.tax = -e.paid.iter().map(|l| l.tax + l.stockpile_tax).sum::<Decimal>();
             } else {
                 e.missing = false;
             }
@@ -613,8 +680,14 @@ fn replay_layers(events: &mut [Ev], paid_from: Option<Date>, locations: bool, in
     }
 }
 
-fn allocate(events: &mut Vec<Ev>, paid_from: Option<Date>, movements_from: Option<Date>, invoices: &[Stored]) {
-    replay_layers(events, paid_from, true, invoices);
+fn allocate(
+    events: &mut Vec<Ev>,
+    paid_from: Option<Date>,
+    movements_from: Option<Date>,
+    invoices: &[Stored],
+    raised: (&[Raised], Option<Date>),
+) {
+    replay_layers(events, paid_from, true, invoices, raised);
     if let Some(from) = movements_from {
         // Reconstruct the frozen declarations under their original pooled FIFO. Replaying all physical
         // movements above still locates the remaining stock and any sales that can be returned.
@@ -631,7 +704,7 @@ fn allocate(events: &mut Vec<Ev>, paid_from: Option<Date>, movements_from: Optio
             e.paid.clear();
             e.missing = false;
         }
-        replay_layers(&mut old, paid_from, false, &[]);
+        replay_layers(&mut old, paid_from, false, &[], (&[], None));
         // If a closed claim used a different warehouse's receipt, never deduct that duty twice.
         for e in old.iter().filter(|e| e.box_id == "7") {
             for l in &e.paid {
@@ -716,6 +789,9 @@ pub struct Books {
     /// From this day the legs of transfers replay in the order they took place, before it in the order the transfers were
     /// drafted (`ledger::Rules::credited`); `None`: always.
     legs_from: Option<Date>,
+    /// The tax of approved EX203D schedules, by day, which deductions give back from `legs_from` on. Only the return and the
+    /// ledger read it: box 5 is in no stock cost, so neither is what comes back of it (`cost_events`).
+    raised: Vec<Raised>,
 }
 
 impl Books {
@@ -761,7 +837,13 @@ impl Books {
             half_up_from,
             movements_from,
             legs_from: crate::ledger::rules(st, ctx).await?.credited,
+            raised: Vec::new(),
         })
+    }
+
+    fn raise(&mut self, mut raised: Vec<Raised>) {
+        raised.sort_by_key(|r| (r.date, r.item_id));
+        self.raised = raised;
     }
 
     /// Whether excise per unit rounds half away from zero on `date` (`unit_tax`).
@@ -1026,7 +1108,7 @@ pub fn derive(b: &Books) -> Vec<Ev> {
             push(date, x, id, kind, box_id, l.quantity, loc, "invoice", s.id, &number, &l.lots, None, None, None);
         }
     }
-    allocate(&mut out, b.paid_from, b.movements_from, &b.invoices);
+    allocate(&mut out, b.paid_from, b.movements_from, &b.invoices, (&b.raised, b.legs_from));
     out
 }
 
@@ -1038,8 +1120,15 @@ pub fn derive(b: &Books) -> Vec<Ev> {
 /// Cr 2150 Excise tax payable, a deduction the reverse. Tax on goods that stay in stock then moves from
 /// 5150 into Inventory through the valuation (`cost_events`), like the cost of digital tax stamps.
 pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Posting>> {
-    let Some(b) = Books::load(st, ctx, true).await? else { return Ok(Vec::new()) };
-    Ok(derive(&b)
+    let Some(mut b) = Books::load(st, ctx, true).await? else { return Ok(Vec::new()) };
+    let mut events = derive(&b);
+    if events.iter().any(|e| e.box_id == "7") {
+        b.raise(filings::excise_schedules(st, ctx, None).await?);
+        if !b.raised.is_empty() {
+            events = derive(&b);
+        }
+    }
+    Ok(events
         .iter()
         .filter(|e| !e.tax.is_zero())
         .map(|e| {
@@ -1554,9 +1643,14 @@ pub async fn figures(
     corrections: &[filings::Correction],
     stockpile: &[Stockpile],
 ) -> AppResult<(Value, Vec<filings::Check>)> {
-    let Some(b) = Books::load(st, ctx, true).await? else {
+    let Some(mut b) = Books::load(st, ctx, true).await? else {
         return Err(AppError::conflict("excise_not_registered", "Set up the excise registration first"));
     };
+    // This return's own schedule counts as it stands: its deductions are approved with it.
+    let Schedule { lines, categories } = schedule(st, ctx, &b, p, stockpile).await?;
+    let mut raised = filings::excise_schedules(st, ctx, Some(p.start)).await?;
+    raised.extend(Raised::of(&lines));
+    b.raise(raised);
     let events: Vec<Ev> = derive(&b).into_iter().filter(|e| p.start <= e.date && e.date <= p.end).collect();
     let a = |k: &str| adj.get(k).copied().unwrap_or_default();
     let mut rows: HashMap<&str, (Decimal, Decimal)> = BOXES.iter().map(|b| (*b, Default::default())).collect();
@@ -1564,7 +1658,6 @@ pub async fn figures(
         let r = rows.get_mut(e.box_id).expect("known box");
         (r.0, r.1) = (r.0 + e.value, r.1 + e.tax.abs());
     }
-    let Schedule { lines, categories } = schedule(st, ctx, &b, p, stockpile).await?;
     let value = categories.values().map(|t| t.0).sum::<Decimal>();
     let tax = categories.values().map(|t| t.1).sum::<Decimal>();
     rows.insert("5", (a("5_value") + value, a("5") + tax));
@@ -2480,9 +2573,9 @@ mod tests {
         events.push(event(7, "export", None, "1", "-2"));
         let mut legacy = events.clone();
         let cut = events[3].date;
-        allocate(&mut legacy, Some(cut), None, &[]);
+        allocate(&mut legacy, Some(cut), None, &[], (&[], None));
         assert_eq!((legacy[0].tax, legacy[1].tax), (d("-2"), d("-0.34")));
-        allocate(&mut events, None, None, &[]);
+        allocate(&mut events, None, None, &[], (&[], None));
         assert_eq!(events.iter().map(|e| e.tax).collect::<Vec<_>>(), ["-0.33", "-0.34", "-0.33", "0", "-3"].map(d));
         assert_eq!(events[0].paid[0].file, Some(file));
         assert!(events[3].missing);
@@ -2497,10 +2590,34 @@ mod tests {
             event(4, "export", None, "1", "-5"),
         ];
         let day = history[3].date;
-        allocate(&mut history, None, Some(day), &[]);
+        allocate(&mut history, None, Some(day), &[], (&[], None));
         assert_eq!((history[0].tax, history[1].tax), (d("-5"), Decimal::ZERO));
         assert!(history[1].missing);
         assert_eq!(history[0].paid[0].receipt, history[1].paid[0].receipt);
+
+        // A schedule of 21 on the 3 units on hand as the 3rd begins: 7 each. What left before does not bear it, and a
+        // deduction of a day before the rule keeps the duty paid on receipt alone.
+        let bought = event(1, "purchase", None, "4", "8");
+        let raised = Raised {
+            date: event(3, "export", None, "1", "0").date,
+            item_id: bought.item_id,
+            units: d("3"),
+            tax: d("21"),
+        };
+        let events = || {
+            vec![
+                bought.clone(),
+                event(2, "export", None, "1", "0"),
+                event(3, "export", None, "1", "0"),
+                event(4, "export", None, "2", "0"),
+            ]
+        };
+        for (from, taxes) in [(None, ["-2", "-9", "-18"]), (Some(4), ["-2", "-2", "-18"])] {
+            let from = from.map(|day| event(day, "export", None, "1", "0").date);
+            let mut events = events();
+            allocate(&mut events, None, None, &[], (std::slice::from_ref(&raised), from));
+            assert_eq!(events.iter().map(|e| e.tax).collect::<Vec<_>>(), taxes.map(d));
+        }
     }
 
     #[test]

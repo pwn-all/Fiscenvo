@@ -269,6 +269,7 @@
 				{/if}
 			{/if}
 			{#if !editable}<p class="small strong">{t('stk.variance_total', { amount: money(current.variance_value) })}</p>{/if}
+			{#if locations.find((l) => l.id === current?.location_id)?.designated_zone}<div class="alert warn small">{t('stk.zone_hint')}</div>{/if}
 			<p class="muted small">{t('stk.count_note')}</p>
 			<div class="row between actions">
 				<div class="row">
