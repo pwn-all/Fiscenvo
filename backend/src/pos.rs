@@ -2127,19 +2127,27 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
                 let (price, of, _) = crate::pricing::price_for(&lists, list, it, l.quantity, day);
                 price_in(price, &of, &currency, rate)
             };
-            let Some((item, price)) = item.and_then(|it| Some((it, listed(it)?))) else {
+            // The price is now in a currency the till has no rate of: a sale without the network has one it had then.
+            let was = |it: &items::Item, d: &items::ItemData| listed(&items::Item { data: d.clone(), ..it.clone() });
+            let item = item.map(|it| (it, listed(it))).filter(|(it, now)| {
+                let had = || earlier.get(&it.id).into_iter().flatten().any(|d| was(it, d).is_some());
+                now.is_some() || (l.unit_price.is_some() && had())
+            });
+            let Some((item, now)) = item else {
                 e.add(format!("lines.{i}.item_id"), "invalid");
                 continue;
             };
             let charged = match (&req.offline, l.unit_price) {
                 (Some(_), Some(p)) => {
                     e.decimal(&format!("lines.{i}.unit_price"), p, Decimal::ZERO, Decimal::from(MAX), 4);
-                    if p != price {
-                        conflicts.push(format!("{}: sold at {p}, catalogue now {price}", item.data.name));
+                    if now != Some(p) {
+                        let now = now
+                            .map_or_else(|| format!("{} {}", item.data.currency, item.data.price), |x| x.to_string());
+                        conflicts.push(format!("{}: sold at {p}, catalogue now {now}", item.data.name));
                     }
                     p
                 }
-                _ => price,
+                _ => now.unwrap_or_default(),
             };
             if req.offline.is_some() && item.data.archived {
                 conflicts.push(format!("{}: archived since", item.data.name));
@@ -2159,8 +2167,7 @@ async fn sell(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<Sal
                 // catalogue price it had.
                 let at = |c: Decimal| net >= c * (Decimal::ONE_HUNDRED - limit);
                 let sold = |d: &items::ItemData| {
-                    price_in(d.price, &d.currency, &currency, rate).is_some_and(at)
-                        || listed(&items::Item { data: d.clone(), ..item.clone() }).is_some_and(at)
+                    price_in(d.price, &d.currency, &currency, rate).is_some_and(at) || was(item, d).is_some_and(at)
                 };
                 if !had.any(|d| !d.archived && sold(d)) {
                     e.add(format!("lines.{i}.unit_price"), "discount_limit");

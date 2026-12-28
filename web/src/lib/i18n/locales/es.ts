@@ -13268,4 +13268,5 @@ export const es: Record<string, string> = {
   "err.charge_not_issued": "Una nota de crédito retiró la venta para facturarla de nuevo con esta nota de débito. Emítala; si no se debe nada, abónela después.",
   "err.correction_limit": "Otra declaración presentada desde entonces corrige la misma declaración anterior, y juntas las correcciones superan los 10.000 AED. Vuelva a abrir esta declaración, quite las correcciones y haga una divulgación voluntaria. Si la FTA ya la tiene como se aprobó, confírmelo al marcarla como presentada.",
   "fw.accept_limit": "Ya se presentó en EmaraTax con estas correcciones",
+  "err.mixed_goods": "Esta factura incluye mercancías de un albarán y otras que la propia factura sacó del almacén, por lo que no se puede volver a emitir en un solo paso. Abone las mercancías entregadas con el motivo C y las demás con el motivo A, y después vuelva a facturar ambas.",
 };

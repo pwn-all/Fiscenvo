@@ -1279,7 +1279,10 @@ It creates no draft or stock movement in that case.
 
 The copy of a sales order's invoice bills the order in its place ([SALES-ORDERS.md](SALES-ORDERS.md#how-it-works)). Goods that
 left on a delivery note stay with the customer: the reason is then `DL8.61.1.C` by default, and `A` or `D`, which bring goods
-back, are refused (`422 reason_code: invalid`). The copy of a subscription's invoice stands for its period: a later change of
+back, are refused (`422 reason_code: invalid`). Goods the invoice took out of stock itself leave again with the copy, so
+their credit note must bring them back (`A` or `D`, else `422 reason_code: invalid`). An invoice with both kinds is not
+re-issued in one step (`409 mixed_goods`): credit the delivered goods with reason `C` and the others with reason `A`, then
+bill both again. The copy of a subscription's invoice stands for its period: a later change of
 plan credits the copy.
 
 An e-invoice the buyer has is corrected by a credit note (MD 243/2025 Art. 6(2)(d) for administrative or numerical

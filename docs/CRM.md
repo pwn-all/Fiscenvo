@@ -148,8 +148,9 @@ removed. Uploads are rate limited (100 per user per hour). A contract is with a 
 Terms: title, parties, subject, value and currency, start and end date, renewal (`none`, `auto`,
 `manual`), notice period in days and status (`active`, `terminated`; an active contract past its end
 date reads as `expired`). A contract with renewal `auto` stays active: its end and notice date move on by its own length
-(whole months in calendar months, else in days; it needs a start date) until the end lies ahead. `term_end` and `notice_date` give those of the
-running term, `end_date` stays as entered. The reminders follow from the company's next visit. Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
+(whole months in calendar months, else in days; it needs a start date) until each lies ahead. `term_end` gives the end of the
+running term and `notice_date` the notice day that comes next, which for a short term falls in the term before it: a contract
+of January that renews monthly with 30 days' notice shows 29 January, for the end of February. `end_date` stays as entered. The reminders follow from the company's next visit. Links: `invoice_ids` for customer contracts, `expense_ids` for supplier
 contracts (each is checked to exist, at most 200; one from before whose document was deleted since is dropped on save). A contract and its invoices are the same customer's: another's
 invoice is refused (`422 invoice_ids: other_customer`), and a link goes when the contract or the draft invoice is given
 to another customer. An edit is partial: a field left out keeps its

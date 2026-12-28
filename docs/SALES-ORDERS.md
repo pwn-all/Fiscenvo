@@ -44,7 +44,9 @@ hear `sales_order.confirmed`, `delivery_note.delivered` and `delivery_note.invoi
 `days` or fewer away).
 
 Delivery notes can also be made **on their own** (Deliveries → New): customer, location and lines (catalogue
-items or free text). **Create invoice** bills their lines in AED at the customer's price list as on the delivery date, else at catalogue prices
+items or free text). Delivering one keeps what each line sells at on the delivery date (`unit_price`): the price of the
+customer's list, else the catalogue's, in AED. **Create invoice** bills those prices, whatever list the customer has by then
+(a note delivered before prices were kept takes the customer's list as on its delivery date). Members see them, the customer's copy states none
 (an item priced in another currency comes without a price, as in the invoice editor); a reverse-charge (`AE`) item takes the editor's
 goods type (electronic devices) and its barcode as the GTIN, to check before issuing.
 
@@ -63,16 +65,23 @@ show how far an order is.
 - a **service** by the amount credited, whatever the reason: 10,000 of a certificate at 60% of 100,000 leaves 50% billed
   and 50,000 to bill. The quantity given back has four decimals, so credit a large lump sum by quantity rather than by an
   amount it cannot state;
-- **goods that stay with the customer** (any reason but A and D) at the price they were invoiced at, or with the whole
-  invoice. A lower price agreed for them stands and gives nothing back;
-- **goods that came back** (reasons A and D) do not: the order stays fulfilled. Nor does a sale charged again with its VAT
-  ([TAX-FILING.md](TAX-FILING.md)).
+- **goods that stay with the customer** (any reason but A and D) at the price they stand at, or once all that is asked for
+  them is credited, on their line or with the whole invoice. A lower price agreed for them stands and gives nothing back:
+  ten at 100 less 30 each stand at 70, and four credited at 70 are billed again;
+- **goods that came back** (reasons A and D) do not: the order stays fulfilled, and what is credited later is of the units
+  the customer still has. Nor does a sale charged again with its VAT ([TAX-FILING.md](TAX-FILING.md)).
+
+An advance the invoice deducted, or retention it left off, pays for its part of the work until a credit note gives it back
+too: with 1,000 of work less an advance of 400, crediting the 600 asked leaves 600 to bill, not 1,000 (the advance is used
+once). Retention the credit note does not name stays held and counts towards the order's cap.
 
 The order's *invoiced* status, its contract, certificates, retention cap, deadlines, *Deliveries not invoiced* and what it
 holds of the customer's credit all follow. Bill it again with **Invoice delivered** or **Bill progress**, or use
 [credit and re-issue](E-INVOICING.md#credit-and-re-issue) on the invoice, whose copy takes the order over. Delivered goods
 billed again come first, name their own batches and serials, move no stock and are taxed on the new invoice's own day, as
-the credit note was: their first invoice was in the return of the delivery. Close the order when the rest will not be billed.
+the credit note was: their first invoice was in the return of the delivery. A credit note that names batches or serials
+takes those units. When an order line is billed on several invoice lines, the credit note is matched to the line of its
+project, whose goods then cost the project they are billed to again. Close the order when the rest will not be billed.
 
 ## Stock: moved once, at delivery
 
@@ -209,7 +218,8 @@ certificates of 10.10 on 30.30 with VAT of 1.52 carry 0.51, 0.51 and 0.50. Under
 which takes no such line, only the VAT is settled so.
 
 - The invoice carries a **certificate** (its number among the order's certificates, the contract value, the
-  order's net certified before it and to date), set again when it is issued so it states the order as it stands;
+  order's net certified before it and to date), set again when it is issued so it states the order as it stands. The number
+  is the one after the highest issued, so a credited certificate's is never used again;
   the PDF and the printed view show the block (contract value, certified to date with its percent, previously
   certified, this certificate).
 - **Advance recovery.** With `advance_recovery` on the order (a percent), each invoice deducts that share of its

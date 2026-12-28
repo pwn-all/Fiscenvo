@@ -2310,6 +2310,16 @@ impl RecurringRow {
     }
 }
 
+/// The next date of schedule `id` once it is as `data` says.
+async fn next_run(tx: &mut sqlx::PgConnection, id: Uuid, data: &RecurringData) -> AppResult<Option<Date>> {
+    let (last, count): (Option<Date>, i64) =
+        sqlx::query_as("SELECT max(run_date), count(*) FROM recurring_runs WHERE recurring_id = $1")
+            .bind(id)
+            .fetch_one(tx)
+            .await?;
+    Ok(next_after(data, last, count as u32))
+}
+
 /// Save the locked schedule, its revision and any proration draft in the same transaction.
 pub(crate) async fn save_recurring_data(
     tx: &mut sqlx::PgConnection,
@@ -2318,12 +2328,7 @@ pub(crate) async fn save_recurring_data(
     kind: &str,
     data: &RecurringData,
 ) -> AppResult<()> {
-    let (last, count): (Option<Date>, i64) =
-        sqlx::query_as("SELECT max(run_date), count(*) FROM recurring_runs WHERE recurring_id = $1")
-            .bind(id)
-            .fetch_one(&mut *tx)
-            .await?;
-    let next = next_after(data, last, count as u32);
+    let next = next_run(tx, id, data).await?;
     let history = match kind {
         "bill" => "recurring_bills",
         "journal" => "recurring_journals",
@@ -2658,6 +2663,13 @@ async fn read_recurring(
     Ok(Json(recurring_detail(&st, &ctx, id, "invoice").await?))
 }
 
+fn pending_start() -> AppError {
+    AppError::conflict(
+        "pending_start",
+        "A plan change waits for the next invoice: change the start once that invoice is made",
+    )
+}
+
 async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringData, kind: &str) -> AppResult<Value> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
@@ -2692,11 +2704,16 @@ async fn update_kind(st: &AppState, ctx: &CompanyCtx, id: Uuid, data: RecurringD
             ));
         }
         if before.next_run.is_some() && data.start_date != before.data.start_date {
-            return Err(AppError::conflict(
-                "pending_start",
-                "A plan change waits for the next invoice: change the start once that invoice is made",
-            ));
+            return Err(pending_start());
         }
+    }
+    // Nor does a price announced for a later day come on an earlier one: the next invoice bills the new prices whole.
+    if let Some(day) = before.data.subscription.as_ref().and_then(crate::subscriptions::Subscription::announced)
+        && let Some(next) = next_run(&mut tx, id, &data).await?
+        && next < day
+        && before.next_run.is_none_or(|b| next < b)
+    {
+        return Err(pending_start());
     }
     // A subscription's log is the app's: kept, and a new price recorded from today (`/change` prorates).
     if let Some(sub) = data.subscription.as_mut() {

@@ -209,7 +209,8 @@ of a month): its start (new), each change of plan and its cancellation.
   (VAT Decree-Law Arts. 3, 39, 45, 61(1)(c) and 62).
   - **Before the period's run**, its invoice carries a one-time allowance or charge for the earlier days.
     A monthly upgrade from AED 1,000 to AED 1,500 on 16 January bills AED 1,500 less AED 241.94,
-    or AED 1,258.06. The schedule shows the adjustments in `subscription.pending` for `pending_on`.
+    or AED 1,258.06. The allowance or charge is of the whole invoice, so the books share it over the invoice's lines of its VAT
+    category, not by how much each line changed. The schedule shows the adjustments in `subscription.pending` for `pending_on`.
     The next month bills AED 1,500. A pending adjustment is an amount in the schedule's currency
     for one period: until its invoice is made, an edit keeps that currency (`409 pending_currency`) and the start
     (`409 pending_start`). One left from a skipped period goes when the currency changes.
@@ -220,16 +221,19 @@ of a month): its start (new), each change of plan and its cancellation.
     period's own invoice, as far as earlier credit notes (drafts of the plan included) left them. One credit note names
     all of them; invoices at different exchange rates get one each (`more_credits` in the plan's log). When they hold less
     than the credit, nothing is changed (`409 credit_exceeds_period`): issue the last change's invoice first.
-    If some categories increase and others decrease, review both drafts in the plan history.
+    What rises is invoiced and what falls is credited, by VAT treatment, income account, project and dimensions: two
+    services of 1,000 on projects of their own that become 1,600 and 800 on 16 April make an invoice of 300 for the first
+    and a credit note of 100 for the second. Review both drafts in the plan history. Lines that only move to another account
+    or project at the same price bill nothing.
     The drafts carry what the schedule's own invoices do: emirate, purchase order, buyer reference, contract, custom
     fields, delivery, location and exclusion from e-invoicing (a credit note, those of the invoice it credits), and on their
-    lines the income account, project and dimensions of the plan's lines, shared by how much each line changed where they
-    differ. An invoice credited and re-issued is its last issued copy.
+    lines the income account, project and dimensions of the plan's lines. An invoice credited and re-issued is its last issued copy.
     `prorated_document_id` identifies the single draft or the invoice of a pair. `prorated_credit_id`
     identifies the second draft when both are needed.
   - Enter changes in date order. Proration cannot precede the latest recorded plan change or go beyond
     the next run's period. Without proration a change starts on the next run's day at the latest, as that invoice bills
-    the new prices whole. A later one is refused (`422 date: beyond_next_period`): enter it once that invoice is made. A backdated change adjusts only the selected period. Review subsequent invoices
+    the new prices whole. A later one is refused (`422 date: beyond_next_period`): enter it once that invoice is made. Nor
+    does an edit of the start or frequency bring the next run before the day of an announced change (`409 pending_start`). A backdated change adjusts only the selected period. Review subsequent invoices
     already created at the old price separately. Editing prices directly records MRR from today without proration.
   - The plan, its pending adjustments and any prorated drafts are saved together, under the schedule's lock.
     A simultaneous repeat of the same price change sees the updated price and adds no second draft or allowance.

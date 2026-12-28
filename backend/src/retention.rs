@@ -121,7 +121,7 @@ fn take_rest(s: &mut Stored, id: Uuid, aed: Decimal) {
 
 /// What issued credit notes dated by `as_of` of invoice `id` give back of the retention it left off (their retention
 /// lines reverse its VAT-free 1105, `check_credit`).
-fn credited(docs: &[Stored], id: Uuid, as_of: Date) -> Decimal {
+pub(crate) fn credited(docs: &[Stored], id: Uuid, as_of: Date) -> Decimal {
     let of = |c: &Stored| c.doc.input.credit_note.as_ref().and_then(|n| n.original_invoice_id) == Some(id);
     docs.iter()
         .filter(|c| c.issued() && c.kind == "credit_note" && of(c) && by(c, as_of))

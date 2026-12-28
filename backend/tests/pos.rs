@@ -1213,18 +1213,31 @@ async fn an_item_dearer_since_does_not_stop_the_offline_sales_at_its_list_price(
     till.ok("POST", &format!("{pos}/sessions"), Some(json!({ "float": "0", "device": "t9" }))).await;
     tea["price"] = json!("120");
     ceo.ok("PUT", &format!("{base}/items/{}", item.as_str().unwrap()), Some(tea)).await;
-    let offline = |price: &str| {
+    let offline = |seq: u32, price: &str| {
         json!({ "lines": [{ "item_id": item, "quantity": "1", "unit_price": price }],
                 "payments": [{ "method": "cash", "amount": "100" }], "device": "t9",
-                "offline": { "seq": 1, "sold_at": fiscenvo::rfc3339(time::OffsetDateTime::now_utc()) },
-                "client_id": "00000000-0000-4000-8000-000000001101" })
+                "offline": { "seq": seq, "sold_at": fiscenvo::rfc3339(time::OffsetDateTime::now_utc()) },
+                "client_id": format!("00000000-0000-4000-8000-00000000110{seq}") })
     };
-    let (status, err) = till.call("POST", &format!("{pos}/sales"), Some(offline("89.99"))).await;
+    let (status, err) = till.call("POST", &format!("{pos}/sales"), Some(offline(1, "89.99"))).await;
     let got = (status, err["fields"]["lines.0.unit_price"].as_str());
     assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("discount_limit")), "{err}");
-    let sold = till.ok("POST", &format!("{pos}/sales"), Some(offline("90"))).await;
+    let sold = till.ok("POST", &format!("{pos}/sales"), Some(offline(1, "90"))).await;
     assert_eq!(sold["document"]["totals"]["tax_inclusive"], "94.50");
     assert_eq!(sold["conflicts"], json!(["Tea: sold at 90, catalogue now 108"]));
+    // Priced in dollars since, at a till without a rate for them: the receipts of the day still come in, at a price it had.
+    let path = format!("{base}/items/{}", item.as_str().unwrap());
+    let mut usd = ceo.ok("GET", &path, None).await;
+    (usd["price"], usd["currency"]) = (json!("30"), json!("USD"));
+    ceo.ok("PUT", &path, Some(usd)).await;
+    let (status, err) = till.call("POST", &format!("{pos}/sales"), Some(offline(2, "89.99"))).await;
+    let got = (status, err["fields"]["lines.0.unit_price"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("discount_limit")), "{err}");
+    for seq in [2, 3] {
+        let sold = till.ok("POST", &format!("{pos}/sales"), Some(offline(seq, "90"))).await;
+        assert_eq!(sold["document"]["totals"]["tax_inclusive"], "94.50");
+        assert_eq!(sold["conflicts"], json!(["Tea: sold at 90, catalogue now USD 30"]));
+    }
 }
 
 /// What a cashier may not do through the back door: an "offline" sale priced below any price the item had in

@@ -1262,6 +1262,50 @@ async fn a_credited_order_is_not_on_order_again() {
     invoice(&mut ceo, &base, &c, &day(0), &day(30), "1000", false).await;
 }
 
+/// Ten zero-rated units at 100 and works of 1,000: 2,050 on order. Six units delivered, four of them and 600 of the works
+/// billed: 1,030. Two units come back with 200 of the works credited (200 + 210), then one unit is credited for its price
+/// (100). 520 is owed; what is on order is 2,050 less 1,030, and the 210 and the 100 again: 1,330.
+#[tokio::test]
+async fn what_a_credit_note_gives_back_is_on_order_with_its_own_vat() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("mixedvat").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
+        .await;
+    let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    set_customer(&mut ceo, &base, &c, json!({ "credit_limit": "5000" })).await;
+    let line = |name: &str, kind: &str, quantity: &str, price: &str, category: &str| {
+        json!({ "description": name, "item_type": kind, "quantity": quantity, "unit_code": "C62", "unit_price": price,
+                "tax_category": category })
+    };
+    let body = json!({ "customer_id": c, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000",
+        "lines": [line("Unit", "G", "10", "100", "Z"), line("Works", "S", "1", "1000", "S")] });
+    let order = ceo.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+    let order = format!("{base}/sales-orders/{}", order["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let six = json!({ "deliver": true, "lines": [{ "line": 0, "quantity": "6" }] });
+    ceo.ok("POST", &format!("{order}/deliver"), Some(six)).await;
+    let some = json!({ "lines": [{ "line": 0, "quantity": "4" }, { "line": 1, "percent": "60" }] });
+    let sale = ceo.ok("POST", &format!("{order}/invoice"), Some(some)).await["invoice_id"].clone();
+    let sale = format!("{base}/invoices/{}", sale.as_str().unwrap());
+    let billed = ceo.ok("POST", &format!("{sale}/issue"), None).await;
+    let d = |s: &str| dec(&json!(s));
+    assert_eq!(dec(&billed["totals"]["tax_inclusive"]), d("1030"));
+    for (reason, quantities, total) in [("DL8.61.1.D", vec!["2", "0.2"], "410"), ("DL8.61.1.C", vec!["1"], "100")] {
+        let mut note = ceo.ok("POST", &format!("{sale}/credit-note"), None).await;
+        note["credit_note"]["reason_code"] = json!(reason);
+        let lines = note["lines"].as_array_mut().unwrap();
+        lines.truncate(quantities.len());
+        lines.iter_mut().zip(quantities).for_each(|(l, q)| l["quantity"] = json!(q));
+        let path = format!("{base}/invoices/{}", note["id"].as_str().unwrap());
+        ceo.ok("PUT", &path, Some(note)).await;
+        let note = ceo.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(dec(&note["totals"]["tax_inclusive"]), d(total), "{note}");
+    }
+    let now = ceo.ok("GET", &format!("{base}/customers/{c}"), None).await["credit"].clone();
+    assert_eq!((dec(&now["owed"]), dec(&now["orders"])), (d("520"), d("1330")), "{now}");
+}
+
 /// A customer's link shows the document and none of what the company keeps about the customer or about itself; a link made
 /// before that opens again once it is cleaned, under the same key. A credit note is announced as one: nothing to pay.
 #[tokio::test]
@@ -2926,6 +2970,85 @@ async fn a_price_announced_for_later_is_not_billed_before_it() {
     assert_eq!(kept["template"]["lines"][0]["unit_price"], "1000");
     let changed = ceo.ok("POST", &format!("{path}/change"), to(next)).await;
     assert_eq!(changed["template"]["lines"][0]["unit_price"], "1500");
+}
+
+/// A price announced for the next invoice, on the first of next month: the schedule is not moved to the 15th, where it
+/// would come two weeks early. To a later day it is.
+#[tokio::test]
+async fn an_announced_price_does_not_come_forward_with_the_schedule() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("submove").await else { return };
+    let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), month_start(0), None).await;
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let path = format!("{base}/recurring/{id}");
+    let next = month_start(-1);
+    let to = json!({ "lines": [plan_line("1500", "S")], "date": next.to_string() });
+    let announced = ceo.ok("POST", &format!("{path}/change"), Some(to)).await;
+    assert_eq!(announced["next_run"], next.to_string());
+    let mut moved = announced.clone();
+    moved["start_date"] = json!((month_start(1) + Duration::days(14)).to_string());
+    let (status, err) = ceo.call("PUT", &path, Some(moved)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
+    let mut weekly = announced.clone();
+    weekly["frequency"] = json!("weekly");
+    let (status, err) = ceo.call("PUT", &path, Some(weekly)).await;
+    assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("pending_start")), "{err}");
+    let mut later = announced;
+    later["start_date"] = json!((next + Duration::days(4)).to_string());
+    let later = ceo.ok("PUT", &path, Some(later)).await;
+    assert_eq!(later["next_run"], (next + Duration::days(4)).to_string());
+}
+
+/// Two services of 1,000 each, on an account and a project of their own, billed for November. From the 16th, half the month,
+/// one costs 1,600 and the other 800: an invoice of 300 for the first and a credit note of 100 for the second, each where
+/// its service is booked, both with the site reference the invoices print. VAT is 5% of 2,200.
+#[tokio::test]
+async fn opposite_changes_of_a_plan_go_to_their_own_projects() {
+    let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subtwo").await else { return };
+    outside_einvoicing(&mut ceo, &base).await;
+    let site = json!({ "key": "site", "record": "sales", "label": "Site", "type": "text", "print": true });
+    ceo.ok("PUT", &format!("{base}/custom-fields"), Some(json!({ "fields": [site] }))).await;
+    let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let mut lines = Vec::new();
+    for (code, name) in [("4055", "Hosting"), ("4056", "Support")] {
+        let account = json!({ "code": code, "name": name, "type": "income" });
+        ceo.ok("POST", &format!("{base}/ledger/accounts"), Some(account)).await;
+        let project = json!({ "name": name, "customer_id": cust, "billing": "project_rate", "hourly_rate": "100" });
+        let project = ceo.ok("POST", &format!("{base}/projects"), Some(project)).await["id"].clone();
+        let mut line = plan_line("1000", "S");
+        (line["account"], line["project_id"]) = (json!(code), project);
+        lines.push(line);
+    }
+    let template = json!({ "kind": "invoice", "customer_id": cust, "issue_date": "2026-11-01", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": lines, "custom_fields": { "site": "DX-7" } });
+    let sub = json!({ "template": template, "frequency": "monthly", "start_date": "2026-11-01", "max_runs": 1,
+                      "subscription": { "plan": "Care" } });
+    let id = ceo.ok("POST", &format!("{base}/recurring"), Some(sub)).await["id"].as_str().unwrap().to_string();
+    ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+    let own = run_invoice(&mut ceo, &base, &id, time::macros::date!(2026 - 11 - 01)).await;
+    ceo.ok("POST", &format!("{base}/invoices/{}/issue", own["id"].as_str().unwrap()), None).await;
+    let projects = [&lines[0], &lines[1]].map(|l| l["project_id"].as_str().unwrap().to_string());
+    (lines[0]["unit_price"], lines[1]["unit_price"]) = (json!("1600"), json!("800"));
+    let change = json!({ "lines": lines, "date": "2026-11-16", "prorate": true });
+    let out = ceo.ok("POST", &format!("{base}/recurring/{id}/change"), Some(change)).await;
+    let d = |s: &str| dec(&json!(s));
+    for (key, kind, net, account) in
+        [("prorated_document_id", "invoice", "300", "4055"), ("prorated_credit_id", "credit_note", "100", "4056")]
+    {
+        let doc = ceo.ok("POST", &format!("{base}/invoices/{}/issue", out[key].as_str().unwrap()), None).await;
+        assert_eq!((doc["kind"].as_str(), dec(&doc["totals"]["tax_exclusive"])), (Some(kind), d(net)), "{doc}");
+        assert_eq!(doc["lines"][0]["account"], account);
+        assert_eq!(doc["custom_fields"], json!({ "site": "DX-7" }), "{doc}");
+    }
+    let now = (today() + Duration::days(1)).to_string();
+    let mut booked = Vec::new();
+    for account in ["4055", "4056", "2100"] {
+        booked.push(control(&mut ceo, &base, account, &now).await);
+    }
+    assert_eq!(booked, [d("-1300"), d("-900"), d("-110")]);
+    for (project, revenue) in projects.iter().zip(["1300", "900"]) {
+        let shown = ceo.ok("GET", &format!("{base}/projects/{project}"), None).await;
+        assert_eq!(dec(&shown["figures"]["revenue"]), d(revenue), "{shown}");
+    }
 }
 
 /// A Dubai company bills a plan of its Abu Dhabi branch under PO-77, to an account and a project of its own. From

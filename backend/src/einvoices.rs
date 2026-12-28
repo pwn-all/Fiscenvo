@@ -980,6 +980,21 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     if delivered && ["DL8.61.1.A", "DL8.61.1.D"].contains(&reason_code.as_str()) {
         return Err(AppError::field("reason_code", "invalid"));
     }
+    // Goods the invoice itself took out of stock leave again with the copy, so the credit note must bring them back:
+    // beside goods of a delivery note, which stay with the customer, one credit note cannot do both.
+    if !["DL8.61.1.A", "DL8.61.1.D"].contains(&reason_code.as_str())
+        && crate::lots::movement_day(&orig, &crate::items::load_items(st, ctx).await?).is_some()
+    {
+        return Err(if delivered {
+            AppError::conflict(
+                "mixed_goods",
+                "This invoice bills goods of a delivery note together with goods it took out of stock itself. Credit the \
+                 delivered goods (reason C) and the others as returned (reason A), then bill both again",
+            )
+        } else {
+            AppError::field("reason_code", "invalid")
+        });
+    }
     // Its credit note is issued at once: where this member's credit notes wait for approval, they go that way instead.
     if crate::approvals::needed(st, ctx, "credit_note", orig.doc.totals().tax_inclusive_aed).await? {
         return Err(AppError::conflict(

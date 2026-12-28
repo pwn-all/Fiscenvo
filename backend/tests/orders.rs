@@ -1699,7 +1699,205 @@ async fn a_delivery_billed_again_names_its_own_serials() {
     assert_eq!(serials(&again), ["X"], "{again}");
 }
 
-/// Ten reams delivered while a list sold them at 20, invoiced after its last day: 200, not the catalogue's 250.
+/// Serials X and Y on one invoice: Y comes back, X is credited at its price. The next invoice names X, the one the
+/// customer has.
+#[tokio::test]
+async fn a_serial_that_came_back_is_not_billed_again() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let day = |n: i64| (today() - Duration::days(n)).to_string();
+    let laptop = json!({ "name": "Laptop", "item_type": "G", "unit_code": "H87", "price": "3000", "hs_code": "847130",
+                         "track_stock": true, "tracking": "serial" });
+    let laptop = id(&b.ok("POST", &format!("{base}/items"), Some(laptop)).await);
+    let both = json!([{ "lot": "X", "quantity": "1" }, { "lot": "Y", "quantity": "1" }]);
+    let receipt = json!({ "kind": "receipt", "date": day(30), "quantity": "2", "unit_cost": "2000", "lots": both });
+    b.ok("POST", &format!("{base}/items/{laptop}/movements"), Some(receipt)).await;
+    let mut body = order_body(&oasis, &laptop);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    (body["lines"][0]["quantity"], body["lines"][0]["hs_code"]) = (json!("2"), json!("847130"));
+    let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+    let order = format!("{base}/sales-orders/{order}");
+    b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    let note = json!({ "date": day(3), "deliver": true, "lines": [{ "line": 0, "quantity": "2", "lots": both }] });
+    b.ok("POST", &format!("{order}/deliver"), Some(note)).await;
+    let sale = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+    b.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    for (lot, reason) in [("Y", "DL8.61.1.D"), ("X", "DL8.61.1.C")] {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{sale}/credit-note"), None).await;
+        note["credit_note"]["reason_code"] = json!(reason);
+        (note["lines"][0]["quantity"], note["lines"][0]["lots"]) =
+            (json!("1"), json!([{ "lot": lot, "quantity": "1" }]));
+        let path = format!("{base}/invoices/{}", id(&note));
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
+    let again = id(&b.ok("POST", &format!("{order}/invoice"), None).await);
+    let again = b.ok("POST", &format!("{base}/invoices/{again}/issue"), None).await;
+    assert_eq!(
+        (dec(&again["lines"][0]["quantity"]), again["lines"][0]["lots"][0]["lot"].as_str()),
+        (1.into(), Some("X"))
+    );
+    assert_eq!(again["lines"][0]["lots"].as_array().unwrap().len(), 1, "{again}");
+}
+
+/// Three orders of 1,000 each. An advance of 400 deducted and the 600 asked credited: 600 are billed again and the
+/// advance is used once. A retention of 100, the cap, and 200 of work credited: 200 are billed again, nothing more is
+/// held. Certificates of 300, 300 and, once the first is credited, 700: the last is number 3.
+#[tokio::test]
+async fn after_a_credit_the_rest_is_billed_once_and_held_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, .. } = setup(url).await;
+    let d = |s: &str| s.parse::<Decimal>().unwrap();
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let confirmed = async |b: &mut Browser, retention: Value| {
+        let body = json!({ "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED", "payment_means": "30",
+            "transaction_flags": "00000000", "retention": retention, "lines": [{ "description": "Fit-out", "item_type": "S",
+            "quantity": "1", "unit_code": "LS", "unit_price": "1000", "tax_category": "S" }] });
+        let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+        b.ok("POST", &format!("{base}/sales-orders/{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+        format!("{base}/sales-orders/{order}")
+    };
+    // An issued document of the order (`invoice`, `deposit`): with its net and VAT.
+    let bill = async |b: &mut Browser, path: String, body: Option<Value>| {
+        let draft = id(&b.ok("POST", &path, body).await);
+        let doc = b.ok("POST", &format!("{base}/invoices/{draft}/issue"), None).await;
+        let figures = (dec(&doc["totals"]["tax_exclusive"]), dec(&doc["totals"]["tax_total"]));
+        (doc, figures)
+    };
+    // Credits `amount` of the work alone.
+    let credit = async |b: &mut Browser, invoice: &Value, amount: &str| {
+        let mut note = b.ok("POST", &format!("{base}/invoices/{}/credit-note", id(invoice)), None).await;
+        let mut line = note["lines"][0].clone();
+        (line["quantity"], line["unit_price"]) = (json!("1"), json!(amount));
+        note["lines"] = json!([line]);
+        let path = format!("{base}/invoices/{}", id(&note));
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    };
+    let contract = async |b: &mut Browser, order: &str| {
+        let c = b.ok("GET", order, None).await["contract"].clone();
+        ["to_bill", "retention_held", "advance_left"].map(|k| dec(&c[k]))
+    };
+    let zero = d("0");
+
+    let order = confirmed(&mut b, Value::Null).await;
+    bill(&mut b, format!("{order}/deposit"), Some(json!({ "amount": "400" }))).await;
+    let (last, asked) = bill(&mut b, format!("{order}/invoice"), None).await;
+    assert_eq!(asked, (d("600"), d("30")));
+    credit(&mut b, &last, "600").await;
+    assert_eq!(contract(&mut b, &order).await, [d("600"), zero, zero]);
+    let (_, again) = bill(&mut b, format!("{order}/invoice"), None).await;
+    assert_eq!(again, (d("600"), d("30")));
+    assert_eq!(contract(&mut b, &order).await, [zero, zero, zero]);
+    let books = trial(&mut b, &base).await;
+    assert_eq!(["4000", "2100", "2400"].map(|c| account(&books, c)), [d("-1000"), d("-50"), zero]);
+
+    let retention = json!({ "percent": "10", "cap": "100", "vat": "on_release" });
+    let order = confirmed(&mut b, retention).await;
+    let (all, asked) = bill(&mut b, format!("{order}/invoice"), None).await;
+    assert_eq!(asked, (d("900"), d("45")));
+    credit(&mut b, &all, "200").await;
+    assert_eq!(contract(&mut b, &order).await, [d("200"), d("100"), zero]);
+    let (_, again) = bill(&mut b, format!("{order}/invoice"), None).await;
+    assert_eq!(again, (d("200"), d("10")));
+    assert_eq!(contract(&mut b, &order).await, [zero, d("100"), zero]);
+    let books = trial(&mut b, &base).await;
+    assert_eq!(["4000", "2100", "1105"].map(|c| account(&books, c)), [d("-2000"), d("-95"), d("100")]);
+
+    let order = confirmed(&mut b, Value::Null).await;
+    let percent = |p: &str| Some(json!({ "percent": p }));
+    let (first, _) = bill(&mut b, format!("{order}/invoice"), percent("30")).await;
+    let (second, _) = bill(&mut b, format!("{order}/invoice"), percent("60")).await;
+    credit(&mut b, &first, "300").await;
+    let (last, asked) = bill(&mut b, format!("{order}/invoice"), percent("100")).await;
+    assert_eq!(asked, (d("700"), d("35")));
+    let c = &last["certificate"];
+    assert_eq!((second["certificate"]["number"].as_u64(), c["number"].as_u64()), (Some(2), Some(3)));
+    assert_eq!((dec(&c["previous"]), dec(&c["to_date"])), (d("300"), d("1000")));
+}
+
+/// An invoice of ten delivered reams and two filters it took out of stock itself. One credit note cannot leave the reams
+/// with the customer and bring the filters back, so it is not re-issued in one step. By hand: the reams credited for their
+/// price, the filters as returned, both billed again. Stock and cost of sales (10 × 10 + 2 × 30) stay as they were.
+#[tokio::test]
+async fn delivered_goods_and_others_are_not_re_issued_together() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
+        eprintln!("DATABASE_URL_TEST not set, skipping");
+        return;
+    };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    let id = |v: &Value| v["id"].as_str().or(v["invoice_id"].as_str()).unwrap().to_string();
+    let filter = json!({ "name": "Filter", "item_type": "G", "unit_code": "H87", "price": "40", "hs_code": "842139",
+                         "cost": "30", "track_stock": true });
+    let filter = id(&b.ok("POST", &format!("{base}/items"), Some(filter)).await);
+    let opening = json!({ "kind": "opening", "date": (today() - Duration::days(60)).to_string(), "quantity": "10",
+                          "unit_cost": "30" });
+    b.ok("POST", &format!("{base}/items/{filter}/movements"), Some(opening)).await;
+    let filters = json!({ "description": "Filter", "item_type": "G", "hs_code": "842139", "quantity": "2", "unit_code": "H87",
+                          "unit_price": "40", "tax_category": "S", "item_id": filter });
+    let mut body = order_body(&oasis, &paper);
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    let order = id(&b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await);
+    let order = format!("{base}/sales-orders/{order}");
+    b.ok("POST", &format!("{order}/status"), Some(json!({ "status": "confirmed" }))).await;
+    b.ok("POST", &format!("{order}/deliver"), Some(json!({ "deliver": true }))).await;
+    let bill = async |b: &mut Browser| {
+        let path = format!("{base}/invoices/{}", id(&b.ok("POST", &format!("{order}/invoice"), None).await));
+        let mut draft = b.ok("GET", &path, None).await;
+        draft["lines"].as_array_mut().unwrap().push(filters.clone());
+        b.ok("PUT", &path, Some(draft)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+        path
+    };
+    let state = async |b: &mut Browser| {
+        let mut out = Vec::new();
+        for item in [&paper, &filter] {
+            out.push(dec(&b.ok("GET", &format!("{base}/items/{item}"), None).await["stock"]["on_hand"]));
+        }
+        let books = trial(b, &base).await;
+        out.extend([account(&books, "5000"), account(&books, "4000")]);
+        out.into_iter().map(|v| i64::try_from(v).unwrap()).collect::<Vec<_>>()
+    };
+    let billed = [90, 8, 160, -330];
+    let sale = bill(&mut b).await;
+    assert_eq!(state(&mut b).await, billed);
+    for reason in [json!({}), json!({ "reason_code": "DL8.61.1.B" })] {
+        let (status, err) = b.call("POST", &format!("{sale}/reissue"), Some(reason)).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("mixed_goods")), "{err}");
+    }
+    assert_eq!(state(&mut b).await, billed);
+    for (line, reason) in [(0, "DL8.61.1.C"), (1, "DL8.61.1.A")] {
+        let mut note = b.ok("POST", &format!("{sale}/credit-note"), None).await;
+        note["credit_note"]["reason_code"] = json!(reason);
+        note["lines"] = json!([note["lines"][line]]);
+        let path = format!("{base}/invoices/{}", id(&note));
+        b.ok("PUT", &path, Some(note)).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
+    assert_eq!(state(&mut b).await, [90, 10, 100, 0]);
+    bill(&mut b).await;
+    assert_eq!(state(&mut b).await, billed);
+    // Goods the invoice took out itself leave again with its copy: the credit note has to bring them back.
+    let direct = json!({ "kind": "invoice", "customer_id": oasis, "issue_date": today().to_string(), "currency": "AED",
+                         "payment_means": "30", "transaction_flags": "00000000", "lines": [filters] });
+    let direct = id(&b.ok("POST", &format!("{base}/invoices"), Some(direct)).await);
+    let direct = format!("{base}/invoices/{direct}");
+    b.ok("POST", &format!("{direct}/issue"), None).await;
+    let kept = json!({ "reason_code": "DL8.61.1.C" });
+    let (status, err) = b.call("POST", &format!("{direct}/reissue"), Some(kept)).await;
+    let got = (status, err["fields"]["reason_code"].as_str());
+    assert_eq!(got, (StatusCode::UNPROCESSABLE_ENTITY, Some("invalid")), "{err}");
+}
+
+/// Ten reams delivered while a list sold them at 20, invoiced after its last day: 200, not the catalogue's 250. Nor the 220
+/// of the list the customer has since.
 #[tokio::test]
 async fn a_delivery_note_is_priced_on_its_own_day() {
     let Ok(url) = std::env::var("DATABASE_URL_TEST") else {
@@ -1719,6 +1917,13 @@ async fn a_delivery_note_is_priced_on_its_own_day() {
     let note = b.ok("POST", &format!("{base}/delivery-notes"), Some(note)).await;
     let note = format!("{base}/delivery-notes/{}", note["id"].as_str().unwrap());
     b.ok("POST", &format!("{note}/deliver"), Some(json!({}))).await;
+    let next = json!({ "name": "Trade, next", "currency": "AED", "items": [{ "item_id": paper, "price": "22" }] });
+    let next = b.ok("POST", &format!("{base}/price-lists"), Some(next)).await["id"].clone();
+    let mut buyer = b.ok("GET", &path, None).await;
+    buyer["price_list_id"] = next;
+    b.ok("PUT", &path, Some(buyer)).await;
+    let shown = b.ok("GET", &note, None).await;
+    assert_eq!(dec(&shown["lines"][0]["unit_price"]), Decimal::from(20), "{shown}");
     let draft = b.ok("POST", &format!("{note}/invoice"), None).await["invoice_id"].clone();
     let draft = b.ok("GET", &format!("{base}/invoices/{}", draft.as_str().unwrap()), None).await;
     assert_eq!(
