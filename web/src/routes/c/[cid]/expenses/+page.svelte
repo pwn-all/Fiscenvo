@@ -4,6 +4,7 @@
 	import { page } from '$app/state';
 	import { ApiError, del, downloadBlob, get, getBlob, post, seen } from '#lib/api.ts';
 	import { latest } from '#lib/latest.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { app, canWrite, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
@@ -98,6 +99,7 @@
 			toast(t('wf.confirmed_toast'));
 			saved();
 		} catch (err) {
+			if (await changedMeanwhile(err, () => reopen(editing!.id!))) return;
 			confirmErrs = fieldErrors(err);
 			toastError(err);
 		} finally {
@@ -188,8 +190,14 @@
 			open = false;
 			toast(t('exp.reversed_done'));
 		} catch (err) {
+			if (await changedMeanwhile(err, () => reopen(e.id!))) return;
 			toastError(err);
 		}
+	}
+	/** The purchase as it is now, after someone else's change. */
+	async function reopen(id: string) {
+		load();
+		edit(await get<Expense>(`/api/companies/${cid}/expenses/${id}`));
 	}
 	/** Opens a linked purchase, which the list's dates may leave out. */
 	async function openById(id: string) {

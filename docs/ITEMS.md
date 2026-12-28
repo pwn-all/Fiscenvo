@@ -426,7 +426,7 @@ units a landed cost finds in stock.
 | ------ | ---- | ---- | - |
 | GET / POST | `/stock/transfers` | viewer / accountant | List (newest first); create a draft `{ from_location_id, to_location_id, lines: [{ item_id, quantity, lots?, to_bin? }], notes?, fta_reference? }` (1–200 lines, stock items, two different active locations; `fta_reference` ≤ 50: the FTA's reference of a movement in or out of a designated zone, [EXCISE.md](EXCISE.md#transfers-and-the-ftas-reference)) |
 | GET / PUT | `/stock/transfers/:id` | viewer / accountant | Read; edit a draft; on a sent or received transfer only `fta_reference` can change (anything else: `409 status`). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
-| POST | `/stock/transfers/:id/send` · `/receive` · `/cancel` | accountant | `{ date? }` (default today); `409 status` when not possible |
+| POST | `/stock/transfers/:id/send` · `/receive` · `/cancel` | accountant | `{ date?, updated_at? }` (date: default today); `409 status` when not possible, `409 record_changed` when the transfer changed since `updated_at` |
 
 ## Stock counts
 

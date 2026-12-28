@@ -235,6 +235,21 @@ test('a bill is paid in parts, holds a retention, takes a credit and the supplie
 	}
 });
 
+test('the present version of a supplier brings its payment terms too', async () => {
+	const made = await co('POST', 'suppliers', { name: 'Two Editors LLC', payment_terms: { days: 30, end_of_month: false } });
+	const path = `suppliers/${made.id}`;
+	await go(p, co.at(`/${path}`));
+	await fill(p, { '#sup-email': 'pay@editors.example.com' });
+	await co('PUT', path, { ...(await co('GET', path)).supplier, payment_terms: { days: 60, end_of_month: false } }); // the other one was first
+	await submit(p, form);
+	await press(p, 'Load the present version');
+	assert.equal(await p.locator('#sup-terms-days').inputValue(), '60');
+	await p.locator('main label').filter({ hasText: /end of (the )?month/i }).first().click();
+	await submit(p, form);
+	const { days, end_of_month } = (await co('GET', path)).supplier.payment_terms;
+	assert.deepEqual([Number(days), end_of_month], [60, true]);
+});
+
 test('due bills go to the bank in one file, and the remittance to the supplier', async () => {
 	await bill(co, 'Print House LLC', 5200, { supplier_id: who.print.id, supplier_trn: '100222333555003', pay_later: true, due_date: day(2) });
 	await go(p, co.at('/supplier-payments'));

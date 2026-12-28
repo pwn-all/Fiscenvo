@@ -1,5 +1,5 @@
-// Two people on one record (docs/API.md "Concurrent edits"): a form saves with `updated_at` of the version it read, and
-// the second save is refused.
+// Two people on one record (docs/API.md "Concurrent edits"): a form saves with `updated_at` of the version it read, a
+// button acts with that of the version shown, and the second one is refused.
 import { ApiError } from './api.ts';
 import { ask } from './dialog.svelte.ts';
 import { t } from './i18n/index.svelte.ts';
@@ -10,7 +10,7 @@ import { toastError } from './state.svelte.ts';
  * typed, and the person is offered the record as it is now: `load` reads it again and puts it into the form.
  */
 export async function changedMeanwhile(e: unknown, load: () => unknown): Promise<boolean> {
-	if (!(e instanceof ApiError && e.status === 409 && e.error.endsWith('_changed'))) return false;
+	if (!(e instanceof ApiError && e.status === 409 && /(^|_)changed$/.test(e.error))) return false;
 	if (await ask({ title: t('changed.title'), body: t('err.record_changed'), confirm: t('changed.load') })) {
 		try {
 			await load();

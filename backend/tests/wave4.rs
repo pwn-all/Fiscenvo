@@ -2347,6 +2347,57 @@ async fn a_reviewed_purchase_changed_afterwards_is_open_again() {
     assert_eq!(again["notes"][0]["text"], "Checked against the invoice");
 }
 
+/// A review closes only what the reviewer looked at: changed since, the mark is refused and one review stays open. A note alone goes with whatever is there.
+#[tokio::test]
+async fn a_review_is_of_the_revision_looked_at() {
+    let Some((_db, app)) = boot().await else { return };
+    let mut owner = user(&app, "Nora", &format!("seen-{}@books.test", uuid::Uuid::new_v4())).await;
+    let cid = company(&mut owner, "Review LLC").await;
+    let base = format!("/api/companies/{cid}");
+    owner.ok("PUT", &format!("{base}/ai/enabled"), Some(json!({ "enabled": true, "consent": true }))).await;
+    let token = json!({ "name": "Books", "scope": "full", "expires_days": 30 });
+    let token = owner.ok("POST", &format!("{base}/tokens"), Some(token)).await["token"].as_str().unwrap().to_string();
+    // 120,000.00 with 6,000.00 of VAT, to be paid by transfer.
+    let bill = json!({ "date": "2027-01-10", "supplier_name": "Gulf Steel", "document_number": "G-1",
+        "supplier_trn": "100222333444003", "description": "Steel", "category": "office", "currency": "AED",
+        "net_amount": "120000", "vat_amount": "6000", "treatment": "standard", "due_date": "2027-02-28",
+        "intended_payment_method": "bank_transfer" });
+    let req = Request::post(format!("{base}/expenses"))
+        .header("authorization", format!("Bearer {token}"))
+        .header("content-type", "application/json")
+        .header("x-forwarded-for", common::random_ip())
+        .body(Body::from(bill.to_string()))
+        .unwrap();
+    assert_eq!(app.clone().oneshot(req).await.unwrap().status(), StatusCode::CREATED);
+    let list = format!("{base}/review?open=false");
+    let seen = owner.ok("GET", &list, None).await[0].clone();
+    assert_eq!(seen["revision"], 0);
+    let id = seen["record_id"].as_str().unwrap().to_string();
+    let (path, review) = (format!("{base}/expenses/{id}"), format!("{base}/review/expense/{id}"));
+    let mut edit = owner.clone();
+    let mut change = async |field: &str, value: &str| {
+        let mut e = edit.ok("GET", &path, None).await;
+        e[field] = json!(value);
+        let saved = edit.ok("PUT", &path, Some(e)).await;
+        saved["totals"]["recoverable_vat_aed"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap()
+    };
+    assert_eq!(change("category", "other").await, rust_decimal::Decimal::from(6000));
+    let done = |item: &Value| json!({ "reviewed": true, "revision": item["revision"] });
+    let (status, e) = owner.call("PUT", &review, Some(done(&seen))).await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("record_changed")), "{e}");
+    owner.ok("PUT", &review, Some(json!({ "note": "Ask for the contract" }))).await;
+    assert_eq!(owner.ok("GET", &format!("{base}/review/count"), None).await["open"], 1);
+    let now = owner.ok("GET", &list, None).await[0].clone();
+    assert_eq!((&now["open"], &now["revision"], now["notes"].as_array().unwrap().len()), (&json!(true), &json!(1), 1));
+    owner.ok("PUT", &review, Some(done(&now))).await;
+    assert_eq!(owner.ok("GET", &format!("{base}/review/count"), None).await["open"], 0);
+
+    // To be paid in cash instead: above 100,000 its input tax is not recovered, so it is looked at again.
+    assert_eq!(change("intended_payment_method", "cash").await, rust_decimal::Decimal::ZERO);
+    let again = owner.ok("GET", &list, None).await[0].clone();
+    assert_eq!((&again["open"], &again["revision"], &again["reviewed_by"]), (&json!(true), &json!(2), &Value::Null));
+}
+
 /// 70% of the company is held by a company without owners: the register and its spreadsheet name it. Amal's share through
 /// it, typed without her number, adds to her own: 15 + 70 × 50% = 50%, and the other half of the 70 stays unexplained.
 #[tokio::test]
@@ -2540,6 +2591,13 @@ async fn a_reviewed_bank_line_split_another_way_is_open_again() {
     };
     let line = by_token(split("30", "20")).await;
     let reviewed = json!({ "reviewed": true });
+    // Moved between the reviewer's look and the mark: refused, and still one to review.
+    let other = json!({ "lines": split("25", "25") });
+    owner.ok("POST", &format!("{base}/bank/transactions/{line}/categorise"), Some(other)).await;
+    let stale = json!({ "reviewed": true, "revision": 0 });
+    let (status, e) = owner.call("PUT", &format!("{base}/review/bank_transaction/{line}"), Some(stale)).await;
+    assert_eq!((status, err(&e)), (StatusCode::CONFLICT, Some("record_changed")), "{e}");
+    assert_eq!(open(&mut owner).await, (1, 1));
     owner.ok("PUT", &format!("{base}/review/bank_transaction/{line}"), Some(reviewed.clone())).await;
     assert_eq!(open(&mut owner).await, (0, 0));
     let again = json!({ "lines": split("20", "30") });

@@ -4,6 +4,7 @@
 	import { goto } from '$app/navigation';
 	import { ApiError, downloadBlob, get, getBlob, logoUrl, post } from '#lib/api.ts';
 	import { app, canWrite, errorText, toast, toastError } from '#lib/state.svelte.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { money } from '#lib/format.ts';
@@ -44,9 +45,10 @@
 	async function setStatus(status: 'sent' | 'accepted' | 'declined') {
 		busy = status;
 		try {
-			quote = await post<Quote>(`${base}/status`, { status });
+			quote = await post<Quote>(`${base}/status`, { status, updated_at: quote?.updated_at });
 			toast(t('sq.updated'));
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = null;
@@ -77,12 +79,13 @@
 
 	// A deal that has an invoice or a sales order already gets a further one only when confirmed.
 	async function take<T>(path: string, label: string): Promise<T | null> {
+		const updated_at = quote?.updated_at;
 		try {
-			return await post<T>(`${base}/${path}`);
+			return await post<T>(`${base}/${path}`, { updated_at });
 		} catch (e) {
 			if (!(e instanceof ApiError) || e.error !== 'deal_invoiced') throw e;
 			if (!(await ask({ title: label, body: t('err.deal_invoiced'), confirm: label }))) return null;
-			return await post<T>(`${base}/${path}`, { another: true });
+			return await post<T>(`${base}/${path}`, { another: true, updated_at });
 		}
 	}
 
@@ -94,6 +97,7 @@
 			toast(t('sq.converted_toast'));
 			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = null;
@@ -108,6 +112,7 @@
 			toast(t('so.from_quote_toast'));
 			await goto(`/c/${cid}/orders/${r.order_id}`);
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = null;
@@ -170,8 +175,8 @@
 		<div class="layout">
 			<InvoiceDocument invoice={quote as unknown as Invoice} seller={app.company.profile} {logo} />
 			<aside class="stack no-print">
-				{#key quote.id}<CustomValues {cid} object="quote" id={quote.id} values={quote.custom_fields} editable={canWrite()} />{/key}
-				<SendShare {cid} kind="quote" id={quote.id} number={quote.number ?? ''} customerEmail={quote.customer?.email ?? null} onsent={load} />
+				{#key quote.id}<CustomValues {cid} object="quote" id={quote.id} values={quote.custom_fields} editable={canWrite()} onsaved={load} />{/key}
+				<SendShare {cid} kind="quote" id={quote.id} number={quote.number ?? ''} customerEmail={quote.customer?.email ?? null} version={quote.updated_at} onsent={load} />
 			</aside>
 		</div>
 	{/if}

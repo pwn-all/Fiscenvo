@@ -6625,13 +6625,14 @@ async fn reverse_asset(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(body): Input<ReverseAssetIn>,
+    Edit(body, seen): Edit<ReverseAssetIn>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut tx = ctx.begin(&st.db).await?;
     lock_assets(&mut tx, &ctx, &[id]).await?;
     let stored = load_assets(&st, &ctx).await?;
     let s = stored.iter().find(|s| s.id == id || s.expense_id == Some(id)).ok_or_else(AppError::not_found)?;
+    v::check_seen(seen, s.updated_at)?;
     if s.expense_id.is_some() {
         return Err(AppError::conflict(
             "from_purchase",

@@ -20,6 +20,7 @@
 	import History from '#lib/components/History.svelte';
 	import Icon from '#lib/components/Icon.svelte';
 	import { overCredit } from '#lib/overcredit.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 
 	const cid = $derived(page.params.cid!);
 	const base = $derived(`/api/companies/${cid}`);
@@ -124,6 +125,7 @@
 			toast(t('apr.approved_toast'));
 			await load();
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = '';
@@ -140,6 +142,7 @@
 			toast(t('wf.approved_toast'));
 			await load();
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = '';
@@ -173,6 +176,7 @@
 			toast(t(rejecting.doc ? 'wf.rejected_toast' : 'apr.rejected_toast'));
 			await load();
 		} catch (err) {
+			if (await changedMeanwhile(err, () => ((rejectOpen = false), load()))) return;
 			reasonErr = fieldErrors(err).comment ?? '';
 			toastError(err);
 		} finally {

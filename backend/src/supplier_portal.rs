@@ -119,7 +119,8 @@ async fn books(st: &AppState, ctx: &CompanyCtx) -> AppResult<Books> {
 }
 
 /// What was paid on `r` outside the batches whose remittance advice is shown (`told`): by hand, by a bank line or when it
-/// was bought, a cheque returned negative. Credit set against it and retention held back are no payments.
+/// was bought, a cheque returned negative and what the bank then paid of it. Credit set against it and retention held back
+/// are no payments.
 fn payments(b: &Books, r: &BillRow, told: &[&Batch]) -> Vec<Value> {
     let d = &r.e.data;
     let row = |date: &str, amount: Decimal| json!({ "date": date, "currency": d.currency, "amount": amount, "number": d.document_number, "bill_date": d.date });
@@ -129,10 +130,13 @@ fn payments(b: &Books, r: &BillRow, told: &[&Batch]) -> Vec<Value> {
         let on = d.paid_date().filter(|_| !whole && r.state == "paid" && d.reversal.is_none());
         return on.map(|on| row(&on.to_string(), r.original_amount())).into_iter().collect();
     }
+    // What the batch paid by cheque `c`: its first payment, whose ids are in the order they were recorded.
+    let issued =
+        |c: Uuid| d.paid().iter().filter(|p| p.cheque == Some(c) && p.amount > Decimal::ZERO).map(|p| p.id).min();
     let in_batch = |p: &BillPayment| {
         let line = b.batched.get(&p.id).is_some_and(|id| told.iter().any(|t| t.id == *id));
         let cheque =
-            p.amount > Decimal::ZERO && told.iter().any(|t| p.cheque.is_some_and(|c| t.data.cheques.contains(&c)));
+            p.cheque.is_some_and(|c| told.iter().any(|t| t.data.cheques.contains(&c)) && issued(c) == Some(p.id));
         line || cheque || (whole && p.id == r.e.id)
     };
     d.paid().iter().filter(|p| money(p) && !in_batch(p)).map(|p| row(&p.date, p.amount)).collect()

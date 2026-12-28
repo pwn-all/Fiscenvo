@@ -826,10 +826,11 @@ async fn pick_supplier(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<SupplierPick>,
+    Edit(req, seen): Edit<SupplierPick>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
+    v::check_seen(seen, po.updated_at)?;
     let all = crate::suppliers::load_all(&st, &ctx).await?;
     if !crate::suppliers::order_profiles(&all, &po.doc.input.supplier).iter().any(|p| p.id == req.supplier_id) {
         return Err(AppError::field("supplier_id", "invalid"));
@@ -1058,9 +1059,11 @@ async fn cancel(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(shown): v::InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
+    v::check_seen(v::version(&shown.updated_at)?, po.updated_at)?;
     if !allowed(&po.status, "cancel") {
         return Err(not_allowed(&po.status));
     }
@@ -1082,9 +1085,11 @@ async fn mark_sent(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(shown): v::InputOr<v::Shown>,
 ) -> AppResult<Response> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
+    v::check_seen(v::version(&shown.updated_at)?, po.updated_at)?;
     if po.status != "draft" {
         return Err(not_allowed(&po.status));
     }
@@ -1106,6 +1111,8 @@ pub struct SendIn {
     pub to: Vec<String>,
     pub cc: Vec<String>,
     pub message: Option<String>,
+    /// `updated_at` of the order the page showed.
+    pub updated_at: Option<String>,
 }
 
 /// Plain-text order in English and Arabic.
@@ -1156,6 +1163,7 @@ fn compose(company: &str, po: &Po, message: Option<&str>) -> (String, String) {
 pub async fn send_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SendIn) -> AppResult<(Po, bool)> {
     ctx.require(Role::Accountant)?;
     let po = load(st, ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, po.updated_at)?;
     if !allowed(&po.status, "send") {
         return Err(not_allowed(&po.status));
     }
@@ -1249,12 +1257,15 @@ pub struct ReceiveIn {
     pub lines: Vec<ReceivedLine>,
     /// Where the goods go (default: the order's location, else the receiver's default location).
     pub location_id: Option<Uuid>,
+    /// `updated_at` of the order the page showed.
+    pub updated_at: Option<String>,
 }
 
 /// Books goods in: tracked catalogue items get a stock receipt at the order price, in AED at the rate of that day.
 pub async fn receive_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReceiveIn) -> AppResult<Po> {
     ctx.require(Role::Accountant)?;
     let mut po = load(st, ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, po.updated_at)?;
     if !po.can_receive() {
         return Err(not_allowed(&po.status));
     }
@@ -1420,6 +1431,8 @@ struct TakeBackIn {
     /// Default: everything of it that is not billed.
     lines: Vec<TakeBackLine>,
     reason: String,
+    /// `updated_at` of the order the page showed.
+    updated_at: Option<String>,
 }
 
 /// Takes a receipt of the order back, whole or in part, as far as no bill covers it: the units leave stock as if they
@@ -1428,6 +1441,7 @@ async fn take_back_receipt(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: TakeB
     ctx.require(Role::Accountant)?;
     let reason = items::taken_back_reason(&req.reason)?;
     let mut po = load(st, ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, po.updated_at)?;
     let changed =
         || AppError::conflict("purchase_order_changed", "This purchase order was changed meanwhile; reload it");
     let receipt = po.doc.receipts.get(req.receipt).filter(|r| r.at == req.at).cloned().ok_or_else(changed)?;
@@ -1637,6 +1651,8 @@ pub struct BillIn {
     pub allow_duplicate: bool,
     /// What this bill charges, per order line; empty: everything billable (`PoDoc::billable`).
     pub lines: Vec<BillLineIn>,
+    /// `updated_at` of the order the page showed.
+    pub updated_at: Option<String>,
 }
 
 /// The lines a bill request charges (those at 0 are not on it), checked against the order; field errors name the
@@ -1795,6 +1811,7 @@ fn bill_data(
 pub async fn bill_po(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: BillIn) -> AppResult<(Po, StoredExpense)> {
     ctx.require(Role::Accountant)?;
     let mut po = load(st, ctx, id).await?;
+    v::check_seen(v::version(&req.updated_at)?, po.updated_at)?;
     if !allowed(&po.status, "bill") {
         return Err(not_allowed(&po.status));
     }
@@ -2475,9 +2492,11 @@ async fn close(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(shown): v::InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Accountant)?;
     let mut po = load(&st, &ctx, id).await?;
+    v::check_seen(v::version(&shown.updated_at)?, po.updated_at)?;
     if !(allowed(&po.status, "close") || (po.status == "billed" && po.can_receive())) {
         return Err(not_allowed(&po.status));
     }
@@ -3246,7 +3265,7 @@ pub async fn call(st: &AppState, ctx: &CompanyCtx, name: &str, input: &Value) ->
                 crate::agent::as_shown(&input, po.updated_at)?;
                 let to =
                     input["to"].as_array().map(|a| a.iter().filter_map(|x| x.as_str().map(String::from)).collect());
-                let req = SendIn { to: to.unwrap_or_default(), cc: Vec::new(), message: s("message") };
+                let req = SendIn { to: to.unwrap_or_default(), message: s("message"), ..Default::default() };
                 let (po, sent) = send_po(st, ctx, po.id, req).await?;
                 if !sent {
                     // The company's rules send it for approval first: a person decides, never the assistant.

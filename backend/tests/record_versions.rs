@@ -508,3 +508,193 @@ async fn two_saves_at_once_from_one_version_keep_one() {
     let kept = if one == StatusCode::OK { "-5" } else { "-7" };
     assert_eq!(support::d(&co.owner.get(&url).await["percent"]), dec(kept));
 }
+
+/// Record `rid` as the page showed it, before somebody else changed it with `change` (a save of its form `form`).
+async fn changed_since(u: &mut User, base: &str, path: &str, rid: &str, form: &Value, change: &Value) -> Value {
+    let opened = read(u, base, path, rid).await["updated_at"].clone();
+    assert!(opened.is_string(), "{path} shows no version");
+    u.put(&format!("{base}/{path}/{rid}"), with(&with(form, change), &json!({ "updated_at": opened }))).await;
+    opened
+}
+
+/// A button acts on what its page shows: after somebody else's change it is refused, and nothing is sent, posted, moved
+/// or made; with the present version, or none (an API client), it goes ahead.
+#[tokio::test]
+async fn a_button_of_a_version_changed_since_is_refused() {
+    let Some(mut co) = Co::start("Mariam", profile("Buttons LLC", "أزرار", "100123456700003")).await else {
+        return;
+    };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let p = |path: &str| format!("{base}/{path}");
+    let address = json!({ "street": "Al Wasl Road", "city": "Dubai", "emirate": "DXB", "country": "AE" });
+    let customer = json!({ "kind": "business", "name": "Right LLC", "legal_name": "Right LLC", "trn": "100765432100003",
+                           "address": address });
+    let cust = id(&u.post(&p("customers"), customer).await);
+    let lamp = json!({ "name": "Lamp", "sku": "L-1", "item_type": "G", "unit_code": "C62", "hs_code": "940511",
+                       "price": "100", "cost": "40", "track_stock": true, "tax_category": "S" });
+    let item = id(&u.post(&p("items"), lamp).await);
+    let opening = json!({ "kind": "opening", "date": "2026-11-01", "quantity": "100", "unit_cost": "40" });
+    u.post(&p(&format!("items/{item}/movements")), opening).await;
+    let shop = id(&u.post(&p("stock/locations"), json!({ "name": "Shop" })).await);
+    let main = u.get(&p("stock/locations")).await["default_location_id"].as_str().unwrap().to_string();
+
+    let line = |price: &str| {
+        json!([{ "description": "Fit-out", "item_type": "S", "quantity": "1", "unit_code": "C62", "unit_price": price,
+                 "tax_category": "S" }])
+    };
+    let sale = json!({ "customer_id": cust, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+                       "transaction_flags": "00000000", "lines": line("1000") });
+    let raised = json!({ "lines": line("1200") });
+    let quote = with(&sale, &json!({ "kind": "invoice" }));
+    let goods = |quantity: &str| json!([{ "description": "Lamp", "quantity": quantity, "unit_code": "C62", "unit_price": "50", "tax_category": "S" }]);
+    let order = json!({ "supplier": { "name": "Lamps LLC", "trn": "100555666700003", "country": "AE" },
+                        "issue_date": day(0), "currency": "AED", "lines": goods("100") });
+    let handed = |quantity: &str| json!([{ "description": "Lamp", "quantity": quantity }]);
+    let note = json!({ "customer_id": cust, "date": day(0), "lines": handed("5") });
+    let schedule = json!({ "name": "Retainer", "template": quote, "frequency": "monthly", "start_date": day(40),
+                           "subscription": { "plan": "Retainer" } });
+    let dearer = json!({ "template": with(&quote, &raised) });
+    let accrual = json!({ "memo": "Accrual", "lines": [{ "account": "6100", "debit": "100", "credit": "0" },
+                                                       { "account": "2500", "debit": "0", "credit": "100" }] });
+    let journal = json!({ "name": "Accrual", "frequency": "monthly", "start_date": day(40), "journal": accrual });
+    let cheque = json!({ "direction": "in", "number": "990001", "bank": "First Bank", "party": "Tenant", "amount": "5000",
+                         "date": day(0), "cheque_date": day(30), "security": true });
+    let van =
+        json!({ "name": "Van", "acquired": day(-60), "cost": "50000", "residual": "0", "useful_life_months": 60 });
+    let campaign = json!({ "name": "Overdue", "tone": "warm" });
+
+    let (accepted, none) = (json!({ "status": "accepted" }), json!({}));
+    // The record, what somebody else changes in it, the button, what it sends, and the code of its refusal.
+    let buttons = [
+        ("quotes", &quote, &raised, "status", accepted, "quote_changed"),
+        ("quotes", &quote, &raised, "convert", none.clone(), "quote_changed"),
+        ("quotes", &quote, &raised, "convert", json!({ "another": true }), "quote_changed"),
+        ("quotes", &quote, &raised, "order", none.clone(), "quote_changed"),
+        ("quotes", &quote, &raised, "whatsapp", none.clone(), "record_changed"),
+        ("sales-orders", &sale, &raised, "status", json!({ "status": "confirmed" }), "record_changed"),
+        ("sales-orders", &sale, &raised, "deposit", json!({ "percent": "30" }), "record_changed"),
+        (
+            "delivery-notes",
+            &note,
+            &json!({ "lines": handed("7") }),
+            "deliver",
+            json!({ "date": day(0) }),
+            "record_changed",
+        ),
+        ("delivery-notes", &note, &json!({ "lines": handed("7") }), "cancel", none.clone(), "record_changed"),
+        ("purchase-orders", &order, &json!({ "lines": goods("10") }), "mark-sent", none.clone(), "record_changed"),
+        ("purchase-orders", &order, &json!({ "lines": goods("10") }), "cancel", none.clone(), "record_changed"),
+        ("recurring", &schedule, &dearer, "pause", json!({ "paused": true }), "record_changed"),
+        (
+            "recurring",
+            &schedule,
+            &dearer,
+            "change",
+            json!({ "lines": line("1500"), "date": day(40) }),
+            "record_changed",
+        ),
+        (
+            "ledger/recurring-journals",
+            &journal,
+            &json!({ "reverse": true }),
+            "pause",
+            json!({ "paused": true }),
+            "record_changed",
+        ),
+        (
+            "cheques",
+            &cheque,
+            &json!({ "cheque_date": day(60) }),
+            "return",
+            json!({ "reason": "Left" }),
+            "record_changed",
+        ),
+        ("ledger/fixed-assets", &van, &json!({ "useful_life_months": 48 }), "reverse", none.clone(), "record_changed"),
+        (
+            "outreach/campaigns",
+            &campaign,
+            &json!({ "tone": "firm" }),
+            "status",
+            json!({ "status": "ended" }),
+            "record_changed",
+        ),
+    ];
+    for (path, make, change, button, body, code) in buttons {
+        let rid = id(&u.post(&p(path), make.clone()).await);
+        // A cheque's form is only its number and date.
+        let form = if path == "cheques" { json!({ "number": "990001", "cheque_date": day(30) }) } else { make.clone() };
+        let opened = changed_since(u, &base, path, &rid, &form, change).await;
+        let url = p(&format!("{path}/{rid}/{button}"));
+        let before = read(u, &base, path, &rid).await;
+        let stale = with(&body, &json!({ "updated_at": opened }));
+        let err = u.fails(StatusCode::CONFLICT, "POST", &url, Some(stale)).await;
+        assert_eq!(err["error"], code, "{path}/{button}: {err}");
+        let now = read(u, &base, path, &rid).await;
+        assert_eq!((&now["updated_at"], &now["status"]), (&before["updated_at"], &before["status"]), "{path}/{button}");
+        u.post(&url, with(&body, &json!({ "updated_at": now["updated_at"] }))).await;
+    }
+
+    // What needs more of a record before it works is refused first all the same.
+    let sent = id(&u.post(&p("purchase-orders"), order.clone()).await);
+    let opened = changed_since(u, &base, "purchase-orders", &sent, &order, &json!({ "lines": goods("10") })).await;
+    for (button, body) in [
+        ("receive", json!({ "receive_all": true })),
+        ("bill", json!({})),
+        ("close", json!({})),
+        ("email", json!({ "to": ["sales@lamps.ae"] })),
+    ] {
+        let url = p(&format!("purchase-orders/{sent}/{button}"));
+        let err =
+            u.fails(StatusCode::CONFLICT, "POST", &url, Some(with(&body, &json!({ "updated_at": opened })))).await;
+        assert_eq!(err["error"], "record_changed", "{button}");
+    }
+    let confirmed = id(&u.post(&p("sales-orders"), sale.clone()).await);
+    let status = p(&format!("sales-orders/{confirmed}/status"));
+    u.post(&status, json!({ "status": "confirmed" })).await;
+    let opened = changed_since(u, &base, "sales-orders", &confirmed, &sale, &raised).await;
+    for (button, body) in [
+        ("invoice", json!({})),
+        ("invoice", json!({ "percent": "50" })),
+        ("deliver", json!({})),
+        ("variation", json!({ "lines": line("100") })),
+        ("status", json!({ "status": "cancelled" })),
+        ("whatsapp", json!({})),
+    ] {
+        let url = p(&format!("sales-orders/{confirmed}/{button}"));
+        let err =
+            u.fails(StatusCode::CONFLICT, "POST", &url, Some(with(&body, &json!({ "updated_at": opened })))).await;
+        assert_eq!(err["error"], "record_changed", "{button}");
+    }
+    let link = format!("sales-orders/{confirmed}/share?updated_at={}", opened.as_str().unwrap().replace('+', "%2B"));
+    assert_eq!(u.fails(StatusCode::CONFLICT, "POST", &p(&link), None).await["error"], "record_changed");
+    assert_eq!(u.get(&p("invoices")).await.as_array().unwrap().iter().filter(|i| i["status"] == "issued").count(), 0);
+
+    // A pack of reports: whom it goes to was changed.
+    let pack = json!({ "name": "Monthly", "standard": ["vat_summary"], "period": "last_month",
+                       "schedule": { "every": "month", "day": 5 }, "members": [u.id], "formats": ["xlsx"] });
+    let rid = id(&u.post(&p("report-packs"), pack.clone()).await);
+    let opened = changed_since(u, &base, "report-packs", &rid, &pack, &json!({ "emails": ["bank@first.ae"] })).await;
+    let stale = json!({ "updated_at": opened });
+    let err = u.fails(StatusCode::CONFLICT, "POST", &p(&format!("report-packs/{rid}/email")), Some(stale)).await;
+    assert_eq!(err["error"], "record_changed");
+
+    // A transfer of 10 lamps out of 100, corrected to 80: nothing leaves on the first figure, 20 stay on the second.
+    let moved = |quantity: &str| json!({ "lines": [{ "item_id": item, "quantity": quantity }] });
+    let transfer = with(&json!({ "from_location_id": main, "to_location_id": shop }), &moved("10"));
+    let rid = id(&u.post(&p("stock/transfers"), transfer.clone()).await);
+    let opened = changed_since(u, &base, "stock/transfers", &rid, &transfer, &moved("80")).await;
+    let url = p(&format!("stock/transfers/{rid}"));
+    for button in ["send", "receive", "cancel"] {
+        let stale = json!({ "date": day(0), "updated_at": opened });
+        let err = u.fails(StatusCode::CONFLICT, "POST", &format!("{url}/{button}"), Some(stale)).await;
+        assert_eq!(err["error"], "record_changed", "{button}");
+    }
+    let here = async |u: &mut User| {
+        dec(u.get(&p(&format!("items/{item}"))).await["stock"]["locations"][&main].as_str().unwrap())
+    };
+    assert_eq!(here(u).await, dec("100"));
+    let now = u.get(&url).await;
+    u.post(&format!("{url}/send"), json!({ "date": day(0), "updated_at": now["updated_at"] })).await;
+    assert_eq!(here(u).await, dec("20"));
+}

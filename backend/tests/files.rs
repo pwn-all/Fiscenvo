@@ -2102,3 +2102,58 @@ async fn a_request_overtaken_by_a_new_version_is_refused() {
         .unwrap();
     assert_eq!(open, 0);
 }
+
+/// Two people open one receipt of AED 100 and both make a purchase of it: there is one document in the inbox and one
+/// purchase, also after the document was in the trash. A new version of the file is another receipt.
+#[tokio::test]
+async fn a_version_of_a_file_becomes_one_purchase() {
+    let Some((db, mut b, files)) = file_store().await else { return };
+    let base = files.trim_end_matches("/files").to_string();
+    let at = |path: &str| format!("{base}/{path}");
+    let png = json!({ "filename": "oasis.png", "file": data_url("image/png", PNG) });
+    let file = sid(&b.ok("POST", &at("files"), Some(png.clone())).await);
+    let ask = at(&format!("files/{file}/expense"));
+    let mut other = b.clone();
+    let (one, two) = tokio::join!(b.call("POST", &ask, None), other.call("POST", &ask, None));
+    assert_eq!((one.0, two.0), (StatusCode::OK, StatusCode::OK), "{} / {}", one.1, two.1);
+    let doc = sid(&one.1);
+    assert_eq!(sid(&two.1), doc, "both have the same document");
+
+    let bought = json!({ "expense": { "date": fiscenvo::invoices::today().to_string(), "supplier_name": "Oasis",
+        "description": "Paper", "category": "office", "currency": "AED", "net_amount": "100", "vat_amount": "0",
+        "treatment": "exempt", "payment_method": "cash" } });
+    let convert = at(&format!("documents/{doc}/convert"));
+    let (one, two) = tokio::join!(
+        b.call("POST", &convert, Some(bought.clone())),
+        other.call("POST", &convert, Some(bought.clone()))
+    );
+    let mut outcomes = [one.0, two.0];
+    outcomes.sort();
+    assert_eq!(outcomes, [StatusCode::OK, StatusCode::CONFLICT], "{} / {}", one.1, two.1);
+    let all = b.ok("GET", &at("expenses"), None).await;
+    let all = all.as_array().unwrap();
+    let spent = |e: &Value| e["net_amount"].as_str().unwrap().parse::<rust_decimal::Decimal>().unwrap();
+    assert_eq!(all.iter().map(spent).collect::<Vec<_>>(), [rust_decimal::Decimal::from(100)], "{all:?}");
+    // Asked again, the purchase is shown.
+    let again = b.ok("POST", &ask, None).await;
+    assert_eq!(
+        (sid(&again), &again["status"], &again["expense_id"]),
+        (doc.clone(), &json!("converted"), &all[0]["id"])
+    );
+    b.ok("DELETE", &at(&format!("documents/{doc}")), None).await;
+    let again = b.ok("POST", &ask, None).await;
+    assert_eq!((sid(&again), &again["expense_id"]), (doc.clone(), &all[0]["id"]));
+    b.ok("GET", &at(&format!("documents/{doc}")), None).await;
+
+    let next = b.ok("POST", &at(&format!("files/{file}/versions")), Some(png)).await;
+    assert_eq!(next["versions"], 2, "{next}");
+    let new = b.ok("POST", &ask, None).await;
+    assert_ne!(sid(&new), doc);
+    assert_eq!((new["status"].as_str(), &new["expense_id"]), (Some("new"), &Value::Null));
+    let documents: i64 = sqlx::query_scalar("SELECT count(*) FROM documents WHERE company_id = $1")
+        .bind(base.rsplit('/').next().unwrap().parse::<Uuid>().unwrap())
+        .fetch_one(&db)
+        .await
+        .unwrap();
+    assert_eq!(documents, 2);
+}

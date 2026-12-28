@@ -279,9 +279,16 @@
 	}
 
 	async function convert(doc: DocumentItem, body: ExpenseInput): Promise<Expense> {
-		const res = await post<{ document: DocumentItem; expense: Expense }>(`/api/companies/${cid}/documents/${doc.id}/convert`, { expense: body });
-		replace(res.document);
-		return res.expense;
+		const path = `/api/companies/${cid}/documents/${doc.id}`;
+		try {
+			const res = await post<{ document: DocumentItem; expense: Expense }>(`${path}/convert`, { expense: body });
+			replace(res.document);
+			return res.expense;
+		} catch (e) {
+			// Someone else saved it meanwhile: their purchase is shown in place of the form.
+			if (e instanceof ApiError && e.error === 'conflict') await get<DocumentItem>(path).then(replace, () => {});
+			throw e;
+		}
 	}
 
 	async function remove(doc: DocumentItem) {

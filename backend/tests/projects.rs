@@ -887,3 +887,54 @@ async fn delivered_goods_belong_to_the_project_of_the_invoice_that_bills_them() 
     ceo.ok("POST", &format!("{order}/deliver"), deliver("6")).await;
     assert_eq!(costs(&mut ceo).await, is([(240, -240), (160, 40)]));
 }
+
+/// Monday shows one hour at AED 200. Somebody corrects it to three hours with a description, then the sheet's cell is
+/// cleared: refused, so AED 600.00 (3 × 200) stays to bill. A cell shown empty does not overwrite time entered since.
+#[tokio::test]
+async fn a_timesheet_cell_is_changed_only_as_it_was_shown() {
+    let Some((_app, _db, mut ceo, base, customer)) = setup().await else { return };
+    let pid = hourly(&mut ceo, &base, &customer, "Shop", "200").await;
+    let other = hourly(&mut ceo, &base, &customer, "Office", "200").await;
+    let (sheet, times) = (format!("{base}/timesheet"), format!("{base}/time-entries"));
+    let time = json!({ "project_id": pid, "date": "2026-12-07", "minutes": 60 });
+    let entry = ceo.ok("POST", &times, Some(time.clone())).await;
+    let path = format!("{times}/{}", entry["id"].as_str().unwrap());
+    let week = ceo.ok("GET", &format!("{sheet}?week=2026-12-07"), None).await;
+    let shown = week["rows"][0]["cells"].clone();
+    assert_eq!((&shown[0]["updated_at"], &shown[1]["updated_at"]), (&entry["updated_at"], &Value::Null));
+    let cell = |day: usize, minutes: u32| {
+        json!({ "project_id": pid, "date": shown[day]["date"], "minutes": minutes, "entries": shown[day]["entries"],
+                "updated_at": shown[day]["updated_at"] })
+    };
+
+    let mut longer = time.clone();
+    (longer["minutes"], longer["description"]) = (json!(180), json!("Fitting"));
+    ceo.ok("PUT", &path, Some(longer)).await;
+    for minutes in [0, 90] {
+        let (status, e) = ceo.call("PUT", &sheet, Some(cell(0, minutes))).await;
+        assert_eq!((status.as_u16(), e["error"].as_str()), (409, Some("time_changed")), "{e}");
+    }
+    let stale = format!("{path}?updated_at={}", entry["updated_at"].as_str().unwrap().replace('+', "%2B"));
+    assert_eq!(ceo.call("DELETE", &stale, None).await.1["error"], "time_changed");
+    let now = ceo.ok("GET", &path, None).await;
+    assert_eq!((now["minutes"].as_u64(), now["description"].as_str()), (Some(180), Some("Fitting")));
+    let project = ceo.ok("GET", &format!("{base}/projects/{pid}"), None).await;
+    assert_eq!(project["figures"]["unbilled_time"], "600.00");
+
+    // Tuesday was shown empty; an hour was entered since.
+    let tuesday = json!({ "project_id": pid, "date": "2026-12-08", "minutes": 60 });
+    ceo.ok("POST", &times, Some(tuesday)).await;
+    assert_eq!(ceo.call("PUT", &sheet, Some(cell(1, 30))).await.1["error"], "time_changed");
+    // As the sheet shows it now, the cell is cleared.
+    let shown = ceo.ok("GET", &format!("{sheet}?week=2026-12-07"), None).await["rows"][0]["cells"][1].clone();
+    let clear = json!({ "project_id": pid, "date": "2026-12-08", "minutes": 0, "entries": 1, "updated_at": shown["updated_at"] });
+    let week = ceo.ok("PUT", &sheet, Some(clear)).await;
+    assert_eq!(week["minutes"], 180);
+
+    // Moved to another project, the entry is found by itself.
+    let mut moved = time;
+    (moved["project_id"], moved["minutes"]) = (json!(other), json!(90));
+    ceo.ok("PUT", &path, Some(moved)).await;
+    let found = ceo.ok("GET", &path, None).await;
+    assert_eq!((&found["project_id"], found["project_name"].as_str()), (&json!(other), Some("Office")));
+}

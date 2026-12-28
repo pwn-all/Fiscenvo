@@ -42,9 +42,9 @@
 			notes: s?.notes ?? '',
 			due_date: at?.date ?? s?.due_date ?? '',
 			due_time: at?.time ?? '',
-			assignee_id: s?.assignee_id ?? app.me?.user.id ?? '',
-			customer_id: s?.customer_id ?? customerId,
-			deal_id: s?.deal_id ?? dealId,
+			assignee_id: (s ? s.assignee_id : app.me?.user.id) ?? '',
+			customer_id: s ? (s.customer_id ?? '') : customerId,
+			deal_id: s ? (s.deal_id ?? '') : dealId,
 			done: s?.done ?? false
 		};
 	};

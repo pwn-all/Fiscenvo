@@ -1,12 +1,12 @@
 <script lang="ts">
 	// Log or edit one time entry. Durations accept 1.5, 1:30 or 90m.
-	import { del, get, post, put } from '#lib/api.ts';
-	import { changedMeanwhile, present } from '#lib/changed.ts';
+	import { del, get, post, put, seen } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { errorText, fieldErrors, toast } from '#lib/state.svelte.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
 	import { today } from '#lib/format.ts';
-	import { formatDuration, parseDuration, type ProjectDetail, type TimeEntry } from '#lib/projects.ts';
+	import { formatDuration, parseDuration, type TimeEntry } from '#lib/projects.ts';
 	import Field from './Field.svelte';
 
 	let {
@@ -36,10 +36,11 @@
 	});
 	let f = $state(init());
 	async function reload() {
-		const { entries } = await get<ProjectDetail>(`/api/companies/${cid}/projects/${entry!.project_id}`);
-		entry = present(entries, entry!.id);
+		entry = await get<TimeEntry>(`/api/companies/${cid}/time-entries/${entry!.id}`);
 		[f, error] = [init(), ''];
 	}
+	// The project of an entry someone moved is another one than the page's.
+	const choices = $derived([...projects, ...(entry && !projects.some((p) => p.id === entry!.project_id) ? [{ id: entry.project_id, name: entry.project_name ?? '—' }] : [])]);
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -69,12 +70,14 @@
 	}
 
 	async function remove() {
+		const version = seen(entry);
 		if (!entry || !(await ask({ title: t('pj.delete_entry'), confirm: t('common.delete'), danger: true }))) return;
 		try {
-			await del(`/api/companies/${cid}/time-entries/${entry.id}`);
+			await del(`/api/companies/${cid}/time-entries/${entry.id}${version}`);
 			toast(t('pj.entry_deleted'));
 			onsaved();
 		} catch (err) {
+			if (await changedMeanwhile(err, reload)) return;
 			error = errorText(err);
 		}
 	}
@@ -83,7 +86,7 @@
 <form class="stack" onsubmit={submit} novalidate>
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
 	<div class="grid c2">
-		<Field id="te-project" label={t('pj.project')} bind:value={f.project_id} error={errors.project_id} options={projects.map((p) => ({ value: p.id, label: p.name }))} />
+		<Field id="te-project" label={t('pj.project')} bind:value={f.project_id} error={errors.project_id} options={choices.map((p) => ({ value: p.id, label: p.name }))} />
 		<Field id="te-date" label={t('pj.date')} type="date" bind:value={f.date} error={errors.date} />
 		<Field id="te-duration" field="minutes" label={t('pj.duration')} bind:value={f.duration} inputmode="decimal" dir="ltr" placeholder="1:30" hint={t('pj.duration_hint')} error={errors.minutes} />
 		<Field id="te-task" label={t('pj.task')} bind:value={f.task} optional />

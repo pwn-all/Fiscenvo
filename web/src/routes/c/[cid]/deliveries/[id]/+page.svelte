@@ -67,6 +67,7 @@
 		try {
 			return await f();
 		} catch (e) {
+			if (await changedMeanwhile(e, load)) return;
 			toastError(e);
 		} finally {
 			busy = null;
@@ -82,10 +83,11 @@
 		busy = 'deliver';
 		deliverError = '';
 		try {
-			note = await post<Delivery>(`${base}/deliver`, { date: deliverDate });
+			note = await post<Delivery>(`${base}/deliver`, { date: deliverDate, updated_at: note?.updated_at });
 			deliverOpen = false;
 			toast(t('dlv.delivered_toast'));
 		} catch (err) {
+			if (await changedMeanwhile(err, () => ((deliverOpen = false), load()))) return;
 			const fe = fieldErrors(err);
 			const lot = Object.entries(fe).find(([k]) => k.includes('.lots'));
 			deliverError = fe.date
@@ -99,9 +101,10 @@
 	}
 
 	async function cancel() {
+		const updated_at = note?.updated_at;
 		const ok = await ask({ title: t('dlv.cancel_title'), body: t(note?.status === 'delivered' ? 'dlv.cancel_body_delivered' : 'dlv.cancel_body'), confirm: t('dlv.cancel'), danger: true });
 		if (!ok) return;
-		const n = await run('cancel', () => post<Delivery>(`${base}/cancel`));
+		const n = await run('cancel', () => post<Delivery>(`${base}/cancel`, { updated_at }));
 		if (n) {
 			note = n;
 			toast(t('dlv.cancelled_toast'));
@@ -109,7 +112,7 @@
 	}
 
 	async function invoice() {
-		const r = await run('invoice', () => post<{ invoice_id: string }>(`${base}/invoice`));
+		const r = await run('invoice', () => post<{ invoice_id: string }>(`${base}/invoice`, { updated_at: note?.updated_at }));
 		if (r) {
 			toast(t('so.invoiced_toast'));
 			await goto(`/c/${cid}/invoices/${r.invoice_id}`);
@@ -326,7 +329,7 @@
 					</section>
 				{/if}
 				{#if note.status !== 'draft'}
-					<SendShare {cid} kind="delivery-note" id={note.id} number={note.number} customerEmail={note.customer?.email ?? null} />
+					<SendShare {cid} kind="delivery-note" id={note.id} number={note.number} customerEmail={note.customer?.email ?? null} version={note.updated_at} onsent={load} />
 				{/if}
 				<CustomValues {cid} object="delivery_note" id={note.id} values={note.custom_fields} editable={canWrite()} onsaved={load} />
 				<LinkedFiles {cid} kind="delivery_note" id={note.id} />

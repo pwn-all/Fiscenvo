@@ -690,9 +690,11 @@ async fn send_now(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
+    v::InputOr(shown): v::InputOr<v::Shown>,
 ) -> AppResult<Json<Value>> {
     ctx.require(Role::Admin)?;
     let pack = load(&st, &ctx, id).await?;
+    v::check_seen(v::version(&shown.updated_at)?, pack.updated_at)?;
     if !pack.def.emails.is_empty() {
         crate::integrations::require_full_scope(&ctx.auth)?;
     }

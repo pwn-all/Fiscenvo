@@ -220,14 +220,14 @@
 		try {
 			let saved: Cheque;
 			if (action === 'replace') {
-				const body = { number: act.number.trim() || undefined, cheque_date: act.cheque_date, date: act.date };
+				const body = { number: act.number.trim() || undefined, cheque_date: act.cheque_date, date: act.date, updated_at: c.updated_at };
 				const made = await askDuplicate((allow_duplicate) => post<Cheque>(`${base}/cheques/${c.id}/replace`, { ...body, allow_duplicate }), t('chq.duplicate'));
 				if (!made) return;
 				saved = made;
 			} else if (action === 'edit') {
 				saved = await put<Cheque>(`${base}/cheques/${c.id}`, { number: act.number.trim() || undefined, cheque_date: act.cheque_date, updated_at: c.updated_at });
 			} else {
-				const body: Record<string, unknown> = { date: act.date, reason: act.reason.trim() || undefined };
+				const body: Record<string, unknown> = { date: act.date, reason: act.reason.trim() || undefined, updated_at: c.updated_at };
 				if (['deposit', 'clear'].includes(action)) body.account_id = act.account || undefined;
 				if (action === 'partial') body.amount = decimalInput(act.amount).trim();
 				if (action === 'allocate') body.links = Object.entries(pick).map(([id, a]) => ({ id, amount: decimalInput(a) }));
@@ -238,7 +238,7 @@
 			current = list?.items.find((x) => x.id === saved.id) ?? saved;
 			action = '';
 		} catch (err) {
-			if (action === 'edit' && (await changedMeanwhile(err, async () => (view(await get<Cheque>(`${base}/cheques/${c.id}`)), begin('edit'))))) return;
+			if (await changedMeanwhile(err, async () => (view(await get<Cheque>(`${base}/cheques/${c.id}`)), action === 'edit' && begin('edit')))) return;
 			actErrors = fieldErrors(err);
 			if (!Object.keys(actErrors).length) toastError(err);
 		} finally {

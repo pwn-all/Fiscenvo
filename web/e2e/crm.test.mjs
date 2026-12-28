@@ -481,4 +481,57 @@ test('the search finds pages, records and actions', async () => {
 
 everyPress(p, ['/crm', '/crm/campaigns', '/projects', '/files', '/registers', '/trash', '']);
 
+test('the present version of a deal keeps the customer somebody took away', async () => {
+	const deal = await co('POST', 'crm/deals', { title: 'Two sellers', customer_id: who.oasis.id, value: '1000' });
+	await go(p, co.at(`/customers/${who.oasis.id}`));
+	await tab('Deals');
+	await press(p, 'Two sellers', 'main');
+	await fill(p, { '#deal-notes': 'Typed first' });
+	await co('PUT', `crm/deals/${deal.id}`, { ...deal, customer_id: null });
+	await submit(p);
+	await press(p, 'Load the present version');
+	assert.equal(await p.locator('#deal-customer').inputValue(), '');
+	await fill(p, { '#deal-notes': 'Call in May' });
+	await submit(p);
+	const saved = await co('GET', `crm/deals/${deal.id}`);
+	assert.deepEqual([saved.customer_id ?? null, saved.notes], [null, 'Call in May']);
+});
+
+test('time somebody moved to another project is found and saved there', async () => {
+	const project = (name) => co('POST', 'projects', { name, customer_id: who.oasis.id, billing: 'project_rate', hourly_rate: '200' });
+	const [from, to] = [await project('Moved from'), await project('Moved to')];
+	const time = { date: day(-1), minutes: 90, task: 'Drawings' };
+	const entry = await co('POST', 'time-entries', { ...time, project_id: from.id });
+	await go(p, co.at(`/projects/${from.id}`));
+	await press(p, 'Drawings', 'main');
+	await fill(p, { '#te-desc': 'Second floor' });
+	await co('PUT', `time-entries/${entry.id}`, { ...time, project_id: to.id });
+	await submit(p);
+	await press(p, 'Load the present version');
+	assert.equal(await p.locator('#te-project').inputValue(), to.id);
+	await fill(p, { '#te-desc': 'Second floor' });
+	await submit(p);
+	const saved = await co('GET', `time-entries/${entry.id}`);
+	assert.deepEqual([saved.project_id, saved.minutes, saved.description], [to.id, 90, 'Second floor']);
+});
+
+test('a note about one record under review stays with it', async () => {
+	const row = (n) => ({ date: day(-1), supplier_name: `Review ${n}`, document_number: `RV-${n}`, description: 'Paper', category: 'office', currency: 'AED', net_amount: '100', vat_amount: '0', treatment: 'exempt' });
+	await co('POST', 'import/expenses', { rows: [row(1), row(2)] });
+	const [a, b] = (await co('GET', 'review')).filter((x) => x.kind === 'expense').slice(-2);
+	await go(p, co.at('/review'));
+	const items = main.locator('button.item');
+	const all = await co('GET', 'review');
+	const open = async (x) => (await items.nth(all.findIndex((y) => y.record_id === x.record_id)).click(), await settle(p));
+	await open(a);
+	await main.locator('aside textarea').fill('Ask Omar');
+	await open(b);
+	assert.equal(await main.locator('aside textarea').inputValue(), '');
+	await press(p, 'Mark reviewed', 'main aside');
+	await open(a);
+	assert.equal(await main.locator('aside textarea').inputValue(), 'Ask Omar');
+	const closed = (await co('GET', 'review?open=false')).find((x) => x.record_id === b.record_id);
+	assert.deepEqual([closed.open, closed.notes], [false, []]);
+});
+
 everyShape(p, 'CRM and files', () => ['/crm', '/crm/campaigns', '/projects', '/files', '/registers', '/aml', '/review', '/practice', '/trash', '', `/customers/${who.oasis.id}`].map((x) => co.at(x)));

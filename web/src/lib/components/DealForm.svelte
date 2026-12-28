@@ -40,13 +40,13 @@
 		return {
 			updated_at: s?.updated_at,
 			title: s?.title ?? '',
-			customer_id: s?.customer_id ?? customerId,
+			customer_id: s ? (s.customer_id ?? '') : customerId,
 			value: s?.value ?? '',
 			currency: s?.currency ?? 'AED',
 			stage: s?.stage ?? settings.stages.find((x) => x.kind === 'open')?.id ?? '',
 			probability: s?.probability_override?.toString() ?? '',
 			expected_close: s?.expected_close ?? '',
-			owner_id: s?.owner_id ?? app.me?.user.id ?? '',
+			owner_id: (s ? s.owner_id : app.me?.user.id) ?? '',
 			notes: s?.notes ?? '',
 			custom_fields: { ...(s?.custom_fields ?? {}) } as Record<string, unknown>
 		};

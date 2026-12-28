@@ -2979,3 +2979,41 @@ async fn a_payment_recorded_by_hand_shows_in_the_portal() {
     assert_eq!(page["remittances"], json!([]));
     assert!(!page.to_string().contains("ask Omar"), "the buyer's own reference stays with it");
 }
+
+/// A bill of AED 1,000 paid by a batch's cheque, of which the bank paid 400: the remittance says 1,000, the payments
+/// say -1,000 and +400. Together 400 is paid and 600 owed.
+#[tokio::test]
+async fn a_cheque_paid_in_part_leaves_the_rest_owed_in_the_portal() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    fiscenvo::db::migrate(&url).await.unwrap();
+    let app = app(AppState::new(fiscenvo::db::connect(&url).await.unwrap(), test_config(url)));
+    let (mut ceo, base, account) = bills_company(&app, "part-cheque").await;
+    let id = |v: &Value| v["id"].as_str().unwrap().to_string();
+    let supplier = json!({ "name": "Gulf Supplies LLC", "trn": "100222333444003" });
+    let supplier = id(&ceo.ok("POST", &format!("{base}/suppliers"), Some(supplier)).await);
+    let bill = json!({ "date": day(-9), "supplier_id": supplier, "supplier_name": "Gulf Supplies LLC",
+                       "supplier_trn": "100222333444003", "document_number": "GS-1", "description": "Stock",
+                       "category": "office", "currency": "AED", "net_amount": "1000", "vat_amount": "0",
+                       "treatment": "exempt", "pay_later": true });
+    let bill = id(&ceo.ok("POST", &format!("{base}/expenses"), Some(bill)).await);
+    let batches = format!("{base}/payment-batches");
+    let batch = json!({ "account_id": account, "expense_ids": [bill], "method": "cheque" });
+    let batch = id(&ceo.ok("POST", &batches, Some(batch)).await);
+    let sent = ceo.ok("POST", &format!("{batches}/{batch}/mark-sent"), Some(json!({}))).await;
+    let cheque = sent["cheques"][0].as_str().unwrap().to_string();
+    let made = ceo.ok("POST", &format!("{base}/suppliers/{supplier}/portal"), Some(json!({}))).await;
+    let link = link(made["url"].as_str().unwrap());
+    let page = view(&app, &link).await.1.unwrap();
+    assert_eq!((dec(&page["remittances"][0]["amount"]), &page["payments"]), (Decimal::from(1000), &json!([])));
+
+    let part = json!({ "date": day(0), "amount": "400" });
+    ceo.ok("POST", &format!("{base}/cheques/{cheque}/partial"), Some(part)).await;
+    let page = view(&app, &link).await.1.unwrap();
+    let mut paid: Vec<Decimal> = page["payments"].as_array().unwrap().iter().map(|p| dec(&p["amount"])).collect();
+    paid.sort();
+    assert_eq!(paid, [Decimal::from(-1000), Decimal::from(400)]);
+    let told: Decimal = page["remittances"].as_array().unwrap().iter().map(|r| dec(&r["amount"])).sum();
+    assert_eq!(told + paid.iter().sum::<Decimal>(), Decimal::from(400));
+    let b = &page["bills"][0];
+    assert_eq!((dec(&b["outstanding"]), b["state"].as_str()), (Decimal::from(600), Some("partly_paid")), "{b}");
+}

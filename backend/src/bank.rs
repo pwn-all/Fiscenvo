@@ -574,6 +574,14 @@ impl RuleData {
         self.account.is_none() && self.splits.is_empty()
     }
 
+    /// Why it cannot book a line of `amount` it fits: a purchase is money out, and its splits must come to the line.
+    fn unfit(&self, amount: Decimal) -> Option<&'static str> {
+        if self.makes_expense() {
+            return (amount >= Decimal::ZERO).then_some("expense_rules_are_money_out");
+        }
+        self.parts(amount).is_none().then_some("allocations_must_equal_amount")
+    }
+
     /// The accounts it posts a line of `amount` to (B079): fixed amounts and shares (rounded) as they are, the rest to
     /// the split that names neither, or to the last when all are shares (they add up to 100). `None` for an expense
     /// rule, or when fixed amounts leave nothing for the rest.
@@ -7141,19 +7149,23 @@ async fn test_rule(
         .filter(|t| t.date >= since && r.matches(&t.data, t.account_id))
         .collect();
     let dimensions = crate::dimensions::load(&st, &ctx).await?;
+    let currencies: HashMap<Uuid, String> =
+        load_accounts(&st, &ctx).await?.into_iter().map(|(id, a)| (id, a.currency)).collect();
     let mut list = Vec::new();
     for t in lines.iter().take(50) {
         let parts = r.parts(t.data.amount);
-        let refused = rule_refused(&st, &ctx, &dimensions, parts.as_deref().unwrap_or_default(), t.date).await?;
+        let refused = match r.unfit(t.data.amount) {
+            None => rule_refused(&st, &ctx, &dimensions, parts.as_deref().unwrap_or_default(), t.date).await?,
+            unfit => unfit,
+        };
         let would = match refused {
             Some(_) => Value::Null,
             None if r.makes_expense() => json!({ "expense": r.supplier }),
             None => json!({ "parts": parts }),
         };
-        list.push(
-            json!({ "id": t.id, "date": t.date.to_string(), "amount": t.data.amount, "description": t.data.description,
-                    "status": t.data.status(), "would": would, "refused": refused }),
-        );
+        list.push(json!({ "id": t.id, "date": t.date.to_string(), "amount": t.data.amount,
+                    "currency": currencies.get(&t.account_id), "description": t.data.description,
+                    "status": t.data.status(), "would": would, "refused": refused }));
     }
     Ok(Json(json!({ "matched": lines.len(), "lines": list })))
 }
@@ -7391,7 +7403,7 @@ async fn automate_held(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
                         .await
                         .map(|(_, created)| expenses_made += usize::from(created))
                 }
-                _ => Ok(()),
+                _ => Err(AppError::field("rule", rule.unfit(t.data.amount).unwrap_or("invalid"))),
             };
             if let Err(e) = result {
                 tracing::debug!("bank rule {rid} not applied to {}: {e:?}", t.id);

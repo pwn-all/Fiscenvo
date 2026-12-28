@@ -149,14 +149,16 @@
 	}
 
 	async function act(action: 'send' | 'receive' | 'cancel') {
+		const { id, updated_at } = current!;
 		if (action === 'cancel' && !(await ask({ title: t('stk.cancel_transfer'), body: t('stk.cancel_transfer_body'), danger: true }))) return;
 		if (action !== 'cancel' && !isDate(when)) return;
 		if (!(await dateIsRight(action === 'cancel' ? null : when))) return;
 		busy = true;
 		try {
-			upsert(await post<Transfer>(`/api/companies/${cid}/stock/transfers/${current!.id}/${action}`, action === 'cancel' ? {} : { date: when }));
+			upsert(await post<Transfer>(`/api/companies/${cid}/stock/transfers/${id}/${action}`, action === 'cancel' ? { updated_at } : { date: when, updated_at }));
 			toast(t(`stk.done_${action}`));
 		} catch (e) {
+			if (await changedMeanwhile(e, async () => (await read(id), show(current!)))) return;
 			toastError(e);
 		} finally {
 			busy = false;

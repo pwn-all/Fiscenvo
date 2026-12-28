@@ -172,12 +172,13 @@ All routes are under `/api/companies/:cid`.
 | GET | `/time-entries?project_id=&from=&to=&mine=true` | – | `TimeEntry[]` (at most 500) |
 | POST | `/time-entries` | `{ project_id, date, minutes, task?, description?, billable?, user_id? }` | `201 TimeEntry` |
 | PUT | `/time-entries/:id` | same plus `updated_at?` and `reprice?` | `TimeEntry` |
-| DELETE | `/time-entries/:id` | – | `204` |
+| GET | `/time-entries/:id` | – | `TimeEntry`, whichever project it is on now |
+| DELETE | `/time-entries/:id?updated_at=` | – | `204`; `409 time_changed` when it changed since that version |
 | GET | `/timer` | – | `{ running: TimeEntry \| null }` |
 | POST | `/timer` | `{ project_id, task?, description? }` | `{ running, stopped }` |
 | POST | `/timer/stop` | – | `{ running: null, stopped }` |
-| GET | `/timesheet?week=YYYY-MM-DD` | – | the caller's Monday–Sunday week: `{ start, days, rows, totals, minutes, projects }` |
-| PUT | `/timesheet` | `{ project_id, date, minutes }` | the week; creates, changes or removes the single entry of that day (`409 several_entries` when there are more; `409 timesheet_busy` while another save of that day runs, e.g. in a second tab) |
+| GET | `/timesheet?week=YYYY-MM-DD` | – | the caller's Monday–Sunday week: `{ start, days, rows, totals, minutes, projects }`; a row's `cells`: `{ date, minutes, entries, updated_at, locked }`, `updated_at` of its entry |
+| PUT | `/timesheet` | `{ project_id, date, minutes, entries?, updated_at? }` | the week; with `entries` and `updated_at` as the cell showed them, `409 time_changed` when its time changed since; creates, changes or removes the single entry of that day (`409 several_entries` when there are more; `409 timesheet_busy` while another save of that day runs, e.g. in a second tab) |
 
 Errors: `422` with field codes (`project_id: project_closed` for time on a project that is not active,
 `minutes: out_of_range` outside 1–1440); `409 billed` / `running` for entries that are on an invoice

@@ -173,3 +173,46 @@ test('A dialog over a dialog has a title of its own, and no card cuts off its ta
 	// `.card.flush` hides what is wider: the part that scrolls sits inside it.
 	assert.deepEqual(sources.flatMap(([f, s]) => [...s.matchAll(/class="([^"]*)"/g)].filter((m) => /\bflush\b/.test(m[1]!) && /\btable-wrap\b/.test(m[1]!)).map(() => f)), []);
 });
+
+test('A button that sends, books, moves or makes something names the version the page shows', () => {
+	const buttons: Record<string, string[]> = {
+		'routes/c/[cid]/quotes/[id]/+page.svelte': ['${base}/status', '${base}/${path}'],
+		'routes/c/[cid]/orders/[id]/+page.svelte': ['${base}/status', '${base}/invoice', '${base}/variation', '${base}/deliver', '${base}/deposit'],
+		'routes/c/[cid]/deliveries/[id]/+page.svelte': ['${base}/deliver', '${base}/cancel', '${base}/invoice'],
+		'routes/c/[cid]/purchase-orders/[id]/+page.svelte': ['${base}/email', '${base}/mark-sent', '${base}/receive', '${base}/receipts/take-back', '${base}/bill', '${base}/close', '${base}/cancel', '${base}/supplier'],
+		'routes/c/[cid]/recurring/[id]/+page.svelte': ['${base}/pause', '${base}/change', '${base}/cancel'],
+		'routes/c/[cid]/invoices/[id]/+page.svelte': ['${path}/issue'],
+		'routes/c/[cid]/crm/campaigns/[id]/+page.svelte': ['${base}/campaigns/${id}/status'],
+		'lib/components/SendShare.svelte': ['${base}/email', '${base}/whatsapp'],
+		'lib/components/StockTransfers.svelte': ['/stock/transfers/${id}/${action}'],
+		'lib/components/ReportPacks.svelte': ['/report-packs/${p.id}/email'],
+		'lib/components/RecurringSchedules.svelte': ['${url}/${id}/pause'],
+		'lib/components/Cheques.svelte': ['${base}/cheques/${c.id}/replace', '${base}/cheques/${c.id}/${action}'],
+		'lib/components/ledger/FixedAssets.svelte': ['${base}/${editing.id}/reverse', '${base}/${a.id}/reverse'],
+		'lib/components/Timesheet.svelte': ['/timesheet`, {']
+	};
+	const text = Object.fromEntries(sources);
+	const unnamed = Object.entries(buttons).flatMap(([file, paths]) =>
+		paths.flatMap((path) => {
+			// What each call of this path sends: the rest of its line, or as far as the object it opens there goes.
+			const calls = text[file]!.split(path).slice(1).map((rest) => (/^.*\{\n/.test(rest) ? rest.split('});')[0]! : rest.split('\n')[0]!));
+			if (!calls.length) return [`${file}: ${path} is not there`];
+			return calls.filter((c) => !/updated_at/.test(c) && !/\bbody\b/.test(c)).map(() => `${file}: ${path}`);
+		})
+	);
+	assert.deepEqual(unnamed, []);
+	assert.deepEqual(Object.keys(buttons).filter((f) => !text[f]!.includes('changedMeanwhile(')), []);
+});
+
+test('A form put on the present version takes no default of its page for a field somebody emptied', () => {
+	const kept = /\w\?\.\w+ \?\? (customerId|dealId|projectId|app\.me\?\.user)/;
+	assert.ok(kept.test("s?.customer_id ?? customerId"));
+	const forms = sources.filter(([f]) => /(Deal|Task|Contract)Form\.svelte$/.test(f));
+	assert.equal(forms.length, 3);
+	assert.deepEqual(forms.filter(([, s]) => kept.test(s)).map(([f]) => f), []);
+	// The one field that keeps a copy of its own is made anew with the record.
+	const terms = sources.filter(([f, s]) => !f.endsWith('PaymentTermsField.svelte') && s.includes('<PaymentTermsField'));
+	assert.deepEqual(terms.map(([f]) => f.split('/').at(-1)).sort(), ['+page.svelte', 'CustomerForm.svelte']);
+	assert.match(terms.find(([f]) => f.includes('suppliers'))![1], /\{#key supplier\.updated_at\}<PaymentTermsField/);
+	assert.match(sources.find(([f]) => f.endsWith('customers/[id]/+page.svelte'))![1], /\{#key customer\.updated_at\}<CustomerForm/);
+});

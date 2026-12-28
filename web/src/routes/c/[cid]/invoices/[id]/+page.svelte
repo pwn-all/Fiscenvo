@@ -3,6 +3,7 @@
 	import { page } from '$app/state';
 	import { goto } from '$app/navigation';
 	import { ApiError, del, downloadBlob, get, getBlob, logoUrl, post, put, seen } from '#lib/api.ts';
+	import { changedMeanwhile } from '#lib/changed.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
 	import { returnedRefunds } from '#lib/sales.ts';
 	import { accountName } from '#lib/ledger.ts';
@@ -130,6 +131,7 @@
 			toast(issued.status === 'draft' ? t('wf.submitted_toast') : t('view.issued_toast', { number: issued.number ?? '' }));
 			if (issued.credit_check?.outcome === 'warned') toast(t('rcv.warned_toast'), 'err');
 		} catch (e) {
+			if (e instanceof ApiError && e.error === 'invoice_changed' && (await changedMeanwhile(e, reloadInvoice))) return;
 			if (e instanceof ApiError && e.status === 422) problems = Object.entries(e.fields);
 			if (!problems.length) toastError(e);
 		} finally {

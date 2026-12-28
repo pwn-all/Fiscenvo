@@ -29,6 +29,9 @@ pub struct DocData {
     pub expense_id: Option<Uuid>,
     /// Sent here from Files ("create an expense from this"): the expense is linked back to that file.
     pub file_id: Option<Uuid>,
+    /// The version of that file it is a copy of: one document per version.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file_version: Option<Uuid>,
     /// Photographed page by page: how many pages the PDF holds (`pdf::scan`).
     pub pages: Option<i32>,
     /// Purchases made from it before and deleted: one of them restored has it again (`give_back`).
@@ -256,17 +259,66 @@ async fn upload(State(st): State<AppState>, ctx: CompanyCtx, Input(req): Input<U
     Ok((StatusCode::CREATED, Json(out(&doc))).into_response())
 }
 
-/// A copy of a file of Files in the inbox, to be read and turned into an expense linked back to it.
+/// A copy of a file of Files in the inbox, to be read and turned into an expense linked back to it. One document per
+/// version of the file, so that two people cannot book one receipt twice: the one there already is the answer, out of the
+/// trash when it was put there.
 pub(crate) async fn insert_from_file(
     st: &AppState,
     ctx: &CompanyCtx,
     filename: String,
     bytes: &[u8],
     mime: &str,
-    file: Uuid,
+    (file, version): (Uuid, Uuid),
 ) -> AppResult<Value> {
-    let data = DocData { filename, uploaded_by: ctx.auth.name.clone(), file_id: Some(file), ..Default::default() };
-    Ok(out(&insert(st, ctx, data, bytes, mime).await?))
+    let data = DocData {
+        filename,
+        uploaded_by: ctx.auth.name.clone(),
+        file_id: Some(file),
+        file_version: Some(version),
+        ..Default::default()
+    };
+    let mut tx = ctx.begin(&st.db).await?;
+    // Held until the document is in: a second person asking meanwhile finds it.
+    let since: OffsetDateTime =
+        sqlx::query_scalar("SELECT created_at FROM file_versions WHERE id = $1 AND company_id = $2 FOR UPDATE")
+            .bind(version)
+            .bind(ctx.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or_else(AppError::not_found)?;
+    // shortcut: opens every document of the inbox, as its list does; keep the version in a column when inboxes grow large.
+    let rows = sqlx::query(
+        "SELECT id, status, mime, size, data, created_at FROM documents WHERE company_id = $1 \
+         ORDER BY deleted_at IS NULL, created_at",
+    )
+    .bind(ctx.id)
+    .fetch_all(&mut *tx)
+    .await?;
+    let mut copies: Vec<(Doc, Vec<u8>)> =
+        rows.iter().map(|r| Ok((decode(ctx, r)?, r.get("data")))).collect::<AppResult<_>>()?;
+    // One made before the version was kept is of the version that was current then.
+    copies.retain(|(d, _)| {
+        d.data.file_id == Some(file) && d.data.file_version.map_or(d.created_at >= since, |v| v == version)
+    });
+    free(&mut *tx, ctx, &mut copies).await?;
+    // Of several made before: the one with a living purchase, else the last one not in the trash.
+    if let Some((doc, _)) = copies.iter().max_by_key(|(d, _)| d.status == "converted") {
+        let back = sqlx::query(
+            "UPDATE documents SET deleted_at = NULL, deleted_by = NULL WHERE id = $1 AND deleted_at IS NOT NULL",
+        )
+        .bind(doc.id)
+        .execute(&mut *tx)
+        .await?;
+        if back.rows_affected() == 1 {
+            ctx.audit_tx(&mut tx, "document.restored", json!({ "id": doc.id })).await?;
+        }
+        tx.commit().await?;
+        return Ok(out(doc));
+    }
+    let doc = insert_doc(&mut tx, ctx, data, bytes, mime).await?;
+    tx.commit().await?;
+    uploaded(st, ctx, &doc).await;
+    Ok(out(&doc))
 }
 
 /// The one way a document enters the inbox: its file and data sealed with the company key. On the caller's
@@ -304,6 +356,20 @@ async fn store(
 }
 
 async fn insert(st: &AppState, ctx: &CompanyCtx, data: DocData, bytes: &[u8], mime: &str) -> AppResult<Doc> {
+    let mut tx = ctx.begin(&st.db).await?;
+    let doc = insert_doc(&mut tx, ctx, data, bytes, mime).await?;
+    tx.commit().await?;
+    uploaded(st, ctx, &doc).await;
+    Ok(doc)
+}
+
+async fn insert_doc(
+    tx: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    data: DocData,
+    bytes: &[u8],
+    mime: &str,
+) -> AppResult<Doc> {
     let id = Uuid::now_v7();
     let doc = Doc {
         id,
@@ -314,12 +380,13 @@ async fn insert(st: &AppState, ctx: &CompanyCtx, data: DocData, bytes: &[u8], mi
         created_at: OffsetDateTime::now_utc(),
         freed: None,
     };
-    let mut tx = ctx.begin(&st.db).await?;
-    store(&mut tx, ctx, id, &doc.data, bytes, mime).await?;
-    tx.commit().await?;
-    ctx.audit(&st.db, "document.uploaded", json!({ "document_id": id, "mime": mime, "file_id": doc.data.file_id }))
-        .await;
+    store(tx, ctx, id, &doc.data, bytes, mime).await?;
     Ok(doc)
+}
+
+async fn uploaded(st: &AppState, ctx: &CompanyCtx, d: &Doc) {
+    let details = json!({ "document_id": d.id, "mime": d.mime, "file_id": d.data.file_id });
+    ctx.audit(&st.db, "document.uploaded", details).await;
 }
 
 pub(crate) async fn read(

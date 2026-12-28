@@ -1024,11 +1024,12 @@ async fn set_status(
     State(st): State<AppState>,
     ctx: CompanyCtx,
     Path((_, id)): Path<(Uuid, Uuid)>,
-    Input(req): Input<StatusIn>,
+    Edit(req, seen): Edit<StatusIn>,
 ) -> AppResult<Json<Value>> {
     session_only(&ctx)?;
     ctx.require(Role::Admin)?;
     let c = load_campaign(&st, &ctx, id).await?;
+    v::check_seen(seen, c.updated_at)?;
     if !["active", "paused", "ended"].contains(&req.status.as_str()) || c.status == "ended" {
         return Err(AppError::field("status", "invalid"));
     }
@@ -1068,11 +1069,18 @@ async fn set_status(
         .execute(&st.db)
         .await?;
     }
-    sqlx::query("UPDATE outreach_campaigns SET status = $2, updated_at = now() WHERE id = $1")
-        .bind(id)
-        .bind(&req.status)
-        .execute(&st.db)
-        .await?;
+    let done = sqlx::query(
+        "UPDATE outreach_campaigns SET status = $2, updated_at = now() \
+         WHERE id = $1 AND ($3::timestamptz IS NULL OR updated_at = $3)",
+    )
+    .bind(id)
+    .bind(&req.status)
+    .bind(seen)
+    .execute(&st.db)
+    .await?;
+    if done.rows_affected() == 0 {
+        return Err(v::record_changed());
+    }
     ctx.audit(&st.db, "outreach.campaign_status", json!({ "campaign": id, "status": req.status })).await;
     Ok(Json(campaign_json(&st, &load_campaign(&st, &ctx, id).await?).await?))
 }
