@@ -744,6 +744,8 @@ export const es: Record<string, string> = {
   "fw.save": "Guardar cambios",
   "fw.changed":
     "Las cifras cambiaron después de la aprobación. Reabra y vuelva a aprobar antes de presentar.",
+  "fw.changed_filed":
+    "Los libros cambiaron después de aprobar esta declaración. Las cifras presentadas no varían: corrija este período en una declaración posterior o mediante una divulgación voluntaria.",
   "fw.approved_by": "Aprobada por {name} el {date}",
   "fw.filed_info": "Presentada el {date} · Referencia de la FTA {ref}",
   "fw.paid_info": "Pagada el {date}",

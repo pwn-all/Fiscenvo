@@ -770,6 +770,7 @@ export const en = {
 	'fw.notes': 'Notes for the team',
 	'fw.save': 'Save changes',
 	'fw.changed': 'Figures changed after approval. Reopen and approve again before filing.',
+	'fw.changed_filed': 'The books changed after this return was approved. The filed figures stay as they are: correct this period in a later return or by a voluntary disclosure.',
 	'fw.approved_by': 'Approved by {name} on {date}',
 	'fw.filed_info': 'Filed on {date} · FTA reference {ref}',
 	'fw.paid_info': 'Paid on {date}',

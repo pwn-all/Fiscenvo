@@ -532,7 +532,7 @@
 				{/each}
 			</ol>
 
-			{#if f.changed_since_approval}<div class="alert warn" role="alert"><Icon name="alert" size={18} /> {t('fw.changed')}</div>{/if}
+			{#if f.changed_since_approval}<div class="alert warn" role="alert"><Icon name="alert" size={18} /> {t(f.status === 'filed' ? 'fw.changed_filed' : 'fw.changed')}</div>{/if}
 			{#if f.approved}<div class="alert">{t('fw.approved_by', { name: f.approved.by, date: dateTime(f.approved.at) })}</div>{/if}
 			{#if f.filing?.filed_at}
 				<div class="alert ok">

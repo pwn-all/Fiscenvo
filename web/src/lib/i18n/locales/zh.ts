@@ -698,6 +698,8 @@ export const zh: Record<string, string> = {
   "fw.notes": "团队备注",
   "fw.save": "保存更改",
   "fw.changed": "批准后数据已发生变化。申报前请重新打开并再次批准。",
+  "fw.changed_filed":
+    "此申报表批准后账目发生了变化。已申报的数据保持不变：请在以后的申报表中或通过自愿披露更正该期间。",
   "fw.approved_by": "由 {name} 于 {date} 批准",
   "fw.filed_info": "于 {date} 申报 · FTA 参考号 {ref}",
   "fw.paid_info": "于 {date} 缴纳",

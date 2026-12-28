@@ -5686,16 +5686,33 @@ fn plain_zeros(v: &mut Value) {
     }
 }
 
+/// Leaves out of `live` every key, at any depth, that `approved` does not have.
+fn keep_known(live: &mut Value, approved: &Value) {
+    match (live, approved) {
+        (Value::Object(l), Value::Object(a)) => {
+            l.retain(|k, _| a.contains_key(k));
+            l.iter_mut().for_each(|(k, v)| keep_known(v, &a[k]));
+        }
+        (Value::Array(l), Value::Array(a)) => l.iter_mut().zip(a).for_each(|(l, a)| keep_known(l, a)),
+        _ => {}
+    }
+}
+
 /// Whether live figures differ from approved ones in what the approval held. For Corporate Tax, a part a later version
-/// shows that the snapshot never had (a new schedule) is no change: its effect on the tax is in `ct_result`, which is
-/// compared; nor are the R&D projects with what the books hold for each, a starting point for the claim only. VAT and
-/// Excise compare everything, as their optional parts carry amounts of their own.
+/// shows that the snapshot never had (a new schedule, a list in one) is no change: its effect on the tax is in
+/// `ct_result`, which is compared; nor are the R&D projects with what the books hold for each, a starting point for the
+/// claim only, and how the liabilities split into current and non-current, as loans fall due. VAT and Excise compare
+/// everything, as their optional parts carry amounts of their own.
 fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
     let (mut live, mut approved) = (live.clone(), current_form(approved));
     plain_zeros(&mut live);
     if kind == "ct" {
         if let (Some(l), Some(a)) = (live.as_object_mut(), approved.as_object()) {
             l.retain(|k, _| a.contains_key(k));
+            // What carries the tax is compared whole, but for the parts named below.
+            for (k, v) in l.iter_mut().filter(|(k, _)| !["ct_result", "rd", "qfzp"].contains(&k.as_str())) {
+                keep_known(v, &a[k]);
+            }
         }
         // The breakdown of credits used, why the credits carried in were lost and the losses brought in were absent on
         // older approvals. The totals still compare.
@@ -5726,6 +5743,10 @@ fn changed_since(kind: &str, approved: &Value, live: &Value) -> bool {
         for v in [&mut live, &mut approved] {
             if let Some(rd) = v.get_mut("rd").and_then(Value::as_object_mut) {
                 rd.remove("projects");
+            }
+            let position = v.pointer_mut("/accounting_schedule/financial_position").and_then(Value::as_array_mut);
+            if let Some(lines) = position {
+                lines.retain(|l| l["key"] != "current_liabilities" && l["key"] != "non_current_liabilities");
             }
         }
     }
@@ -9830,6 +9851,33 @@ mod tests {
         let rd = |used: &str, books: &str| json!({ "rd": { "used": used, "projects": [{ "books": { "staff_costs": books } }] } });
         assert!(!changed_since("ct", &rd("5.00", "100.00"), &rd("5.00", "250.00")));
         assert!(changed_since("ct", &rd("5.00", "100.00"), &rd("6.00", "100.00")));
+        // A list a later version adds inside a part, and loans shown as they fall due, are no part of the approval; what
+        // is owed in all is.
+        let deep = |tp: Value, short: &str, long: &str, total: &str| {
+            let line = |k: &str, x: &str| json!({ "key": k, "amount": x, "aed": x });
+            let position = [
+                line("current_liabilities", short),
+                line("non_current_liabilities", long),
+                line("total_liabilities", total),
+            ];
+            json!({ "transfer_pricing": tp, "accounting_schedule": { "financial_position": position }, "ct_result": {} })
+        };
+        let row = json!({ "party": "a", "expenditure": "1000.00" });
+        let then = deep(json!({ "related_party_schedule": [row] }), "120", "0", "120");
+        let with = |mut row: Value| {
+            row["upward"] = json!("0.00");
+            json!({ "related_party_schedule": [row], "parties": [{ "party": "a" }] })
+        };
+        assert!(!changed_since("ct", &then, &deep(with(row.clone()), "30", "90", "120")));
+        assert!(changed_since("ct", &then, &deep(with(row.clone()), "40", "90", "130")));
+        assert!(changed_since(
+            "ct",
+            &then,
+            &deep(with(json!({ "party": "a", "expenditure": "5" })), "120", "0", "120")
+        ));
+        let mut taxed = deep(with(row), "120", "0", "120");
+        taxed["ct_result"] = json!({ "added": "1" });
+        assert!(changed_since("ct", &then, &taxed), "the computation is compared whole");
         // A VAT return's optional part that appears is a change (`input_vat`, `bad_debt_relief` carry amounts).
         assert!(changed_since("vat", &approved, &json!({ "tax_due": "10.00", "bad_debt_relief": [] })));
         // Approved before boxes 9 and 10 held the full net value: only their amounts may differ.
