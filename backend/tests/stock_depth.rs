@@ -1652,7 +1652,7 @@ async fn stock_of_the_opening_journal_counts_once() {
     let (mut ceo, base) = company(&app, "movedstock").await;
     let (knife, board) = (stock_item(&mut ceo, &base, "Knife").await, stock_item(&mut ceo, &base, "Board").await);
     let journal = json!({ "date": "2026-09-30", "memo": "Opening balances",
-                          "lines": [{ "account": "1200", "debit": "45000" }, { "account": "3100", "credit": "45000" }] });
+                          "lines": [{ "account": "1200", "debit": "45000.00" }, { "account": "3100", "credit": "45000.00" }] });
     ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
     let opening = |quantity: &str, cost: &str, in_journal: bool| json!({ "kind": "opening", "date": "2026-09-30", "quantity": quantity, "unit_cost": cost, "in_journal": in_journal });
     let entries = |item: &str| format!("{base}/items/{item}/movements");

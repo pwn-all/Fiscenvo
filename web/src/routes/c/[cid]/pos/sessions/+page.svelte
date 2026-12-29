@@ -233,6 +233,7 @@
 <style>
 	.layout {
 		display: grid;
+		grid-template-columns: minmax(0, 1fr);
 		gap: var(--s3);
 		align-items: start;
 	}

@@ -886,7 +886,7 @@ mod tests {
         assert_eq!(credit(&mut docs, one(3, "10.25")), Ok((d("9.74"), d("0.49"))));
         // A price nobody agreed is not rounded away: the refusal says what is left.
         let dearer = credit(&mut docs, one(4, "10.26")).unwrap_err();
-        assert!(dearer == "S: AED 9.73 · VAT: AED 0.48", "{dearer}");
+        assert!(dearer == "AED 9.73 · VAT AED 0.48", "{dearer}");
         assert_eq!(credit(&mut docs, one(4, "10.25")), Ok((d("9.73"), d("0.48"))));
         let last = &docs[3].doc.input;
         assert_eq!((last.lines[0].quantity, last.lines[0].unit_price), (d("1"), d("10.25")), "the unit as sold");
