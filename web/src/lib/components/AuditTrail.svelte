@@ -204,6 +204,7 @@
 <style>
 	.rev {
 		padding-block: 10px;
+		overflow-wrap: anywhere;
 	}
 	.changes {
 		display: grid;
@@ -213,7 +214,6 @@
 	}
 	.changes dd {
 		margin: 0;
-		overflow-wrap: anywhere;
 	}
 	.grow {
 		flex: 1;

@@ -38,6 +38,17 @@ export async function open(options = {}) {
 			// a sandboxed frame has no storage
 		}
 	});
+	// A request is signed before it leaves (device.ts): `settle` waits for that too.
+	await ctx.addInitScript(() => {
+		window.signing = 0;
+		for (const name of ['digest', 'sign']) {
+			const real = SubtleCrypto.prototype[name];
+			SubtleCrypto.prototype[name] = function (...given) {
+				window.signing++;
+				return real.apply(this, given).finally(() => setTimeout(() => window.signing--));
+			};
+		}
+	});
 	ctx.on('page', async (page) => {
 		watch(page);
 		// A window it opens would leave the page behind it, where the browser draws once a second.
@@ -148,8 +159,8 @@ export async function settle(page, quiet = 150) {
 		if (page.pending.size) [calm, last] = [Date.now(), [...page.pending]];
 		else if (Date.now() - calm > quiet) {
 			// Quiet on the wire; on a busy machine the page may still have to draw it, and ask for more.
-			await page.evaluate(() => new Promise((done) => requestIdleCallback(done, { timeout: 1000 }))).catch(() => {});
-			if (!page.pending.size) break;
+			const signing = await page.evaluate(() => new Promise((done) => requestIdleCallback(() => done(window.signing), { timeout: 1000 }))).catch(() => 0);
+			if (!signing && !page.pending.size) break;
 		}
 	}
 	if (process.env.E2E_TRACE && Date.now() - start > 900) console.log(`  ${Date.now() - start} ms for ${last.map((r) => `${r.method()} ${r.url()}`).join(', ')}`);
@@ -199,7 +210,7 @@ let people = 0;
 /** Signs up through the screens (authenticator app, e-mail confirmed from the letter) and returns the person's page. */
 export async function signUp(name, page, email) {
 	page ??= await open();
-	email ??= `${name.toLowerCase().replace(/\W+/g, '.')}.${process.pid}.${++people}.${Date.now() % 1e6}@example.com`;
+	email ??= `${name.toLowerCase().replace(/\W+/g, '.')}.${process.pid}.${++people}.${Date.now() % 1e6}@gulf-trading-contracting.example.com`;
 	await go(page, '/register');
 	await fill(page, { '#name': name, '#email': email, '#password': PASSWORD, '#repeat': PASSWORD });
 	await page.locator('form button[type=submit]').click();
@@ -270,7 +281,7 @@ export const LOST = 'The server’s answer was lost';
 /** Invites someone into the company and joins as them, through the letter and the screens; returns their page. */
 export async function join(owner, co, name, role) {
 	const page = await open();
-	const email = `${name.toLowerCase().replace(/\W+/g, '.')}.${process.pid}.${++people}.${Date.now() % 1e6}@example.com`;
+	const email = `${name.toLowerCase().replace(/\W+/g, '.')}.${process.pid}.${++people}.${Date.now() % 1e6}@gulf-trading-contracting.example.com`;
 	await co('POST', 'invitations', { email, role });
 	const link = await mail(email, /https?:\/\/\S+\/invite#\S+/);
 	await go(page, link);

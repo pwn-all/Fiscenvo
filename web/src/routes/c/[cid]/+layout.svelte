@@ -339,8 +339,8 @@
 		sheet.close();
 		const to = new URL(href, location.origin);
 		const again = to.pathname === page.url.pathname && to.search !== page.url.search;
-		await goto(href);
-		if (again) mount++;
+		// Another navigation may take over: then nothing is left to do.
+		if (await goto(href).then(() => again, () => false)) mount++;
 	}
 	function hotkey(e: KeyboardEvent) {
 		const el = e.target as HTMLElement;
