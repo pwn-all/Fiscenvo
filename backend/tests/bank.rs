@@ -4951,7 +4951,7 @@ async fn a_purchase_paid_at_once_in_a_closed_month_counts_once() {
 /// bank moves before the opening day is not booked.
 #[tokio::test]
 async fn a_first_statement_is_told_from_what_the_books_hold() {
-    let Some((mut co, acc, ..)) = falcon_co("Falcon First Statement LLC").await else { return };
+    let Some((mut co, acc, customer, _)) = falcon_co("Falcon First Statement LLC").await else { return };
     let base = co.base.clone();
     let u = &mut co.owner;
     let open = async |u: &mut support::User, account: Value| {
@@ -4995,12 +4995,50 @@ async fn a_first_statement_is_told_from_what_the_books_hold() {
     import_lines(u, &base, &second, "01/12/2026;FUEL;G1;200.00;\n").await;
     assert_eq!(held(u, &second).await, dec("-400"), "the parking and the fuel");
 
-    let (stated, _) = open(u, json!({ "name": "Stated" })).await;
-    let lines = "01/12/2026;TT OASIS;K1;;10500.00;15500.00\n02/12/2026;FEE;K2;500.00;;15000.00\n";
-    for (lines, holds) in [(lines, "15000"), ("05/12/2026;LATER;K3;;100.00;99000.00\n", "10100")] {
-        let file = json!({ "content": format!("Date;Description;Reference;Debit;Credit;Balance\n{lines}") });
-        u.post(&format!("{base}/bank/accounts/{stated}/import"), file).await;
-        assert_eq!(held(u, &stated).await, dec(holds));
+    // With an opening journal of another amount or none, and when the first day ends where it began.
+    let day = "01/12/2026;TT OASIS;K1;;10500.00;15500.00\n02/12/2026;FEE;K2;500.00;;15000.00\n";
+    let back = "01/12/2026;SHOP;K1;200.00;;4800.00\n01/12/2026;REVERSAL;K2;;200.00;5000.00\n02/12/2026;FEE;K4;50.00;;4950.00\n";
+    for (name, opening, lines, holds, then) in [
+        ("Stated", None, day, "15000", "10100"),
+        ("Opened", Some("1000"), day, "15000", "11100"),
+        ("Back", None, back, "4950", "50"),
+    ] {
+        let (id, code) = open(
+            u,
+            json!({ "name": name, "opening_balance": opening.unwrap_or("0"),
+                                         "opening_date": opening.map(|_| "2026-01-01") }),
+        )
+        .await;
+        if let Some(amount) = opening {
+            let lines = json!([{ "account": code, "debit": amount }, { "account": "3000", "credit": amount }]);
+            let journal = json!({ "date": "2026-01-01", "memo": "Opening balances", "lines": lines });
+            u.post(&format!("{base}/ledger/journals"), journal).await;
+        }
+        for (lines, holds) in [(lines, holds), ("05/12/2026;LATER;K3;;100.00;99000.00\n", then)] {
+            let file = json!({ "content": format!("Date;Description;Reference;Debit;Credit;Balance\n{lines}") });
+            u.post(&format!("{base}/bank/accounts/{id}/import"), file).await;
+            assert_eq!(held(u, &id).await, dec(holds), "{name}");
+        }
+    }
+
+    // Two instalments of one invoice: one entered by hand on the account, the other typed on the invoice and on the statement.
+    let (parts, code) = open(u, json!({ "name": "Instalments" })).await;
+    let sale = json!({ "kind": "invoice", "customer_id": customer, "issue_date": "2026-11-02", "currency": "AED",
+        "payment_means": "30", "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S",
+        "quantity": "1", "unit_code": "C62", "unit_price": "10000", "tax_category": "S" }] });
+    let sale = support::id(&u.post(&format!("{base}/invoices"), sale).await);
+    u.b.ok("POST", &format!("{base}/invoices/{sale}/issue"), None).await;
+    let first = json!({ "date": "2026-11-10", "amount": "5250", "description": "First half" });
+    let first = support::id(&u.post(&format!("{base}/bank/accounts/{parts}/entries"), first).await);
+    let link = json!({ "links": [{ "kind": "invoice", "id": sale, "amount": "5250" }] });
+    u.post(&format!("{base}/bank/transactions/{first}/match"), link).await;
+    let second = json!({ "date": "2026-11-30", "amount": "5250", "method": "30", "account": code });
+    u.post(&format!("{base}/invoices/{sale}/payments"), second).await;
+    let line = &import_lines(u, &base, &parts, "01/12/2026;TT SECOND HALF;N1;;5250.00\n").await["N1"];
+    assert_eq!(held(u, &parts).await, dec("10500"));
+    if u.get(&format!("{base}/bank/transactions?line={line}")).await["items"][0]["status"] == "matched" {
+        u.post(&format!("{base}/bank/transactions/{line}/reset"), json!({})).await;
+        assert_eq!(held(u, &parts).await, dec("10500"), "undone");
     }
 
     let (late, _) = open(u, json!({ "name": "Late", "opening_balance": "1000", "opening_date": "2026-12-05" })).await;

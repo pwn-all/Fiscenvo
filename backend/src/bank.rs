@@ -1922,16 +1922,16 @@ fn told_later(a: &AccountData, lines: &[&Tx], entries: &[(&Posting, Decimal)], d
             }
         }
     }
-    // What an entry by hand booked is on the account's own line already.
-    let own = |t: &&Tx| t.data.links.iter().map(|l| l.id).chain([t.id]).collect::<Vec<_>>();
-    let by_hand: HashSet<Uuid> = lines.iter().filter(|t| t.data.manual).flat_map(own).collect();
+    // What an entry by hand booked is on the account's own line already: its document's, on its day.
+    let own = |t: &&Tx| t.data.links.iter().map(|l| (l.id, t.date)).chain([(t.id, t.date)]).collect::<Vec<_>>();
+    let by_hand: HashSet<(Uuid, Date)> = lines.iter().filter(|t| t.data.manual).flat_map(own).collect();
     for t in imported().filter(|t| t.data.status() == "unmatched") {
         let near = |i: &usize| {
             let (p, x) = entries[*i];
             let days = (t.date - p.date).whole_days();
             !told[*i]
                 && p.source != "journal"
-                && p.source_id.is_none_or(|id| !by_hand.contains(&id))
+                && p.source_id.is_none_or(|id| !by_hand.contains(&(id, p.date)))
                 && x == round2(t.data.amount * t.rate(a))
                 && (1..=10).contains(&days)
         };
@@ -1972,17 +1972,19 @@ fn began_with(lines: &[&Tx], first: Date) -> Option<Decimal> {
             None => starts.push(*start),
         }
     }
+    if starts.is_empty() {
+        // A day that ends where it began (a debit and its reversal) began as the next one did.
+        let next = lines.iter().filter(|t| t.date > first && !t.data.manual).map(|t| t.date).min()?;
+        return began_with(lines, next);
+    }
     <[Decimal; 1]>::try_from(starts).ok().map(|[start]| start)
 }
 
-/// What the bank held at the end of `to` by the running balances of its `lines`, when they agree with the amounts from the
-/// first line to the last.
-fn as_stated(lines: &[&Tx], to: Date) -> Option<Decimal> {
-    let first = lines.iter().filter(|t| !t.data.manual).map(|t| t.date).min()?;
-    let start = began_with(lines, first)?;
-    let sum = |until: Date| lines.iter().filter(|t| t.date <= until).map(|t| t.data.amount).sum::<Decimal>();
-    let last = lines.iter().filter(|t| t.data.balance.is_some()).map(|t| t.date).max()?;
-    (statement_balance(lines)? == start + sum(last)).then(|| start + sum(to))
+/// Whether the running balances of a statement that began with `start` agree with the amounts of its `lines` to the last.
+fn adds_up(lines: &[&Tx], start: Decimal) -> bool {
+    let last = lines.iter().filter(|t| t.data.balance.is_some()).map(|t| t.date).max();
+    let sum = |last: Date| lines.iter().filter(|t| t.date <= last).map(|t| t.data.amount).sum::<Decimal>();
+    last.is_some_and(|last| statement_balance(lines) == Some(start + sum(last)))
 }
 
 async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
@@ -2140,14 +2142,21 @@ async fn balances_of(st: &AppState, ctx: &CompanyCtx, archived: bool) -> AppResu
                 // From its first line on the statement tells, which knows best what the bank held then.
                 let since: Vec<&Tx> = lines.iter().filter(|t| t.date > day && t.date <= today).copied().collect();
                 let first = since.iter().filter(|t| !t.data.manual).map(|t| t.date).min();
-                let bank = first.filter(|_| !by_books.is_zero()).and_then(|first| began_with(&since, first));
-                bank.unwrap_or(before) + since.iter().map(|t| t.data.amount).sum::<Decimal>()
+                let bank = first.and_then(|first| began_with(&since, first));
+                bank.filter(|start| !by_books.is_zero() || adds_up(&since, *start)).unwrap_or(before)
+                    + since.iter().map(|t| t.data.amount).sum::<Decimal>()
             }
             // Nothing in the books before the statement: what the bank held then it says itself.
-            _ => in_books_until(a, &lines, today)
-                .filter(|day| *day < today)
-                .and_then(|day| as_stated(&lines.iter().filter(|t| t.date > day).copied().collect::<Vec<_>>(), today))
-                .unwrap_or_else(|| balance(a, &lines, today)),
+            _ => {
+                let day = in_books_until(a, &lines, today).filter(|day| *day < today);
+                let since: Vec<&Tx> =
+                    lines.iter().filter(|t| t.date <= today && day.is_some_and(|day| t.date > day)).copied().collect();
+                let start = day.and_then(Date::next_day).and_then(|first| began_with(&since, first));
+                match start.filter(|start| adds_up(&since, *start)) {
+                    Some(start) => start + since.iter().map(|t| t.data.amount).sum::<Decimal>(),
+                    None => balance(a, &lines, today),
+                }
+            }
         };
         let aed = round2(held * rate);
         let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
