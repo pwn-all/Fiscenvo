@@ -1302,10 +1302,6 @@ async fn a_company_twilio_account_set_in_the_panel() {
     assert_eq!(callback_as(&s.app, &status_path, &ringing, None, Some(&auth), None).await.0, StatusCode::FORBIDDEN);
     let ok = callback_as(&s.app, &status_path, &ringing, Some(OWN_TOKEN), Some(&auth), None).await;
     assert_eq!(ok.0, StatusCode::NO_CONTENT);
-    // Transition: calls placed before Basic auth carry the key (base64url) in `?k=`, signed with it.
-    let key = data_encoding::HEXLOWER_PERMISSIVE.decode(&auth.as_bytes()["calls:".len()..]).unwrap();
-    let old = format!("{status_path}?k={}", fiscenvo::crypto::b64u(&key));
-    assert_eq!(callback(&s.app, &old, &ringing, Some(OWN_TOKEN)).await, StatusCode::NO_CONTENT);
     let (amd_path, amd_auth) = callback_parts(&field(f, "AsyncAmdStatusCallback")[0]);
     assert_eq!(amd_auth, auth, "one key per call");
     let machine = [("CallSid", "CA0001"), ("AnsweredBy", "machine_end_beep")];

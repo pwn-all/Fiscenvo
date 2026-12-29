@@ -936,13 +936,9 @@ fn basic_key(headers: &HeaderMap) -> Option<String> {
     (user == CALLBACK_USER).then(|| k.to_string())
 }
 
-/// A call's key from its text: hex, or base64url in calls placed before Basic-auth callbacks.
+/// A call's key from its text: 64 hex characters.
 pub(crate) fn parse_key(k: &str) -> Option<[u8; 32]> {
-    let bytes = match k.len() {
-        64 => data_encoding::HEXLOWER_PERMISSIVE.decode(k.as_bytes()).ok()?,
-        _ => crypto::b64u_decode(k)?,
-    };
-    bytes.try_into().ok()
+    data_encoding::HEXLOWER_PERMISSIVE.decode(k.as_bytes()).ok()?.try_into().ok()
 }
 
 /// The Twilio account of a call: the company's own, opened from the call's copy with its key, or the
@@ -968,7 +964,6 @@ async fn verified(
     st: &AppState,
     headers: &HeaderMap,
     id: Uuid,
-    q: &CallbackQ,
     path: String,
     params: &BTreeMap<String, String>,
 ) -> Result<(Twilio, Option<[u8; 32]>), Response> {
@@ -980,7 +975,7 @@ async fn verified(
             .await
             .map_err(|_| StatusCode::SERVICE_UNAVAILABLE.into_response())?;
     let Some((sealed, voicemail)) = row else { return Err(forbidden()) };
-    let key = match basic_key(headers).or_else(|| q.k.clone()) {
+    let key = match basic_key(headers) {
         Some(k) => Some(parse_key(&k).ok_or_else(forbidden)?),
         None => None,
     };
@@ -990,7 +985,7 @@ async fn verified(
         return Err((StatusCode::UNAUTHORIZED, challenge).into_response());
     }
     let tw = account_of(st, sealed.as_deref(), key.as_ref()).ok_or_else(forbidden)?;
-    let url = signed_url(&st.cfg.public_url, &q.path(path));
+    let url = signed_url(&st.cfg.public_url, &path);
     let given = headers.get("x-twilio-signature").and_then(|v| v.to_str().ok()).unwrap_or_default();
     if !crypto::ct_eq(given.as_bytes(), twilio_signature(&tw.token, &url, params).as_bytes()) {
         return Err(forbidden());
@@ -998,31 +993,14 @@ async fn verified(
     Ok((tw, key))
 }
 
-#[derive(Deserialize)]
-struct CallbackQ {
-    // shortcut: `?k=` (base64url) is the callback URL of calls placed before Basic-auth callbacks; drop it
-    // in the next release (a call lives at most two hours).
-    k: Option<String>,
-}
-
-impl CallbackQ {
-    fn path(&self, base: String) -> String {
-        match &self.k {
-            Some(k) => format!("{base}?k={k}"),
-            None => base,
-        }
-    }
-}
-
 /// Status callback: ringing, answered, completed, busy, no answer, failed.
 async fn status_hook(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-    Query(q): Query<CallbackQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Result<StatusCode, Response> {
-    verified(&st, &headers, id, &q, format!("/api/calls/status/{id}"), &params).await?;
+    verified(&st, &headers, id, format!("/api/calls/status/{id}"), &params).await?;
     let status = match params.get("CallStatus").map(String::as_str) {
         Some("queued" | "initiated") => "queued",
         Some("ringing") => "ringing",
@@ -1065,11 +1043,10 @@ async fn status_hook(
 async fn amd_hook(
     State(st): State<AppState>,
     Path(id): Path<Uuid>,
-    Query(q): Query<CallbackQ>,
     headers: HeaderMap,
     Form(params): Form<BTreeMap<String, String>>,
 ) -> Result<StatusCode, Response> {
-    let (tw, key) = verified(&st, &headers, id, &q, format!("/api/calls/amd/{id}"), &params).await?;
+    let (tw, key) = verified(&st, &headers, id, format!("/api/calls/amd/{id}"), &params).await?;
     let answered = params.get("AnsweredBy").map(String::as_str).unwrap_or_default();
     let Ok(Some(row)) = sqlx::query(
         "UPDATE calls SET answered_by = $2 WHERE id = $1 AND ended_at IS NULL RETURNING provider_ref, voicemail",
@@ -2362,7 +2339,6 @@ mod tests {
         assert_eq!(basic_key(&HeaderMap::new()), None);
         // Hex now; base64url in the URLs of calls placed before.
         assert_eq!(parse_key(&k), Some([0xab; 32]));
-        assert_eq!(parse_key(&crypto::b64u(&[0xab; 32])), Some([0xab; 32]));
         assert_eq!(parse_key("nonsense"), None);
     }
 

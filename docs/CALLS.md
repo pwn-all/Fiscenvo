@@ -148,8 +148,6 @@ company key; in a call, encrypted under a key that only Twilio (as callback cred
 company's sealed call data hold. A call on the server's account stores no copy (its callbacks use
 `TWILIO_AUTH_TOKEN`). The media stream URL (`wss://PUBLIC_HOST/api/calls/stream/{call}`) holds no
 secret either: the call token travels as a TwiML `<Parameter>` inside the stream's `start` message.
-Calls placed before Basic-auth callbacks carry the key (base64url) in a `?k=` query instead; that form
-is still accepted, signed with the query, until those calls have ended, and goes away in the next release.
 
 **Twilio's Webhooks configuration API.** An account that has *Rules* matching these URLs sends webhooks
 with the Rule's Setting, and Twilio then "ignores anything the webhook URL carries", credentials
