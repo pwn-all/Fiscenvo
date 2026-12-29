@@ -262,7 +262,7 @@ fn remaining(o: &Stored, docs: &[Stored], source: Option<Uuid>, skip: Option<Uui
     parts
 }
 
-/// `outside`: a release dated outside the VAT registration.
+/// `outside`: a release out of scope whatever category it was held in (outside the VAT registration, inside a VAT group).
 fn fits(mut available: Parts, s: &Stored, source: Option<Uuid>, outside: bool) -> bool {
     add_parts(&mut available, s, source, Decimal::NEGATIVE_ONE);
     if outside {
@@ -305,7 +305,8 @@ pub async fn check_invoice(
         .await?;
     let docs = invoices::load_kinds(&mut *tx, ctx, false).await?;
     let registered = crate::filings::purchase_registration(st, ctx).await?;
-    let outside = crate::filings::tax_date(s).is_some_and(|d| !registered(d));
+    // Between members of a VAT group it is released out of scope too, however it was held before the buyer joined.
+    let outside = s.doc.intra_group || crate::filings::tax_date(s).is_some_and(|d| !registered(d));
     let mut e = Errors::default();
     for id in &ids {
         let field = s.doc.input.lines.iter().position(|l| l.retention_of == Some(*id)).unwrap_or_default();

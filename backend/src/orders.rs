@@ -1556,7 +1556,11 @@ pub async fn check_invoice(
         }
         let used = deducted.entry((d, l.tax_category.clone())).or_default();
         *used -= t.lines[i].net;
-        let available = left.get(&d).and_then(|m| m.get(&l.tax_category)).copied().unwrap_or_default();
+        // A buyer who joined the VAT group since paid the advance with its VAT: the bill it comes off is out of scope.
+        let available = match left.get(&d) {
+            Some(m) if s.doc.intra_group => m.values().sum(),
+            m => m.and_then(|m| m.get(&l.tax_category)).copied().unwrap_or_default(),
+        };
         if *used > available {
             e.add(format!("lines.{i}.unit_price"), "out_of_range");
         }

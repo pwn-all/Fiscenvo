@@ -2213,6 +2213,72 @@ async fn reissuing_a_sale_to_a_buyer_who_joined_later_keeps_its_vat() {
     assert_eq!(report["boxes"]["box1_standard"]["vat"], "0.00");
 }
 
+/// North buys from Trading with VAT in June: a job of 100,000 with 10% retention left off the bill, and an advance of
+/// 4,000. It joins the VAT group on 1 July: the retention is released, and the advance deducted, out of scope of VAT, up
+/// to what is left of each.
+#[tokio::test]
+async fn retention_and_advances_from_before_the_buyer_joined_are_used_in_the_group() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_, mut b, [a, c, d], group) = vat_group_of_two("vg-held").await;
+    b.ok("PUT", &group, Some(json!({"name":"Trading","companies":[a,c,d]}))).await;
+    let members = registration(
+        &a,
+        &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", None, false), (&d, "2026-07-01", None, false)],
+    );
+    b.ok("PUT", &format!("{group}/vat-group"), Some(members)).await;
+    let north = customer(&mut b, &a, "Falcon North LLC", "100777888900003").await;
+    let path = format!("/api/companies/{a}/invoices");
+    let draft = async |b: &mut Browser, date: &str, lines: Value, more: Value| {
+        let mut body = json!({"kind":"invoice","customer_id":north,"issue_date":date,"currency":"AED","payment_means":"30",
+            "transaction_flags":"00000000","lines":lines});
+        body.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        let made = b.ok("POST", &path, Some(body)).await;
+        format!("{path}/{}", made["id"].as_str().unwrap())
+    };
+    let work = |price: &str| json!({"description":"Fit-out","item_type":"S","quantity":"1","unit_code":"C62","unit_price":price,"tax_category":"S"});
+    let june = "2026-06-10";
+    let job =
+        draft(&mut b, june, json!([work("100000")]), json!({"retention":{"percent":"10","vat":"on_release"}})).await;
+    let issued = b.ok("POST", &format!("{job}/issue"), None).await;
+    assert_eq!(issued["totals"]["tax_total_aed"], "4500.00");
+    let advance = draft(&mut b, june, json!([work("4000")]), json!({"deposit":true})).await;
+    let issued = b.ok("POST", &format!("{advance}/issue"), None).await;
+    assert_eq!(issued["totals"]["tax_total_aed"], "200.00");
+
+    let made = b.ok("POST", &format!("{job}/retention/release"), Some(json!({"amount":"10000"}))).await;
+    let release = format!("{path}/{}", made["invoice_id"].as_str().unwrap());
+    let issued = b.ok("POST", &format!("{release}/issue"), None).await;
+    assert_eq!(
+        (&issued["lines"][0]["tax_category"], &issued["totals"]["tax_total_aed"]),
+        (&json!("O"), &json!("0.00"))
+    );
+
+    let id = advance.rsplit('/').next().unwrap();
+    let less = |amount: &str| {
+        json!({"description":"Less advance","item_type":"S","quantity":"-1","unit_code":"C62","unit_price":amount,
+               "tax_category":"S","deposit_id":id})
+    };
+    let over = draft(&mut b, "2026-07-10", json!([work("50000"), less("4000.01")]), json!({})).await;
+    let (status, err) = b.call("POST", &format!("{over}/issue"), None).await;
+    assert_eq!(
+        (status, &err["fields"]["lines.1.unit_price"]),
+        (StatusCode::UNPROCESSABLE_ENTITY, &json!("out_of_range"))
+    );
+    b.ok("DELETE", &over, None).await;
+    let bill = draft(&mut b, "2026-07-10", json!([work("50000"), less("4000")]), json!({})).await;
+    let issued = b.ok("POST", &format!("{bill}/issue"), None).await;
+    let totals = &issued["totals"];
+    assert_eq!((&totals["payable"], &totals["tax_total_aed"]), (&json!("46000.00"), &json!("0.00")), "{totals}");
+    let day = fiscenvo::invoices::today();
+    let trial = b.ok("GET", &format!("/api/companies/{a}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    for code in ["1105", "2400"] {
+        let row = trial["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
+        assert!(row.is_none_or(|r| r["debit"] == r["credit"]), "nothing stays held or prepaid: {row:?}");
+    }
+}
+
 #[tokio::test]
 async fn a_late_sale_follows_membership_on_delivery_and_stays_with_its_filer() {
     if std::env::var("DATABASE_URL_TEST").is_err() {
