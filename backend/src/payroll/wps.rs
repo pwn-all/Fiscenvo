@@ -60,11 +60,12 @@ fn due_notices(cid: Uuid, runs: &[Run], employed: impl Fn(Date) -> bool, today: 
                 "key": format!("{key}:{}", if late { "late" } else { "due" }), "href": format!("/c/{cid}/payroll"),
                 "tone": if late { "danger" } else { "warn" } })
     };
-    // A company that never ran payroll here pays salaries elsewhere: no reminder for a month without a run.
-    let uses = runs.iter().any(|r| r.kind == "regular");
+    // A company that never ran payroll here pays salaries elsewhere, as it did before its first run (`compliance`): no
+    // reminder for such a month.
+    let first = runs.iter().filter(|r| r.kind == "regular").map(|r| r.month).min();
     for month in months_due(today) {
         let run = runs.iter().find(|r| r.kind == "regular" && r.month == month);
-        if !regular_unpaid(run, || uses && employed(month)) {
+        if !regular_unpaid(run, || first.is_some_and(|f| month >= f) && employed(month)) {
             continue;
         }
         let due = payday(month);
@@ -405,5 +406,7 @@ mod tests {
         assert!(due_notices(cid, &[run(nov, "paid")], |_| true, date!(2026 - 12 - 03)).is_empty());
         assert!(due_notices(cid, &[run(oct, "paid")], |_| false, date!(2026 - 12 - 03)).is_empty());
         assert!(due_notices(cid, &[], |_| true, date!(2026 - 12 - 03)).is_empty());
+        // The first run here is December's: November was paid elsewhere.
+        assert!(due_notices(cid, &[run(date!(2026 - 12 - 01), "paid")], |_| true, date!(2026 - 12 - 29)).is_empty());
     }
 }
