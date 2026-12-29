@@ -2276,7 +2276,9 @@ reference are sealed, the dates plaintext.
 | GET | `/api/companies/:cid/disclosures/:id/export?format=json\|csv\|xlsx\|pdf` | – | all (Tax) | sealed file |
 
 A VAT disclosure starts from the original return or its last submitted disclosure. Its `before.corrections_in_returns`
-lists the amounts and VAT corrected in later filed returns by row or late invoice, by box and `return_end`.
+lists the amounts and VAT corrected in later filed returns by row or late invoice, by box and `return_end`. A late
+invoice a submitted disclosure has a row for (the same box, amount and VAT) is left out: that disclosure restated it, and
+the return holding the invoice has it off again.
 Only corrections outside a submitted disclosure count towards the AED 10,000 limit in `before.corrected_in_returns`.
 
 `rows`: `[{box, amount, vat, note}]`, 1 to 50; VAT boxes 1a–1g, 2–7, 9, 10 (no VAT on 4 and 5), Excise 1–5 and 7,

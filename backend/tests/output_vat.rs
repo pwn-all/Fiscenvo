@@ -2447,6 +2447,33 @@ async fn a_disclosure_starts_from_the_late_sale_in_a_filed_return() {
     assert!(check(&r, "correction_needs_voluntary_disclosure").is_none(), "{r}");
 }
 
+/// A sale of 220,000 + 11,000 of March billed in April: the first quarter's return is disclosed for it, and the second's,
+/// filed after that, holds the invoice and takes its VAT off again. Another disclosure starts from 11,000, not 22,000.
+#[tokio::test]
+async fn a_late_sale_already_disclosed_is_not_counted_again() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let sale = invoice(&buyer, "2026-04-21", json!([line("Work", "S", "220000", "S")]));
+    let path = mark_late(&mut b, &base, sale, "2026-03-10").await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let disclose = async |b: &mut Browser, amount: &str, vat: &str| {
+        let row = json!({"box":"1b","amount":amount,"vat":vat,"note":"Omitted sale"});
+        let body = json!({"rows":[row],"reason":"Omitted sale","aware_on":"2026-04-21"});
+        b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await
+    };
+    let vd = format!("{base}/disclosures/{}", id(&disclose(&mut b, "220000", "11000").await));
+    b.ok("POST", &format!("{vd}/approve"), None).await;
+    let submit = json!({"reference":"VD-1","submitted_on":"2026-04-28"});
+    b.ok("POST", &format!("{vd}/submit"), Some(submit)).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let next = disclose(&mut b, "1000", "50").await;
+    for (side, tax) in [("before", "11000.00"), ("after", "11050.00")] {
+        assert_eq!(next[side]["payable"], tax, "{next}");
+    }
+    assert!(next["before"]["corrections_in_returns"].is_null(), "{next}");
+}
+
 #[tokio::test]
 async fn late_exempt_rent_warns_of_a_disclosure_without_a_tax_difference() {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };

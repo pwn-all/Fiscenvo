@@ -2146,6 +2146,7 @@ pub(crate) async fn filed_corrections(
     let Some(&(_, end, from, until)) = original.filter(|_| kind == "vat" && !filed.is_empty()) else {
         return Ok(out);
     };
+    let mut late = Vec::new();
     let mut include = |s: &Stored| {
         if !s.late_supply_date().is_some_and(|d| from <= d && d <= until) {
             return;
@@ -2155,7 +2156,7 @@ pub(crate) async fn filed_corrections(
         let Some(&split) = filed.get(&to) else { return };
         let home = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
         sale_boxes(s, home, split, |id, amount, vat, online| {
-            out.push((
+            late.push((
                 to,
                 Correction {
                     period: start.to_string(),
@@ -2188,6 +2189,19 @@ pub(crate) async fn filed_corrections(
             }
         }
     }
+    // A sale a disclosure restated: the return that took its invoice has it off again (docs/TAX-FILING.md).
+    let submitted = crate::disclosures::load_all(st, ctx).await?;
+    for d in submitted.iter().filter(|d| d.kind == kind && d.period_start == start && d.status == "submitted") {
+        for r in &d.data.rows {
+            let same = |(_, c): &(Date, Correction)| {
+                c.box_id == r.box_id && c.online == r.online && (round2(c.amount), round2(c.vat)) == (r.amount, r.vat)
+            };
+            if let Some(i) = late.iter().position(same) {
+                late.swap_remove(i);
+            }
+        }
+    }
+    out.extend(late);
     Ok(out)
 }
 
