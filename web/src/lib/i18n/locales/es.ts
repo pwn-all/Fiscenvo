@@ -10395,6 +10395,7 @@ export const es: Record<string, string> = {
   "v.before_write_off": "Con fecha anterior a la baja: es necesario un pago posterior",
   "v.before_original": "Anterior a la factura que corrige: use esa fecha o una posterior",
   "err.supply_filed": "La declaración de IVA de la fecha de suministro ya está presentada. Abra la factura y emítala desde allí: puede indicar esa fecha y declarar su IVA en la declaración abierta.",
+  "err.other_filer": "La declaración de IVA de la fecha de suministro la presentó otro sujeto pasivo: su grupo de IVA o su empresa por separado. Corríjala con una declaración voluntaria.",
   "view.late_title": "Suministro de una declaración de IVA ya presentada",
   "view.late_body": "La declaración de IVA de la fecha de suministro, {date}, se presentó sin esta venta. La factura indicará esa fecha y su IVA irá a la declaración de la fecha de la factura. Así se corrige un error de hasta 10.000 AED de impuesto. Si con los demás errores de esa declaración se supera ese importe, presente antes una divulgación voluntaria.",
   "view.late_confirm": "Emitir con su IVA en la declaración abierta",

@@ -285,7 +285,7 @@ pub(crate) async fn invoice_pdf_bytes(st: &AppState, ctx: &CompanyCtx, s: &Store
 
 /// Saves `q` over the version it was read from (`updated_at`): a conversion, a customer's answer or another
 /// save meanwhile wins (`409 quote_changed`).
-async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &mut Quote) -> AppResult<()> {
+async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &mut Quote, moved: bool) -> AppResult<()> {
     let mut tx = ctx.begin(&st.db).await?;
     // A quote saved for another customer leaves every other customer's portal in this transaction, so
     // their open pages cannot answer it before those portals are rebuilt (portal rows are locked first,
@@ -315,6 +315,16 @@ async fn save_quote(st: &AppState, ctx: &CompanyCtx, q: &mut Quote) -> AppResult
     .fetch_optional(&mut *tx)
     .await?;
     q.updated_at = saved.ok_or_else(changed_quote)?;
+    if moved {
+        sqlx::query(
+            "UPDATE shares SET revoked_at = now() WHERE company_id = $1 AND doc_id = $2 \
+             AND doc_kind IN ('quote', 'proforma') AND revoked_at IS NULL",
+        )
+        .bind(ctx.id)
+        .bind(q.id)
+        .execute(&mut *tx)
+        .await?;
+    }
     tx.commit().await?;
     for c in previous.into_iter().map(Some).chain([q.doc.input.customer_id]) {
         crate::portal::touch(st, ctx, c).await;
@@ -447,10 +457,12 @@ async fn update_quote(
     if !["draft", "sent"].contains(&q.status.as_str()) {
         return Err(AppError::conflict("conflict", "Accepted, declined and converted quotes cannot be edited"));
     }
-    q.doc.input = checked_quote_input(&st, &ctx, edit.input).await?;
+    let input = checked_quote_input(&st, &ctx, edit.input).await?;
+    let moved = q.doc.input.customer_id != input.customer_id;
+    q.doc.input = input;
     let changed = crate::custom_fields::check(&st, &ctx, "quote", Some(id), &mut q.doc.input.custom_fields).await?;
     q.doc.customer = None; // re-frozen on the next send
-    save_quote(&st, &ctx, &mut q).await?;
+    save_quote(&st, &ctx, &mut q, moved).await?;
     ctx.audit(&st.db, "quote.updated", json!({ "quote_id": id })).await;
     crate::rules::emit(&st, ctx.id, "quote", id, "updated", &changed, &[]).await;
     Ok(Json(quote_json(&st, &ctx, &q).await?))
@@ -495,7 +507,7 @@ async fn set_quote_status(
     }
     let accepted = req.status == "accepted" && q.status != "accepted";
     q.status = req.status;
-    save_quote(&st, &ctx, &mut q).await?;
+    save_quote(&st, &ctx, &mut q, false).await?;
     ctx.audit(&st.db, "quote.status", json!({ "quote_id": id, "status": q.status })).await;
     if accepted {
         crate::rules::emit(&st, ctx.id, "quote", id, "accepted", &[], &[]).await;
@@ -986,6 +998,9 @@ pub(crate) fn for_customer(mut json: Value) -> Value {
             _ => {}
         }
     }
+    if json["supply_date"].is_null() && json["supply_dropped"].is_string() {
+        json["supply_date"] = json["supply_dropped"].take();
+    }
     keep(&mut json, SHOWN);
     let o = json.as_object_mut().expect("document is an object");
     for (field, keys) in [
@@ -1202,6 +1217,19 @@ async fn snapshot_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView, new: boo
         "proforma": doc.print.proforma,
     });
     let plain = zeroize::Zeroizing::new(serde_json::to_vec(&snapshot).expect("snapshot serialises"));
+    let mut tx = ctx.begin(&st.db).await?;
+    // A link made from the old customer's copy must commit before a change of customer revokes it.
+    if doc.kind == DocKind::Quote {
+        let version: Option<OffsetDateTime> =
+            sqlx::query_scalar("SELECT updated_at FROM quotes WHERE company_id = $1 AND id = $2 FOR SHARE")
+                .bind(ctx.id)
+                .bind(doc.id)
+                .fetch_optional(&mut *tx)
+                .await?;
+        if version != Some(doc.version) {
+            return Err(changed_quote());
+        }
+    }
     let existing = sqlx::query(
         "SELECT id, key_enc FROM shares WHERE company_id = $1 AND doc_id = $2 AND doc_kind = $3 AND revoked_at IS NULL \
          AND expires_at > now() ORDER BY created_at DESC LIMIT 1",
@@ -1209,14 +1237,13 @@ async fn snapshot_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView, new: boo
     .bind(ctx.id)
     .bind(doc.id)
     .bind(kind)
-    .fetch_optional(&st.db)
+    .fetch_optional(&mut *tx)
     .await?;
     if existing.is_none() && !new {
         return Ok(None);
     }
     let nonce: [u8; 12] = crypto::random_bytes();
     let expires = OffsetDateTime::now_utc() + if new { Duration::days(SHARE_DAYS) } else { Duration::ZERO };
-    let mut tx = ctx.begin(&st.db).await?;
     let (id, key, row) = match existing {
         Some(r) => {
             let id: Uuid = r.get("id");
@@ -1751,7 +1778,7 @@ async fn deliver(
             if q.doc.customer.is_none() {
                 q.doc.customer.clone_from(&doc.print.buyer); // as the letter names it
             }
-            save_quote(st, ctx, &mut q).await?;
+            save_quote(st, ctx, &mut q, false).await?;
         }
     }
     ctx.audit(
@@ -4602,6 +4629,12 @@ mod tests {
             (Some("1"), Some("Red"))
         );
         assert_eq!(for_customer(shown.clone()), shown, "a snapshot already trimmed stays as it is");
+    }
+
+    #[test]
+    fn a_customers_copy_states_the_date_of_supply() {
+        let sale = json!({"issue_date":"2026-07-21","supply_dropped":"2026-06-28"});
+        assert_eq!(for_customer(sale), json!({"issue_date":"2026-07-21","supply_date":"2026-06-28"}));
     }
 
     #[test]

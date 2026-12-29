@@ -34,6 +34,9 @@ Invoices must be issued, sales orders confirmed and delivery notes delivered (`/
 `PUBLIC_URL/s/{id}#{key}`. A quote's or order's proforma invoice has a link of its own (`?proforma=1`, snapshot
 `proforma: true`, `doc_kind` `proforma`; [SALES-ORDERS.md](SALES-ORDERS.md#proforma-invoices)).
 
+- Editing a quote for the same customer refreshes the quote and proforma links without extending their expiry.
+  Changing the customer revokes both links in the same transaction. Both answer `410`. Share again for the new customer.
+- An invoice billed after filing shows its date of supply (`supply_date`) on the customer's page as on the PDF.
 - The snapshot (document, seller, logo, pay-online URL) holds only what the page shows (`sales::for_customer` and
   `sales::seller_shown`, lists of fields; of the customer its names, TRN, TIN, address, email and phone; of the company its
   names, TRN, address, email, phone and brand colour, and, unless it is a delivery note, its bank account, footer and

@@ -2186,6 +2186,54 @@ fn vat_box(f: &Value, id: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn a_late_sale_follows_membership_on_delivery_and_stays_with_its_filer() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_, mut b, [a, c, d], group) = vat_group_of_two("vg-late").await;
+    b.ok("PUT", &group, Some(json!({"name":"Trading","companies":[a,c,d]}))).await;
+    let members = registration(
+        &a,
+        &[
+            (&a, "2026-04-01", None, false),
+            (&c, "2026-04-01", Some("2026-06-30"), false),
+            (&d, "2026-07-01", None, false),
+        ],
+    );
+    b.ok("PUT", &format!("{group}/vat-group"), Some(members)).await;
+    file_vat_return(&mut b, &a, "2026-04-01", "2026-07-20").await;
+    file_vat_return(&mut b, &d, "2026-04-01", "2026-07-20").await;
+    let late = async |b: &mut Browser, seller: &str, buyer: &str| {
+        let path = format!("/api/companies/{seller}/invoices");
+        let body = json!({"kind":"invoice","customer_id":buyer,"issue_date":"2026-07-21","supply_date":"2026-06-28",
+            "currency":"AED","payment_means":"30","transaction_flags":"00000000",
+            "lines":[{"description":"Work","item_type":"S","quantity":"1","unit_code":"C62","unit_price":"10000","tax_category":"S"}]});
+        let draft = b.ok("POST", &path, Some(body)).await;
+        format!("{path}/{}", draft["id"].as_str().unwrap())
+    };
+    // North joins on 1 July. Trading's June sale to North belongs to the group and bears VAT.
+    let north = customer(&mut b, &a, "Falcon North LLC", "100777888900003").await;
+    let path = late(&mut b, &a, &north).await;
+    b.ok("POST", &format!("{path}/late-supply"), None).await;
+    let sale = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(sale["lines"][0]["tax_category"], "S");
+    let q3 = b.ok("GET", &format!("/api/companies/{a}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(vat_box(&q3, "1b").1, "500.00");
+
+    // North's own June return and East's last group return each need a disclosure.
+    for seller in [&d, &c] {
+        let trading = customer(&mut b, seller, "Falcon Trading LLC", "100123456700003").await;
+        let path = late(&mut b, seller, &trading).await;
+        for action in ["issue", "late-supply"] {
+            let (status, err) = b.call("POST", &format!("{path}/{action}"), None).await;
+            assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("other_filer")), "{err}");
+            let message = err["message"].as_str().unwrap();
+            assert!(message.contains("voluntary disclosure") && !message.contains("/late-supply"), "{message}");
+        }
+    }
+}
+
+#[tokio::test]
 async fn vat_summary_excludes_sales_inside_effective_membership() {
     let Some((mut b, _)) = owner("vg-summary").await else { return };
     let a = company(&mut b, "Falcon Trading LLC", "100123456700003").await;

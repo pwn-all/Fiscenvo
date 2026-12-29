@@ -398,13 +398,16 @@ unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bil
   recorded into it (`409 period_locked`); its money and other entries can until the books are closed ([LEDGER.md → Closing
   the books](LEDGER.md#closing-the-books)).
 - A **sale of a filed period billed after it** (goods of 28 June, the return of June filed on 20 July, the invoice of 21
-  July) states its date of supply (Executive Regulation Art. 59(1)(f)) and counts in the return of its own date: issuing
-  the draft answers `409 supply_filed`, `POST /invoices/:id/late-supply` marks it (`supply_dropped`, as on a [re-issued
-  invoice](E-INVOICING.md#credit-and-re-issue)) and it is issued. Its VAT there corrects the filed return, which the law
-  allows up to AED 10,000 of tax for all errors of one return (Cabinet Decision 74/2023 Art. 10(1)): the check
-  `late_supplies` lists such sales, a warning once they and the return's corrections are above that. Then submit a
-  voluntary disclosure of the filed return and take the VAT off here in the adjustment column. Test
-  `a_sale_of_a_filed_quarter_is_billed_with_its_date_of_supply`.
+  July) states its date of supply (Executive Regulation Art. 59(1)(f)). Issuing the draft answers `409 supply_filed`.
+  When the same taxable person files both returns, `POST /invoices/:id/late-supply` marks the draft (`supply_dropped`)
+  so its VAT counts in the return of its issue date. If the company joined a VAT group or left one and the two
+  returns belong to different taxable persons (`409 other_filer`), correct the filed return by voluntary disclosure instead.
+  Membership of both parties, reverse-charge evidence, the issue deadline and whether a receipt is an advance
+  follow the date of supply.
+- The check `late_supplies` lists those sales. For each original return it counts their output VAT, including VAT
+  on profit margins, together with [correction rows](#corrections-of-earlier-returns) and what other filed returns
+  corrected through either route. Above AED 10,000 the check warns the filer to submit a voluntary disclosure of
+  the original return and take the VAT off here in the adjustment column (Cabinet Decision 74/2023 Art. 10(1)).
 - Credit notes issued before 13 December 2026 with a date of supply keep counting in that date's period, as they were
   reported; new ones never do.
 
@@ -621,7 +624,7 @@ with box 1 as a whole.
 | `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
 | `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
-| `late_supplies` | Sales of an earlier return billed after it was filed, whose VAT is in this return ([a sale of a filed period](#when-input-tax-is-recovered)): information, a warning once they and this return's corrections of that return change its tax by more than AED 10,000 (the references are the invoices). |
+| `late_supplies` | [Sales billed after filing](#when-input-tax-is-recovered) whose VAT is in this return. The check lists the invoices for information and warns when the combined corrections of any one original return exceed AED 10,000. |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
 | `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
 | `previous_app_figures_missing` | The period holds the day the books were brought over, and the return says nothing of the days before it (error: approval is refused; `detail`: `[{company, from, to}]`): [The period you moved in](#the-period-you-moved-in). |
@@ -738,7 +741,9 @@ by Federal Decree-Law 15/2026). Check the assessment review route below.
 
 A correction of AED 10,000.00 exactly stays in the return, more or less tax alike; AED 10,000.01 goes to a voluntary
 disclosure. "The amount" of Art. 10(1) is what the return's payable tax is less than it should have been, so the errors
-of one return that raise it add up: the rows of this return and what returns filed since corrected already. After
+of one return that raise it add up. Both the rows and sales billed late count, in this return and in other filed
+returns. If a sale adds AED 5,000 to a return already corrected by AED 6,000, the check warns even without a row.
+If the sale comes first, a row for the AED 6,000 blocks approval. After
 AED 1,000 in a filed return, another AED 9,000 goes in a return and AED 9,000.01 in a disclosure (test
 `another_error_of_a_corrected_box_is_disclosed`). The sum is looked at again when a return is submitted or marked filed,
 whichever is filed first: of two approved with AED 1,000 and AED 9,500 for one return, the second is refused (`409
@@ -855,6 +860,7 @@ be warned instead (*Settings → Tax*, `rc_declarations: warn`): the return then
 (`domestic_reverse_charge_conditions`). The issued invoice keeps the buyer's declarations as they were when it was
 issued. For missing evidence the live check also consults the same customer with the same TRN. Changing a registered customer's TRN clears its verification and declarations. Recording
 a declaration later can clear the flag when its actual receipt, validity, goods and verification cover the supply.
+For a sale billed after filing, both issue and the return check compare the evidence with the stated date of supply.
 Scrap still needs the individual supply's declaration. Filed snapshots stay unchanged. The declarations the company **gives** its own suppliers are kept on the supplier (`rc_declarations_given`,
 Decree-Law Art. 78(1)(j)); all of them are in the customers export and the backup.
 

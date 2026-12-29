@@ -462,6 +462,9 @@ fn base_date(s: &Stored) -> Option<Date> {
     if input.credit() {
         return Some(input.credit_note.as_ref().and_then(|c| day(&c.event_date)).unwrap_or(issue));
     }
+    if let Some(supply) = s.late_supply_date() {
+        return Some(supply);
+    }
     if s.doc.period_is_reference {
         return Some(day(&s.doc.debit_tax_date).unwrap_or(issue));
     }
@@ -1441,6 +1444,17 @@ mod tests {
                 updated_at: self.updated_at,
             }
         }
+    }
+
+    #[test]
+    fn a_sale_billed_after_filing_is_due_from_supply() {
+        let mut sale = doc("invoice", "2026-07-21", None, true);
+        sale.doc.supply_dropped = Some("2026-06-28".into());
+        sale.doc.period_is_reference = true;
+        assert_eq!(deadline(&sale, &Holidays::default()), Some(date!(2026 - 07 - 12)));
+        assert_eq!(issued_late(&sale), Some(9));
+        sale.doc.replaces = Some(Uuid::nil());
+        assert_eq!(issued_late(&sale), None);
     }
 
     #[test]

@@ -80,8 +80,7 @@ impl Group {
         if s.doc.intra_group || s.doc.seller.as_ref().and_then(|p| p.trn.as_deref()) == Some(self.trn.as_str()) {
             return s.doc.intra_group;
         }
-        decided_on(&s.doc.input)
-            .is_some_and(|d| self.internal(id, s.doc.customer.as_ref().and_then(|c| c.data.trn.as_deref()), d))
+        sale_day(s).is_some_and(|d| self.internal(id, s.doc.customer.as_ref().and_then(|c| c.data.trn.as_deref()), d))
     }
     /// A purchase of member `id` from another member: a supply made in the membership, by the supplier's date of supply
     /// (`supply_date`), else its invoice's date (its invoice received after joining is still for a supply made before).
@@ -95,10 +94,14 @@ impl Group {
 }
 /// The day that decides whether a sale is between members: a note's is the day of the invoice it corrects (a note follows
 /// the supply it corrects), another document's its date of supply.
-fn decided_on(input: &crate::invoices::InvoiceInput) -> Option<Date> {
+pub(crate) fn decided_on(input: &crate::invoices::InvoiceInput) -> Option<Date> {
     let reference = if input.credit() { &input.credit_note } else { &input.debit_note };
     let corrected = reference.as_ref().and_then(|r| r.original_issue_date.as_deref()).and_then(v::parse_date);
     corrected.or_else(|| v::parse_date(input.supply_date.as_deref().unwrap_or(&input.issue_date)))
+}
+
+pub(crate) fn sale_day(s: &crate::invoices::Stored) -> Option<Date> {
+    s.late_supply_date().or_else(|| decided_on(&s.doc.input))
 }
 
 /// Whether a sale company `id` issues, or books as a customer raised it, to a buyer of TRN `trn` is between members of
@@ -111,14 +114,14 @@ pub(crate) fn internal_new(
     g: Option<&Group>,
     us: &CompanyProfile,
     id: Uuid,
-    input: &crate::invoices::InvoiceInput,
+    on: Option<Date>,
     original: Option<&crate::invoices::Stored>,
     trn: Option<&str>,
 ) -> bool {
     match (g, original) {
         (Some(g), Some(o)) => g.internal_sale(id, o),
         (None, Some(o)) => o.doc.intra_group,
-        (Some(g), None) => decided_on(input).is_some_and(|d| g.internal(id, trn, d)),
+        (Some(g), None) => on.is_some_and(|d| g.internal(id, trn, d)),
         (None, None) => us.vat_group && trn.is_some() && trn == us.trn.as_deref(),
     }
 }
@@ -163,6 +166,12 @@ impl Membership {
             }
         }
         Self { days: runs(days), others: runs(others) }
+    }
+
+    /// A member can join or leave within a period. Compare the days the two returns actually report.
+    pub(crate) fn same_filer(&self, supply: Date, issue: Date) -> bool {
+        let group = |d| self.days.iter().find(|(a, b)| *a <= d && d <= *b);
+        group(supply) == group(issue)
     }
 
     /// A day its representative's return reports, not its own.
@@ -832,6 +841,9 @@ mod tests {
             (q(date!(2026 - 01 - 01), date!(2026 - 03 - 31)), q(date!(2026 - 04 - 01), date!(2026 - 06 - 30)));
         let theirs = Membership::of(&filed, Some(&leaving), east);
         assert_eq!([q1, q2, q3].map(|p| theirs.filer(&p)), [Some(None), None, Some(None)]);
+        assert!(!theirs.same_filer(q1.end, q2.start));
+        assert!(theirs.same_filer(q2.start, q2.end));
+        assert!(!theirs.same_filer(q2.end, q3.end));
         let ours = Membership::of(&[], Some(&leaving), rep);
         let run = Some(Some(q2.start));
         assert_eq!([q1, q2, q3].map(|p| ours.filer(&p)), [Some(None), run, run]);
@@ -914,6 +926,10 @@ mod tests {
         let before = stored(invoice("2027-01-15"), "100765432100003", Some(own), false); // the registration not recorded
         let in_group = stored(invoice("2027-01-15"), group, Some(other), false);
         let marked = stored(invoice("2027-01-15"), group, Some(group), true);
+        let mut late = stored(invoice("2026-04-21"), "100765432100003", Some(own), false);
+        late.doc.supply_dropped = Some("2026-03-31".into());
+        assert!(!g.internal_sale(us, &late));
+        assert!(!internal_new(Some(&g), &profile, us, sale_day(&late), None, Some(own)));
         let early = stored(invoice("2026-03-10"), "100765432100003", Some(own), false); // before joining
         // What the case is, the registration, the company's profile, the document, the invoice it corrects, the buyer's TRN.
         type Case<'a> =
@@ -939,7 +955,7 @@ mod tests {
             ("a profile that is no member: its own TRN", None, &profile, invoice("2027-01-15"), None, profile.trn.as_deref(), false),
         ];
         for (case, g, p, input, original, trn, want) in cases {
-            assert_eq!(internal_new(g, p, us, &input, original, trn), want, "{case}");
+            assert_eq!(internal_new(g, p, us, decided_on(&input), original, trn), want, "{case}");
         }
         // As the return reads them afterwards: a sale marked so, and one booked before the registration was recorded.
         assert!(g.internal_sale(us, &marked) && g.internal_sale(us, &before) && !g.internal_sale(us, &in_group));

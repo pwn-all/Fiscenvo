@@ -881,8 +881,7 @@ async fn correct_held(
     let mut seller = invoices::seller(st, ctx, &s).await?;
     let group = crate::vat_group::load(st, ctx).await?;
     let original = invoices::linked_original(st, ctx, &mut s.doc.input, true).await?;
-    if invoices::group_sale(group.as_ref(), &seller, ctx.id, &s.doc.input, original.as_ref(), &mut customer)?
-        != s.doc.intra_group
+    if invoices::group_sale(group.as_ref(), &seller, ctx.id, &s, original.as_ref(), &mut customer)? != s.doc.intra_group
     {
         return Err(AppError::conflict(
             "group_treatment_changed",

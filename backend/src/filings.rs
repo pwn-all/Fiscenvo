@@ -1698,7 +1698,7 @@ async fn vat_inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, filer: Option<F
         .collect();
     let mut buyers = None;
     for s in &inp.invoices {
-        let date = tax_date(s);
+        let date = invoices::supplied_on(s);
         if invoices::rc_unmet(&s.doc, date, None).is_empty() {
             continue;
         }
@@ -2369,6 +2369,7 @@ fn vat_figures(
     let mut missing = Vec::new();
     let mut rc_sales = zero();
     let mut margin_scheme = false;
+    let mut late = BTreeMap::<String, Decimal>::new();
     for s in &inp.invoices {
         // Box 1a-1g of the emirate of the establishment that made the supply (Executive Regulation Art. 72(2));
         // documents issued before it was recorded, the company's.
@@ -2376,6 +2377,9 @@ fn vat_figures(
         let box1 = emirate_box(Some(reporting_emirate(s, profile.address.emirate.as_deref(), split)));
         let fx = s.doc.fx();
         let t = s.doc.totals();
+        if let Some((cal, day)) = inp.calendar.as_ref().zip(s.late_supply_date()) {
+            *late.entry(vat_period(cal, day).start.to_string()).or_default() += t.tax_total_aed + t.margin_vat_aed;
+        }
         for b in t.breakdown {
             let (amount, vat) = (sign(s) * round2(b.taxable * fx), sign(s) * round2(b.tax * fx));
             if digital && matches!(b.category.as_str(), "S" | "N") {
@@ -2596,7 +2600,7 @@ fn vat_figures(
     // Of it, zero-rated income on or after the e-invoicing go-live that records no reason (a consumer, an exclusion;
     // B065): a supply that needs an e-invoice (MD 243/2025 Art. 3, 6(1)). Lines booked before the guard have none.
     check(&mut checks, "bank_income_zero_rated", "warning", inp.zero_missing.clone());
-    correction_checks(&mut checks, &inp.corrections, &inp.period, inp.calendar.as_ref(), &inp.corrected_before);
+    correction_checks(&mut checks, inp, &late);
     check(&mut checks, "correction_other_taxable_person", "error", inp.foreign.clone());
     // One return covers the whole period (Executive Regulation Art. 62), the days before the cut-over too, whose
     // documents are not here.
@@ -2756,25 +2760,6 @@ fn vat_figures(
     let (warning, info) = &inp.missing;
     let severity = if warning.is_empty() { "info" } else { "warning" };
     check(&mut checks, "expense_without_einvoice", severity, warning.iter().chain(info).cloned().collect());
-    // Sales of an earlier return billed after it was filed (`invoices::late_supply`): their VAT in this return corrects that
-    // one, with its other corrections here and in filed returns.
-    let late: Vec<&Stored> =
-        inp.invoices.iter().filter(|s| s.doc.supply_dropped.is_some() && s.doc.replaces.is_none()).collect();
-    let start =
-        |d: &str| inp.calendar.as_ref().zip(v::parse_date(d)).map(|(cal, d)| vat_period(cal, d).start.to_string());
-    let mut raised: BTreeMap<String, Decimal> = BTreeMap::new();
-    for s in &late {
-        if let Some(of) = s.doc.supply_dropped.as_deref().and_then(start) {
-            *raised.entry(of).or_default() += s.doc.totals().tax_total_aed;
-        }
-    }
-    let over = raised.iter().any(|(of, vat)| {
-        let same = inp.corrections.iter().filter(|c| start(&c.period).as_ref() == Some(of));
-        let net = *vat + same.map(Correction::payable).sum::<Decimal>();
-        over_limit(net, inp.corrected_before.get(of).copied().unwrap_or_default())
-    });
-    let severity = if over { "warning" } else { "info" };
-    check(&mut checks, "late_supplies", severity, late.iter().map(|s| s.id.to_string()).collect());
     check(
         &mut checks,
         "customer_missing_trn",
@@ -3040,25 +3025,29 @@ async fn foreign_corrections(
 /// - found on a day when an earlier return was not due yet: that return, or the one of the period it was found in,
 ///   whichever is earlier, takes it (Art. 10(1)(b)(1)).
 ///
-/// `before`: what other filed returns raised the tax of each by already, which counts towards the AED 10,000 (`over_limit`).
-fn correction_checks(
-    out: &mut Vec<Check>,
-    corrections: &[Correction],
-    p: &Period,
-    cal: Option<&Settings>,
-    before: &BTreeMap<String, Decimal>,
-) {
+/// A late invoice raises the same return's tax as a correction row. Only a row can block approval.
+fn correction_checks(out: &mut Vec<Check>, inp: &Inputs, sales: &BTreeMap<String, Decimal>) {
+    let (cal, p) = (inp.calendar.as_ref(), &inp.period);
     // By the return each corrects: rows saved before `update` asked for its first day name any day of it.
     let mut by_period: BTreeMap<String, Vec<&Correction>> = BTreeMap::new();
-    for c in corrections {
+    for c in &inp.corrections {
         let start = cal.zip(v::parse_date(&c.period)).map(|(cal, d)| vat_period(cal, d).start.to_string());
         by_period.entry(start.unwrap_or_else(|| c.period.clone())).or_default().push(c);
     }
     let (mut disclose, mut no_difference, mut favour, mut late) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    for period in sales.keys() {
+        by_period.entry(period.clone()).or_default();
+    }
+    let mut warning = false;
     for (period, rows) in &by_period {
-        let net: Decimal = rows.iter().map(|c| c.payable()).sum();
+        let net = rows.iter().map(|c| c.payable()).sum::<Decimal>() + sales.get(period).copied().unwrap_or_default();
+        let over = over_limit(net, inp.corrected_before.get(period).copied().unwrap_or_default());
+        warning |= over && sales.contains_key(period);
+        if rows.is_empty() {
+            continue;
+        }
         let boxes = rows.iter().map(|c| (c.box_id.as_str(), c.amount, c.vat));
-        if over_limit(net, before.get(period).copied().unwrap_or_default()) {
+        if over {
             disclose.push(period.to_string());
         } else if disclosure_for_boxes(boxes, net) {
             no_difference.push(period.to_string());
@@ -3081,6 +3070,8 @@ fn correction_checks(
     check(out, "correction_no_tax_difference", "error", no_difference);
     check(out, "correction_in_taxpayers_favour", "info", favour);
     check(out, "correction_later_than_required", "warning", late);
+    let invoices = inp.invoices.iter().filter(|s| s.late_supply_date().is_some()).map(|s| s.id.to_string());
+    check(out, "late_supplies", if warning { "warning" } else { "info" }, invoices.collect());
 }
 
 /// The return's period holds the company's cut-over and says nothing of the days before it (`PreviousApp`): entered or
@@ -5847,16 +5838,29 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
         };
         inp.corrections = f.data.corrections.clone();
         inp.foreign = foreign_corrections(st, ctx, &f.period, &inp.corrections).await?;
-        let corrected: std::collections::BTreeSet<Date> = match &inp.calendar {
-            Some(cal) => {
-                let days = f.data.corrections.iter().filter_map(|c| v::parse_date(&c.period));
-                days.map(|d| vat_period(cal, d).start).collect()
+        if let Some(cal) = &inp.calendar {
+            let days = inp.corrections.iter().filter_map(|c| v::parse_date(&c.period));
+            let sales = inp.invoices.iter().filter_map(Stored::late_supply_date);
+            let corrected: std::collections::BTreeSet<_> =
+                days.chain(sales).map(|d| vat_period(cal, d).start).collect();
+            for start in corrected {
+                let before = crate::disclosures::corrected_in_returns(st, ctx, "vat", start, f.period.end).await?;
+                inp.corrected_before.insert(start.to_string(), before);
             }
-            None => Default::default(),
-        };
-        for start in corrected {
-            let before = crate::disclosures::corrected_in_returns(st, ctx, "vat", start, f.period.end).await?;
-            inp.corrected_before.insert(start.to_string(), before);
+            // Filed sales are in box 1, outside the correction rows. Other open returns have yet to declare theirs.
+            if !inp.corrected_before.is_empty() {
+                let filed = filed_vat_returns(&st.db, ctx.id).await?;
+                for sale in &inp.others {
+                    let Some(day) = sale.late_supply_date() else { continue };
+                    let start = vat_period(cal, day).start.to_string();
+                    if let Some(before) = inp.corrected_before.get_mut(&start)
+                        && tax_date(sale).is_some_and(|d| filed.iter().any(|(a, b)| *a <= d && d <= *b))
+                    {
+                        let t = sale.doc.totals();
+                        *before += t.tax_total_aed + t.margin_vat_aed;
+                    }
+                }
+            }
         }
         inp.prefilled = f.data.prefilled.clone();
         inp.box7 = f.data.box7.clone();
@@ -11243,6 +11247,45 @@ mod tests {
         assert_eq!(box_value(&figures, "5", "amount"), Decimal::from(300));
         let listed = checks.iter().find(|c| c.code == "bank_income_treatment_unchosen").unwrap();
         assert_eq!(listed.refs, [inp.income[0].id.to_string()]);
+    }
+
+    #[test]
+    fn late_sales_and_rows_share_the_limit_only_for_the_same_return() {
+        let cal = settings(3, date!(2026 - 01 - 01), 12);
+        let mut inp = Inputs::empty(vat_period(&cal, date!(2026 - 07 - 01)));
+        inp.calendar = Some(cal);
+        let mut doc = invoices::InvoiceDoc::default();
+        doc.input.issue_date = "2026-07-21".into();
+        doc.supply_dropped = Some("2026-03-28".into());
+        doc.input.lines.push(invoices::Line {
+            quantity: Decimal::ONE,
+            unit_price: Decimal::from(100_000),
+            tax_category: "S".into(),
+            ..Default::default()
+        });
+        inp.invoices.push(Stored {
+            id: Uuid::nil(),
+            kind: "invoice".into(),
+            status: "issued".into(),
+            number: None,
+            doc,
+            imported: None,
+            created_at: OffsetDateTime::UNIX_EPOCH,
+            updated_at: OffsetDateTime::UNIX_EPOCH,
+        });
+        inp.corrected_before.insert("2026-01-01".into(), Decimal::from(1000));
+        for (day, vat, over) in [("2026-04-01", 5000, false), ("2026-01-01", 4000, false), ("2026-03-10", 4001, true)] {
+            inp.corrections = vec![Correction {
+                period: day.into(),
+                box_id: "1b".into(),
+                vat: Decimal::from(vat),
+                ..Default::default()
+            }];
+            let (_, checks) = vat_figures(&CompanyProfile::default(), &inp, &BTreeMap::new(), false);
+            let find = |code: &str| checks.iter().find(|c| c.code == code);
+            assert_eq!(find("late_supplies").unwrap().severity, if over { "warning" } else { "info" });
+            assert_eq!(find("correction_needs_voluntary_disclosure").is_some(), over);
+        }
     }
 
     /// Tax Procedures Executive Regulation Art. 10(1): corrected by 1,000 in a filed return, a return takes 9,000 more; a

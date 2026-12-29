@@ -1086,9 +1086,8 @@ pub struct InvoiceDoc {
     /// and nothing left again (`moves_goods`), and the copy releases no excise goods a second time (`excise::invoice_kind`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub dispatched_by: Option<Uuid>,
-    /// On such a copy without a date of supply of its own: the day of the invoice it replaces, whose VAT return is an earlier
-    /// one, approved or filed, or the books are closed over it. The copy counts on its own date, and its PDF and XML state
-    /// the day of supply (Executive Regulation Art. 59(1)(f)).
+    /// A sale billed after filing, or a copy replacing an invoice of a closed period, counts on its issue date
+    /// but states the date of supply on its PDF and XML (Executive Regulation Art. 59(1)(f)).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub supply_dropped: Option<String>,
     /// A deemed supply booked as its VAT only (docs/LEDGER.md "Deemed supplies"): no revenue and nothing to collect.
@@ -1673,6 +1672,12 @@ pub struct Stored {
 impl Stored {
     pub fn issued(&self) -> bool {
         self.status == "issued"
+    }
+
+    /// A supply first invoiced after its return was filed. A replacement has an invoice in that return already.
+    pub(crate) fn late_supply_date(&self) -> Option<Date> {
+        let day = self.doc.supply_dropped.as_deref()?;
+        v::parse_date(day).filter(|_| self.doc.replaces.is_none() && self.doc.input.supply_date.is_none())
     }
 
     pub fn payment_status(&self, t: &Totals) -> &'static str {
@@ -3424,19 +3429,33 @@ pub(crate) async fn check_ready(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> Ap
 /// earlier return does. Not one whose own days are closed too.
 async fn billed_late(st: &AppState, ctx: &CompanyCtx, s: &mut Stored) -> AppResult<bool> {
     let i = &s.doc.input;
-    let day = i.supply_date.as_deref().and_then(v::parse_date);
+    let Some(day) = i.supply_date.as_deref().and_then(v::parse_date) else { return Ok(false) };
     if s.kind != "invoice"
         || i.debit_note.is_some()
         || i.deemed()
-        || day.is_none_or(|d| d.to_string() >= i.issue_date)
-        || !crate::filings::is_filed(&st.db, ctx.id, day).await?
+        || day.to_string() >= i.issue_date
+        || !crate::filings::is_filed(&st.db, ctx.id, Some(day)).await?
     {
         return Ok(false);
     }
+    ensure_same_filer(st, ctx, day, &i.issue_date).await?;
     s.doc.supply_dropped = s.doc.input.supply_date.take();
     s.doc.input.set_flag(pint_ae::FLAG_SUMMARY, false); // a summary invoice states its date of supply
     s.doc.prepare_postings();
     Ok(crate::filings::ensure_unlocked_all(&st.db, ctx.id, posting_dates(s)).await.is_ok())
+}
+
+/// A group's return and a member's own return cannot correct one another (Decree-Law Art. 14(4)).
+async fn ensure_same_filer(st: &AppState, ctx: &CompanyCtx, supply: Date, issue: &str) -> AppResult<()> {
+    let issue = v::parse_date(issue).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    let membership = crate::vat_group::Membership::load(st, ctx).await?;
+    if !membership.same_filer(supply, issue) {
+        return Err(AppError::conflict(
+            "other_filer",
+            "Another taxable person filed the VAT return of the date of supply. Make a voluntary disclosure of that return.",
+        ));
+    }
+    Ok(())
 }
 
 /// `POST …/late-supply`: the draft states its date of supply, of a filed VAT return, and counts in the return of its own
@@ -3606,16 +3625,23 @@ async fn ready(
             refused
         });
     }
+    // The issue date or the registration can change while the marked invoice is a draft.
+    if s.doc.input.supply_date.is_some() {
+        s.doc.supply_dropped = None;
+    }
+    if let Some(day) = s.late_supply_date() {
+        ensure_same_filer(st, ctx, day, &s.doc.input.issue_date).await?;
+    }
     // A registered VAT group (docs/TAX-FILING.md "VAT groups"): a member's documents carry the group TRN, and a supply
     // to another member is disregarded (Decree-Law Art. 14(4)): out of scope. A note follows the invoice it corrects.
     let g = crate::vat_group::load(st, ctx).await?;
     if let Some(g) = &g {
-        let on = crate::filings::tax_date(&s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+        let on = supplied_on(&s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
         if g.member(ctx.id).is_some_and(|m| m.covers(on)) {
             seller.trn = Some(g.trn.clone());
         }
     }
-    s.doc.intra_group = group_sale(g.as_ref(), &seller, ctx.id, &s.doc.input, corrected.as_ref(), &mut customer)?;
+    s.doc.intra_group = group_sale(g.as_ref(), &seller, ctx.id, &s, corrected.as_ref(), &mut customer)?;
     if s.doc.intra_group {
         if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
             return Err(AppError::field("customer_id", "invalid"));
@@ -3743,9 +3769,6 @@ async fn ready(
     }
     pint_ae::check_issue(&s.doc, live)?;
     s.doc.before_einvoicing = !live && pint_ae::check(&s.doc).is_err();
-    if s.doc.input.supply_date.is_some() {
-        s.doc.supply_dropped = None;
-    }
     // A sale on credit (not a note that lowers what is owed, an advance asked for first or a deemed supply) within the
     // customer's credit limit (docs/STATEMENTS.md "Credit control"): its row is locked until this commits. What it
     // leaves owing counts: a sale paid as it is issued (at the till) takes no credit, even from a customer on hold.
@@ -4105,7 +4128,7 @@ pub(crate) async fn supplier_bank(
 /// The seller's details a document carries, taken from the company profile: a VAT group member's with the group's
 /// TRN on the document's date of supply, as issuing sets them (Decree-Law Art. 14; `issue_with`).
 pub(crate) async fn seller(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<crate::company::CompanyProfile> {
-    let on = crate::filings::tax_date(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
+    let on = supplied_on(s).ok_or_else(|| AppError::field("issue_date", "invalid_date"))?;
     seller_on(st, ctx, on).await
 }
 
@@ -4187,6 +4210,7 @@ async fn credit_references(
         {
             return Err(invalid());
         }
+        ensure_creditable(&o, &s.doc.input)?;
         let company = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
         if credit_location(s, company) != credit_location(&o, company) {
             return Err(AppError::field(format!("credit_note.references.{i}.invoice_id"), "credit_location"));
@@ -4231,12 +4255,13 @@ pub(crate) fn group_sale(
     g: Option<&crate::vat_group::Group>,
     seller: &crate::company::CompanyProfile,
     id: Uuid,
-    input: &InvoiceInput,
+    s: &Stored,
     original: Option<&Stored>,
     customer: &mut Customer,
 ) -> AppResult<bool> {
     customer.data.discard_predefined();
-    let internal = crate::vat_group::internal_new(g, seller, id, input, original, customer.data.trn.as_deref());
+    let on = crate::vat_group::sale_day(s);
+    let internal = crate::vat_group::internal_new(g, seller, id, on, original, customer.data.trn.as_deref());
     // The dated registration takes precedence over the customer's standing checkbox.
     if g.is_none() && original.is_none() && customer.data.same_vat_group && !internal {
         return Err(AppError::field("customer_id", "group_trn_mismatch"));
@@ -4329,7 +4354,7 @@ pub(crate) async fn issued_json(
 /// Art. 48(4); VATP047): refused on issue (or booked from the buyer's self-billed invoice), unless the company chose
 /// to be warned in its VAT return instead.
 pub(crate) async fn rc_refused(st: &AppState, ctx: &CompanyCtx, s: &Stored) -> AppResult<()> {
-    let unmet = rc_unmet(&s.doc, crate::filings::tax_date(s), None);
+    let unmet = rc_unmet(&s.doc, supplied_on(s), None);
     // Before its Cabinet decision applied no evidence makes a supply reverse charged, so no company chooses to be warned.
     let early = unmet.iter().any(|(_, code)| *code == "rc_not_in_force");
     if !unmet.is_empty() && (early || crate::filings::rc_policy(&st.db, ctx.id).await? == "refuse") {
@@ -4391,6 +4416,9 @@ pub(crate) fn credit_location<'a>(s: &'a Stored, company: Option<&'a str>) -> (&
 
 // Output VAT already relieved under Art. 64 cannot be relieved again by either issuer.
 fn ensure_creditable(original: &Stored, credit: &InvoiceInput) -> AppResult<()> {
+    if credit.issue_date < original.doc.input.issue_date {
+        return Err(AppError::field("issue_date", "before_original"));
+    }
     if original.doc.bad_debts().unrecovered > Decimal::ZERO {
         return Err(AppError::conflict(
             "written_off",
@@ -4552,7 +4580,8 @@ pub async fn received_sale(
     // books it (a note as the invoice it corrects); one the buyer taxed is for it to correct.
     let g = crate::vat_group::load(st, ctx).await?;
     let trn = customer.data.trn.as_deref();
-    let intra_group = crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, original, trn);
+    let day = crate::vat_group::decided_on(&input);
+    let intra_group = crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, day, original, trn);
     if credit && !p.additional_references.is_empty() {
         let invalid = || AppError::field("credit_note.references", "invalid");
         let first = original.ok_or_else(invalid)?;
@@ -4565,7 +4594,7 @@ pub async fn received_sale(
             if sale.id == first.id
                 || sale.doc.input.currency != input.currency
                 || !dated(sale, &r.issue_date)
-                || crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, &input, Some(sale), trn) != intra_group
+                || crate::vat_group::internal_new(g.as_ref(), &seller, ctx.id, day, Some(sale), trn) != intra_group
             {
                 return Err(invalid());
             }
@@ -5132,11 +5161,12 @@ pub(crate) async fn check_receipt_date(
     if s.imported.is_some_and(|cut| day <= cut) {
         return Err(AppError::field("date", "before_cutover"));
     }
-    let Some(supply) = crate::filings::tax_date(s).filter(|supply| !s.doc.input.credit() && day < *supply) else {
+    let supply = |s: &Stored| s.late_supply_date().or_else(|| crate::filings::tax_date(s));
+    let Some(supplied) = supply(s).filter(|d| !s.doc.input.credit() && day < *d) else {
         return Ok(());
     };
     let early = s.doc.payments.iter().filter(|p| p.applied_with.is_none());
-    let early = early.filter(|p| v::parse_date(&p.date).is_some_and(|d| d < supply)).map(|p| p.amount);
+    let early = early.filter(|p| v::parse_date(&p.date).is_some_and(|d| d < supplied)).map(|p| p.amount);
     let paid = early.sum::<Decimal>() + amount;
     let (mut child, mut next) = (s.id, s.doc.replaces);
     while let Some(id) = next {
@@ -5150,7 +5180,7 @@ pub(crate) async fn check_receipt_date(
         if old.doc.reissued_as != Some(child) || !within {
             break;
         }
-        if crate::filings::tax_date(&old).is_some_and(|supply| supply <= day) {
+        if supply(&old).is_some_and(|d| d <= day) {
             return Ok(());
         }
         (child, next) = (old.id, old.doc.replaces);

@@ -691,7 +691,8 @@ guidelines §12.2(3)). A credit note names its original invoice and, in `credit_
 invoices it also credits (the editor's *Also credits* list: the customer's other issued invoices in the currency).
 Each must be an issued invoice of the same buyer, principal, currency and rate, booked and e-invoiced as the original (a
 consumer's, a deemed supply, an excluded transaction alike), not an advance, not written off; otherwise `422
-credit_note.references.N.invoice_id: invalid`. Their numbers and dates are taken from the invoices. Not with lines
+credit_note.references.N.invoice_id: invalid`. Their numbers and dates are taken from the invoices.
+The note must be dated on or after every invoice it credits (`422 issue_date: before_original`). Not with lines
 returning a fixed asset or an advance (they correct their one invoice). The XML has a `BillingReference` each;
 the PDF lists them under *Original invoices*. In the transaction that issues it the credit settles the original first, then the others in
 order, while credit is left. A note that an earlier version issued without coming to settle it is settled by the next
@@ -1225,6 +1226,10 @@ consumer, not excluded), it gets the last day to issue and transmit it (`einvoic
   holidays](TAX-FILING.md) skipped) from the Date of Business Transaction, the earlier of the date of supply
   and a payment already recorded (MD 243/2025 Art. 6(5) as replaced by MD 197/2026); 14 days for a Date of
   Business Transaction before 1 October 2026, when MD 197/2026 came into force.
+
+For a [sale billed after filing](TAX-FILING.md#when-input-tax-is-recovered), the deadline runs from the date of
+supply stated on the invoice. A standard tax invoice for 28 June is due on 12 July. Issuing it on 21 July is nine
+days late (`issued_late_days`), even though its VAT counts in July's return.
 
 The deadline is set on issue and never moves. The invoice list's **E-invoices late** filter, the bell and the
 worklist (`GET …/einvoices/worklist`) show documents past it without a live transmission; the worklist also

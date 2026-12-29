@@ -3221,7 +3221,21 @@ async fn a_customers_link_follows_its_document() {
     let q = ceo.ok("POST", &format!("{base}/quotes"), Some(quote("900"))).await;
     let q = format!("{base}/quotes/{}", q["id"].as_str().unwrap());
     let link = ceo.ok("POST", &format!("{q}/share"), None).await["url"].as_str().unwrap().to_string();
+    let proforma = ceo.ok("POST", &format!("{q}/share?proforma=1"), None).await;
+    let links = [link.as_str(), proforma["url"].as_str().unwrap()];
     ceo.ok("PUT", &q, Some(quote("700"))).await;
-    let shown = open_link(&app, &link).await.1.unwrap()["doc"]["totals"]["tax_inclusive"].clone();
-    assert_eq!(shown, "735.00");
+    for url in links {
+        assert_eq!(open_link(&app, url).await.1.unwrap()["doc"]["totals"]["tax_inclusive"], "735.00");
+    }
+    let next = customer(&mut ceo, &base, "Dunes", Some("ap@dunes.ae"), "100888777500003").await;
+    let mut moved = quote("1200");
+    moved["customer_id"] = json!(next);
+    ceo.ok("PUT", &q, Some(moved)).await;
+    for url in links {
+        assert_eq!(open_link(&app, url).await.0, StatusCode::GONE);
+    }
+    let fresh = ceo.ok("POST", &format!("{q}/share"), None).await;
+    let doc = open_link(&app, fresh["url"].as_str().unwrap()).await.1.unwrap();
+    assert_eq!(doc["doc"]["customer"]["name"], "Dunes");
+    assert_eq!(doc["doc"]["totals"]["tax_inclusive"], "1260.00");
 }
