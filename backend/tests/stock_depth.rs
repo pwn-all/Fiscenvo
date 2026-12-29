@@ -1643,6 +1643,34 @@ async fn an_odd_fils_is_shared_once() {
     assert_eq!(stock_and_cost(&mut ceo, &base, "2026-11-30").await, (d("22.02"), d("0")));
 }
 
+/// A company that moved in: its opening journal has the 45,000 of stock on 1200. Knives entered as opening stock that is in the
+/// journal post nothing; boards entered without saying so count twice, which the valuation shows beside the books, until their
+/// entry is corrected. Only opening stock can be in the journal.
+#[tokio::test]
+async fn stock_of_the_opening_journal_counts_once() {
+    let Some(app) = setup().await else { return };
+    let (mut ceo, base) = company(&app, "movedstock").await;
+    let (knife, board) = (stock_item(&mut ceo, &base, "Knife").await, stock_item(&mut ceo, &base, "Board").await);
+    let journal = json!({ "date": "2026-09-30", "memo": "Opening balances",
+                          "lines": [{ "account": "1200", "debit": "45000" }, { "account": "3100", "credit": "45000" }] });
+    ceo.ok("POST", &format!("{base}/ledger/journals"), Some(journal)).await;
+    let opening = |quantity: &str, cost: &str, in_journal: bool| json!({ "kind": "opening", "date": "2026-09-30", "quantity": quantity, "unit_cost": cost, "in_journal": in_journal });
+    let entries = |item: &str| format!("{base}/items/{item}/movements");
+    ceo.ok("POST", &entries(&knife), Some(opening("500", "60", true))).await;
+    let made = ceo.ok("POST", &entries(&board), Some(opening("750", "20", false))).await;
+    let report = ceo.ok("GET", &format!("{base}/stock/valuation?date=2026-12-31"), None).await;
+    assert_eq!((num(&report["ledger"]), num(&report["total_value"])), (d("60000"), d("45000")), "{report}");
+    let fix = json!({ "reason": "The journal has it", "replacement": opening("750", "20", true) });
+    let entry = format!("{}/{}", entries(&board), entry_of(&made, "opening"));
+    let fixed = ceo.ok("DELETE", &entry, Some(fix)).await;
+    assert_eq!(fixed["entries"][entry_of(&fixed, "opening")]["in_journal"], true);
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["45000", "0", "-45000", "0", "0"]));
+    let lost =
+        json!({ "kind": "adjustment", "date": "2026-10-05", "quantity": "-1", "reason": "Broken", "in_journal": true });
+    ceo.ok("POST", &entries(&knife), Some(lost)).await;
+    assert_eq!(stock_books(&mut ceo, &base).await, aed(["44940", "0", "-45000", "0", "60"]));
+}
+
 /// One credit note for a service and for kits another invoice sold: the kits' boards come back, whichever invoice it names
 /// first, and no more of them than were sold.
 #[tokio::test]

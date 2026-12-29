@@ -1,6 +1,7 @@
 <script lang="ts">
 	// Stock valuation as at a date, by location (weighted average cost, AED), with CSV/XLSX/PDF export.
 	import { downloadBlob, get, getBlob } from '#lib/api.ts';
+	import { equalDecimals } from '#lib/calc.ts';
 	import { latest } from '#lib/latest.ts';
 	import { errorText, toastError } from '#lib/state.svelte.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
@@ -120,6 +121,14 @@
 			{/if}
 		</section>
 		<p class="muted small">{t('stk.valuation_note')}</p>
+		{#if data.ledger != null}
+			<div class="card inset stack tight">
+				<div class="row between"><span>{t('stk.ledger')}</span><span class="num strong">{money(data.ledger)}</span></div>
+				{#if !equalDecimals(data.ledger, data.total_value)}
+					<p class="small">{t('stk.ledger_differs', { amount: money(String(Math.abs(Number(data.ledger) - Number(data.total_value)))) })}</p>
+				{/if}
+			</div>
+		{/if}
 		{#if reserved.length && at === today()}
 			<section class="card flush">
 				<h2 class="pad">{t('so.reserved_title')}</h2>

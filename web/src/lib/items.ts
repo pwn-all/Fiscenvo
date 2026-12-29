@@ -145,6 +145,8 @@ export type StockEntry = {
 	permit_no: string | null;
 	supplier_excise_declaration: { per_unit: string; file: string; version_id?: string | null } | null;
 	dims: Record<string, string>;
+	/** Opening stock whose value the opening journal has. */
+	in_journal?: boolean;
 };
 /** Entered by mistake and taken back: it counts nowhere, the history keeps it. */
 export type TakenBack = Movement & { taken_back: { at: string; by: string; reason: string } };

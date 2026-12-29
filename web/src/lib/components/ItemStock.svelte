@@ -9,7 +9,7 @@
 	import { date, dateTime, money, num, today } from '#lib/format.ts';
 	import { clean, isDate, isDecimal, length } from '#lib/validators.ts';
 	import { expiryState, leavesShort, type ItemDetail, type LotLine, type Movement } from '#lib/items.ts';
-	import { locName, type LandedExpense, type Locations, type StockOptions } from '#lib/inventory.ts';
+	import { locName, type LandedExpense, type Locations, type StockOptions, type Valuation } from '#lib/inventory.ts';
 	import { ADJUSTMENT_EVENTS, RECEIPT_EVENTS } from '#lib/excise.ts';
 	import Field from './Field.svelte';
 	import Picker from './Picker.svelte';
@@ -25,7 +25,7 @@
 	let file = $state('');
 	let files = $state<{ id: string; name: string; version_id: string }[]>([]);
 	let mode = $state<Mode>(null);
-	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '', lots: [] as LotLine[], to_bin: '' });
+	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '', lots: [] as LotLine[], to_bin: '', in_journal: false });
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -161,8 +161,15 @@
 			excise: old?.excise ?? '',
 			permit_no: old?.permit_no ?? '',
 			lots: (was?.lots ?? []).map((l) => ({ ...l })),
-			to_bin: ''
+			to_bin: '',
+			in_journal: old?.in_journal ?? false
 		};
+		// The books hold more stock than the items: the opening journal brought it, so a new opening stock is in it.
+		if (m === 'opening' && !was)
+			get<Valuation>(`/api/companies/${cid}/stock/valuation`).then(
+				(v) => mode === 'opening' && !fixing && (f.in_journal = Number(v.ledger ?? 0) > Number(v.total_value)),
+				() => {}
+			);
 		if (was) show('mv-why');
 		// Put-away happens inside a location with bins.
 		if (m === 'move' && !locs?.locations.find((l) => l.id === f.location_id)?.bins?.length) f.location_id = locs?.locations.find((l) => l.bins?.length)?.id ?? '';
@@ -211,6 +218,7 @@
 			permit_no: item.excise && f.excise === 'import' ? f.permit_no.trim() || undefined : undefined,
 			lots: showLots && f.lots.length ? f.lots.map((l) => ({ ...l, lot: l.lot?.trim() || null, quantity: l.quantity.trim() })) : undefined,
 			to_bin: mode === 'move' ? f.to_bin : undefined,
+			in_journal: mode === 'opening' && f.in_journal ? true : undefined,
 			dims: fixing ? entry(back!)?.dims : undefined
 		};
 		const old = fixing ? back!.source_id : null;
@@ -374,6 +382,10 @@
 					options={expenseOpts}
 					error={errors.expense_id}
 				/>
+			{/if}
+			{#if mode === 'opening'}
+				<label class="check"><input id="mv-in-journal" type="checkbox" bind:checked={f.in_journal} aria-describedby="mv-in-journal-hint" />{t('stk.in_journal')}</label>
+				<p id="mv-in-journal-hint" class="small muted">{t('stk.in_journal_hint')}</p>
 			{/if}
 			{#if mode === 'adjustment' || mode === 'value'}
 				<Field id="mv-reason" label={t('items.reason')} bind:value={f.reason} maxlength={500} error={errors.reason} />

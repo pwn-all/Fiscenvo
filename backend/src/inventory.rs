@@ -1799,8 +1799,16 @@ async fn get_valuation(
     Query(q): Query<ValuationQuery>,
 ) -> AppResult<Response> {
     let date = action_date(q.date)?;
-    let report = valuation(&st, &ctx, date, q.location).await?;
-    let Some(format) = q.format else { return Ok(Json(report).into_response()) };
+    let mut report = valuation(&st, &ctx, date, q.location).await?;
+    let Some(format) = q.format else {
+        // What the books hold on 1200 beside it: a journal on that account (an opening one) makes them differ.
+        if q.location.is_none() && ctx.reaches(crate::access::Area::Accounting, false) {
+            let books =
+                crate::bank::ledger_balances(&st, &ctx, &[crate::ledger::acct::INVENTORY.to_string()], date).await?;
+            report["ledger"] = json!(round2(books.values().copied().sum()));
+        }
+        return Ok(Json(report).into_response());
+    };
     let locations = load_locations(&st, &ctx).await?;
     let name = |v: &Value| {
         v.as_str()

@@ -2225,6 +2225,9 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
 
 ### 5.10 Stock: batches, serial numbers, bins, landed costs and assembly
 
+- **Stock from your old app.** In the item's Stock tab choose **Opening stock** and enter the quantity and its cost. If the
+  opening journal, the old app's trial balance, holds the value of your stock already, tick **Its value is already in the
+  opening journal**: otherwise it counts twice. **Inventory → Valuation** shows the books beside the items.
 - **Stock value.** In the item's Stock tab choose **Stock write-down or reversal**. Enter a reason and
   negative AED change for a loss. Reverse only the amount still carried on remaining units. A supplier's bill that comes
   later at another price changes that loss, not the value you wrote the units down to, also when its date is earlier. The

@@ -107,7 +107,7 @@ export type Suggestion = {
 };
 
 export type ValuationRow = { item_id: string; name: string; sku?: string | null; unit_code: string; location_id: string | null; quantity: string; average: string; value: string };
-export type Valuation = { date: string; location_id: string | null; rows: ValuationRow[]; locations: { id: string; name: string; value: string }[]; in_transit: string; total_value: string };
+export type Valuation = { date: string; location_id: string | null; rows: ValuationRow[]; locations: { id: string; name: string; value: string }[]; in_transit: string; total_value: string; ledger?: string };
 
 /** Per-location average cost from a date (IAS 2.25–27) and the expiry warning window. */
 export type StockOptions = { location_costing_from: string | null; expiry_warning_days: number };

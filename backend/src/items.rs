@@ -733,6 +733,9 @@ pub struct MovementData {
     /// Tracking dimension values of an adjustment's or write-down's cost (B115); left out, its location's.
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub dims: crate::dimensions::Dims,
+    /// Opening stock whose value the opening journal (the previous app's trial balance) has on 1200 already: it posts none.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub in_journal: bool,
     /// Set on every new import and production: production is absorbed in 5180, not owed to a supplier, and the duty is
     /// shared with units already sold short. A movement without it keeps the entries it was recorded with.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
@@ -846,6 +849,7 @@ impl MovementData {
         if self.kind != "value" {
             self.value = None;
         }
+        self.in_journal &= self.kind == "opening";
         if self.kind == "value" {
             self.unit_cost = None;
             self.expense_id = None;
@@ -974,6 +978,7 @@ pub struct Event {
     pub location: Uuid,
     pub source_id: Uuid,
     pub reference: String,
+    /// Its cost is in the books by itself: on the receipt's purchase, or in the opening journal (`MovementData::in_journal`).
     pub expense_linked: bool,
     /// Made here (`MovementData::excise_by_units`), not bought. A price or landed cost: of a component, whose own entry
     /// owes it and books it as cost of sales.
@@ -2176,7 +2181,7 @@ impl StoredMovement {
             source_id: self.id,
             reference: m.reason.clone().unwrap_or_default(),
             lots: m.lots.clone(),
-            expense_linked: false,
+            expense_linked: m.in_journal,
             produced: m.produced(),
             variance: Decimal::ZERO,
             written_down: Decimal::ZERO,
@@ -2286,7 +2291,7 @@ pub(crate) async fn valuations_with(
             location,
             source_id: m.id,
             reference: m.data.reason.clone().unwrap_or_default(),
-            expense_linked: m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty(),
+            expense_linked: m.data.expense_id.is_some() || !m.data.receipt_bills.is_empty() || m.data.in_journal,
             produced: m.data.produced(),
             transfer_order: None,
             receipt: None,
@@ -2550,8 +2555,9 @@ fn item_postings(item: &Item, val: &Valuation) -> Vec<Posting> {
         };
         // Sales and returns of one document become one posting per item and side.
         let merge = matches!(a.kind, EventKind::Sale | EventKind::Return | EventKind::Delivery);
+        let in_journal = a.kind == EventKind::Opening && a.expense_linked;
         let parts = [
-            (a.value - a.variance, other, source, memo, merge),
+            (if in_journal { Decimal::ZERO } else { a.value - a.variance }, other, source, memo, merge),
             (a.variance, acct::COST_OF_SALES, "stock", "Cost of goods sold before receipt settled", false),
         ];
         for (value, other, source, memo, merge) in parts.into_iter().filter(|p| !p.0.is_zero()) {
@@ -2919,7 +2925,7 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
     let mut costs = Vec::new();
     out.extend(crate::assembly::postings(st, ctx, &vals, &mut costs).await?);
     // A pending or deleted bill leaves its receipts owed.
-    let linked = vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked);
+    let linked = vals.values().flat_map(|v| &v.history).any(|a| a.expense_linked && a.kind == EventKind::Receipt);
     let orders = crate::purchasing::order_stock(st, ctx, &items).await?;
     let mut bills = HashMap::new();
     let mut custom = Vec::new();
@@ -3942,7 +3948,8 @@ async fn entries(st: &AppState, ctx: &CompanyCtx, item: Uuid, out: &mut Value) -
     let entry = |m: &StoredMovement| {
         let d = &m.data;
         json!({ "document": documents.get(&m.id), "bill": live_bill(d, &bills), "excise": d.excise,
-                "permit_no": d.permit_no, "supplier_excise_declaration": d.supplier_excise_declaration, "dims": d.dims })
+                "permit_no": d.permit_no, "supplier_excise_declaration": d.supplier_excise_declaration, "dims": d.dims,
+                "in_journal": d.in_journal })
     };
     out["entries"] = live.iter().map(|m| (m.id.to_string(), entry(m))).collect::<serde_json::Map<_, _>>().into();
     let main = inventory::main_location(&inventory::load_locations(st, ctx).await?);

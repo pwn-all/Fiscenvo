@@ -364,7 +364,9 @@ by period and run the move once per file, which brings nothing twice).
   documents keep their currency and the source's exchange rate; the receivables and payables checks
   then show any revaluation difference.
 - Stock quantities, fixed-asset registers, bank rules, recurring profiles, attachments and payroll
-  are not moved.
+  are not moved. Enter each item's quantity and cost as opening stock and tick that its value is in the opening journal:
+  the trial balance brought it to 1200 already ([ITEMS.md](ITEMS.md#ledger-postings-itemspostings)). **Inventory →
+  Valuation** shows the ledger balance of 1200 beside the items and says when the two differ.
 - For Zoho, archived documents keep their header (number, date, contact, totals, status) without
   lines, to save API calls.
 - Tokens are not refreshed: a fetch that takes longer than the provider's access-token lifetime

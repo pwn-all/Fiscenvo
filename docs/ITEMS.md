@@ -104,6 +104,7 @@ type Item = ItemData & { id; created_at; updated_at;
            lots: { location_id; bin: string | null; lot: string | null; quantity; expiry: string | null }[] } | null };
 type MovementData = { kind: 'opening' | 'receipt' | 'adjustment' | 'move' | 'value'; date: 'YYYY-MM-DD'; quantity: string;
   unit_cost?: string;           // AED, required for opening and receipts
+  in_journal?: boolean;         // opening only: the opening journal has its value on 1200 already
   expense_id?: string;          // receipt only (never production), limited to the remaining purchase cost
   reason?: string;              // required for adjustments and value changes
   value?: string;               // signed AED change with kind value and quantity 0
@@ -183,7 +184,7 @@ change comes after the other movements of its day, so it values the units left a
 
 Weighted moving average, in AED, per item: one average for the whole company, or one per location from the
 date set under [Costing per location](#costing-per-location) (IAS 2.25 and 2.27 allow a weighted average cost
-formula; the Inventory account always equals the valuation):
+formula; the stock entries on the Inventory account always equal the valuation):
 
 - Stored movements: opening stock and receipts (in, at their unit cost) and adjustments (signed,
   at the current average).
@@ -286,7 +287,7 @@ entry would land in a closed period, `409 ct_return_approved` when an approved C
 
 | Event | Debit | Credit |
 | ----- | ----- | ------ |
-| Opening stock | 1200 Inventory | 3100 Retained earnings |
+| Opening stock (nothing with `in_journal`: the opening journal, the old app's trial balance, brought its value) | 1200 Inventory | 3100 Retained earnings |
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
 | Receipt of goods produced (excise event `production`): owed to nobody | 1200 Inventory | 5180 Production costs absorbed |
 | Ordered stock billed before arrival, on the bill's booking day (accrual) | 1250 Goods in transit | the bill line's account and dimensions |
@@ -527,7 +528,8 @@ row) through the shared report export. The movement history of one item download
 ```ts
 { date; location_id: string | null;
   rows: { item_id; name; sku; unit_code; location_id: string | null /* null: in transit */; quantity; average; value }[];
-  locations: { id; name; value }[]; in_transit: string; total_value: string }
+  locations: { id; name; value }[]; in_transit: string; total_value: string;
+  ledger?: string /* the balance of 1200 that day: all locations, for members who read the books */ }
 ```
 
 ## Batches, serials and bins
