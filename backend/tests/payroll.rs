@@ -5576,6 +5576,18 @@ async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
     let khalid = w.ceo.ok("POST", &p("employees"), Some(khalid)).await;
     let sara =
         w.ceo.ok("POST", &p("employees"), Some(person("Sara", "373", "IN", "2026-11-16", "6000", "0", None))).await;
+    // Dana's unpaid day of November comes off with it; Rana joined before payroll ran here, so she was paid another way.
+    let dana = person("Dana", "374", "IN", "2026-11-16", "6000", "0", None);
+    let dana = w.ceo.ok("POST", &p("employees"), Some(dana)).await;
+    timesheet(&mut w.ceo, &base, &dana, "2026-11", &[], ("2026-11-23", "2026-11-23")).await;
+    let rana = person("Rana", "375", "IN", "2019-01-01", "6000", "0", None);
+    w.ceo.ok("POST", &p("employees"), Some(rana)).await;
+    let leaving = json!({ "employee_id": dana["id"], "last_day": "2026-12-10", "reason": "resignation", "leave_days": "0",
+                          "salary_days": 10 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    assert_eq!(dec(&s["lines"][0]["net"]), d("4735.48"), "14 days of November and 10 of December: {s}");
+    let settled = p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    w.ceo.approve_payroll(&settled).await;
 
     let leaving = json!({ "employee_id": sara["id"], "last_day": "2026-12-10", "reason": "resignation", "leave_days": "0",
                           "salary_days": 10 });
@@ -5597,8 +5609,8 @@ async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
     w.ceo.approve_payroll(&run).await;
     let books = tb_of(&mut w.ceo, &base, "2026-12-31", "accrual").await;
     assert_eq!((books["2310"], books["6305"]), (d("-4700"), d("2500")));
-    // Omar's two months, Khalid's two, Sara's 3,000 and 1,935.48.
-    assert_eq!(books["6300"], d("44935.48"));
+    // Omar's two months, Khalid's two, Sara's 3,000 and 1,935.48, Dana's 200 less, Rana's December.
+    assert_eq!(books["6300"], d("55670.96"));
     let csv = w.ceo.ok("GET", &format!("{run}/pension"), None).await;
     let csv = csv.as_str().unwrap();
     assert_eq!(csv.lines().count(), 3, "{csv}");

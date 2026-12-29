@@ -105,7 +105,8 @@ async fn two_bills_ahead_of_stock_clear_their_own_receipt_shares() {
     u.post(&bill, quantity("2026-03-02", "20")).await;
     u.post(&bill, quantity("2026-03-03", "30")).await;
     u.post(&receive, quantity("2026-03-04", "10")).await;
-    assert_eq!(tb(u, &base, "2026-03-04").await.get("5000"), dec("400"));
+    let t = tb(u, &base, "2026-03-04").await;
+    assert_eq!((t.get("1250"), t.get("5000")), (dec("400"), dec("0")), "40 billed units on their way");
     u.post(&receive, quantity("2026-03-05", "90")).await;
     let t =
         check_books(u, &base, "2026-03-05", "half billed", Expect { unbilled: dec("500"), ..Default::default() }).await;
@@ -367,8 +368,11 @@ async fn billed_goods_keep_their_cost_until_delivery_or_order_closure() {
     assert_eq!(d(&entry["available"]), dec("0"));
     u.post(&format!("{order}/close"), json!({})).await;
     u.post(&movements, receipt).await;
-    let t = check_books(u, base, "2026-03-04", "short delivery closed", Expect::default()).await;
-    assert_eq!((t.get("5000"), t.get("1200"), t.get("2000")), (dec("0"), dec("1000"), dec("-1000")));
+    // The 60 not delivered were on their way until the order was closed, today.
+    let today = crate::support::today().to_string();
+    let t = check_books(u, base, &today, "short delivery closed", Expect::default()).await;
+    let held = [t.get("1250"), t.get("5000"), t.get("1200"), t.get("2000")];
+    assert_eq!(held, ["0", "0", "1000", "-1000"].map(dec));
 }
 
 #[tokio::test]

@@ -2250,6 +2250,7 @@ pub async fn load_range(
 ) -> AppResult<Vec<StoredExpense>> {
     let mut list = load(&st.db, ctx, from, to, false, None).await?;
     date_advances(&st.db, ctx, &mut list).await?;
+    date_cheques(&st.db, ctx, &mut list).await?;
     Ok(list)
 }
 
@@ -2271,6 +2272,7 @@ pub(crate) async fn lock_for_billing(
 pub async fn load_ids(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResult<Vec<StoredExpense>> {
     let mut list = load_ids_in(&st.db, ctx, ids).await?;
     date_advances(&st.db, ctx, &mut list).await?;
+    date_cheques(&st.db, ctx, &mut list).await?;
     Ok(list)
 }
 
@@ -2284,6 +2286,35 @@ pub(crate) async fn date_advances(
     let ids: Vec<Uuid> = undated.filter_map(|p| p.applied_with).collect();
     if !ids.is_empty() {
         take_days(bills, &load(db, ctx, None, None, true, Some(&ids)).await?);
+    }
+    Ok(())
+}
+
+/// The date on the register's cheque for a payment recorded before payments kept it (`BillPayment::cheque_date`), where
+/// the bill's own six months end on an open day: a closed one keeps what it reported.
+async fn date_cheques(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, bills: &mut [StoredExpense]) -> AppResult<()> {
+    let mut undated = Vec::new();
+    for e in bills {
+        let end = e.data.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
+        if end.is_some_and(|end| e.rules_from.is_none_or(|from| end >= from)) {
+            let payments = e.data.payments.iter_mut().flatten();
+            undated.extend(
+                payments.filter(|p| p.cheque.is_some() && p.cheque_date.is_none() && !p.amount.is_sign_negative()),
+            );
+        }
+    }
+    if undated.is_empty() {
+        return Ok(());
+    }
+    let ids: Vec<Uuid> = undated.iter().filter_map(|p| p.cheque).collect();
+    let dates: Vec<(Uuid, Date)> =
+        sqlx::query_as("SELECT id, cheque_date FROM cheques WHERE company_id = $1 AND id = ANY($2)")
+            .bind(ctx.id)
+            .bind(&ids)
+            .fetch_all(db)
+            .await?;
+    for p in undated {
+        p.cheque_date = dates.iter().find(|x| Some(x.0) == p.cheque).map(|x| x.1.to_string());
     }
     Ok(())
 }
@@ -2328,6 +2359,7 @@ pub async fn load_readable(st: &AppState, ctx: &CompanyCtx, to: Date) -> AppResu
             Err(_) => unreadable.push(r.get("id")),
         }
     }
+    date_cheques(&st.db, ctx, &mut read).await?;
     Ok((read, unreadable))
 }
 
@@ -2343,7 +2375,9 @@ pub async fn load_range_all(
     from: Option<Date>,
     to: Option<Date>,
 ) -> AppResult<Vec<StoredExpense>> {
-    load(&st.db, ctx, from, to, true, None).await
+    let mut list = load(&st.db, ctx, from, to, true, None).await?;
+    date_cheques(&st.db, ctx, &mut list).await?;
+    Ok(list)
 }
 
 async fn load(
@@ -2665,6 +2699,7 @@ pub async fn load_one(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<St
     .ok_or_else(AppError::not_found)?;
     let mut e = decode(ctx, &r)?;
     date_advances(&st.db, ctx, std::slice::from_mut(&mut e)).await?;
+    date_cheques(&st.db, ctx, std::slice::from_mut(&mut e)).await?;
     Ok(e)
 }
 
@@ -3671,6 +3706,7 @@ pub(crate) async fn load_locked(
     .ok_or_else(AppError::not_found)?;
     let mut e = decode(ctx, &r)?;
     date_advances(&mut *tx, ctx, std::slice::from_mut(&mut e)).await?;
+    date_cheques(&mut *tx, ctx, std::slice::from_mut(&mut e)).await?;
     Ok(e)
 }
 

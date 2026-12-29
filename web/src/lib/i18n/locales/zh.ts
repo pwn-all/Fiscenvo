@@ -1643,6 +1643,7 @@ export const zh: Record<string, string> = {
   "bank.categorised_to": "已过账至 {account}",
   "bank.ignored_note": "已忽略：不计入账簿。",
   "bank.in_opening": "日期早于期初余额日期：期初余额已包含此笔。",
+  "v.before_opening": "早于期初余额日期：期初余额已包含该笔",
   "bank.undo": "撤销",
   "bank.undone": "对账已撤销",
   "bank.create_expense": "创建费用",

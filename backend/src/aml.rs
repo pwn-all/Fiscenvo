@@ -216,6 +216,11 @@ pub(crate) async fn after_checked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx,
 /// due-diligence record, or when no customer is named (the walk-in customer, whose movements are linked to nothing).
 /// Under the threshold, a purchase, and anything the profile ignores, is saved.
 pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
+    before_all(st, ctx, ev, std::slice::from_ref(ev)).await
+}
+
+/// [`before_save`] of `ev`, one of the movements `with` it that are saved together (the parts of a deal).
+pub(crate) async fn before_all(st: &AppState, ctx: &CompanyCtx, ev: &Event, with: &[Event]) -> AppResult<()> {
     let s = settings(&st.db, ctx).await?;
     if s.profile == "none" || s.enabled_on.is_some_and(|d| ev.on < d) || purchase(ev) {
         return Ok(());
@@ -233,7 +238,8 @@ pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResu
         None => Vec::new(),
     };
     moves.retain(|m| m.0 != ev.source_id);
-    let moves: Vec<_> = moves.into_iter().map(|m| (m.1, m.2)).chain([(ev.on, ev.amount)]).collect();
+    let with = with.iter().filter(|x| x.contact_id == ev.contact_id && counts(&s.profile, entity, foreign, &x.method));
+    let moves: Vec<_> = moves.into_iter().map(|m| (m.1, m.2)).chain(with.map(|x| (x.on, x.amount))).collect();
     if reached(&moves, ev.on, s.window()).is_some() {
         return Err(needs_identification());
     }

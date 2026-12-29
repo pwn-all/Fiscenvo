@@ -449,6 +449,8 @@ async fn draft(
         .ok_or_else(|| AppError::field("leave_days", "required"))?;
     terms.bases = super::pension::bases(st, ctx, std::slice::from_ref(e), runs, first).await?;
     let mut line = new_line(e, joining.max(first), last, &terms);
+    // The wages of months whose run was approved before the leaver was registered are owed with everything else (Art. 53).
+    line.arrears = super::arrears(first, runs, std::slice::from_ref(e), &terms).into_iter().map(|x| x.1).collect();
     // The month's approved run counted its unpaid days out of the service, also when it paid nothing.
     let run = super::paid_line(runs, id, first);
     let paid = run.filter(|l| !l.fixed_paid().is_zero());
@@ -458,9 +460,12 @@ async fn draft(
     };
     let half = |d: &calc::DayLine| d.leave_pay == Some(calc::Pay::Half);
     // The unpaid and half-pay days of an earlier month no run was approved for are that run's: the settlement pays the
-    // month's overtime only.
+    // month's overtime only, but where it pays the month itself.
+    let here: Vec<&str> = line.arrears.iter().map(|a| a.month.as_str()).collect();
     let (mut left_unpaid, mut left_half) = (Vec::new(), Vec::new());
-    for s in sheets.iter_mut().filter(|s| s.month < first && super::paid_line(runs, id, s.month).is_none()) {
+    let of_a_run =
+        |month: Date| super::paid_line(runs, id, month).is_none() && !here.contains(&super::month_key(month).as_str());
+    for s in sheets.iter_mut().filter(|s| s.month < first && of_a_run(s.month)) {
         for d in &mut s.data.days {
             if unpaid(d) {
                 left_unpaid.push(d.date.clone());
@@ -525,8 +530,6 @@ async fn draft(
     line.pension = s.pension(e, &terms, runs, applied.insured_days);
     line.scheme = s.scheme(e, run);
     line.paid_fixed = Some(s.salary);
-    // The wages of months whose run was approved before the leaver was registered are owed with everything else (Art. 53).
-    line.arrears = super::arrears(first, runs, std::slice::from_ref(e), &terms).into_iter().map(|x| x.1).collect();
     line.variable = s.benefits() + s.overtime + line.arrears_paid();
     // The amounts entered come off in full; the rest is worked out here and comes off as far as the benefits and, within
     // Art. 25's limits, the wages go: more owed than that never stops the settlement (Arts. 51(7), 53), it stays a debt

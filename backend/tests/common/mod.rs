@@ -107,14 +107,14 @@ pub fn random_ip() -> String {
 }
 
 /// A `time::Date` left to serde, `[2027,46]` for 15 February 2027: a page cannot read it.
-fn raw_date(v: &Value) -> Option<&Value> {
+fn raw_date(v: &Value, at: &str) -> Option<String> {
     match v {
         Value::Array(a) => {
             let year = a.first().and_then(Value::as_i64).is_some_and(|y| (1990..=2100).contains(&y));
             let day = a.len() == 2 && a[1].as_i64().is_some_and(|d| (1..=366).contains(&d));
-            if year && day { Some(v) } else { a.iter().find_map(raw_date) }
+            if year && day { Some(format!("{at} {v}")) } else { a.iter().find_map(|x| raw_date(x, at)) }
         }
-        Value::Object(o) => o.values().find_map(raw_date),
+        Value::Object(o) => o.iter().find_map(|(k, x)| raw_date(x, &format!("{at}.{k}"))),
         _ => None,
     }
 }
@@ -163,6 +163,7 @@ impl Browser {
     }
 
     pub async fn send(&mut self, req: Request<Body>) -> (StatusCode, Value) {
+        let asked = format!("{} {}", req.method(), req.uri());
         let res = self.app.clone().oneshot(req).await.unwrap();
         if let Some(c) = res.headers().get("set-cookie") {
             let pair = c.to_str().unwrap().split(';').next().unwrap().to_string();
@@ -172,8 +173,8 @@ impl Browser {
         let bytes = res.into_body().collect().await.unwrap().to_bytes();
         let body =
             serde_json::from_slice(&bytes).unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into()));
-        if let Some(date) = raw_date(&body) {
-            panic!("a day goes out as text, not as [year, day of the year]: {date}");
+        if let Some(date) = raw_date(&body, "") {
+            panic!("{asked}: a day goes out as text, not as [year, day of the year]: {date}");
         }
         (status, body)
     }

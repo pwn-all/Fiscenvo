@@ -1536,6 +1536,10 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
         cases(&mut owner).await.iter().any(|c| c["report_kind"] == "rear"),
         "the edited cash part opens a REAR case"
     );
+    // 30,000 in cash and 25,000 in virtual assets of an unidentified buyer are 55,000 of one deal.
+    let mixed = json!({ "title": "Villa", "customer_id": second["id"], "property_cash": "30000", "property_virtual_asset": "25000" });
+    let (status, refused) = owner.call("POST", &format!("{base}/crm/deals"), Some(mixed)).await;
+    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "{refused}");
     let (status, _) = owner
         .call("POST", &format!("{base}/crm/deals"), Some(json!({ "title": "Villa", "property_cash": "-1" })))
         .await;
@@ -2787,7 +2791,8 @@ async fn a_dealer_counts_transfers_from_abroad_or_through_an_exchange_house() {
     );
     let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", case.as_str().unwrap())).await;
     let pack = String::from_utf8(pack).unwrap();
-    assert!(pack.contains(",56000") && !pack.contains(",30000"), "the other one went from bank to bank: {pack}");
+    let holds = |amount: &str| pack.contains(&format!("\"{amount}\""));
+    assert!(holds("56000.00") && !holds("30000.00"), "the other one went from bank to bank: {pack}");
     let (status, _) = owner.call("POST", &counted(&list[0].0), None).await;
     assert_eq!(status, StatusCode::NOT_FOUND, "once");
     let left = list[1].clone();

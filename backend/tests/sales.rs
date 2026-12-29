@@ -78,6 +78,32 @@ fn count_mail(inbox: &Arc<Mutex<Vec<String>>>, needle: &str) -> usize {
     inbox.lock().unwrap().iter().filter(|m| parse_mail(m).0.contains(needle)).count()
 }
 
+/// Puts `snap` behind a link as an earlier version did: the whole document (`opens`: under the link's key).
+async fn whole_snapshot(db: &sqlx::PgPool, link: &Value, snap: &Value, opens: bool) {
+    use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
+    let (id, url) = (link["id"].as_str().unwrap(), link["url"].as_str().unwrap());
+    let key = crypto::b64u_decode(url.split_once('#').unwrap().1).unwrap();
+    let nonce = crypto::random_bytes::<12>();
+    let mut blob = snap.to_string().into_bytes();
+    LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap())
+        .seal_in_place_append_tag(
+            Nonce::assume_unique_for_key(nonce),
+            Aad::from(format!("share:{id}").as_bytes()),
+            &mut blob,
+        )
+        .unwrap();
+    if !opens {
+        blob[0] ^= 1;
+    }
+    sqlx::query("UPDATE shares SET nonce = $2, blob = $3, trim_snapshot = true WHERE id = $1::uuid")
+        .bind(id)
+        .bind(nonce.as_slice())
+        .bind(blob)
+        .execute(db)
+        .await
+        .unwrap();
+}
+
 /// Opens a share link the way the customer's browser does: fetch the ciphertext, decrypt with the
 /// key from the URL fragment (AES-256-GCM, AAD `share:{id}`).
 async fn open_link(app: &axum::Router, url: &str) -> (StatusCode, Option<Value>) {
@@ -1349,28 +1375,7 @@ async fn customer_links_and_messages_say_only_what_the_customer_may_read() {
     snap["seller"]["legal_id"] = json!("P1234567");
     // Nobody gets it before it is cleaned: not at once, nor after a run that could not open it, only then.
     for opens in [false, true] {
-        use ring::aead::{AES_256_GCM, Aad, LessSafeKey, Nonce, UnboundKey};
-        let id = link["id"].as_str().unwrap();
-        let key = crypto::b64u_decode(url.split_once('#').unwrap().1).unwrap();
-        let nonce = crypto::random_bytes::<12>();
-        let mut blob = snap.to_string().into_bytes();
-        LessSafeKey::new(UnboundKey::new(&AES_256_GCM, &key).unwrap())
-            .seal_in_place_append_tag(
-                Nonce::assume_unique_for_key(nonce),
-                Aad::from(format!("share:{id}").as_bytes()),
-                &mut blob,
-            )
-            .unwrap();
-        if !opens {
-            blob[0] ^= 1;
-        }
-        sqlx::query("UPDATE shares SET nonce = $2, blob = $3, trim_snapshot = true WHERE id = $1::uuid")
-            .bind(id)
-            .bind(nonce.as_slice())
-            .bind(blob)
-            .execute(&db)
-            .await
-            .unwrap();
+        whole_snapshot(&db, &link, &snap, opens).await;
         assert_eq!(open_link(&app, &url).await.0, StatusCode::SERVICE_UNAVAILABLE);
         ceo.ok("POST", &format!("{base}/automation/run"), None).await;
         let after = if opens { StatusCode::OK } else { StatusCode::SERVICE_UNAVAILABLE };
@@ -1398,6 +1403,21 @@ async fn customer_links_and_messages_say_only_what_the_customer_may_read() {
             .execute(&db)
             .await
             .unwrap();
+    }
+
+    // The link of a quote which went to another customer before links could follow their document ends.
+    let quote = json!({ "kind": "quote", "customer_id": c, "issue_date": day(0), "currency": "AED", "payment_means": "30",
+        "transaction_flags": "00000000", "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+        "unit_price": "10", "tax_category": "S" }] });
+    let q = ceo.ok("POST", &format!("{base}/quotes"), Some(quote)).await;
+    for (first, left) in [(c.clone(), StatusCode::OK), (uuid::Uuid::new_v4().to_string(), StatusCode::GONE)] {
+        let link = ceo.ok("POST", &format!("{base}/quotes/{}/share", q["id"].as_str().unwrap()), None).await;
+        let url = link["url"].as_str().unwrap().to_string();
+        let mut old = open_link(&app, &url).await.1.unwrap();
+        old["doc"]["customer_id"] = json!(first);
+        whole_snapshot(&db, &link, &old, true).await;
+        ceo.ok("POST", &format!("{base}/automation/run"), None).await;
+        assert_eq!(open_link(&app, &url).await.0, left);
     }
 
     ceo.ok("POST", &format!("{path}/payments"), Some(json!({ "date": day(0), "amount": "1050", "method": "30" })))

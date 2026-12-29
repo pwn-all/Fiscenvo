@@ -1703,6 +1703,7 @@ export const hi: Record<string, string> = {
   "bank.categorised_to": "{account} में पोस्ट किया गया",
   "bank.ignored_note": "अनदेखा किया गया: बही-खातों का हिस्सा नहीं।",
   "bank.in_opening": "ओपनिंग बैलेंस की तिथि से पहले की: यह रकम ओपनिंग बैलेंस में पहले से शामिल है।",
+  "v.before_opening": "आरंभिक शेष की तारीख से पहले: आरंभिक शेष में यह पहले से है",
   "bank.undo": "पूर्ववत करें",
   "bank.undone": "मिलान पूर्ववत किया गया",
   "bank.create_expense": "खर्च बनाएँ",

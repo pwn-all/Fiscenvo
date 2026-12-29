@@ -1370,6 +1370,30 @@ async fn quarterly_rent_cheques_keep_the_input_tax() {
     assert_eq!((t.get("1300"), t.get("1310")), (dec("600"), dec("0")));
 }
 
+/// A payment recorded before payments kept the cheque's date takes it from the register, but not where the bill's six months
+/// ended on days the company had closed when it moved to this version.
+#[tokio::test]
+async fn an_older_schedule_takes_its_dates_from_the_register() {
+    let Some((mut co, account, _, _)) = start("Oasis Older Rent LLC").await else { return };
+    let (db, recovery, base) = (co.db.clone(), co.recovery_key.clone(), co.base.clone());
+    let u = &mut co.owner;
+    let (bill, cheque) = rent_bill(u, &base, &account, "3000", "150", "2026-01-01", "2026-10-01").await;
+    u.post(&format!("{base}/cheques"), cheque).await;
+    common::edit_sealed(&db, &base, &recovery, "expenses", bill.rsplit('/').next().unwrap(), |d| {
+        assert!(d["payments"][0].as_object_mut().unwrap().remove("cheque_date").is_some());
+    })
+    .await;
+    assert_eq!(input_changes(&u.get(&bill).await), [("2027-04-02", dec("-150"))], "the register says 1 October");
+    let q3 = u.get(&format!("{base}/filings/vat/2026-07-01")).await;
+    assert_eq!(support::vat_box(&q3, "9").2, dec("0"), "{}", q3["vat"]);
+    sqlx::query("UPDATE companies SET ledger_rules2_from = '2026-10-01' WHERE id = $1::uuid")
+        .bind(base.rsplit('/').next().unwrap())
+        .execute(&db)
+        .await
+        .unwrap();
+    assert_eq!(input_changes(&u.get(&bill).await), [("2026-07-02", dec("-150"))]);
+}
+
 async fn rent_bill(
     u: &mut User,
     base: &str,

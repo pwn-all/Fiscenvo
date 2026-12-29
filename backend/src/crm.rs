@@ -1358,8 +1358,9 @@ fn deal_events(id: Uuid, d: &DealData) -> [crate::aml::Event; 2] {
 
 /// Refuses a deal whose money needs the customer's identification first.
 async fn deal_check(st: &AppState, ctx: &CompanyCtx, id: Uuid, d: &DealData) -> AppResult<()> {
-    for ev in deal_events(id, d) {
-        crate::aml::before_save(st, ctx, &ev).await?;
+    let parts = deal_events(id, d);
+    for ev in &parts {
+        crate::aml::before_all(st, ctx, ev, &parts).await?;
     }
     Ok(())
 }

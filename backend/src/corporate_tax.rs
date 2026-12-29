@@ -286,6 +286,40 @@ pub(crate) mod iso_date {
     }
 }
 
+pub(crate) mod iso_dates {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::Date;
+
+    #[derive(serde::Serialize, Deserialize)]
+    struct Day(#[serde(with = "super::iso_date")] Date);
+
+    pub fn serialize<S: Serializer>(days: &[Date], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(days.iter().map(|d| Day(*d)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<Date>, D::Error> {
+        Ok(Vec::<Day>::deserialize(d)?.into_iter().map(|x| x.0).collect())
+    }
+}
+
+/// `iso_date` of days that each have an amount.
+pub(crate) mod dated_amounts {
+    use rust_decimal::Decimal;
+    use serde::{Deserialize, Deserializer, Serializer};
+    use time::Date;
+
+    #[derive(serde::Serialize, Deserialize)]
+    struct Dated(#[serde(with = "super::iso_date")] Date, Decimal);
+
+    pub fn serialize<S: Serializer>(list: &[(Date, Decimal)], s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(list.iter().map(|x| Dated(x.0, x.1)))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<(Date, Decimal)>, D::Error> {
+        Ok(Vec::<Dated>::deserialize(d)?.into_iter().map(|x| (x.0, x.1)).collect())
+    }
+}
+
 pub(crate) mod iso_date_opt {
     use serde::{Deserialize, Deserializer, Serializer};
     use time::Date;
@@ -645,7 +679,9 @@ pub struct Given {
 
 #[derive(Serialize, Deserialize, Clone, Debug)]
 pub struct Input {
+    #[serde(with = "iso_date")]
     pub start: Date,
+    #[serde(with = "iso_date")]
     pub end: Date,
     pub entity: Entity,
     /// The person's first Tax Period or a transition period (may be 6 to 18 months).
@@ -688,10 +724,11 @@ pub struct Input {
     /// what is not used stays with the members, outside the pool.
     pub pre_grouping: Decimal,
     /// Net income attributable to subsidiaries by the first day of their membership.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "dated_amounts")]
     pub joined_income: Vec<(Date, Decimal)>,
     /// An Exempt Person's approved exemption takes effect on this day (Art. 4(4)); `exemption_pending`: applied for
     /// (or not yet dated), so the tax is still computed.
+    #[serde(default, with = "iso_date_opt")]
     pub exempt_from: Option<Date>,
     pub exemption_pending: bool,
     /// The R&D Tax Credit claimed in this period's return, on pre-approved projects only (`rd_credit`).
@@ -701,14 +738,14 @@ pub struct Input {
     /// not hold at least 50% to the end of this one: losses and R&D credits that arose then or before do not pass, later
     /// ones do (each is tested from the start of the period it arose in: Art. 39(1)(a); MD 24/2026 Art. 5(1)(a)). `None`
     /// without such a period, or when the return answers the question itself (`loss_continuity`).
-    #[serde(default)]
+    #[serde(default, with = "iso_date_opt")]
     pub continuity_cut: Option<Date>,
     /// The return holding the claim is submitted after its due date (CD 215/2025 Art. 9(3)).
     #[serde(default)]
     pub rd_late: bool,
     /// `LossBlock::origin_end` of losses whose own Tax Period is not known: a transfer out of the losses since a day takes
     /// none of them (Art. 38(1)(d)).
-    #[serde(default)]
+    #[serde(default, with = "iso_dates")]
     pub undated: Vec<Date>,
 }
 
@@ -749,7 +786,7 @@ pub struct Result {
     #[serde(default)]
     pub pre_grouping_used: Decimal,
     /// Kept for replay and corrections after a change of membership (Art. 42(4)).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty", with = "dated_amounts")]
     pub joined_income: Vec<(Date, Decimal)>,
     pub loss_created: Decimal,
     pub losses_forfeited: Decimal,

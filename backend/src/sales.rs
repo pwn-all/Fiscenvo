@@ -1297,7 +1297,8 @@ async fn snapshot_share(st: &AppState, ctx: &CompanyCtx, doc: &DocView, new: boo
 }
 
 /// Live links whose snapshot was made before it held only what its page shows (`for_customer`, `seller_shown`): the same
-/// snapshot, the rest taken out, under the same key. Once per link; until then nobody gets it (`public_share`).
+/// snapshot, the rest taken out, under the same key. Once per link; until then nobody gets it (`public_share`). One of a
+/// quote that has another customer now ends.
 async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     let ids: Vec<Uuid> = sqlx::query_scalar(
         "SELECT id FROM shares WHERE company_id = $1 AND trim_snapshot AND revoked_at IS NULL AND expires_at > now()",
@@ -1307,7 +1308,7 @@ async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
     .await?;
     // One at a time: each snapshot holds the company's logo.
     for id in ids {
-        let row = sqlx::query("SELECT nonce, blob, key_enc FROM shares WHERE id = $1 AND trim_snapshot")
+        let row = sqlx::query("SELECT nonce, blob, key_enc, doc_id FROM shares WHERE id = $1 AND trim_snapshot")
             .bind(id)
             .fetch_optional(&st.db)
             .await?;
@@ -1325,6 +1326,17 @@ async fn trim_shares(st: &AppState, ctx: &CompanyCtx) -> AppResult<()> {
             continue;
         };
         let kind = snapshot["kind"].as_str().unwrap_or_default().to_string();
+        // A quote made out to another customer since: the link is the first one's, and would follow the quote from now on.
+        if kind == "quote"
+            && let Some(first) = snapshot["doc"]["customer_id"].as_str()
+            && let Ok(q) = load_quote(st, ctx, r.get("doc_id")).await
+            && q.doc.input.customer_id.is_some_and(|now| now.to_string() != first)
+        {
+            let mut tx = ctx.begin(&st.db).await?;
+            sqlx::query("UPDATE shares SET revoked_at = now() WHERE id = $1").bind(id).execute(&mut *tx).await?;
+            tx.commit().await?;
+            continue;
+        }
         snapshot["seller"] = seller_shown(&kind, &snapshot["doc"], snapshot["seller"].clone());
         if snapshot["doc"].is_object() {
             snapshot["doc"] = for_customer(snapshot["doc"].take());

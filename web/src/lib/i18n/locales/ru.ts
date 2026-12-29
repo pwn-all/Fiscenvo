@@ -1751,6 +1751,7 @@ export const ru: Record<string, string> = {
   "bank.categorised_to": "Разнесено на {account}",
   "bank.ignored_note": "Игнорируется: не относится к учёту.",
   "bank.in_opening": "Дата раньше даты начального остатка: сумма уже входит в него.",
+  "v.before_opening": "Раньше даты начального остатка: он это уже включает",
   "bank.undo": "Отменить",
   "bank.undone": "Сверка отменена",
   "bank.create_expense": "Создать расход",

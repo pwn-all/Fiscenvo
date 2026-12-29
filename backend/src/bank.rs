@@ -1120,6 +1120,13 @@ impl FxAccount {
         self.at(day, None).0
     }
 
+    /// Of `balance(day)`, what a line after `day` tells (`FxMovement::until`).
+    fn told_later(&self, day: Date) -> Decimal {
+        let since = |m: &&FxMovement| m.day <= day && self.since.is_none_or(|s| m.day >= s);
+        let told = self.lines.iter().filter(since).filter(|m| m.until.is_some_and(|until| day < until));
+        told.map(|m| m.amount).sum()
+    }
+
     /// What moved on it by `day` beside its opening balance, in AED as posted.
     fn moved(&self, day: Date) -> Decimal {
         if self.since.is_some_and(|s| s > day) { Decimal::ZERO } else { self.at(day, None).1 - self.opening.1 }
@@ -1871,38 +1878,50 @@ pub(crate) async fn stripe_comparison(st: &AppState, ctx: &CompanyCtx, day: Opti
     ))
 }
 
-impl Tx {
-    /// The payments its match left on their own day (`Link::kept`): the document, that day and the amount with the line's
-    /// sign, in AED and in the document's currency.
-    fn left_on_their_day(&self) -> impl Iterator<Item = (Uuid, Date, Decimal, Decimal)> {
-        let sign = if self.data.amount < Decimal::ZERO { -Decimal::ONE } else { Decimal::ONE };
-        self.data.links.iter().filter(|l| l.kept).filter_map(move |l| {
-            let day = l.moved.as_ref().and_then(|m| v::parse_date(&m.date))?;
-            Some((l.id, day, sign * l.rate.map_or(l.amount, |r| round2(l.amount * r)), sign * l.amount))
-        })
-    }
-}
-
-/// What the books moved on the account up to `day` though one of its `lines` after it tells it, in AED and in the account's
-/// currency: payments their match left on their day, and a transfer that had left the other account (`PostLine::bank_line`).
-fn told_later(a: &AccountData, lines: &[&Tx], postings: &[Posting], day: Date) -> (Decimal, Decimal) {
-    let mut sent: HashMap<Uuid, Decimal> = HashMap::new();
-    for l in postings.iter().filter(|p| p.date <= day).flat_map(|p| &p.lines).filter(|l| l.account == a.ledger_code) {
-        if let Some(line) = l.bank_line {
-            *sent.entry(line).or_default() += l.debit - l.credit;
+/// Which of `entries` on the account's code (each with its amount there, in AED) one of its `lines` tells though they are
+/// older: a transfer that had left the other account (`PostLine::bank_line`), a payment its match left on its day
+/// (`Link::kept`) and a purchase paid when it was bought, by lines after `day`; and what a line still to reconcile most
+/// likely is, the same amount up to ten days before it.
+fn told_later(a: &AccountData, lines: &[&Tx], entries: &[(&Posting, Decimal)], day: Date) -> Vec<bool> {
+    let mut told = vec![false; entries.len()];
+    let mut of: HashMap<Uuid, Vec<usize>> = HashMap::new(); // by the document, and by the line that clears a transfer
+    for (i, (p, _)) in entries.iter().enumerate() {
+        of.entry(p.source_id.unwrap_or_default()).or_default().push(i);
+        for line in p.lines.iter().filter(|l| l.account == a.ledger_code).filter_map(|l| l.bank_line) {
+            of.entry(line).or_default().push(i);
         }
     }
-    let aed = a.currency == AED;
-    let (mut in_aed, mut own) = (Decimal::ZERO, Decimal::ZERO);
-    for t in lines.iter().filter(|t| t.date > day) {
-        for (_, _, x, amount) in t.left_on_their_day().filter(|x| x.1 <= day) {
-            (in_aed, own) = (in_aed + x, own + if aed { x } else { amount });
-        }
-        if let Some(x) = sent.get(&t.id) {
-            (in_aed, own) = (in_aed + x, own + if aed { *x } else { t.data.amount });
+    let on = |id: Uuid| of.get(&id).into_iter().flatten().copied();
+    let imported = || lines.iter().filter(|t| !t.data.manual);
+    for t in imported().filter(|t| t.date > day) {
+        on(t.id).for_each(|i| told[i] = true);
+        let sign = if t.data.amount < Decimal::ZERO { -Decimal::ONE } else { Decimal::ONE };
+        for l in &t.data.links {
+            if let Some(m) = l.moved.as_ref().filter(|_| l.kept) {
+                let aed = sign * l.rate.map_or(l.amount, |r| round2(l.amount * r));
+                let same = |i: &usize| {
+                    let (p, x) = entries[*i];
+                    !told[*i] && x == aed && p.date.to_string() == m.date
+                };
+                if let Some(i) = on(l.id).find(same) {
+                    told[i] = true;
+                }
+            } else if l.kind == "expense" && !l.settled {
+                on(l.id).for_each(|i| told[i] = true);
+            }
         }
     }
-    (in_aed, own)
+    for t in imported().filter(|t| t.data.status() == "unmatched") {
+        let near = |i: &usize| {
+            let (p, x) = entries[*i];
+            let days = (t.date - p.date).whole_days();
+            !told[*i] && p.source != "journal" && x == round2(t.data.amount * t.rate(a)) && (1..=10).contains(&days)
+        };
+        if let Some(i) = (0..entries.len()).filter(near).max_by_key(|i| entries[*i].0.date) {
+            told[i] = true;
+        }
+    }
+    told
 }
 
 /// The day up to which what the account holds is read from the books (`balances_of`): `today` while nothing was imported,
@@ -2070,16 +2089,30 @@ async fn balances_of(st: &AppState, ctx: &CompanyCtx, archived: bool) -> AppResu
             (Some(b), _) if a.cash() => b,
             (_, Some(day)) => {
                 let by_books = moved_in_books(entries, a, &foreign, day);
-                let (told, own) = told_later(a, &lines, entries, day);
+                let told = || {
+                    let since = a.opening_date.as_deref().and_then(v::parse_date);
+                    let on = |p: &&Posting| p.date <= day && since.is_none_or(|s| p.date >= s);
+                    let own = |p: &Posting| {
+                        p.lines
+                            .iter()
+                            .filter(|l| l.account == a.ledger_code)
+                            .map(|l| l.debit - l.credit)
+                            .sum::<Decimal>()
+                    };
+                    let on_it: Vec<_> =
+                        entries.iter().filter(on).map(|p| (p, own(p))).filter(|e| !e.1.is_zero()).collect();
+                    let told = told_later(a, &lines, &on_it, day);
+                    on_it.iter().zip(told).filter(|x| x.1).map(|x| x.0.1).sum::<Decimal>()
+                };
                 // What else the books have on it (a journal, salaries) is in dirhams only: worth today's rate.
                 let before = native.map_or_else(
-                    || balance(a, &[], day) + by_books - told,
-                    |f| f.balance(day) - own + (by_books - f.moved(day)) / rate,
+                    || balance(a, &[], day) + by_books - told(),
+                    |f| f.balance(day) - f.told_later(day) + (by_books - f.moved(day)) / rate,
                 );
                 // From its first line on the statement tells, which knows best what the bank held then.
                 let since: Vec<&Tx> = lines.iter().filter(|t| t.date > day && t.date <= today).copied().collect();
                 let first = since.iter().filter(|t| !t.data.manual).map(|t| t.date).min();
-                let bank = first.filter(|_| by_books != told).and_then(|first| began_with(&since, first));
+                let bank = first.filter(|_| !by_books.is_zero()).and_then(|first| began_with(&since, first));
                 bank.unwrap_or(before) + since.iter().map(|t| t.data.amount).sum::<Decimal>()
             }
             _ => balance(a, &lines, today),
@@ -3747,9 +3780,10 @@ impl Receipt {
         if self.number.is_empty() { self.customer.clone() } else { self.number.clone() }
     }
 
-    /// It in its document's currency and, when that is another, what it was worth in AED: a line in dirhams shows that.
+    /// It in its document's currency and, when that is another, what it was worth in AED: a line in dirhams shows that. Money
+    /// still in hand is deposited in its own currency.
     fn also_in_aed(self, rate: Decimal) -> impl Iterator<Item = Receipt> {
-        let aed = (self.currency != AED).then(|| Receipt {
+        let aed = (self.currency != AED && !self.in_hand).then(|| Receipt {
             currency: AED.into(),
             amount: round2(self.amount * rate),
             ..self.clone()
@@ -6697,8 +6731,11 @@ async fn add_entry(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: EntryIn) -> A
     }
     let mut e = Errors::default();
     let date = v::parse_date(&req.date);
-    if date.is_none() {
-        e.add("date", if req.date.is_empty() { "required" } else { "invalid_date" });
+    match date {
+        None => e.add("date", if req.date.is_empty() { "required" } else { "invalid_date" }),
+        // The opening balance holds it already. A float is what the books say, whatever its opening day.
+        Some(d) if !a.cash() && a.opened_after(d) => e.add("date", "before_opening"),
+        _ => {}
     }
     let max = Decimal::from(1_000_000_000);
     e.decimal("amount", req.amount, -max, max, 2);

@@ -1772,6 +1772,7 @@ export const es: Record<string, string> = {
   "bank.categorised_to": "Contabilizado en {account}",
   "bank.ignored_note": "Ignorado: no forma parte de la contabilidad.",
   "bank.in_opening": "Fecha anterior a la del saldo inicial: ya está incluido en él.",
+  "v.before_opening": "Anterior a la fecha del saldo inicial: el saldo inicial ya lo incluye",
   "bank.undo": "Deshacer",
   "bank.undone": "Conciliación deshecha",
   "bank.create_expense": "Crear gasto",

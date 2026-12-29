@@ -1211,19 +1211,20 @@ pub fn figures(
     let time_cost: Decimal = entries.iter().map(|e| e.data.cost()).sum();
     let margin = stock_cost.map(|stock| revenue - expenses - time_cost - stock);
     // Billable time is valued in the project currency; its cost and the expenses are AED.
-    let time_used: Option<Decimal> = entries
-        .iter()
-        .map(|e| if e.data.rate.is_some() { fx.map(|r| round2(e.data.value() * r)) } else { Some(e.data.cost()) })
-        .sum();
+    let worth = |groups: &[((Option<String>, Option<Uuid>, Decimal), u32)]| -> Decimal {
+        groups.iter().map(|((_, _, rate), minutes)| amount(*minutes, *rate)).sum()
+    };
+    let billable = as_billed(p, entries.iter().copied());
+    let unrated: Decimal = entries.iter().filter(|e| e.data.rate.is_none()).map(|e| e.data.cost()).sum();
+    let time_used =
+        if billable.is_empty() { Some(unrated) } else { fx.map(|r| round2(worth(&billable) * r) + unrated) };
     let used_amount = time_used.zip(stock_cost).map(|(time, stock)| time + expenses + stock);
     let all_hours = minutes(&|_| true);
     Figures {
         hours: all_hours,
         billable_hours: minutes(&|e| e.data.billable),
         unbilled_hours: minutes(&Entry::unbilled),
-        unbilled_time: (as_billed(p, entries.iter().copied().filter(|e| e.unbilled())).iter())
-            .map(|((_, _, rate), minutes)| amount(*minutes, *rate))
-            .sum(),
+        unbilled_time: worth(&as_billed(p, entries.iter().copied().filter(|e| e.unbilled()))),
         unbilled_expenses: costs.iter().filter(|c| !c.billed).map(|c| c.aed).sum(),
         revenue,
         draft: billed.iter().filter(|b| !b.issued).map(|b| b.aed).sum(),

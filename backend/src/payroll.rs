@@ -1071,6 +1071,17 @@ impl Run {
         self.data.returns.iter().filter(|x| x.employee_id == employee).map(|x| x.amount).sum()
     }
 
+    /// The day `employee` had what the run pays them: its payment, or their returned salary paid again; `None` while it
+    /// is owed.
+    fn paid_to(&self, employee: Uuid) -> Option<Date> {
+        if self.status != "paid" || !self.returned(employee).is_zero() {
+            return None;
+        }
+        let again = self.data.returns.iter().filter(|x| x.employee_id == employee && x.amount < Decimal::ZERO);
+        let days = self.data.paid_on.iter().chain(again.map(|x| &x.date));
+        days.filter_map(|d| v::parse_date(d)).max()
+    }
+
     /// What the run still owes its employees: all of it until it is paid, then the salaries the bank returned.
     fn outstanding(&self) -> Decimal {
         match self.status == "paid" {
@@ -1971,7 +1982,7 @@ fn salary_period(e: &Employee, runs: &[Run], start: Date, end: Date) -> Option<(
 
 /// Who worked in the month of the approved regular run `run` and was registered only after its approval, each with the line
 /// it would have had: no run pays it, unless an approved later one does as `RunLine::arrears`. A register pays whom the
-/// other payroll system paid.
+/// other payroll system paid, and somebody who joined in a month no run was made here for was paid another way until then.
 fn left_unpaid<'a>(
     run: &Run,
     runs: &[Run],
@@ -1991,12 +2002,17 @@ fn left_unpaid<'a>(
         });
         made.is_some_and(|at| at > approved)
     };
+    let ran = |month: Date| {
+        let mut made = runs.iter().filter(|r| r.kind == "regular" && r.status != "draft" && !imported(r));
+        made.any(|r| r.month == month)
+    };
+    let joined_here = |e: &Employee| v::parse_date(&e.data.joining_date).is_some_and(|d| ran(month_bounds(d).0));
     let line = |e: &Employee| {
         let (from, to, unpaid) = salary_period(e, runs, start, end)?;
         Some(RunLine { leave_days: unpaid, ..new_line(e, from, to, terms) })
     };
     (employees.iter())
-        .filter(|e| !e.data.off_payroll && late(e) && e.data.validate().is_ok())
+        .filter(|e| !e.data.off_payroll && late(e) && joined_here(e) && e.data.validate().is_ok())
         .filter(|e| run.data.lines.iter().all(|l| l.employee_id != e.id))
         .filter_map(|e| Some((e, line(e).filter(|l| l.fixed_paid() > Decimal::ZERO)?)))
         .collect()
@@ -2013,6 +2029,10 @@ fn arrears<'a>(
     let mut out: Vec<_> = earlier
         .flat_map(|r| {
             let of = month_key(r.month);
+            // The contribution salary kept for a year is that year's own.
+            let (full_time, temporary) = (terms.full_time, terms.temporary.clone());
+            let own = provisions::Terms { full_time, temporary, ..Default::default() };
+            let terms = if r.month.year() == month.year() { terms } else { &own };
             left_unpaid(r, runs, employees, terms).into_iter().map(move |(e, l)| {
                 let (month, amount) = (of.clone(), l.fixed_paid());
                 let RunLine { start, end, pension, scheme, .. } = l;
@@ -2585,7 +2605,7 @@ async fn gratuity_report(st: &AppState, ctx: &CompanyCtx, as_of: Date, who: Opti
                 .filter(|r| r.status != "draft" && r.booked_on() <= as_of)
                 .flat_map(|r| &r.data.lines)
                 .filter(|l| l.employee_id == e.id)
-                .filter_map(|l| l.scheme.as_ref().map(|c| c.amount))
+                .flat_map(|l| l.savings_owed().map(|c| c.2.amount))
                 .sum();
             let of = |m: &std::collections::HashMap<Uuid, Decimal>| round2(m.get(&e.id).copied().unwrap_or_default());
             // Listed only for what the books hold from before they left payroll.
@@ -3441,7 +3461,9 @@ async fn update_run(
         line.air_ticket = input.air_ticket;
         line.variable = input.variable;
         if let Some(months) = &input.arrears {
-            let mine = employees.iter().find(|x| x.id == line.employee_id).map_or(&[][..], std::slice::from_ref);
+            // An imported register pays what the other payroll system says.
+            let mine = employees.iter().find(|x| x.id == line.employee_id && !register);
+            let mine = mine.map_or(&[][..], std::slice::from_ref);
             line.arrears = arrears(month, &runs, mine, &terms).into_iter().map(|x| x.1).collect();
             line.arrears.retain(|a| months.contains(&a.month));
             if line.arrears.len() != months.len() {

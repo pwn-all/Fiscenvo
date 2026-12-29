@@ -4876,10 +4876,20 @@ async fn a_payment_of_a_closed_month_stays_there_when_its_line_comes() {
             let got = u.post(&format!("{base}/bank/transactions/{}/match", lines[line]), link).await;
             assert_eq!(got["status"], "matched", "{line}: {got}");
         }
-        let rows = u.get(&format!("{base}/bank/balances")).await;
-        assert_eq!(support::d(&rows["accounts"][0]["balance"]), dec("8500"), "the money counts once: {rows}");
     };
+    // The money counts once: before the lines are matched, matched and undone. As at the month's end the bank had neither yet.
+    let once = async |u: &mut support::User, state: &str| {
+        let rows = u.get(&format!("{base}/bank/balances")).await;
+        assert_eq!(support::d(&rows["accounts"][0]["balance"]), dec("8500"), "{state}: {rows}");
+        for (day, bank) in [("2026-11-30", "0"), ("2026-12-31", "8500")] {
+            let at = format!("{base}/bank/accounts/{acc}/reconciliation?date={day}&statement_balance={bank}");
+            let s = u.get(&at).await;
+            assert_eq!(support::d(&s["difference"]), dec("0"), "{state}, {day}: {s}");
+        }
+    };
+    once(u, "to reconcile").await;
     pair(u).await;
+    once(u, "matched").await;
     let kept = u.get(&format!("{base}/invoices/{inv}")).await["payments"][0].clone();
     assert_eq!((&kept["date"], &kept["account"]), (&json!("2026-11-30"), &json!("1010")));
     assert_eq!(balance(&mut u.b, &base, "2026-11-30", "1010").await, dec("8500"));
@@ -4898,7 +4908,41 @@ async fn a_payment_of_a_closed_month_stays_there_when_its_line_comes() {
     }
     let e = u.get(&format!("{base}/expenses/{bill}")).await;
     assert_eq!((&e["payments"][0]["date"], &e["payments"][0]["by"]), (&json!("2026-11-30"), &Value::Null));
+    once(u, "undone").await;
     pair(u).await;
+    once(u, "matched again").await;
+}
+
+/// A purchase of 2,000 paid from the bank on 30 November, in closed books, and a bill of 3,000: the first statement shows one
+/// debit of 5,000 on 1 December. The purchase stays on its day, and the bank paid 5,000, not 7,000.
+#[tokio::test]
+async fn a_purchase_paid_at_once_in_a_closed_month_counts_once() {
+    let Some((mut co, acc, ..)) = falcon_co("Falcon One Debit LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let bought = |number: &str, net: &str, more: Value| {
+        let mut b = json!({ "date": "2026-11-30", "supplier_name": "Gulf Steel", "description": "Steel", "category": "other",
+            "document_number": number, "net_amount": net, "vat_amount": "0", "treatment": "zero", "currency": "AED" });
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b
+    };
+    let paid = json!({ "payment_method": "bank_transfer", "paid_account": "1010" });
+    let paid = support::id(&u.post(&format!("{base}/expenses"), bought("P-1", "2000", paid)).await);
+    let owed = json!({ "due_date": "2026-12-30" });
+    let owed = support::id(&u.post(&format!("{base}/expenses"), bought("P-2", "3000", owed)).await);
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let line = &import_lines(u, &base, &acc, "01/12/2026;TT SUPPLIERS;E1;5000.00;\n").await["E1"];
+    let links =
+        json!({ "links": [{ "kind": "expense", "id": paid }, { "kind": "expense", "id": owed, "amount": "3000" }] });
+    assert_eq!(u.post(&format!("{base}/bank/transactions/{line}/match"), links).await["status"], "matched");
+    let rows = u.get(&format!("{base}/bank/balances")).await;
+    assert_eq!(support::d(&rows["accounts"][0]["balance"]), dec("-5000"), "{rows}");
+    for (day, bank, open) in [("2026-11-30", "0", 1), ("2026-12-31", "-5000", 0)] {
+        let at = format!("{base}/bank/accounts/{acc}/reconciliation?date={day}&statement_balance={bank}");
+        let s = u.get(&at).await;
+        let got = (support::d(&s["difference"]), s["outstanding"].as_array().unwrap().len());
+        assert_eq!(got, (dec("0"), open), "{day}: {s}");
+    }
 }
 
 /// Money sent from one own account to another is on both statements. The first side is reconciled and its month closed or
@@ -5053,6 +5097,10 @@ async fn lines_before_the_opening_day_are_part_of_the_opening_balance() {
     u.post(&format!("{b1}/reset"), json!({})).await;
     u.post(&format!("{b1}/ignore"), json!({ "ignored": false })).await;
     assert_eq!(status(u).await, ["ignored", "unmatched"], "the opening balance holds it");
+    let early = json!({ "date": "2026-12-04", "amount": "-100", "description": "Fee", "account": "7100" });
+    let entries = format!("{base}/bank/accounts/{id}/entries");
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &entries, Some(early)).await;
+    assert_eq!(err["fields"]["date"], "before_opening");
     let mut edit = json!({ "name": "Opened", "opening_balance": "8950", "opening_date": "2026-12-01" });
     edit["updated_at"] = u.get(&format!("{base}/bank/accounts")).await["accounts"]
         .as_array()

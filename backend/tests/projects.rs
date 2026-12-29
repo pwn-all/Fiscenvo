@@ -417,7 +417,8 @@ async fn invoicing_minutes_matches_the_recorded_value_to_the_fils() {
             ids.push(ceo.ok("POST", &format!("{base}/time-entries"), Some(time)).await["id"].clone());
         }
         let path = format!("{base}/projects/{pid}");
-        assert_eq!(ceo.ok("GET", &path, None).await["figures"]["unbilled_time"], expected);
+        let figures = ceo.ok("GET", &path, None).await["figures"].clone();
+        assert_eq!((&figures["unbilled_time"], &figures["used_amount"]), (&json!(expected), &json!(expected)));
         let bill = ceo.ok("POST", &format!("{path}/invoice"), Some(json!({"entry_ids":ids}))).await;
         assert_eq!(bill["project"]["figures"]["draft"], expected);
     }
