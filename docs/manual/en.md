@@ -3553,7 +3553,9 @@ refused only when it moves VAT the return reported (a bill unpaid for six months
 
 If you bill a sale after the return of its date of supply was filed, issuing asks whether the invoice should state that
 date and its VAT go into the open return. That is how an error of AED 10,000 of tax or less is corrected. Above that,
-counting the other errors of the same return, submit a voluntary disclosure first (6.13).
+counting the other errors of the same return, submit a voluntary disclosure first (6.13). The open return holds the
+invoice all the same: take the sale off there under **Corrections of earlier returns**, for the return you disclosed and
+the same box, with a minus before the amount and the VAT.
 
 The message is "This date is in a closed period: its VAT return is filed or the books are closed up to
 it". Expenses in the period are shown as read-only.

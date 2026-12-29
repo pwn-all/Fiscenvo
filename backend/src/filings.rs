@@ -1127,6 +1127,8 @@ struct Inputs {
     /// By the first day of each return they correct, what other filed returns raised its tax by already
     /// (`disclosures::corrected_in_returns`).
     corrected_before: BTreeMap<String, Decimal>,
+    /// The first days of the returns a submitted disclosure restated.
+    disclosed: std::collections::BTreeSet<String>,
     /// Purchases of the period claiming input tax more than one period after the one they could first be claimed in
     /// (`vat_inputs`).
     late: Vec<Uuid>,
@@ -1246,8 +1248,23 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let all = invoices::load_all(st, ctx).await?;
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut bad_debts, mut bad_debt_candidates, mut issued_ahead) = (Vec::new(), Vec::new(), Vec::new());
+    let (mut bad_debts, mut bad_debt_candidates) = (Vec::new(), Vec::new());
     let retention_held = crate::retention::untaxed(&all, p.end);
+    // Issued in the period and dated after it, but for one credited in full since.
+    let credited = |id: Uuid| -> Decimal {
+        let of = |n: &&Stored| n.doc.input.credit_note.as_ref().and_then(|c| c.original_invoice_id) == Some(id);
+        let notes = all.iter().filter(|n| n.issued() && n.kind == "credit_note").filter(of);
+        notes.map(|n| n.doc.totals().tax_inclusive).sum()
+    };
+    let ahead = |s: &&Stored| {
+        include(s)
+            && s.issued()
+            && !s.doc.input.credit()
+            && s.issued_day().is_some_and(|d| p.start <= d && d <= p.end)
+            && tax_date(s).is_some_and(|d| d > p.end)
+            && credited(s.id) < s.doc.totals().tax_inclusive
+    };
+    let issued_ahead = all.iter().filter(ahead).map(|s| s.id).collect();
     let unanswered = invoices::charge::unanswered(&all, in_period);
     for s in all {
         // A document brought over at a cut-over is written off here too: its relief is this company's.
@@ -1271,10 +1288,6 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
         }
         if !include(&s) {
             continue;
-        }
-        let issued = s.issued_day().is_some_and(|d| p.start <= d && d <= p.end);
-        if s.status == "issued" && !s.doc.input.credit() && issued && tax_date(&s).is_some_and(|d| d > p.end) {
-            issued_ahead.push(s.id);
         }
         if s.status == "issued" && in_period(&s) {
             invoices.push(s);
@@ -1323,6 +1336,7 @@ impl Inputs {
             corrections: Vec::new(),
             foreign: Vec::new(),
             corrected_before: BTreeMap::new(),
+            disclosed: Default::default(),
             late: Vec::new(),
             expired: Vec::new(),
             unverified: Vec::new(),
@@ -2153,7 +2167,6 @@ pub(crate) async fn filed_corrections(
     let Some(&(_, end, from, until)) = original.filter(|_| kind == "vat" && !filed.is_empty()) else {
         return Ok(out);
     };
-    let mut late = Vec::new();
     let mut include = |s: &Stored| {
         if !s.late_supply_date().is_some_and(|d| from <= d && d <= until) {
             return;
@@ -2163,7 +2176,7 @@ pub(crate) async fn filed_corrections(
         let Some(&split) = filed.get(&to) else { return };
         let home = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
         sale_boxes(s, home, split, |id, amount, vat, online| {
-            late.push((
+            out.push((
                 to,
                 Correction {
                     period: start.to_string(),
@@ -2196,32 +2209,12 @@ pub(crate) async fn filed_corrections(
             }
         }
     }
-    // A sale a disclosure restated: the return that took its invoice has it off again (docs/TAX-FILING.md).
-    let submitted = crate::disclosures::load_all(st, ctx).await?;
-    for d in submitted.iter().filter(|d| d.kind == kind && d.period_start == start && d.status == "submitted") {
-        for r in &d.data.rows {
-            let same = |(_, c): &(Date, Correction)| {
-                c.box_id == r.box_id && c.online == r.online && (round2(c.amount), round2(c.vat)) == (r.amount, r.vat)
-            };
-            if let Some(i) = late.iter().position(same) {
-                late.swap_remove(i);
-                continue;
-            }
-            // Or one row for all of them.
-            let of_box = |c: &Correction| c.box_id == r.box_id && c.online == r.online;
-            let all = late.iter().filter(|x| of_box(&x.1));
-            let sum = all.fold((Decimal::ZERO, Decimal::ZERO), |(a, v), (_, c)| (a + c.amount, v + c.vat));
-            if (round2(sum.0), round2(sum.1)) == (r.amount, r.vat) {
-                late.retain(|x| !of_box(&x.1));
-            }
-        }
-    }
-    out.extend(late);
     Ok(out)
 }
 
 /// A submitted disclosure must not repeat a correction a later return still open carries. It starts from what filed ones
-/// corrected (`filed_corrections`, `ct_with_errors`).
+/// corrected (`filed_corrections`, `ct_with_errors`). A row that takes a disclosed late sale off again is no repetition:
+/// it lowers what the disclosure raises.
 pub(crate) async fn ensure_uncorrected(
     tx: &mut sqlx::PgConnection,
     ctx: &CompanyCtx,
@@ -2236,15 +2229,15 @@ pub(crate) async fn ensure_uncorrected(
             .fetch_optional(&mut *tx)
             .await?;
     let same = |p: &str| v::parse_date(p).is_some_and(|d| d >= start && d <= end.unwrap_or(start));
+    let repeats = |c: &Correction, r: &crate::disclosures::Row| {
+        c.box_id == r.box_id && (c.amount * r.amount > Decimal::ZERO || c.vat * r.vat > Decimal::ZERO)
+    };
     for (_, data) in
         stored_returns(tx, ctx, &disclosure.kind, (start.next_day().expect("period start"), Date::MAX), false).await?
     {
         // What a filed return corrected stays there: the disclosure starts from it (`filed_corrections`).
         if !data.is_filed()
-            && (data
-                .corrections
-                .iter()
-                .any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| r.box_id == c.box_id))
+            && (data.corrections.iter().any(|c| same(&c.period) && disclosure.data.rows.iter().any(|r| repeats(c, r)))
                 || data.ct_errors.iter().any(|c| same(&c.period)))
         {
             return Err(AppError::conflict("already_corrected", "A later return already includes this correction"));
@@ -3126,7 +3119,9 @@ async fn foreign_corrections(
 /// - found on a day when an earlier return was not due yet: that return, or the one of the period it was found in,
 ///   whichever is earlier, takes it (Art. 10(1)(b)(1)).
 ///
-/// Late sales and rows change the same boxes of the original return. Only a row can block approval.
+/// Late sales and rows change the same boxes of the original return. Only a row can block approval. A row with a minus
+/// takes a late sale off that a disclosure restated: without the disclosure it would be declared nowhere, without the row
+/// twice (warning).
 fn correction_checks(out: &mut Vec<Check>, inp: &Inputs, sales: &BTreeMap<String, Vec<Correction>>) {
     let (cal, p) = (inp.calendar.as_ref(), &inp.period);
     // By the return each corrects: rows saved before `update` asked for its first day name any day of it.
@@ -3146,7 +3141,9 @@ fn correction_checks(out: &mut Vec<Check>, inp: &Inputs, sales: &BTreeMap<String
         let over = over_limit(net, inp.corrected_before.get(period).copied().unwrap_or_default());
         let boxes = all.map(|c| (c.box_id.as_str(), c.amount, c.vat));
         let required = disclosure_for_boxes(boxes, net);
-        warning |= (over || required) && sales.contains_key(period);
+        let late_in = |b: &str| sales.get(period).into_iter().flatten().any(|s| s.box_id == b);
+        let off = rows.iter().any(|c| c.amount < Decimal::ZERO && late_in(&c.box_id));
+        warning |= sales.contains_key(period) && (over || required || off != inp.disclosed.contains(period));
         if rows.is_empty() {
             continue;
         }
@@ -5953,6 +5950,8 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
                     crate::disclosures::corrected_in_returns(st, ctx, "vat", start, f.period.end, &inp.others).await?;
                 inp.corrected_before.insert(start.to_string(), before);
             }
+            let rows = crate::disclosures::disclosed_boxes(&mut *st.db.acquire().await?, ctx, "vat").await?;
+            inp.disclosed = rows.into_iter().map(|(start, _)| start.to_string()).collect();
         }
         inp.prefilled = f.data.prefilled.clone();
         inp.box7 = f.data.box7.clone();
@@ -11394,23 +11393,31 @@ mod tests {
             vat: vat.into(),
             ..Default::default()
         };
-        for (category, rows, required) in [
-            ("E", vec![], true),
-            ("Z", vec![], true),
-            ("O", vec![], false),
-            ("Z", vec![row("5", -100000, 0)], true),
-            ("E", vec![row("5", -100000, 0)], false),
-            ("S", vec![row("1a", -100000, -5000)], true),
-            ("S", vec![row("1b", -100000, -5000)], false),
-            ("Z", vec![row("1a", 100, 5)], false),
-        ] {
+        let checks = |category: &str, rows: Vec<Correction>, disclosed: bool| {
             let mut inp = late_sale(category);
             inp.corrections = rows;
+            inp.disclosed = disclosed.then(|| "2026-01-01".into()).into_iter().collect();
             let (_, checks) = vat_figures(&CompanyProfile::default(), &inp, &BTreeMap::new(), false);
-            let find = |code: &str| checks.iter().find(|c| c.code == code);
-            assert_eq!(find("late_supplies").unwrap().severity, if required { "warning" } else { "info" });
-            assert_eq!(find("correction_no_tax_difference").is_some(), required && !inp.corrections.is_empty());
+            let warned = checks.iter().find(|c| c.code == "late_supplies").unwrap().severity == "warning";
+            (warned, checks.iter().any(|c| c.code == "correction_no_tax_difference"))
+        };
+        for (category, rows, disclosed, required) in [
+            ("E", vec![], false, true),
+            ("Z", vec![], false, true),
+            ("O", vec![], false, false),
+            ("Z", vec![row("5", -100000, 0)], false, true),
+            ("E", vec![row("5", -100000, 0)], true, false),
+            ("S", vec![row("1a", -100000, -5000)], false, true),
+            ("S", vec![row("1b", -100000, -5000)], true, false),
+            ("Z", vec![row("1a", 100, 5)], false, false),
+        ] {
+            let blocks = required && !rows.is_empty();
+            assert_eq!(checks(category, rows, disclosed), (required, blocks), "{category}");
         }
+        // A sale is off exactly when a disclosure holds it: else it is declared nowhere, or twice.
+        assert_eq!(checks("S", vec![], false), (false, false));
+        assert_eq!(checks("S", vec![row("1b", -100000, -5000)], false), (true, false));
+        assert_eq!(checks("S", vec![], true), (true, false));
     }
 
     /// Tax Procedures Executive Regulation Art. 10(1): corrected by 1,000 in a filed return, a return takes 9,000 more; a

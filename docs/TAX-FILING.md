@@ -407,9 +407,18 @@ unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bil
 - The check `late_supplies` lists those sales. For each original return it counts their output VAT, including VAT
   on profit margins, together with [correction rows](#corrections-of-earlier-returns) and what other filed returns
   corrected through either route, excluding corrections a submitted disclosure already includes. Above AED 10,000
-  the check warns the filer to submit a voluntary disclosure of the original return and take the VAT off here in
-  the adjustment column (Cabinet Decision 74/2023 Art. 10(1)). It also warns when the sales and rows together
+  the check warns the filer to submit a voluntary disclosure of the original return (Cabinet Decision 74/2023 Art. 10(1)).
+  It also warns when the sales and rows together
   move supplies between emirates or change zero-rated or exempt supplies without a tax difference (FTA Decision 8/2024).
+- A **late sale a disclosure restated** is declared there, not here: a [correction row](#corrections-of-earlier-returns)
+  of the original return in the same box, with a minus before the amount and the VAT, takes it off again. The box then
+  holds neither its amount nor its VAT, and what is left of the errors counts towards the AED 10,000. The adjustment
+  column is not for it (bad debt relief and commercial property only). `late_supplies` warns when a late sale is taken off
+  while no submitted disclosure of that return exists (the sale would be declared nowhere), and when one exists and no
+  row takes a sale off (if the disclosure holds it, it would be declared twice). Example:
+  220,000 + 11,000 of March billed in April, disclosed with another 10,000 + 500 of that quarter: the second quarter takes
+  −220,000 and −11,000, a slip of 2,000 + 100 fits in it, and the next disclosure starts from 11,600 (test
+  `late_sales_a_disclosure_restated_are_taken_off_by_a_row`).
 - Credit notes issued before 13 December 2026 with a date of supply keep counting in that date's period, as they were
   reported; new ones never do.
 
@@ -627,7 +636,7 @@ with box 1 as a whole.
 | `correction_no_tax_difference` | Corrections of one earlier period move supplies between emirates, or correct zero-rated or exempt supplies, with no difference in tax: FTA Decision 8/2024 requires a voluntary disclosure (error: approval is refused). |
 | `correction_in_taxpayers_favour` | Corrections of one earlier period lower its payable tax by AED 10,000 or less: this return takes them, a voluntary disclosure is optional (information). |
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
-| `late_supplies` | [Sales billed after filing](#when-input-tax-is-recovered) whose VAT is in this return. The invoices can be issued. The check warns when one return's combined corrections exceed AED 10,000 or require disclosure [without a tax difference](#corrections-of-earlier-returns). |
+| `late_supplies` | [Sales billed after filing](#when-input-tax-is-recovered) whose VAT is in this return. The invoices can be issued. The check warns when one return's combined corrections exceed AED 10,000 or require disclosure [without a tax difference](#corrections-of-earlier-returns), when a row takes one of them off and no disclosure of that return is submitted, and when one is submitted and none is taken off. |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
 | `invoice_dated_ahead` | Invoices issued in the period but dated after it. The tax invoice issued, or the payment, is their date of supply when it comes first (Decree-Law Art. 25(7)): if the buyer had one before the period ended, its VAT belongs in this return. Credit it and issue it again with the right date (warning). |
 | `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
@@ -1691,8 +1700,9 @@ are *previously declared*; the rows say what each box changes by; the corrected 
   input tax; none when the books already hold the right figures, as after filing approved figures that differed from
   the books) with 2100, 2150 or 2600 (a Corporate Tax difference is added back for Corporate Tax on any expense account), and its penalty on **7370 Tax penalties** (a role account, added back as a fine for
   Corporate Tax). These entries are left out of the VAT accounts' reconciliation, as payments to the FTA are.
-- **Before submission.** If a later return not filed yet corrects this period and box, submission stops with
-  `409 already_corrected`. Remove the draft correction first. For Corporate Tax this holds for any error of
+- **Before submission.** If a later return not filed yet corrects this period and box in the same direction, submission
+  stops with `409 already_corrected`. Remove the draft correction first. (A row that takes a late sale off again lowers what
+  the disclosure raises: it can stand there already.) For Corporate Tax this holds for any error of
   this period in a return not filed yet. The errors filed returns corrected stay there: the disclosure starts from the
   period with them, including the amounts and VAT of late invoices in their VAT boxes. It lists the corrections
   for VAT and Excise (`before.corrections_in_returns`), counts them for the AED 10,000 limit (`before.corrected_in_returns`)

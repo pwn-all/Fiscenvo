@@ -794,11 +794,22 @@ async fn an_invoice_dated_ahead_is_paid_from_the_day_it_was_issued() {
     let ahead = issue(&mut ceo, next).await;
     assert_eq!(early(&mut ceo, &ahead, day).await, "dated_later");
     // This month's return says that it holds none of it.
-    let month = ceo.ok("GET", &format!("{base}/filings/vat/{}", day.replace_day(1).unwrap()), None).await;
-    let told = month["checks"].as_array().unwrap().iter().find(|c| c["code"] == "invoice_dated_ahead").unwrap().clone();
-    let id = ahead.trim_end_matches("/payments").rsplit('/').next().unwrap();
-    assert!(told["refs"].as_array().unwrap().contains(&json!(id)), "{told}");
+    let month = format!("{base}/filings/vat/{}", day.replace_day(1).unwrap());
+    let told = async |ceo: &mut Browser, path: &str| {
+        let checks = ceo.ok("GET", &month, None).await["checks"].as_array().unwrap().clone();
+        let id = path.trim_end_matches("/payments").rsplit('/').next().unwrap();
+        let ahead = checks.iter().find(|c| c["code"] == "invoice_dated_ahead");
+        ahead.is_some_and(|c| c["refs"].as_array().unwrap().contains(&json!(id)))
+    };
+    assert!(told(&mut ceo, &ahead).await);
     ceo.ok("POST", &ahead, Some(pay(next))).await;
+    // Another, credited and issued again with today's date as the check asks: it asks no more.
+    let ahead = issue(&mut ceo, next).await;
+    assert!(told(&mut ceo, &ahead).await);
+    let pair = ceo.ok("POST", &ahead.replace("/payments", "/reissue"), Some(json!({}))).await;
+    let copy = format!("{base}/invoices/{}/issue", pair["draft"]["id"].as_str().unwrap());
+    assert_eq!(ceo.ok("POST", &copy, None).await["issue_date"], day.to_string());
+    assert!(!told(&mut ceo, &ahead).await);
 }
 
 #[tokio::test]

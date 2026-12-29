@@ -2447,40 +2447,84 @@ async fn a_disclosure_starts_from_the_late_sale_in_a_filed_return() {
     assert!(check(&r, "correction_needs_voluntary_disclosure").is_none(), "{r}");
 }
 
-/// 220,000 + 11,000 of March billed in April, in one invoice or two: the first quarter's return is disclosed for it in one
-/// row, and the second's, filed after that, holds the invoices and takes their VAT off again. Another disclosure starts from
-/// 11,000, not 22,000.
+/// Two sales of March, 220,000 + 11,000 together, billed in April: the first quarter's return is disclosed for them and
+/// another mistake of 10,000 + 500 in one row. The second's holds the invoices and takes them off again by a row with a
+/// minus: nothing is declared twice, a slip of 100 fits in it, and another disclosure starts from the disclosed 11,500. A
+/// further sale at the same price counts. The same of sales online to another emirate.
 #[tokio::test]
-async fn late_sales_already_disclosed_are_not_counted_again() {
-    for sales in [&["220000"][..], &["100000", "120000"]] {
-        late_sales_disclosed_once(sales).await;
+async fn late_sales_a_disclosure_restated_are_taken_off_by_a_row() {
+    for online in [false, true] {
+        let Some((_, mut b, base)) = setup(json!({})).await else { return };
+        if online {
+            ecommerce(&mut b, &base).await;
+        }
+        let of_box = |amount: &str, vat: &str| {
+            let mut row = json!({"box":"1b","amount":amount,"vat":vat,"note":"Omitted sale"});
+            if online {
+                row["box"] = json!("1c");
+                row["online"] = json!(true);
+            }
+            row
+        };
+        let of_return = |amount: &str, vat: &str| {
+            let mut row = of_box(amount, vat);
+            row["period"] = json!("2026-01-01");
+            row
+        };
+        let buyer = customer(&mut b, &base, json!({})).await;
+        file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+        let bill = async |b: &mut Browser, net: &str, on: &str| {
+            let mut sale = invoice(&buyer, on, json!([line("Work", "S", net, "S")]));
+            if online {
+                sale["transaction_flags"] = json!("00000010");
+                sale["delivery"] =
+                    json!({"address":{"country":"AE","emirate":"SHJ","city":"Sharjah","street":"Al Wahda"}});
+            }
+            let path = mark_late(b, &base, sale, "2026-03-10").await;
+            b.ok("POST", &format!("{path}/issue"), None).await;
+        };
+        bill(&mut b, "100000", "2026-04-21").await;
+        bill(&mut b, "120000", "2026-04-21").await;
+        let disclosures = format!("{base}/filings/vat/2026-01-01/disclosures");
+        let body = |row: Value| json!({"rows":[row],"reason":"Omitted sale","aware_on":"2026-04-21"});
+        let vd = b.ok("POST", &disclosures, Some(body(of_box("230000", "11500")))).await;
+        let vd = format!("{base}/disclosures/{}", id(&vd));
+        b.ok("POST", &format!("{vd}/approve"), None).await;
+        // Taken off before the disclosure is submitted: the return says that it is missing, and does not stop it.
+        let q2 = format!("{base}/filings/vat/2026-04-01");
+        let off = json!({"adjustments":{},"corrections":[of_return("-220000", "-11000"), of_return("2000", "100")]});
+        let r = b.ok("PUT", &q2, Some(off)).await;
+        assert_eq!(check(&r, "late_supplies").unwrap()["severity"], "warning", "{r}");
+        let submit = json!({"reference":"VD-1","submitted_on":"2026-04-28"});
+        let (status, refused) = b.call("POST", &format!("{vd}/submit"), Some(submit.clone())).await;
+        assert_eq!((status, &refused["error"]), (StatusCode::CONFLICT, &json!("already_corrected")), "the slip");
+        let off = |rows: Value| json!({"adjustments":{},"corrections":rows});
+        b.ok("PUT", &q2, Some(off(json!([of_return("-220000", "-11000")])))).await;
+        b.ok("POST", &format!("{vd}/submit"), Some(submit)).await;
+        // Disclosed and not taken off: declared twice.
+        for (rows, severity) in [
+            (json!([]), "warning"),
+            (json!([of_return("2000", "100")]), "warning"),
+            (json!([of_return("-220000", "-11000"), of_return("2000", "100")]), "info"),
+        ] {
+            let r = b.ok("PUT", &q2, Some(off(rows))).await;
+            assert_eq!(check(&r, "late_supplies").unwrap()["severity"], severity, "{r}");
+        }
+        let r = b.ok("GET", &q2, None).await;
+        let figures = ("2000.00".into(), "100.00".into(), "0.00".into());
+        assert_eq!(vat_box(&r, if online { "1c" } else { "1b" }), figures);
+        file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+        let next = b.ok("POST", &disclosures, Some(body(of_box("1000", "50")))).await;
+        for (side, tax) in [("before", "11600.00"), ("after", "11650.00")] {
+            assert_eq!(next[side]["payable"], tax, "{next}");
+        }
+        assert_eq!(next["before"]["corrected_in_returns"], "100.00");
+        // Billed in July, at the price of one disclosed: that is another sale, 6,000 of tax the next return corrects.
+        bill(&mut b, "120000", "2026-07-21").await;
+        file_vat(&mut b, &base, "2026-07-01", "2026-10-20").await;
+        let next = b.ok("GET", &format!("{base}/disclosures/{}", id(&next)), None).await;
+        assert_eq!(next["before"]["payable"], "17600.00", "{next}");
     }
-}
-
-async fn late_sales_disclosed_once(sales: &[&str]) {
-    let Some((_, mut b, base)) = setup(json!({})).await else { return };
-    let buyer = customer(&mut b, &base, json!({})).await;
-    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
-    for net in sales {
-        let sale = invoice(&buyer, "2026-04-21", json!([line("Work", "S", net, "S")]));
-        let path = mark_late(&mut b, &base, sale, "2026-03-10").await;
-        b.ok("POST", &format!("{path}/issue"), None).await;
-    }
-    let disclose = async |b: &mut Browser, amount: &str, vat: &str| {
-        let row = json!({"box":"1b","amount":amount,"vat":vat,"note":"Omitted sale"});
-        let body = json!({"rows":[row],"reason":"Omitted sale","aware_on":"2026-04-21"});
-        b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await
-    };
-    let vd = format!("{base}/disclosures/{}", id(&disclose(&mut b, "220000", "11000").await));
-    b.ok("POST", &format!("{vd}/approve"), None).await;
-    let submit = json!({"reference":"VD-1","submitted_on":"2026-04-28"});
-    b.ok("POST", &format!("{vd}/submit"), Some(submit)).await;
-    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
-    let next = disclose(&mut b, "1000", "50").await;
-    for (side, tax) in [("before", "11000.00"), ("after", "11050.00")] {
-        assert_eq!(next[side]["payable"], tax, "{next}");
-    }
-    assert!(next["before"]["corrections_in_returns"].is_null(), "{next}");
 }
 
 #[tokio::test]
