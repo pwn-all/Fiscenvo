@@ -18,7 +18,8 @@
 	import LotTrace from './LotTrace.svelte';
 	import ExpiryBadge from './ExpiryBadge.svelte';
 
-	let { cid, item, onchange }: { cid: string; item: ItemDetail; onchange: (i: ItemDetail) => void } = $props();
+	/** `writing`: one of the forms here is open. */
+	let { cid, item, onchange, writing = $bindable(false) }: { cid: string; item: ItemDetail; onchange: (i: ItemDetail) => void; writing?: boolean } = $props();
 
 	type Mode = 'value' | 'receipt' | 'adjustment' | 'opening' | 'move' | null;
 	let duty = $state('');
@@ -54,6 +55,10 @@
 	const canOpen = $derived(!item.movements.length || (!opened && !!item.taken_back?.some((m) => m.kind === 'opening')));
 	const short = $derived(!!back && !fixing && leavesShort(item.movements, item.movements.findIndex((m) => m.source_id === back!.source_id && m.kind === back!.kind)));
 	const expenseOpts = $derived([{ value: '', label: t('common.none') }, ...expenses.map((x) => ({ value: x.id, label: [x.supplier_name, x.document_number, date(x.date), money(x.available)].filter(Boolean).join(' · ') }))]);
+
+	$effect(() => {
+		writing = !!(mode || back || linking);
+	});
 
 	function closeForms() {
 		mode = back = linking = null;

@@ -29,6 +29,8 @@
 	let detailOpen = $state(false);
 	let reads = $state(0);
 	let tab = $state<'details' | 'stock'>('details');
+	/** A form under the Stock tab is open. */
+	let writing = $state(false);
 
 	const last = latest();
 	async function load(id: string, arch: boolean) {
@@ -66,6 +68,7 @@
 	async function open(id: string, startTab: 'details' | 'stock' = 'details') {
 		try {
 			detail = await get<ItemDetail>(`/api/companies/${cid}/items/${id}`);
+			writing = false;
 			tab = startTab === 'stock' && detail.track_stock ? 'stock' : 'details';
 			detailOpen = true;
 		} catch (e) {
@@ -86,10 +89,16 @@
 		toast(t('items.saved'));
 	}
 
+	/** The item's form starts again from `now`, unless another item was opened meanwhile. */
+	const renew = (now: ItemDetail) => void (detail?.id === now.id && ((detail = now), reads++));
 	async function saved(i: Item) {
-		detailOpen = false;
 		upsert(i);
 		toast(t('items.saved'));
+		// A receipt begun under the other tab waits to be finished.
+		if (writing && i.track_stock) {
+			tab = 'stock';
+			renew(i as ItemDetail); // an edit answers with all of it
+		} else detailOpen = false;
 		stock = await get<StockSummary>(`/api/companies/${cid}/stock`).catch(() => stock);
 	}
 
@@ -100,7 +109,7 @@
 	}
 
 	async function stockChanged(d: ItemDetail) {
-		detail = d;
+		if (detail?.id === d.id) detail = d;
 		upsert(d);
 		stock = await get<StockSummary>(`/api/companies/${cid}/stock`).catch(() => stock);
 	}
@@ -212,10 +221,10 @@
 		{/if}
 		{@const onStock = tab === 'stock' && detail.track_stock}
 		<!-- Hidden, not taken away, under the other tab: each keeps what was typed. -->
-		{#if detail.track_stock}<div hidden={!onStock}><ItemStock {cid} item={detail} onchange={stockChanged} /></div>{/if}
+		{#if detail.track_stock}<div hidden={!onStock}><ItemStock {cid} item={detail} onchange={stockChanged} bind:writing /></div>{/if}
 		{#if canWrite()}
 			<div hidden={onStock}>
-				{#key `${detail.id} ${reads}`}<ItemForm {cid} item={detail} onreload={async () => ((detail = await get<ItemDetail>(`/api/companies/${cid}/items/${detail!.id}`)), reads++)} onsaved={saved} oncancel={() => (detailOpen = false)} />{/key}
+				{#key `${detail.id} ${reads}`}<ItemForm {cid} item={detail} onreload={async () => renew(await get<ItemDetail>(`/api/companies/${cid}/items/${detail!.id}`))} onsaved={saved} oncancel={() => (detailOpen = false)} />{/key}
 			</div>
 		{:else if !onStock}
 			<dl class="facts">

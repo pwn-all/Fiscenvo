@@ -114,7 +114,15 @@ test('stock comes in, is corrected and written down; batches and serials are nam
 	await agree(p);
 	const both = await co('GET', `items/${lamp.id}`);
 	assert.deepEqual([both.description, Number(both.price), Number(await p.locator('#it-price').inputValue())], ['Brass, 45 cm', 200, 200]);
+	// A receipt begun waits while the details are saved.
 	await tab('Stock', dialog);
+	await press(p, 'Receive stock', dialog);
+	await fill(p, { '#mv-qty': '7' });
+	await tab('Details', dialog);
+	await fill(p, { '#it-desc': 'Brass, 50 cm' });
+	await submit(p, dialog.locator('form').last());
+	assert.equal(await p.locator('#mv-qty').inputValue(), '7');
+	assert.equal((await co('GET', `items/${lamp.id}`)).description, 'Brass, 50 cm');
 	await press(p, 'Adjust stock', dialog);
 	await fill(p, { '#mv-date': day(-20), '#mv-qty': '-2', '#mv-reason': 'Broken' });
 	await submit(p, dialog.locator('form').first());
