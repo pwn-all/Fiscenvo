@@ -1288,7 +1288,7 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
         ["name", "identification", "document", "direction", "currency", "amount", "amount_aed"]
             .map(|k| moves[i][k].clone())
     };
-    let both = [(&sale, "AED", "54999", "54999"), (&usd, "USD", "14970", "54977.33")];
+    let both = [(&sale, "AED", "54999.00", "54999.00"), (&usd, "USD", "14970.00", "54977.33")];
     for (i, (inv, currency, amount, aed)) in both.into_iter().enumerate() {
         let number = inv["number"].as_str().unwrap();
         assert_eq!(
@@ -1299,7 +1299,9 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     }
     let (_, _, pack) = raw(&owner, &format!("{case}/pack")).await;
     let pack = String::from_utf8(pack).unwrap();
-    assert!(pack.contains(",AED,54999,54999,") && pack.contains(",USD,14970,54977.33,"), "{pack}");
+    let row = |currency: &str, amount: &str, aed: &str| format!("\"{currency}\",\"{amount}\",\"{aed}\"");
+    assert!(pack.contains(&row("AED", "54999.00", "54999.00")), "{pack}");
+    assert!(pack.contains(&row("USD", "14970.00", "54977.33")), "{pack}");
     let (_, _, xml) = raw(&owner, &format!("{case}/goaml.xml")).await;
     let xml = String::from_utf8(xml).unwrap();
     assert!(xml.contains("identification=\"784-9\"") && xml.contains("amount_aed=\"54977.33\""), "{xml}");
@@ -1324,7 +1326,7 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     assert_eq!(linked["report_kind"], "dpmsr");
     let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", linked["id"].as_str().unwrap())).await;
     assert_eq!(
-        String::from_utf8(pack).unwrap().matches(",AED,20000,20000,").count(),
+        String::from_utf8(pack).unwrap().matches(&row("AED", "20000.00", "20000.00")).count(),
         3,
         "the linked receipts are in the case"
     );
@@ -1382,7 +1384,7 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
     let paid = &moves[0];
     assert_eq!(
         (&paid["direction"], &paid["amount"], &paid["amount_aed"], &paid["document"]),
-        (&json!("paid"), &json!("55000"), &json!("55000"), &json!("C-2")),
+        (&json!("paid"), &json!("55000.00"), &json!("55000.00"), &json!("C-2")),
         "{moves}"
     );
 
@@ -1585,7 +1587,7 @@ async fn aml_receipts_recorded_out_of_date_order_are_linked() {
     assert_eq!(cases.as_array().unwrap().len(), 1, "{cases}");
     let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", cases[0]["id"].as_str().unwrap())).await;
     let pack = String::from_utf8(pack).unwrap();
-    assert!(pack.contains(",30000") && pack.contains(",25000"), "both receipts are in the case: {pack}");
+    assert!(pack.contains("\"30000.00\"") && pack.contains("\"25000.00\""), "both receipts are in the case: {pack}");
 }
 
 #[tokio::test]
@@ -2286,7 +2288,7 @@ async fn an_aml_case_is_due_from_the_first_window_that_reaches_the_threshold() {
         assert_eq!(of.len(), 1, "{order:?}: {cases}");
         assert_eq!(of[0]["due_on"], day(6), "{order:?}");
         let (_, _, pack) = raw(&owner, &format!("{base}/aml/cases/{}/pack", of[0]["id"].as_str().unwrap())).await;
-        assert_eq!(String::from_utf8(pack).unwrap().matches("\nexpense,").count(), 3, "{order:?}");
+        assert_eq!(String::from_utf8(pack).unwrap().matches("\"expense\"").count(), 3, "{order:?}");
     }
 }
 

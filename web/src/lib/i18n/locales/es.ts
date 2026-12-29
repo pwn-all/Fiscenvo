@@ -11645,7 +11645,7 @@ export const es: Record<string, string> = {
   "aml.movements": "Movimientos",
   "aml.received": "recibido",
   "aml.paid": "pagado",
-  "aml.identity": "Documento o licencia {id}",
+  "aml.identity": "Identificación o licencia",
   "aml.no_identity": "Sin identificación registrada",
   "aml.empty": "Sin casos.",
   "aml.evidence": "Nota justificativa",

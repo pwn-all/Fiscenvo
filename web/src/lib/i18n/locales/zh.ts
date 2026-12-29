@@ -11066,7 +11066,7 @@ export const zh: Record<string, string> = {
   "aml.movements": "资金往来",
   "aml.received": "收到",
   "aml.paid": "支付",
-  "aml.identity": "证件或执照 {id}",
+  "aml.identity": "证件或执照",
   "aml.no_identity": "未登记证件",
   "aml.empty": "没有案件。",
   "aml.evidence": "证据说明",

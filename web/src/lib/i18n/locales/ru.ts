@@ -11030,7 +11030,7 @@ export const ru: Record<string, string> = {
   "aml.movements": "Движения денег",
   "aml.received": "получено",
   "aml.paid": "выплачено",
-  "aml.identity": "Документ или лицензия {id}",
+  "aml.identity": "Удостоверение или лицензия",
   "aml.no_identity": "Документ не внесён",
   "aml.empty": "Дел нет.",
   "aml.evidence": "Примечание о подтверждении",

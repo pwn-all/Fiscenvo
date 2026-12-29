@@ -11335,7 +11335,7 @@ export const hi: Record<string, string> = {
   "aml.movements": "लेन-देन",
   "aml.received": "प्राप्त",
   "aml.paid": "भुगतान किया",
-  "aml.identity": "पहचान पत्र या लाइसेंस {id}",
+  "aml.identity": "पहचान पत्र या लाइसेंस",
   "aml.no_identity": "पहचान दर्ज नहीं है",
   "aml.empty": "कोई मामले नहीं।",
   "aml.evidence": "साक्ष्य नोट",

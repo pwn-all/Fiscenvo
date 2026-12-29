@@ -186,7 +186,7 @@
 					<li class="stack tight entry">
 						<div class="row between wrap">
 							<span>{#if c.name}<strong>{c.name}</strong>{' · '}{/if}{tc('aml.kind', c.report_kind)} · {tc('aml.status', c.status)}</span>
-							<span>{date(c.due_on)}</span>
+							<span>{t('tx.due', { date: date(c.due_on) })}</span>
 						</div>
 						<div class="row wrap">
 							<button class="btn sm" type="button" onclick={() => pack(c, 'goaml.xml')}>XML</button>
@@ -203,7 +203,7 @@
 										<li class="row between wrap entry">
 											<span class="stack tight">
 												<span>{date(m.date)}{' · '}{t(`aml.${m.direction}`)}{#if m.name}{' · '}<bdi>{m.name}</bdi>{/if}</span>
-												<span class="small muted">{#if m.document}{#if href(m)}<a href={href(m)}><bdi>{m.document}</bdi></a>{:else}<bdi>{m.document}</bdi>{/if}{' · '}{/if}{#if m.voucher}<bdi>{m.voucher}</bdi>{' · '}{/if}{m.identification ? t('aml.identity', { id: m.identification }) : t('aml.no_identity')}</span>
+												<span class="small muted">{#if m.document}{#if href(m)}<a href={href(m)}><bdi>{m.document}</bdi></a>{:else}<bdi>{m.document}</bdi>{/if}{' · '}{/if}{#if m.voucher}<bdi>{m.voucher}</bdi>{' · '}{/if}{#if m.identification}{t('aml.identity')} <bdi dir="ltr">{m.identification}</bdi>{:else}{t('aml.no_identity')}{/if}</span>
 											</span>
 											<span class="num"><bdi>{money(m.amount, m.currency)}</bdi>{#if m.currency !== 'AED'}{' = '}<bdi>{money(m.amount_aed)}</bdi>{/if}</span>
 										</li>
