@@ -4,7 +4,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('a runnable filing plugin can be selected and used to submit an approved return', async (t) => {
-	const { page, url, errors, quiet } = await mountPage(t, `
+	const { page, url, errors, quiet, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Settings from '/src/routes/c/[cid]/settings/+page.svelte';
 		import ReturnPage from '/src/routes/c/[cid]/tax/[kind]/[start]/+page.svelte';
@@ -31,7 +31,7 @@ test('a runnable filing plugin can be selected and used to submit an approved re
 		};
 		return route.fulfill({ json });
 	});
-	await page.goto(url + '?tab=tax', { waitUntil: 'networkidle' });
+	await show(url + '?tab=tax');
 	assert.deepEqual(errors, []);
 	const choice = page.getByRole('radio', { name: 'Filing partner' });
 	await choice.waitFor({ state: 'attached' });
@@ -46,7 +46,7 @@ test('a runnable filing plugin can be selected and used to submit an approved re
 	for (const [mode, enabled] of [[plugin,true], ['http',true], ['manual',false], [plugin,false]]) {
 		provider = mode;
 		if (!enabled) providers = [];
-		await page.goto(url, { waitUntil: 'networkidle' });
+		await show(url);
 		assert.deepEqual(errors, []);
 		await page.getByRole('button', { name: 'Mark as filed' }).waitFor();
 		if (enabled) await submit.waitFor();

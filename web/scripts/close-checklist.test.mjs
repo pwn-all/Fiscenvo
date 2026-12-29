@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('closing the books saves the task just ticked before it signs', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import CloseChecklist from '/src/lib/components/ledger/CloseChecklist.svelte';
 		import ConfirmHost from '/src/lib/components/ConfirmHost.svelte';
@@ -28,7 +28,7 @@ test('closing the books saves the task just ticked before it signs', async (t) =
 		if (request.method() === 'POST') closed = true;
 		return route.fulfill({ json: { period_start: '2026-01-01', period_end: '2026-01-31', closed, books_closed_until: null, checks: [], tasks, ready: true, signed: null, updated_at: `v${version}` } });
 	});
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	await page.getByRole('checkbox').check();
 	await page.getByRole('button', { name: 'Close the books' }).click();
 	await Promise.all([page.waitForResponse((r) => r.request().method() === 'POST'), page.getByRole('dialog').getByRole('button', { name: 'Close the books' }).click()]);
@@ -40,7 +40,7 @@ test('closing the books saves the task just ticked before it signs', async (t) =
 	// Another member saves a task meanwhile: nothing is saved over it, nothing is closed.
 	[closed, sent.length] = [false, 0];
 	tasks = [{ id: '1', title: 'Accrue rent', assignee: null, status: 'open' }];
-	await page.reload({ waitUntil: 'networkidle' });
+	await show();
 	tasks = [...tasks, { id: '2', title: 'Check payroll accrual', assignee: null, status: 'open' }];
 	version++;
 	await page.getByRole('checkbox').check();

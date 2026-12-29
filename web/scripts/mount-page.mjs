@@ -28,7 +28,7 @@ export async function mountPage(t, entry, stub = () => false) {
 				if (id === '\0empty') return 'export default function empty() {}';
 				if (id === '$app/navigation') return 'export const goto = (to) => { window.went = to; }; export const beforeNavigate = (guard) => { window.leaving = guard; }; export const afterNavigate = () => {};';
 				if (id === '$app/state') return 'export const page = { params: { cid:"demo",kind:"vat",start:"2026-01-01" }, url:new URL(location.href) };';
-				if (id === '/mount.svelte.js') return "import { mount } from 'svelte';\n" + entry;
+				if (id === '/mount.svelte.js') return "import { mount } from 'svelte';\n" + entry + '\nwindow.mounted = true;';
 			}
 		}],
 		// Nothing is bundled ahead: servers side by side would rewrite the one cache under each other.
@@ -59,5 +59,11 @@ export async function mountPage(t, entry, stub = () => false) {
 	const quiet = async () => {
 		for (last = Date.now(); open > 0 || Date.now() - last < 300; ) await page.waitForTimeout(50);
 	};
-	return { page, url, errors, quiet };
+	/** Opens the page, or loads it again: its component is there, and what that asked for is answered. */
+	const show = async (address) => {
+		await (address ? page.goto(address) : page.reload());
+		await page.waitForFunction(() => window.mounted);
+		await quiet();
+	};
+	return { page, url, errors, quiet, show };
 }

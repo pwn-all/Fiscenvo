@@ -99,6 +99,7 @@ bridge, an e-invoicing provider, Telegram: `web/e2e/services.mjs`), and stops th
 | `E2E_SHOTS` | a folder for a picture and a note of every failure |
 | `E2E_TRACE` | set: names every control the "nothing breaks when pressed" tests press |
 | `E2E_TIMEOUT` | `30000`: how long one step may take, in ms |
+| `E2E_SLOW` | how many times slower the pages run, as on a loaded machine: finds a test that reads too early |
 | `CHROMIUM_PATH` | the Chromium of Playwright |
 
 `npm run coverage:browser` counts a line when code on it can run (types, comments, plain markup and styles hold none) and

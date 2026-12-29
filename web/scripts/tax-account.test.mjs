@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('the FTA account displays separate refund deadlines and reads older balances', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, show } = await mountPage(t, `
 		import TaxAccount from '/src/lib/components/TaxAccount.svelte';
 		mount(TaxAccount, { target: document.body, props: { cid: 'demo' } });
 	`);
@@ -12,7 +12,7 @@ test('the FTA account displays separate refund deadlines and reads older balance
 	const account = { lots: [lot], available: { vat: '500' }, outstanding: { vat: '0' },
 		entries: [], obligations: [], refunds: [] };
 	await page.route('**/api/companies/demo/tax-account', (route) => route.fulfill({ json: account }));
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	assert.deepEqual(errors, []);
 	assert.match(await page.locator('.totals').innerText(), /500\.00/);
 	assert.match(await page.locator('table').innerText(), /31 Dec 2026/);
@@ -20,7 +20,7 @@ test('the FTA account displays separate refund deadlines and reads older balance
 	lot.refund_by = '2027-02-18';
 	account.refundable = account.available;
 	account.available = { vat: '0' };
-	await page.reload({ waitUntil: 'networkidle' });
+	await show();
 	assert.deepEqual(errors, []);
 	assert.match(await page.locator('.totals').innerText(), /500\.00/);
 	assert.match(await page.locator('table').innerText(), /18 Feb 2027/);

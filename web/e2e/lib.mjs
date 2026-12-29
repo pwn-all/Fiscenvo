@@ -106,6 +106,8 @@ function watch(page) {
 		if (process.env.E2E_REFUSALS && r.status() >= 400) console.log(`  [${where}] ${line}`);
 		if (r.status() >= 500 && !allowed.some((p) => p.test(line))) bad(line);
 	});
+	if (process.env.E2E_SLOW)
+		page.context().newCDPSession(page).then((cdp) => cdp.send('Emulation.setCPUThrottlingRate', { rate: Number(process.env.E2E_SLOW) })).catch(() => {});
 	if (process.env.E2E_COVERAGE)
 		page.ready = page.context().newCDPSession(page).then(async (cdp) => {
 			page.cdp = cdp;
@@ -137,6 +139,8 @@ export function test(name, fn) {
 		allowed = [];
 		try {
 			await fn(t);
+			// What was sent last is answered here, not while the next test runs.
+			for (const page of pages) for (const end = Date.now() + 5000; page.pending?.size && !page.isClosed() && Date.now() < end; ) await page.waitForTimeout(30);
 			assert.deepEqual(problems, []);
 		} catch (e) {
 			if (SHOTS) {
@@ -164,7 +168,12 @@ export async function settle(page, quiet = 150) {
 		if (page.pending.size) [calm, last] = [Date.now(), [...page.pending]];
 		else if (Date.now() - calm > quiet) {
 			// Quiet on the wire; on a busy machine the page may still have to draw it, and ask for more.
-			const waiting = await page.evaluate(() => new Promise((done) => requestIdleCallback(() => done(window.waiting), { timeout: 1000 }))).catch(() => 0);
+			// A dialog tells with the next frame that it closed, and what waits for its answer goes on then.
+			const waiting = await page.evaluate(() => new Promise((done) => {
+				const idle = () => requestIdleCallback(() => done(window.waiting), { timeout: 1000 });
+				requestAnimationFrame(idle);
+				setTimeout(idle, 1500); // a page that draws nothing
+			})).catch(() => 0);
 			if (!waiting && !page.pending.size) break;
 		}
 	}
@@ -526,8 +535,10 @@ async function everyOutage(page, paths) {
 		const shut = (r) => (asked++, r.abort());
 		await page.route(data, shut);
 		await go(page, path);
-		const said = await page.locator('[role=alert]:visible, .toast:visible').allInnerTexts();
-		if (asked && !said.some((x) => /network/i.test(x))) silent.push(path.replace(/.*\/c\/[^/]+/, ''));
+		const told = async () => (await page.locator('[role=alert]:visible, .toast:visible').allInnerTexts()).some((x) => /network/i.test(x));
+		let said = await told();
+		for (const end = Date.now() + 5000; asked && !said && Date.now() < end; said = await told()) await page.waitForTimeout(100);
+		if (asked && !said) silent.push(path.replace(/.*\/c\/[^/]+/, ''));
 		await page.unroute(data, shut);
 	}
 	assert.deepEqual(silent, [], 'these pages say nothing');

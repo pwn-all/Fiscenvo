@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('the reports begin with the financial year of the server, and so does the ledger behind a balance', async (t) => {
-	const { page, url, errors, quiet } = await mountPage(t, `
+	const { page, url, errors, quiet, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Reports from '/src/lib/components/ledger/Reports.svelte';
 		app.company = { id: 'demo', role: 'owner', profile: {} };
@@ -23,8 +23,7 @@ test('the reports begin with the financial year of the server, and so does the l
 		const rows = [{ kind: 'account', key: '1010', name: 'Bank', amounts: ['100000'] }];
 		return route.fulfill({ json: { kind: at.searchParams.get('kind'), layout: 'classified', basis: 'accrual', columns, rows } });
 	});
-	await page.goto(url);
-	await page.getByRole('button', { name: /100,000/ }).waitFor();
+	await show(url);
 	assert.deepEqual(asked, [['statement', 'profit_and_loss', '2025-09-01']]);
 	await page.getByRole('tab', { name: 'Balance sheet' }).click();
 	await page.getByRole('button', { name: /100,000/ }).click();

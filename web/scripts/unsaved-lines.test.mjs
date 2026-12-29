@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('a line removed with its button is unsaved work until the save succeeds', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import { askBeforeLeaving } from '/src/lib/unsaved.ts';
 		import InvoiceEditor from '/src/lib/components/InvoiceEditor.svelte';
@@ -34,7 +34,7 @@ test('a line removed with its button is unsaved work until the save succeeds', a
 		await window.leaving({ type: 'leave', to: null, cancel: () => (held = true) });
 		return held;
 	});
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	assert.equal(await stopped(), false, 'nothing changed yet');
 	await page.getByRole('button', { name: 'Remove item 2' }).click();
 	assert.equal(await stopped(), true);

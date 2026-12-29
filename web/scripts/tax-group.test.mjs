@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('a later subsidiary and its effective date are saved with its ownership', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Group from '/src/routes/c/[cid]/tax/group/+page.svelte';
 		app.company = { id: 'demo', role: 'owner' };
@@ -20,7 +20,7 @@ test('a later subsidiary and its effective date are saved with its ownership', a
 		if (path.endsWith('/corporate-tax')) return route.fulfill({ status:404, json: { code:'not_started' } });
 		return route.fulfill({ json: group });
 	});
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	assert.deepEqual(errors, []);
 	const button = (name) => page.getByRole('button', { name, exact: true });
 	await button('Edit the Tax Group').click();

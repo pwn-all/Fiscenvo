@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('an unfinished return cannot be marked filed or submitted', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import ReturnPage from '/src/routes/c/[cid]/tax/[kind]/[start]/+page.svelte';
 		app.company = { id: 'demo', role: 'owner', profile: { vat_registered: true } };
@@ -24,15 +24,15 @@ test('an unfinished return cannot be marked filed or submitted', async (t) => {
 	});
 	const manual = page.getByRole('button', { name: 'Mark as filed' });
 	const send = page.getByRole('button', { name: 'Submit to tax integrator' });
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	assert.deepEqual(errors, []);
 	assert.ok(await manual.isDisabled());
 	assert.doesNotMatch(await page.locator('body').innerText(), /File this return on EmaraTax/);
 	provider = 'http';
-	await page.reload({ waitUntil: 'networkidle' });
+	await show();
 	assert.ok(await send.isDisabled());
 	reporting_end = '2026-01-08';
-	await page.reload({ waitUntil: 'networkidle' });
+	await show();
 	assert.ok(await send.isEnabled());
 	assert.ok(await manual.isEnabled());
 	assert.deepEqual(errors, []);

@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('reopening an approved Excise return loads the stockpile goods', async (t) => {
-	const { page, url, errors, quiet } = await mountPage(t, `
+	const { page, url, errors, quiet, show } = await mountPage(t, `
 		import ExciseReturn from '/src/lib/components/ExciseReturn.svelte';
 		const declarations = { imports: [], production: [], releases: [], deductible: [], zone_movements: [] };
 		const props = $state({ cid: 'demo', start: '2026-01-01', stockpile: [], ex: { declarations, payable: '0', boxes: [] },
@@ -20,7 +20,7 @@ test('reopening an approved Excise return loads the stockpile goods', async (t) 
 			{ id: 'three', name: 'Untracked', track_stock: false, excise: {} }
 		] });
 	});
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	assert.deepEqual(errors, []);
 	assert.equal(requests, 0);
 	await page.evaluate(() => window.edit(true));

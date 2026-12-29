@@ -3,7 +3,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('the bank lines of the account before cannot be opened while the next ones load', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Bank from '/src/routes/c/[cid]/bank/+page.svelte';
 		app.company = { id: 'demo', role: 'owner', profile: {} };
@@ -26,7 +26,7 @@ test('the bank lines of the account before cannot be opened while the next ones 
 		}
 		return route.fulfill({ json });
 	});
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	const row = (name) => page.getByRole('button', { name });
 	await row(/Big receipt/).waitFor();
 	await row(/Second bank/).click();
@@ -38,7 +38,7 @@ test('the bank lines of the account before cannot be opened while the next ones 
 });
 
 test('an error of the postings stays with them', async (t) => {
-	const { page, url, errors, quiet } = await mountPage(t, `
+	const { page, url, errors, quiet, show } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Journal from '/src/lib/components/ledger/Journal.svelte';
 		app.company = { id: 'demo', role: 'owner', profile: {} };
@@ -51,7 +51,7 @@ test('an error of the postings stays with them', async (t) => {
 		await held;
 		return route.fulfill({ status: 422, json: { error: 'validation', message: 'invalid', fields: { from: 'out_of_range' } } });
 	});
-	await page.goto(url, { waitUntil: 'networkidle' });
+	await show(url);
 	await page.getByRole('tab', { name: 'All postings' }).click();
 	await page.getByRole('tab', { name: 'Manual entries' }).click();
 	release();
