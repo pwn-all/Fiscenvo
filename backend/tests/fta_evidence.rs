@@ -274,16 +274,6 @@ async fn fta_evidence_pack() {
         Some(expense_body("2026-09-20", "DEWA-6620", "100", "5")),
     )
     .await;
-    let journal = |date: &str, memo: &str, account: &str| json!({ "date": date, "memo": memo, "lines": [{ "account": account, "debit": "5000" }, { "account": "2500", "credit": "5000" }] });
-    lock.refused(
-        &mut acc,
-        "Accountant",
-        "Post a journal dated in the filed period",
-        "POST",
-        "/ledger/journals",
-        Some(journal("2026-09-30", "Late accrual", "6100")),
-    )
-    .await;
     let late = owner
         .ok(
             "POST",
@@ -328,25 +318,6 @@ async fn fta_evidence_pack() {
         Some(json!({ "reference": "X", "filed_at": "2026-10-21" })),
     )
     .await;
-    let van = json!({ "name": "Delivery van", "acquired": "2026-09-01", "cost": "60000", "residual": "0", "useful_life_months": 60 });
-    lock.refused(
-        &mut acc,
-        "Accountant",
-        "Add a fixed asset acquired in the filed period",
-        "POST",
-        "/ledger/fixed-assets",
-        Some(van),
-    )
-    .await;
-    lock.refused(
-        &mut admin,
-        "Admin",
-        "Run payroll for September 2026",
-        "POST",
-        "/payroll/runs",
-        Some(json!({ "month": "2026-09" })),
-    )
-    .await;
     // Closing the books inside the open Q4 quarter (no return filed for it yet), then reopening them.
     let settings = "/ledger/settings";
     admin.ok("PUT", &format!("{base}{settings}"), Some(json!({ "books_closed_until": "2026-10-31" }))).await;
@@ -365,6 +336,7 @@ async fn fta_evidence_pack() {
         Some(expense_body("2026-10-15", "DEWA-6630", "100", "5")),
     )
     .await;
+    let journal = |date: &str, memo: &str, account: &str| json!({ "date": date, "memo": memo, "lines": [{ "account": account, "debit": "5000" }, { "account": "2500", "credit": "5000" }] });
     lock.refused(
         &mut acc,
         "Accountant",
@@ -372,6 +344,25 @@ async fn fta_evidence_pack() {
         "POST",
         "/ledger/journals",
         Some(journal("2026-10-31", "Late accrual", "6100")),
+    )
+    .await;
+    let van = json!({ "name": "Delivery van", "acquired": "2026-10-01", "cost": "60000", "residual": "0", "useful_life_months": 60 });
+    lock.refused(
+        &mut acc,
+        "Accountant",
+        "Add a fixed asset acquired in the closed books",
+        "POST",
+        "/ledger/fixed-assets",
+        Some(van),
+    )
+    .await;
+    lock.refused(
+        &mut admin,
+        "Admin",
+        "Run payroll for October 2026, in the closed books",
+        "POST",
+        "/payroll/runs",
+        Some(json!({ "month": "2026-10" })),
     )
     .await;
     let reopen = json!({ "books_closed_until": null, "reason": "Late supplier invoices for October" });
@@ -396,9 +387,10 @@ async fn fta_evidence_pack() {
         "period-lock.md",
         &lock.markdown(
             "Closed period: attempted changes",
-            "The Q3 2026 VAT return (1 July to 30 September 2026) was marked filed, which closes the period. Every attempt \
-             below was made afterwards through the API the web app uses, and each was refused. The last rows close the books \
-             up to 31 October 2026, inside the open Q4 quarter, and reopen them.",
+            "The Q3 2026 VAT return (1 July to 30 September 2026) was marked filed, which closes the period for every record \
+             a return reads. Every attempt below was made afterwards through the API the web app uses, and each was refused. \
+             The last rows close the books up to 31 October 2026, inside the open Q4 quarter, for journals, fixed assets and \
+             payroll too, and reopen them.",
         ),
         "A2 Data Security Controls",
         "Changes to a closed (filed) period, to closed books and to issued documents, each refused; reopening closed books by the owner only",

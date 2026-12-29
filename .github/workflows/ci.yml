@@ -54,6 +54,11 @@ jobs:
       - run: cargo test --locked --bins --test '*' -j 2
         env:
           DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test?options=-c%20lock_timeout%3D60s
+      # The evidence set of docs/fta: it writes files, so it is not among the tests above.
+      - run: cargo test --locked --test it -j 2 -- --ignored fta_evidence
+        env:
+          DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test
+          FTA_EVIDENCE_DIR: ${{ runner.temp }}/fta-evidence
 
   security:
     name: Security tests
