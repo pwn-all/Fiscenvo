@@ -514,7 +514,13 @@ async fn a_screening_goes_on_where_it_stopped() {
     let url = std::env::var("DATABASE_URL_TEST").unwrap();
     let hasty = fiscenvo::db::connect(&common::with_option(&url, "lock_timeout=1s")).await.unwrap();
     let mut visit = ceo.at(&app(AppState::new(hasty, test_config(url))));
-    assert!(!visit.call("POST", &run, None).await.0.is_success());
+    // A visit another test's lock cuts off before the contacts comes again, as the next one would.
+    for _ in 0..30 {
+        assert!(!visit.call("POST", &run, None).await.0.is_success());
+        if !held(&mut ceo).await.is_empty() {
+            break;
+        }
+    }
     hold.commit().await.unwrap();
     assert_eq!(held(&mut ceo).await, std::slice::from_ref(&first), "the first five hundred are done");
     // Without the first one's match again, the next visit shows whom it goes through.

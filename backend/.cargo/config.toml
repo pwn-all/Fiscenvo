@@ -3,3 +3,6 @@
 # the data of the previous one without pg_upgrade. The release workflow checks the archive against
 # backend/postgresql.sha256 before the build.
 POSTGRESQL_VERSION = "=18.7.0"
+# Threads of the tests get the stack of the server's own (src/main.rs): an unoptimised build calls deeper than the 2 MiB a
+# thread has by default.
+RUST_MIN_STACK = "8388608"
