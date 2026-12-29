@@ -38,21 +38,39 @@ export async function open(options = {}) {
 			// a sandboxed frame has no storage
 		}
 	});
-	// What the page still waits for, for `settle`: a request being signed (device.ts), on its way, or its answer being read.
+	// What the page still waits for, for `settle`: a request whose key is read and that is signed (device.ts), one on its way,
+	// or its answer being read; a dialog to tell that it closed, and a change of pages to begin. Those two come with a later
+	// frame, which takes long where the processor draws for every page.
 	await ctx.addInitScript(() => {
 		window.waiting = 0;
-		const count = (of, ...names) => {
+		const over = () => setTimeout(() => window.waiting--);
+		const count = (of, names, until = (result) => result) => {
 			for (const name of names) {
-				const real = of[name];
+				const real = of?.[name];
+				if (!real) continue; // an empty page has no SubtleCrypto
 				of[name] = function (...given) {
 					window.waiting++;
-					return real.apply(this, given).finally(() => setTimeout(() => window.waiting--));
+					const result = real.apply(this, given);
+					until(result).then(over, over);
+					return result;
 				};
 			}
 		};
-		count(window, 'fetch');
-		count(Response.prototype, 'json', 'text', 'blob', 'arrayBuffer');
-		if (window.SubtleCrypto) count(SubtleCrypto.prototype, 'digest', 'sign'); // an empty page has none
+		count(window, ['fetch']);
+		count(Response.prototype, ['json', 'text', 'blob', 'arrayBuffer']);
+		count(window.SubtleCrypto?.prototype, ['digest', 'sign']);
+		const answered = (request) => new Promise((done) => (request.addEventListener('success', done), request.addEventListener('error', done)));
+		count(IDBFactory.prototype, ['open'], answered);
+		count(IDBObjectStore.prototype, ['get', 'put', 'delete'], answered);
+		count(Document.prototype, ['startViewTransition'], (change) => change.updateCallbackDone);
+		const { close } = HTMLDialogElement.prototype;
+		HTMLDialogElement.prototype.close = function (...given) {
+			if (this.open) {
+				window.waiting++;
+				this.addEventListener('close', over, { once: true });
+			}
+			return close.apply(this, given);
+		};
 	});
 	ctx.on('page', async (page) => {
 		watch(page);
@@ -168,12 +186,7 @@ export async function settle(page, quiet = 150) {
 		if (page.pending.size) [calm, last] = [Date.now(), [...page.pending]];
 		else if (Date.now() - calm > quiet) {
 			// Quiet on the wire; on a busy machine the page may still have to draw it, and ask for more.
-			// A dialog tells with the next frame that it closed, and what waits for its answer goes on then.
-			const waiting = await page.evaluate(() => new Promise((done) => {
-				const idle = () => requestIdleCallback(() => done(window.waiting), { timeout: 1000 });
-				requestAnimationFrame(idle);
-				setTimeout(idle, 1500); // a page that draws nothing
-			})).catch(() => 0);
+			const waiting = await page.evaluate(() => new Promise((done) => requestIdleCallback(() => done(window.waiting), { timeout: 1000 }))).catch(() => 0);
 			if (!waiting && !page.pending.size) break;
 		}
 	}
