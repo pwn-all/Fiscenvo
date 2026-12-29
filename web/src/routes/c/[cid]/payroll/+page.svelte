@@ -7,7 +7,7 @@
 	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money, monthLabel, num, today } from '#lib/format.ts';
-	import { fixedDeductions, fixedPay, needsPay, payFirstDay, typedDeductions, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type Pay, type PayrollSettings, type Provisions, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
+	import { fixedDeductions, fixedPay, needsPay, payFirstDay, pensionShare, typedDeductions, type Deduction, type DeductionKind, type Employee, type EmployeeInput, type Gratuity, type Loan, type PayrollBank, type Pay, type PayrollSettings, type Provisions, type Run, type RunSummary, type WpsCompliance } from '#lib/payroll.ts';
 	import Field from '#lib/components/Field.svelte';
 	import CountrySelect from '#lib/components/CountrySelect.svelte';
 	import Modal from '#lib/components/Modal.svelte';
@@ -177,7 +177,7 @@
 		return () => clearTimeout(timer);
 	});
 	const extrasOf = (l: Run['lines'][number]) => Number(l.leave_encashment?.amount ?? 0) + Number(l.air_ticket ?? 0);
-	const hasPension = $derived(!!(shown ?? run)?.lines.some((l) => l.pension));
+	const hasPension = $derived(!!(shown ?? run)?.lines.some((l) => pensionShare(l) !== null));
 	// Lines whose salary IBAN the bank did not confirm as the employee's: a warning before the WPS file goes out.
 	const problems = $derived(Object.entries(run?.problems ?? {}).map(([field, code]) => ({ field, name: run!.lines[Number(field.split('.')[1])]?.name ?? '', code })));
 	const ibanWarned = $derived((run?.iban_warnings ?? []).map((w) => run!.lines.find((l) => l.employee_id === w.employee_id)?.name).filter(Boolean));
@@ -884,7 +884,8 @@
 						{#if Number(s.ticket)}<dt>{t('stl.ticket')}</dt><dd class="num">{money(s.ticket)}</dd>{/if}
 						{#if Number(s.salary)}<dt>{t('stl.salary', { days: s.salary_days })}</dt><dd class="num">{money(s.salary)}</dd>{/if}
 						{#if Number(s.overtime ?? 0)}<dt>{t('stl.overtime', { months: (run.lines[0]?.attendance?.months ?? []).map((m) => `${monthLabel(m)} ${m.slice(0, 4)}`).join(', ') })}</dt><dd class="num">{money(s.overtime!)}</dd>{/if}
-						{#if run.lines[0]?.pension || run.lines[0]?.pension_carried}<dt>{t('pen.column')}</dt><dd class="num">{lessOrMore(fixedDeductions(run.lines[0]))}</dd>{/if}
+						{#each run.lines[0]?.arrears ?? [] as a (a.month)}<dt>{t('stl.arrears', { month: `${monthLabel(a.month)} ${a.month.slice(0, 4)}` })}</dt><dd class="num">{money(a.amount)}</dd>{/each}
+						{#if run.lines[0] && (pensionShare(run.lines[0]) !== null || run.lines[0].pension_carried)}<dt>{t('pen.column')}</dt><dd class="num">{lessOrMore(fixedDeductions(run.lines[0]))}</dd>{/if}
 						{#each run.lines[0]?.deduction_items ?? [] as d, k (k)}<dt>{d.note || tc('dedk', d.kind)}</dt><dd class="num">−{money(d.amount)}</dd>{/each}
 						<dt class="strong">{t('prl.net')}</dt><dd class="num strong">{money(run.totals.net)}</dd>
 					</dl>
@@ -937,14 +938,14 @@
 									<td class="num">
 										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{p ? amt(p.deductions) : '…'}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
 									</td>
-									{#if hasPension}<td class="num">{p ? (p.pension ? amt(p.pension.employee) : '—') : '…'}</td>{/if}
+									{#if hasPension}<td class="num">{p ? (pensionShare(p) === null ? '—' : amt(pensionShare(p)!)) : '…'}</td>{/if}
 									<td class="num strong">{p ? amt(p.net) : '…'}</td>
 								{:else}
 									<td class="num">{l.leave_days}</td>
 									<td class="num">{amt(l.fixed_paid)}</td>
 									<td class="num">{amt(l.variable)}{#if extrasOf(l)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras')}>+{amt(extrasOf(l))}</span>{/if}</td>
 									<td class="num">{amt(l.deductions)}</td>
-									{#if hasPension}<td class="num">{l.pension ? amt(l.pension.employee) : '—'}</td>{/if}
+									{#if hasPension}<td class="num">{pensionShare(l) === null ? '—' : amt(pensionShare(l)!)}</td>{/if}
 									<td class="num strong">{amt(l.net)}</td>
 								{/if}
 							</tr>

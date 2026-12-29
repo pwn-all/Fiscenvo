@@ -39,6 +39,8 @@
 
 	const base = $derived(`/api/companies/${cid}/bank/transactions/${tx.id}`);
 	const incoming = $derived(Number(tx.amount) > 0);
+	/** From before the account's opening day: its opening balance holds the line. */
+	const inOpening = $derived(!!account.opening_date && tx.date < account.opening_date);
 	let suggestions = $state<BankSuggestion[] | null>(null);
 	let busy = $state(false);
 	let mode = $state<'none' | 'expense' | 'post' | 'find' | 'invoice'>('none');
@@ -321,7 +323,7 @@
 				{#if tx.facility}<a class="small" href="/c/{cid}/bank/facilities?open={tx.facility.id}">{tc('tr.part', tx.facility.part)}</a>{/if}
 				{#if tx.note}<span class="small muted">{tx.note}</span>{/if}
 			{:else}
-				<span class="muted">{t(account.opening_date && tx.date < account.opening_date ? 'bank.in_opening' : 'bank.ignored_note')}</span>
+				<span class="muted">{t(inOpening ? 'bank.in_opening' : 'bank.ignored_note')}</span>
 			{/if}
 			{#if tx.by}<span class="badge">{tc('bank.by', tx.by)}</span>{/if}
 			{#if canWrite() && created}
@@ -333,7 +335,7 @@
 						<button class="btn sm ghost" disabled={busy} onclick={() => (created = null)}>{t('common.cancel')}</button>
 					</div>
 				</div>
-			{:else if canWrite()}
+			{:else if canWrite() && !(tx.status === 'ignored' && inOpening)}
 				<div class="row end">
 					<button class="btn sm" disabled={busy} onclick={() => undo()}>
 						<Icon name="refresh" size={16} />{tx.status === 'ignored' ? t('bank.unignore') : t('bank.undo')}

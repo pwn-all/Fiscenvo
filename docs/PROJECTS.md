@@ -111,7 +111,7 @@ All amounts in AED, net of VAT, except where noted.
 | ------ | ------- |
 | `revenue` | project lines on issued invoices, minus those on credit notes |
 | `draft` | project lines on draft invoices |
-| `unbilled_time` | unbilled billable time at its rates (project currency) |
+| `unbilled_time` | unbilled billable time at its rates, as an invoice of all of it would bill it (project currency) |
 | `unbilled_expenses` | tagged expenses not re-billed yet |
 | `expenses` | all tagged expenses |
 | `time_cost` | hours × each entry's cost rate |

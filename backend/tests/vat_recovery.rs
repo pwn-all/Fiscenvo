@@ -810,21 +810,15 @@ async fn asset_sale_income_on_the_date_of_supply() {
     assert_eq!(balance(&mut b, &base, "1150", "2026-12-31").await, Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1150", "2027-01-31").await, Decimal::ZERO);
     assert_eq!(balance(&mut b, &base, "1500", "2026-12-27").await, dec("60000"));
-    // Invoiced before its handover, a van cannot come back before it either.
-    let van = json!({ "name": "Second van", "acquired": "2026-07-10", "cost": "60000", "useful_life_months": 60,
-                      "paid_from": "1010" });
-    let id = b.ok("POST", &format!("{base}/ledger/fixed-assets"), Some(van)).await["id"].clone();
-    let mut early = inv["lines"][0].clone();
-    early["asset_id"] = id;
-    let early = json!({ "kind": "invoice", "customer_id": customer["id"], "issue_date": "2026-12-20", "supply_date": "2026-12-28",
-                        "currency": "AED", "payment_means": "30", "transaction_flags": "00000000", "lines": [early] });
-    let early = b.ok("POST", &format!("{base}/invoices"), Some(early)).await;
-    let path = format!("{base}/invoices/{}", early["id"].as_str().unwrap());
-    b.ok("POST", &format!("{path}/issue"), None).await;
-    let (status, err) = credit(&mut b, &path, "2026-12-27", "50000").await;
+    // A return is not dated before the invoice, nor so before the handover.
+    let path = format!("{base}/invoices/{}", inv["id"].as_str().unwrap());
+    let mut back = b.ok("POST", &format!("{path}/credit-note"), Some(json!({}))).await;
+    let note = format!("{base}/invoices/{}", back["id"].as_str().unwrap());
+    back["issue_date"] = json!("2026-12-27");
+    let (status, err) = b.call("PUT", &note, Some(back)).await;
     assert_eq!(
         (status, err["fields"]["issue_date"].as_str()),
-        (StatusCode::UNPROCESSABLE_ENTITY, Some("out_of_range"))
+        (StatusCode::UNPROCESSABLE_ENTITY, Some("before_original"))
     );
 }
 

@@ -8784,6 +8784,7 @@ export const hi: Record<string, string> = {
   "stl.leave_pay": "अप्रयुक्त वार्षिक अवकाश, {days} दिन",
   "stl.notice_pay": "नोटिस के बदले भुगतान, {days} दिन",
   "stl.salary": "वेतन, {days} दिन",
+  "stl.arrears": "{month} का वेतन, जो किसी रन ने नहीं दिया",
   "stl.due_line": "{date} तक देय (श्रम कानून अनुच्छेद 53)।",
   "stl.statement": "अंतिम निपटान विवरण (पीडीएफ)",
   "stl.certificate": "अनुभव प्रमाणपत्र",

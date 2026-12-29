@@ -1350,6 +1350,42 @@ async fn aml_threshold_linked_receipts_and_a_broker_deal() {
         "a purchase at the threshold opens a case"
     );
 
+    // One cash line for two invoices of an unidentified customer is 60,000 together: neither is paid.
+    let third = buyer("Third Buyer", "individual", "AE", json!({}));
+    let third = owner.ok("POST", &format!("{base}/customers"), Some(third)).await;
+    let halves = [
+        issue_invoice(&mut owner, &base, invoice(&third, "AED", "30000")).await,
+        issue_invoice(&mut owner, &base, invoice(&third, "AED", "30000")).await,
+    ];
+    let float = json!({ "name": "Counter cash", "kind": "cash" });
+    let float =
+        owner.ok("POST", &format!("{base}/bank/accounts"), Some(float)).await["id"].as_str().unwrap().to_string();
+    let entry = json!({ "date": today, "amount": "60000", "description": "Cash from Third Buyer" });
+    owner.ok("POST", &format!("{base}/bank/accounts/{float}/entries"), Some(entry)).await;
+    let lines = owner.ok("GET", &format!("{base}/bank/transactions?account_id={float}"), None).await;
+    let line = format!("{base}/bank/transactions/{}", lines["items"][0]["id"].as_str().unwrap());
+    let links =
+        halves.iter().map(|x| json!({ "kind": "invoice", "id": x["id"], "amount": "30000" })).collect::<Vec<_>>();
+    let (status, refused) = owner.call("POST", &format!("{line}/match"), Some(json!({ "links": links }))).await;
+    assert_eq!((status, err(&refused)), (StatusCode::CONFLICT, Some("cdd_required")), "{refused}");
+    for x in &halves {
+        let now = owner.ok("GET", &format!("{base}/invoices/{}", x["id"].as_str().unwrap()), None).await;
+        assert_eq!(now["payments"], json!([]), "{now}");
+    }
+
+    // A purchase corrected after its case was opened: the case keeps what it was opened on.
+    let mut dearer = bought.clone();
+    dearer["net_amount"] = json!("65000");
+    owner.ok("PUT", &format!("{base}/expenses/{}", bought["id"].as_str().unwrap()), Some(dearer)).await;
+    let scrap = cases(&mut owner).await.iter().find(|c| c["contact_id"].is_null()).unwrap()["id"].clone();
+    let moves = owner.ok("GET", &format!("{base}/aml/cases/{}/movements", scrap.as_str().unwrap()), None).await;
+    let paid = &moves[0];
+    assert_eq!(
+        (&paid["direction"], &paid["amount"], &paid["amount_aed"], &paid["document"]),
+        (&json!("paid"), &json!("55000"), &json!("55000"), &json!("C-2")),
+        "{moves}"
+    );
+
     // Filing needs evidence; a case is kept five years.
     let id = linked["id"].as_str().unwrap();
     let (status, need) = owner.call("PUT", &format!("{base}/aml/cases/{id}"), Some(json!({ "status": "filed" }))).await;

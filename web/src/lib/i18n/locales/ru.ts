@@ -8923,6 +8923,7 @@ export const ru: Record<string, string> = {
   "stl.leave_pay": "Неиспользованный ежегодный отпуск, {days} дней",
   "stl.notice_pay": "Компенсация за срок уведомления, дней: {days}",
   "stl.salary": "Зарплата, {days} дней",
+  "stl.arrears": "Зарплата за {month}, не выплаченная ни одной ведомостью",
   "stl.due_line": "Выплатить до {date} (ст. 53 Закона о труде).",
   "stl.statement": "Итоговая расчетная ведомость (PDF)",
   "stl.certificate": "Справка о стаже работы",

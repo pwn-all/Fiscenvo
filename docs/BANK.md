@@ -81,8 +81,8 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   (`GET /bank/accounts`) and the assistant's `list_bank_accounts` give the same balances, with the latest statement
   balance beside them (`statement_balance`).
 - **Before the opening day.** The opening balance holds what came before its date. Lines of a file or feed dated earlier come
-  in as ignored (the preview warns, `before_opening`): they are not counted, not matched and block no close. Moving the
-  opening date makes them lines to reconcile, or the other way round.
+  in as ignored (the preview warns, `before_opening`): they are not counted, not matched and block no close, and stay so until
+  the opening date moves. Moving it makes them lines to reconcile, or the other way round.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
@@ -394,7 +394,8 @@ recording it again: a link `{ kind: "payment", id: <invoice>, payment_id: <payme
 a credit note, for a payment provider's statement). A payment typed on a **bill**, or money back typed on a supplier's
 credit note, is reconciled the same way, `id` the purchase (the line then shows it as an `expense` link with
 its `payment_id`); one paid in cash or by a cheque of the register is not (`payment_not_matchable`). The line must add up
-to the payments it names, in its currency; a payment typed on a bill in another currency counts what it was worth in dirhams.
+to the payments it names, in its currency; a payment typed on a bill or an invoice in another currency counts what it was worth in
+dirhams.
 Loyalty points, applied credit, marketplace settlements and register cheques cannot be matched as receipts
 (`422 links: payment_not_matchable`). On imported documents both the payment and the bank line must fall after the
 cutover (`422 links: before_cutover`).

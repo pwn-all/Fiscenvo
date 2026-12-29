@@ -176,6 +176,11 @@ async fn a_release_a_write_off_or_a_filed_recovery_rests_on_stays() {
     };
     let off = |amount: &str| json!({ "date": "2026-07-15", "amount": amount, "notified_on": "2026-07-14", "reason": "Insolvent" });
 
+    // It moves no VAT: one dated in January, whose return is filed, is booked and taken back.
+    let (path, body) = release(b, "2026-01-25");
+    let january = u.post(&path, body).await;
+    u.ok("DELETE", &p(&format!("invoices/{b}/retention/{}", id(&january["retention_events"][0]))), None).await;
+
     let (path, body) = release(a, "2026-06-01");
     let june = u.post(&path, body).await;
     assert_eq!(d(&june["totals"]["due"]), dec("10000"));

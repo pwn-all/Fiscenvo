@@ -5508,8 +5508,6 @@ async fn a_joiner_registered_after_the_run_is_owed_the_month() {
     w.ceo.ok("POST", &format!("{first}/paid"), Some(json!({ "date": last.to_string() }))).await;
     sara["off_payroll"] = json!(false);
     w.ceo.ok("PUT", &p(&format!("employees/{}", s["id"].as_str().unwrap())), Some(sara)).await;
-    // The record's id says when it was made, to the second.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let joined = last.replace_day(16).unwrap();
     let lina = w.ceo.ok("POST", &p("employees"), Some(staff("Lina", "353", &joined.to_string(), "6000"))).await;
     let days = i64::from(last.day()) - 15;
@@ -5551,7 +5549,58 @@ async fn a_joiner_registered_after_the_run_is_owed_the_month() {
     assert_eq!((&kept["arrears"], &kept["net"], &again["outdated"]), (&l["arrears"], &l["net"], &json!([])), "{again}");
     w.ceo.approve_payroll(&next).await;
     assert_eq!(w.ceo.ok("GET", &first, None).await["left_unpaid"], json!([]));
-    let m = calendar(&mut w.ceo).await;
-    assert_eq!((&m["employees"], &m["missing"], &m["late_days"]), (&json!(1), &json!(0), &json!(0)), "{m}");
     assert_eq!(bell(&mut w.ceo).await, None);
+    // The month stays open until the run that took its wage is paid, and shows how late that was.
+    let m = calendar(&mut w.ceo).await;
+    assert_eq!((&m["employees"], &m["missing"], &m["late_days"]), (&json!(2), &json!(1), &Value::Null), "{m}");
+    let today = fiscenvo::invoices::today();
+    w.ceo.ok("POST", &format!("{next}/paid"), Some(json!({ "date": today.to_string() }))).await;
+    let m = calendar(&mut w.ceo).await;
+    let late = (today - this).whole_days();
+    assert_eq!((&m["employees"], &m["missing"], &m["late_days"]), (&json!(2), &json!(0), &json!(late)), "{m}");
+    assert_eq!(dec(&m["outstanding"]), Decimal::ZERO);
+}
+
+/// November paid late owes what November's own run would have: Khalid, a UAE national insured from 1 November and registered
+/// after its approval, has both months' shares in December's run (2 × 1,100 and 2 × 1,250), a row of the schedule each. Sara,
+/// who joined on 16 November and leaves on 10 December, gets November's 3,000 with her settlement.
+#[tokio::test]
+async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
+    let Some(mut w) = Wps::new().await else { return };
+    let base = company(&mut w.ceo).await;
+    let p = |t: &str| format!("{base}/{t}");
+    let omar = person("Omar", "371", "IN", "2024-01-01", "10000", "0", None);
+    w.ceo.ok("POST", &p("employees"), Some(omar)).await;
+    let november = p(&format!("payroll/runs/{}", approved_run(&mut w.ceo, &base, "2026-11").await));
+    let khalid = person("Khalid", "372", "AE", "2026-11-01", "10000", "0", gpssa("2026-11-01"));
+    let khalid = w.ceo.ok("POST", &p("employees"), Some(khalid)).await;
+    let sara =
+        w.ceo.ok("POST", &p("employees"), Some(person("Sara", "373", "IN", "2026-11-16", "6000", "0", None))).await;
+
+    let leaving = json!({ "employee_id": sara["id"], "last_day": "2026-12-10", "reason": "resignation", "leave_days": "0",
+                          "salary_days": 10 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    let l = &s["lines"][0];
+    assert_eq!((dec(&l["arrears"][0]["amount"]), dec(&l["net"])), (d("3000"), d("4935.48")), "{s}");
+    let settled = p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
+    w.ceo.approve_payroll(&settled).await;
+    let left = w.ceo.ok("GET", &november, None).await["left_unpaid"].clone();
+    assert_eq!((left.as_array().unwrap().len(), left[0]["name"].as_str()), (1, Some("Khalid")), "{left}");
+
+    let draft = w.ceo.ok("POST", &p("payroll/runs"), Some(json!({ "month": "2026-12" }))).await;
+    let run = p(&format!("payroll/runs/{}", draft["id"].as_str().unwrap()));
+    let take = json!({ "lines": [{ "employee_id": khalid["id"], "variable": "10000", "arrears": ["2026-11"] }] });
+    let taken = w.ceo.ok("PUT", &run, Some(take)).await;
+    assert_eq!(dec(&line_of(&taken, &khalid).1["net"]), d("17800"), "{taken}");
+    let totals = &taken["totals"];
+    assert_eq!((dec(&totals["pension_employee"]), dec(&totals["pension_employer"])), (d("2200"), d("2500")));
+    w.ceo.approve_payroll(&run).await;
+    let books = tb_of(&mut w.ceo, &base, "2026-12-31", "accrual").await;
+    assert_eq!((books["2310"], books["6305"]), (d("-4700"), d("2500")));
+    // Omar's two months, Khalid's two, Sara's 3,000 and 1,935.48.
+    assert_eq!(books["6300"], d("44935.48"));
+    let csv = w.ceo.ok("GET", &format!("{run}/pension"), None).await;
+    let csv = csv.as_str().unwrap();
+    assert_eq!(csv.lines().count(), 3, "{csv}");
+    assert!(csv.contains("2026-11-30") && csv.contains("2026-12-31"), "{csv}");
 }

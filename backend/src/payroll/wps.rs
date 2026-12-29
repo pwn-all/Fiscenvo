@@ -97,11 +97,25 @@ pub(crate) async fn notices(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<Va
 fn wages_unpaid(cid: Uuid, employees: &[Employee], runs: &[Run], today: Date) -> Option<Value> {
     let recent = runs.iter().filter(|r| (today - r.month).whole_days() <= 366);
     let owed: Vec<(Date, Uuid)> =
-        recent.flat_map(|r| left_unpaid(r, runs, employees).into_iter().map(|x| (payday(r.month), x.0.id))).collect();
+        recent.flat_map(|r| late_joiners(r, runs, employees).map(|x| (payday(r.month), x.0))).collect();
     let (due, newest) = (owed.iter().map(|x| x.0).min()?, owed.iter().map(|x| x.1).max()?);
     Some(json!({ "code": "wages_unpaid", "n": owed.len(), "date": due.to_string(),
                  "key": format!("wages_unpaid:{newest}:{}", owed.len()), "href": format!("/c/{cid}/payroll?tab=wps"),
                  "tone": "danger" }))
+}
+
+/// Whose wage of the month of run `r` no run pays yet, each with its amount (`left_unpaid`).
+fn late_joiners(r: &Run, runs: &[Run], employees: &[Employee]) -> impl Iterator<Item = (Uuid, Decimal)> {
+    left_unpaid(r, runs, employees, &Default::default()).into_iter().map(|(e, l)| (e.id, l.fixed_paid()))
+}
+
+/// The wages of `month` that approved runs hold as arrears: whose, how much and the run.
+fn paid_late(month: Date, runs: &[Run]) -> Vec<(Uuid, Decimal, &Run)> {
+    let of = month_key(month);
+    let lines = runs.iter().filter(|r| r.status != "draft").flat_map(|r| r.data.lines.iter().map(move |l| (r, l)));
+    lines
+        .flat_map(|(r, l)| l.arrears.iter().filter(|a| a.month == of).map(move |a| (l.employee_id, a.amount, r)))
+        .collect()
 }
 
 /// Employees not yet paid here whose pay or bank details are missing (People added them without, docs/PEOPLE.md): one
@@ -150,16 +164,22 @@ async fn compliance(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query
             _ => regular_workers(&employees, &runs, month).count(),
         };
         let due = payday(month);
-        // Registered since the run was approved, they are owed the month as well.
-        let missing = run.map(|r| left_unpaid(r, &runs, &employees)).unwrap_or_default();
+        // Registered since the run was approved, they are owed the month as well, until the run that took it is paid.
+        let later = paid_late(month, &runs);
+        let mut missing: Vec<(Uuid, Decimal)> =
+            run.map_or_else(Vec::new, |r| late_joiners(r, &runs, &employees).collect());
+        let workers = employed + missing.len() + later.len();
+        missing.extend(later.iter().filter(|x| !x.2.all_paid()).map(|x| (x.0, x.1)));
         let owed: Decimal = missing.iter().map(|x| x.1).sum();
-        let late = run.filter(|r| r.all_paid() && missing.is_empty()).map(Run::late_days);
+        let last = later.iter().filter_map(|x| x.2.data.paid_on.as_deref().and_then(crate::validate::parse_date)).max();
+        let last = last.map_or(0, |d| (d - due).whole_days().max(0));
+        let late = run.filter(|r| r.all_paid() && missing.is_empty()).map(|r| r.late_days().max(last));
         let open = !missing.is_empty() || regular_unpaid(run, || employed > 0 && first.is_some_and(|f| month >= f));
         let overdue = open && today > due;
         let under: Vec<Uuid> =
-            run.map(Run::under_85).unwrap_or_default().into_iter().chain(missing.iter().map(|x| x.0.id)).collect();
+            run.map(Run::under_85).unwrap_or_default().into_iter().chain(missing.iter().map(|x| x.0)).collect();
         months.push(json!({
-            "month": month_key(month), "due_on": due.to_string(), "employees": employed + missing.len(),
+            "month": month_key(month), "due_on": due.to_string(), "employees": workers,
             "missing": missing.len(), "missing_amount": owed, "run_id": run.map(|r| r.id),
             "status": run.map(|r| r.status.as_str()), "paid_on": run.and_then(|r| r.data.paid_on.as_deref()),
             "outstanding": run.filter(|r| r.status != "draft").map(|r| r.outstanding() + owed),

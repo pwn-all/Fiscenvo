@@ -464,12 +464,19 @@ pub struct RunLine {
     pub dims: crate::dimensions::Dims,
 }
 
-/// The wage of `month` (`month_key`), paid with a later run.
+/// The wage of `month` (`month_key`), paid with a later run or the final settlement: its days and, as the month's own run
+/// would have, what the pension fund and the savings scheme are owed for them.
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(default)]
 pub struct Arrears {
     pub month: String,
+    pub start: String,
+    pub end: String,
     pub amount: Decimal,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pension: Option<pension::Contribution>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub scheme: Option<provisions::Contribution>,
 }
 
 /// Cut to fils: a limit is never rounded up.
@@ -716,9 +723,26 @@ impl RunLine {
         self.deduction_items.iter().filter(|d| kinds.contains(&d.kind.as_str())).map(|d| d.amount).sum()
     }
 
+    /// The pension contributions of its own days and of the earlier months it pays, each with its first and last day.
+    fn contributions(&self) -> impl Iterator<Item = (&str, &str, &pension::Contribution)> {
+        let own = self.pension.iter().map(|c| (self.start.as_str(), self.end.as_str(), c));
+        own.chain(self.arrears.iter().filter_map(|a| Some((a.start.as_str(), a.end.as_str(), a.pension.as_ref()?))))
+    }
+
+    /// Its savings-scheme contributions, likewise.
+    fn savings_owed(&self) -> impl Iterator<Item = (&str, &str, &provisions::Contribution)> {
+        let own = self.scheme.iter().map(|c| (self.start.as_str(), self.end.as_str(), c));
+        own.chain(self.arrears.iter().filter_map(|a| Some((a.start.as_str(), a.end.as_str(), a.scheme.as_ref()?))))
+    }
+
+    /// The wages of earlier months in its variable pay.
+    fn arrears_paid(&self) -> Decimal {
+        self.arrears.iter().map(|a| a.amount).sum()
+    }
+
     /// The employee's pension share, owed to the fund (2310).
     pub fn pension_share(&self) -> Decimal {
-        self.pension.as_ref().map_or(Decimal::ZERO, |p| p.employee)
+        self.contributions().map(|c| c.2.employee).sum()
     }
 
     /// What pay is reduced by for the pension: the share, less what is carried forward, or with what is given back.
@@ -967,13 +991,14 @@ impl Run {
     fn to_json(&self) -> Value {
         let (gross, deductions, net) = totals(&self.data.lines);
         let sum = |f: fn(&pension::Contribution) -> Decimal| {
-            round2(self.data.lines.iter().filter_map(|l| l.pension.as_ref()).map(f).sum())
+            round2(self.data.lines.iter().flat_map(|l| l.contributions().map(|c| f(c.2))).sum())
         };
         json!({
             "id": self.id, "month": month_key(self.month), "status": self.status, "kind": self.kind,
             "updated_at": rfc3339(self.updated_at),
             "lines": self.data.lines.iter().map(|l| {
                 let mut o = serde_json::to_value(l).expect("serialises");
+                o.as_object_mut().expect("line").remove("service");
                 o["days"] = json!(l.days());
                 o["fixed_paid"] = json!(l.fixed_paid());
                 o["gross"] = json!(l.gross());
@@ -1505,8 +1530,8 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
     j["bank_file"] = bank::for_run(st, ctx, run).await?;
     if run.kind == "regular" && run.status != "draft" {
         let (runs, employees) = (load_runs(st, ctx).await?, load_employees(st, ctx).await?);
-        let row = |(e, wage): (&Employee, Decimal)| json!({ "employee_id": e.id, "name": e.data.name, "amount": wage });
-        j["left_unpaid"] = left_unpaid(run, &runs, &employees).into_iter().map(row).collect();
+        let row = |(e, l): (&Employee, RunLine)| json!({ "employee_id": e.id, "name": e.data.name, "amount": l.fixed_paid() });
+        j["left_unpaid"] = left_unpaid(run, &runs, &employees, &Default::default()).into_iter().map(row).collect();
     }
     if run.status == "approved" {
         let employees = load_employees(st, ctx).await?;
@@ -1548,9 +1573,11 @@ async fn run_json(st: &AppState, ctx: &CompanyCtx, run: &Run) -> AppResult<Value
         if !imported(run) {
             let row = |(e, a): (&Employee, Arrears)| json!({ "employee_id": e.id, "name": e.data.name, "month": a.month, "amount": a.amount });
             let on = |id: Uuid, a: &Arrears| {
-                run.data.lines.iter().find(|l| l.employee_id == id).is_some_and(|l| !l.arrears.contains(a))
+                let line = run.data.lines.iter().find(|l| l.employee_id == id);
+                line.is_some_and(|l| l.arrears.iter().all(|x| x.month != a.month))
             };
-            let owed = arrears(run.month, &runs, &employees).into_iter().filter(|(e, a)| on(e.id, a));
+            let owed = arrears(run.month, &runs, &employees, &Default::default()).into_iter();
+            let owed = owed.filter(|(e, a)| on(e.id, a));
             j["arrears"] = owed.map(row).collect();
             runs.retain(|r| r.id != run.id);
             outdated.extend(draft::instalments(run, &runs, &loans).into_iter().map(
@@ -1942,10 +1969,15 @@ fn salary_period(e: &Employee, runs: &[Run], start: Date, end: Date) -> Option<(
     (from <= to && (earlier || i64::from(unpaid) <= (to - from).whole_days())).then_some((from, to, unpaid))
 }
 
-/// Who worked in the month of the approved regular run `run` and was registered only after its approval, each with the wage
-/// of their days: no run pays it, unless an approved later one does as `RunLine::arrears`. A register pays whom the other
-/// payroll system paid.
-fn left_unpaid<'a>(run: &Run, runs: &[Run], employees: &'a [Employee]) -> Vec<(&'a Employee, Decimal)> {
+/// Who worked in the month of the approved regular run `run` and was registered only after its approval, each with the line
+/// it would have had: no run pays it, unless an approved later one does as `RunLine::arrears`. A register pays whom the
+/// other payroll system paid.
+fn left_unpaid<'a>(
+    run: &Run,
+    runs: &[Run],
+    employees: &'a [Employee],
+    terms: &provisions::Terms,
+) -> Vec<(&'a Employee, RunLine)> {
     let Some(approved) = run.approved().filter(|_| run.kind == "regular" && run.status != "draft" && !imported(run))
     else {
         return Vec::new();
@@ -1953,28 +1985,39 @@ fn left_unpaid<'a>(run: &Run, runs: &[Run], employees: &'a [Employee]) -> Vec<(&
     let (start, end) = month_bounds(run.month);
     // The id tells when the record was made (UUID version 7).
     let late = |e: &Employee| {
-        let made = e.id.get_timestamp().and_then(|t| i64::try_from(t.to_unix().0).ok());
-        made.is_some_and(|at| at > approved.unix_timestamp())
+        let made = e.id.get_timestamp().and_then(|t| {
+            let (seconds, nanos) = t.to_unix();
+            OffsetDateTime::from_unix_timestamp_nanos(i128::from(seconds) * 1_000_000_000 + i128::from(nanos)).ok()
+        });
+        made.is_some_and(|at| at > approved)
     };
-    let wage = |e: &Employee| {
+    let line = |e: &Employee| {
         let (from, to, unpaid) = salary_period(e, runs, start, end)?;
-        Some(RunLine { leave_days: unpaid, ..new_line(e, from, to, &Default::default()) }.fixed_paid())
+        Some(RunLine { leave_days: unpaid, ..new_line(e, from, to, terms) })
     };
     (employees.iter())
         .filter(|e| !e.data.off_payroll && late(e) && e.data.validate().is_ok())
         .filter(|e| run.data.lines.iter().all(|l| l.employee_id != e.id))
-        .filter_map(|e| Some((e, wage(e).filter(|w| *w > Decimal::ZERO)?)))
+        .filter_map(|e| Some((e, line(e).filter(|l| l.fixed_paid() > Decimal::ZERO)?)))
         .collect()
 }
 
 /// The wages of the year's earlier months a run of `month` can pay `employees` as arrears (`left_unpaid`).
-fn arrears<'a>(month: Date, runs: &[Run], employees: &'a [Employee]) -> Vec<(&'a Employee, Arrears)> {
+fn arrears<'a>(
+    month: Date,
+    runs: &[Run],
+    employees: &'a [Employee],
+    terms: &provisions::Terms,
+) -> Vec<(&'a Employee, Arrears)> {
     let earlier = runs.iter().filter(|r| r.month < month && (month - r.month).whole_days() <= 366);
     let mut out: Vec<_> = earlier
         .flat_map(|r| {
             let of = month_key(r.month);
-            let owed = left_unpaid(r, runs, employees).into_iter();
-            owed.map(move |(e, amount)| (e, Arrears { month: of.clone(), amount }))
+            left_unpaid(r, runs, employees, terms).into_iter().map(move |(e, l)| {
+                let (month, amount) = (of.clone(), l.fixed_paid());
+                let RunLine { start, end, pension, scheme, .. } = l;
+                (e, Arrears { month, start, end, amount, pension, scheme })
+            })
         })
         .collect();
     out.sort_by(|a, b| a.1.month.cmp(&b.1.month));
@@ -2277,9 +2320,9 @@ async fn approve_run(
     let outside = Box::pin(provisions_outside(st, ctx, &Roles::of(&custom))).await?;
     provisions::take_over(&mut run, &runs, &employees, &outside);
     let any = |f: &dyn Fn(&RunLine) -> bool| run.data.lines.iter().any(f);
-    let pension = any(&|l| l.pension.is_some());
+    let pension = any(&|l| l.contributions().next().is_some());
     let recovered = any(&|l| !l.recovered().is_zero() || !l.pension_carried.is_zero());
-    let scheme = any(&|l| l.scheme.is_some());
+    let scheme = any(&|l| l.savings_owed().next().is_some());
     // A settlement pays the leave and ticket provisions of an employee an earlier approval measured.
     let measured = |f: fn(&provisions::Provision) -> bool| {
         run.data.settlement.as_ref().is_some_and(|s| {
@@ -2823,8 +2866,8 @@ fn run_postings(
                 // approval measured, else they are costs as before provisions.
                 let gratuity_held = held.gratuity(s.employee_id);
                 let (leave, ticket) = held.settle(s);
-                let pay =
-                    s.notice_pay + s.salary + s.overtime + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
+                let wages = s.notice_pay + s.salary + s.overtime + sum(&RunLine::arrears_paid);
+                let pay = wages + if leave.is_none() { s.leave_pay } else { Decimal::ZERO };
                 let ticket_cost = if ticket.is_some() { roles.ticket_cost.as_str() } else { acct::TRAVEL };
                 lines.extend([
                     PostLine::debit(acct::GRATUITY_PROVISION, gratuity_held + gratuity_taken),
@@ -2863,7 +2906,7 @@ fn run_postings(
             PostLine::credit(acct::ACCRUED_EXPENSES, fines),
         ]);
         out.push((accrual, posting(date, memo, lines)));
-        let employer = sum(&|l| l.pension.as_ref().map_or(Decimal::ZERO, |p| p.employer));
+        let employer = sum(&|l| l.contributions().map(|c| c.2.employer).sum());
         if !employer.is_zero() {
             out.push((
                 accrual,
@@ -2876,7 +2919,7 @@ fn run_postings(
         }
         // Savings-scheme contributions replace the gratuity provision (DIFC Employment Law Art. 66; Cabinet Resolution
         // No. 96 of 2023): a cost of the month, owed to the scheme until paid.
-        let scheme = sum(&|l| l.scheme.as_ref().map_or(Decimal::ZERO, |c| c.amount));
+        let scheme = sum(&|l| l.savings_owed().map(|c| c.2.amount).sum());
         if !scheme.is_zero() {
             out.push((
                 accrual,
@@ -3399,14 +3442,14 @@ async fn update_run(
         line.variable = input.variable;
         if let Some(months) = &input.arrears {
             let mine = employees.iter().find(|x| x.id == line.employee_id).map_or(&[][..], std::slice::from_ref);
-            line.arrears = arrears(month, &runs, mine).into_iter().map(|x| x.1).collect();
+            line.arrears = arrears(month, &runs, mine, &terms).into_iter().map(|x| x.1).collect();
             line.arrears.retain(|a| months.contains(&a.month));
             if line.arrears.len() != months.len() {
                 e.add(f("arrears"), "invalid");
             }
         }
         // Typed below them, the arrears are not in it: their month still waits.
-        if line.variable < line.arrears.iter().map(|a| a.amount).sum() {
+        if line.variable < line.arrears_paid() {
             line.arrears.clear();
         }
         let items = match &input.deduction_items {
@@ -3839,9 +3882,9 @@ async fn get_pension(
     let run = load_run(&st, &ctx, id).await?;
     let employees = load_employees(&st, &ctx).await?;
     let paid = run.salary_lines();
-    let mut lines: Vec<(&RunLine, &pension::Contribution)> =
-        paid.iter().filter_map(|l| Some((l, l.pension.as_ref()?))).collect();
-    lines.sort_by(|a, b| (&a.1.scheme, &a.0.name).cmp(&(&b.1.scheme, &b.0.name)));
+    let mut lines: Vec<(&RunLine, &str, &str, &pension::Contribution)> =
+        paid.iter().flat_map(|l| l.contributions().map(move |(start, end, c)| (l, start, end, c))).collect();
+    lines.sort_by(|a, b| (&a.3.scheme, &a.0.name, a.1).cmp(&(&b.3.scheme, &b.0.name, b.1)));
     let number = |l: &RunLine| {
         employees.iter().find(|e| e.id == l.employee_id).and_then(|e| e.data.pension.as_ref()?.number.clone())
     };
@@ -3858,14 +3901,14 @@ async fn get_pension(
         "government_share",
         "payable",
     ];
-    let rows = lines.iter().map(|(l, c)| {
+    let rows = lines.iter().map(|(l, start, end, c)| {
         vec![
             json!(c.scheme),
             json!(l.name),
             json!(number(l)),
             json!(l.person_id),
-            json!(l.start),
-            json!(l.end),
+            json!(start),
+            json!(end),
             json!(c.salary),
             json!(c.employee),
             json!(c.employer),
@@ -3890,13 +3933,14 @@ async fn get_scheme(
     let header =
         ["scheme", "employee", "labour_card", "period_start", "period_end", "rate_percent", "basic", "contribution"];
     let lines = run.salary_lines();
-    let rows = lines.iter().filter_map(|l| Some((l, l.scheme.as_ref()?))).map(|(l, c)| {
+    let owed = lines.iter().flat_map(|l| l.savings_owed().map(move |(start, end, c)| (l, start, end, c)));
+    let rows = owed.map(|(l, start, end, c)| {
         vec![
             json!(c.scheme),
             json!(l.name),
             json!(l.person_id),
-            json!(l.start),
-            json!(l.end),
+            json!(start),
+            json!(end),
             json!(c.rate),
             json!(c.salary),
             json!(c.amount),

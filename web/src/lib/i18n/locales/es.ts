@@ -9054,6 +9054,7 @@ export const es: Record<string, string> = {
   "stl.leave_pay": "Vacaciones anuales no disfrutadas, {days} días",
   "stl.notice_pay": "Indemnización por falta de preaviso, {days} días",
   "stl.salary": "Salario, {days} días",
+  "stl.arrears": "Salario de {month}, no pagado por ninguna nómina",
   "stl.due_line": "Plazo de vencimiento: {date} (art. 53 de la Ley de Trabajo).",
   "stl.statement": "Documento de liquidación final (PDF)",
   "stl.certificate": "Certificado de experiencia",

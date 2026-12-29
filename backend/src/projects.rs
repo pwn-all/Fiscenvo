@@ -1177,6 +1177,24 @@ fn percent(part: Decimal, whole: Option<Decimal>) -> Option<Decimal> {
     whole.filter(|w| !w.is_zero()).map(|w| (part * Decimal::ONE_HUNDRED / w).round_dp(1))
 }
 
+/// The minutes of `entries` that have a rate by task, member (where members have their own rates) and rate, in the order
+/// first met: an invoice bills each group on one line, rounded once.
+fn as_billed<'a>(
+    p: &ProjectData,
+    entries: impl Iterator<Item = &'a Entry>,
+) -> Vec<((Option<String>, Option<Uuid>, Decimal), u32)> {
+    let mut groups: Vec<((Option<String>, Option<Uuid>, Decimal), u32)> = Vec::new();
+    for e in entries {
+        let Some(rate) = e.data.rate else { continue };
+        let key = (e.data.task.clone(), e.user_id.filter(|_| p.billing == "member_rate"), rate);
+        match groups.iter_mut().find(|(k, _)| *k == key) {
+            Some((_, minutes)) => *minutes += e.data.minutes,
+            None => groups.push((key, e.data.minutes)),
+        }
+    }
+    groups
+}
+
 /// `fx`: AED per unit of the project currency (1 for AED), from the company's exchange-rate provider. `stock_cost`: see
 /// `Figures`.
 pub fn figures(
@@ -1203,7 +1221,9 @@ pub fn figures(
         hours: all_hours,
         billable_hours: minutes(&|e| e.data.billable),
         unbilled_hours: minutes(&Entry::unbilled),
-        unbilled_time: entries.iter().filter(|e| e.unbilled()).map(|e| e.data.value()).sum(),
+        unbilled_time: (as_billed(p, entries.iter().copied().filter(|e| e.unbilled())).iter())
+            .map(|((_, _, rate), minutes)| amount(*minutes, *rate))
+            .sum(),
         unbilled_expenses: costs.iter().filter(|c| !c.billed).map(|c| c.aed).sum(),
         revenue,
         draft: billed.iter().filter(|b| !b.issued).map(|b| b.aed).sum(),
@@ -1459,23 +1479,12 @@ async fn project_rates(st: &AppState, ctx: &CompanyCtx, projects: &[&Project]) -
 /// Invoice lines for unbilled time: one line per task and rate (and member, on member-rate
 /// projects), in the order the work was first done. Use hours when exact.
 pub fn time_lines(p: &Project, entries: &[&Entry], names: &HashMap<Uuid, String>) -> AppResult<Vec<Line>> {
-    let by_member = p.data.billing == "member_rate";
-    let mut sorted: Vec<&&Entry> = entries.iter().collect();
-    sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
-    type Key = (Option<String>, Option<Uuid>, Decimal); // task, member, rate
-    let mut groups: Vec<(Key, u32)> = Vec::new();
-    for e in sorted {
-        let key = (
-            e.data.task.clone(),
-            e.user_id.filter(|_| by_member),
-            e.data.rate.ok_or_else(|| AppError::field("entry_ids", "missing_rate"))?,
-        );
-        match groups.iter_mut().find(|(k, _)| *k == key) {
-            Some((_, minutes)) => *minutes += e.data.minutes,
-            None => groups.push((key, e.data.minutes)),
-        }
+    if entries.iter().any(|e| e.data.rate.is_none()) {
+        return Err(AppError::field("entry_ids", "missing_rate"));
     }
-    Ok(groups
+    let mut sorted: Vec<&Entry> = entries.to_vec();
+    sorted.sort_by(|a, b| a.data.date.cmp(&b.data.date).then(a.id.cmp(&b.id)));
+    Ok(as_billed(&p.data, sorted.into_iter())
         .into_iter()
         .map(|((task, member, rate), minutes)| {
             let mut description = p.data.name.clone();

@@ -8446,6 +8446,7 @@ export const zh: Record<string, string> = {
   "stl.leave_pay": "未使用的年假，{days}天",
   "stl.notice_pay": "代通知金，{days}天",
   "stl.salary": "工资，{days}天",
+  "stl.arrears": "{month} 未由任何工资批次发放的工资",
   "stl.due_line": "截止日期为{date}（《劳动法》第53条）。",
   "stl.statement": "最终结算单（PDF）",
   "stl.certificate": "经验证明",

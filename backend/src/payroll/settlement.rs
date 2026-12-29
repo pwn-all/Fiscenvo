@@ -525,7 +525,9 @@ async fn draft(
     line.pension = s.pension(e, &terms, runs, applied.insured_days);
     line.scheme = s.scheme(e, run);
     line.paid_fixed = Some(s.salary);
-    line.variable = s.benefits() + s.overtime;
+    // The wages of months whose run was approved before the leaver was registered are owed with everything else (Art. 53).
+    line.arrears = super::arrears(first, runs, std::slice::from_ref(e), &terms).into_iter().map(|x| x.1).collect();
+    line.variable = s.benefits() + s.overtime + line.arrears_paid();
     // The amounts entered come off in full; the rest is worked out here and comes off as far as the benefits and, within
     // Art. 25's limits, the wages go: more owed than that never stops the settlement (Arts. 51(7), 53), it stays a debt
     // (`unrecovered`).
@@ -932,8 +934,9 @@ async fn statement(
         (String::new(), String::new()),
     ];
     rows.extend(entitlements(s));
-    if let Some(p) = &l.pension {
-        let taken = p.employee - l.pension_carried.max(Decimal::ZERO);
+    rows.extend(super::payslip::earlier_wages(l));
+    if l.contributions().next().is_some() {
+        let taken = l.pension_share() - l.pension_carried.max(Decimal::ZERO);
         // Below 0: given back (`Settlement::pension`).
         let sign = if taken < Decimal::ZERO { "+" } else { "-" };
         rows.push((bi("Pension contribution", "مساهمات التقاعد"), format!("{sign} {}", aed(taken.abs()))));

@@ -147,7 +147,7 @@ fn differs(run: &Run, runs: &[Run], e: &Employee, now: &[RunLine], terms: &provi
         return Some("coverage");
     }
     if !l.arrears.is_empty() {
-        let owed = arrears(run.month, runs, std::slice::from_ref(e));
+        let owed = arrears(run.month, runs, std::slice::from_ref(e), terms);
         if l.arrears.iter().any(|a| owed.iter().all(|x| x.1 != *a)) {
             return Some("arrears");
         }
@@ -217,9 +217,8 @@ fn keep_typed(l: &mut RunLine, was: &RunLine, owed: &[(&Employee, Arrears)]) {
     was.itemise();
     was.take_attendance();
     let still = |a: &Arrears| owed.iter().any(|(e, x)| e.id == was.employee_id && x == a);
-    let (kept, paid): (Vec<Arrears>, Vec<_>) = was.arrears.iter().cloned().partition(still);
-    l.variable = was.variable - paid.iter().map(|a| a.amount).sum::<Decimal>();
-    l.arrears = kept;
+    l.arrears = was.arrears.iter().filter(|a| still(a)).cloned().collect();
+    l.variable = was.variable - was.arrears_paid() + l.arrears_paid();
     let (left, due): (Vec<_>, Vec<_>) = std::mem::take(&mut l.deduction_items).into_iter().partition(left_half_pay);
     (l.deduction_items, l.offered) = typed_deductions(due, &was);
     l.deduction_items.extend(left);
@@ -279,7 +278,7 @@ pub(super) async fn redraft(
     let (lines, employees, terms) = lines(&st, &ctx, &runs, run.month).await?;
     let old = std::mem::replace(&mut run.data.lines, lines);
     let before = |id: Uuid| old.iter().find(|l| l.employee_id == id);
-    let owed = arrears(run.month, &runs, &employees);
+    let owed = arrears(run.month, &runs, &employees, &terms);
     for l in &mut run.data.lines {
         if let Some(was) = before(l.employee_id) {
             keep_typed(l, was, &owed);
@@ -389,7 +388,8 @@ mod tests {
         let hundred = Decimal::ONE_HUNDRED;
         was.deduction_items = vec![Deduction { kind: "other".into(), amount: hundred, ..Default::default() }];
         (was.variable, was.leave_days, was.air_ticket) = (Decimal::from(1_000), 2, hundred);
-        let wage = |month: &str, amount: i64| Arrears { month: month.into(), amount: amount.into() };
+        let wage =
+            |month: &str, amount: i64| Arrears { month: month.into(), amount: amount.into(), ..Default::default() };
         was.arrears = vec![wage("2026-09", 200), wage("2026-10", 300)];
         was.leave_encashment =
             Some(provisions::Encashment { days: Decimal::TWO, amount: settlement::days_of(was.fixed, Decimal::TWO) });

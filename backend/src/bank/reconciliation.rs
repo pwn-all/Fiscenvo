@@ -205,11 +205,22 @@ async fn compute(
         id: p.source_id,
     };
     let openers = openers(&a, &entries, start);
+    // An entry only a line after `date` stands for: the bank had not seen it yet, also when it is older than the first line.
+    let mut left: Vec<(Uuid, Date, Decimal)> = lines
+        .iter()
+        .filter(|t| t.date > date)
+        .flat_map(|t| t.left_on_their_day().map(|(id, day, aed, _)| (id, day, aed)))
+        .collect();
+    let mut told_later = |p: &ledger::Posting, amount: Decimal| {
+        let same = |x: &(Uuid, Date, Decimal)| (Some(x.0), x.1, x.2) == (p.source_id, p.date, amount);
+        clearing(p).is_some_and(|line| !stands.contains_key(&line))
+            || left.iter().position(same).map(|i| left.swap_remove(i)).is_some()
+    };
     // What the books began with, and the last journal that brought it in: the opening day's, one of the days after, or of
     // the day before (books closed on 31 December, a bank account from 1 January).
     let (mut outstanding, mut began, mut opener) = (Vec::new(), Decimal::ZERO, None);
     for (((p, amount), linked), opens) in entries.into_iter().zip(linked).zip(openers) {
-        let before = start.is_some_and(|s| p.date < s);
+        let before = start.is_some_and(|s| p.date < s) && !told_later(p, amount);
         if before || opens {
             began += amount;
             opener = if opens { Some(p) } else { opener };

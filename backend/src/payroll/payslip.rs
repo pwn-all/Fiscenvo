@@ -38,6 +38,11 @@ fn deduction_label(kind: &str) -> String {
     }
 }
 
+/// The wages of earlier months line `l` pays, a row each.
+pub(super) fn earlier_wages(l: &RunLine) -> impl Iterator<Item = (String, String)> {
+    l.arrears.iter().map(|a| (bi(&format!("Wages of {}", a.month), &format!("أجور {}", a.month)), aed(a.amount)))
+}
+
 /// The payslip of line `l` of `run`: the period, every earning and deduction, net pay, how and when it is paid, and
 /// the leave balance its approval counted. Earnings add up to the line's gross pay and deductions to its deductions.
 /// `e`: the employee as now, for what the line does not keep.
@@ -108,10 +113,7 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
                     aed(overtime),
                 ));
             }
-            for a in &l.arrears {
-                r.push((bi(&format!("Wages of {}", a.month), &format!("أجور {}", a.month)), aed(a.amount)));
-            }
-            let other = l.variable - overtime - l.arrears.iter().map(|a| a.amount).sum::<Decimal>();
+            let other = l.variable - overtime - l.arrears_paid();
             if !other.is_zero() {
                 r.push((bi("Other variable pay", "الأجور المتغيرة الأخرى"), aed(other)));
             }
@@ -127,6 +129,7 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
             }
         }
     }
+    r.extend(earlier_wages(l));
     r.push((bi("Gross pay", "الراتب الإجمالي"), aed(l.gross())));
     r.push(gap());
     let mut counted = Decimal::ZERO;
@@ -137,8 +140,8 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
         r.push((label, less(d.amount)));
         counted += d.amount;
     }
-    if let Some(p) = &l.pension {
-        let taken = p.employee - l.pension_carried.max(Decimal::ZERO);
+    if let Some((_, _, p)) = l.contributions().next() {
+        let taken = l.pension_share() - l.pension_carried.max(Decimal::ZERO);
         r.push((format!("{} ({})", bi("Pension contribution", "مساهمات التقاعد"), p.scheme), less(taken)));
         counted += taken;
     }
@@ -343,7 +346,7 @@ mod tests {
             basic: e.basic,
             fixed: e.fixed(),
             variable: d("900"),
-            arrears: vec![Arrears { month: "2026-10".into(), amount: d("200") }],
+            arrears: vec![Arrears { month: "2026-10".into(), amount: d("200"), ..Default::default() }],
             leave_days: 1,
             start: "2026-11-01".into(),
             end: "2026-11-30".into(),

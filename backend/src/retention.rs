@@ -478,7 +478,7 @@ async fn event_saved(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, stale: Opt
 }
 
 /// The amount asked (default: all still held), more than nothing and at most what is held, and the event's date: valid,
-/// not before the invoice's entry, in an open period (`409 period_locked`).
+/// not before the invoice's entry, in open books (`409 period_locked`).
 async fn checked(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -505,7 +505,7 @@ async fn checked(
     e.opt_text("reason", &req.reason, 500);
     e.finish()?;
     let date = date.expect("validated");
-    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
+    crate::filings::ensure_books_open(&st.db, ctx.id, [date]).await?;
     Ok((amount, date))
 }
 
@@ -624,6 +624,7 @@ async fn write_off(
     let mut tx = ctx.begin(&st.db).await?;
     let (mut s, held, docs) = load(&mut tx, &ctx, id).await?;
     let (amount, date) = checked(&st, &ctx, &s, &held, &req).await?;
+    crate::filings::ensure_unlocked(&st.db, ctx.id, date).await?;
     let custom = crate::ledger::settings(&st, &ctx).await?.accounts;
     let account = crate::ledger::role_code_for(&custom, crate::ledger::acct::BAD_DEBTS)?;
     let eid = Uuid::now_v7();
@@ -645,7 +646,8 @@ async fn write_off(
     Ok(Json(with_state(s.to_json(None), &s, &docs)))
 }
 
-/// Takes a release or write-off back (entered by mistake), in an open period; on release what is billed stays billed.
+/// Takes a release or write-off back (entered by mistake), in an open period; on release what is billed stays billed. A
+/// release moves no VAT by itself: a filed return leaves it alone, closed books do not.
 async fn cancel(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -655,7 +657,11 @@ async fn cancel(
     let mut tx = ctx.begin(&st.db).await?;
     let mut s = invoices::load_in(&mut tx, &ctx, id).await?;
     let e = s.doc.retention_events.iter().find(|e| e.id == event).ok_or_else(AppError::not_found)?;
-    crate::filings::ensure_unlocked(&st.db, ctx.id, v::parse_date(&e.date).unwrap_or(Date::MIN)).await?;
+    let day = v::parse_date(&e.date).unwrap_or(Date::MIN);
+    crate::filings::ensure_books_open(&st.db, ctx.id, [day]).await?;
+    if e.kind != "release" {
+        crate::filings::ensure_unlocked(&st.db, ctx.id, day).await?;
+    }
     // What a release made due may be paid already: it stays due rather than leave more paid than owed.
     if e.kind == "release" && s.doc.totals_on(Date::MAX).due < e.amount {
         return Err(AppError::conflict("retention_paid", "Payments already settle what this release made due"));

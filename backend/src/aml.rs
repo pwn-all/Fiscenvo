@@ -185,6 +185,33 @@ pub async fn walk_in_cash_limit(st: &AppState, ctx: &CompanyCtx) -> AppResult<Op
     Ok((on && counts(&s.profile, false, false, "cash")).then(threshold))
 }
 
+fn needs_identification() -> AppError {
+    AppError::conflict(
+        "cdd_required",
+        "AED 55,000 or more, in one payment or in several that are linked, needs the customer's identification before it can \
+         be saved",
+    )
+}
+
+/// [`after_save`] of money `before_save` let through: with what was recorded meanwhile, or comes with it from one bank
+/// line, it can reach the threshold after all, and an unidentified customer's is refused then.
+pub(crate) async fn after_checked(tx: &mut sqlx::PgConnection, ctx: &CompanyCtx, ev: &Event) -> AppResult<()> {
+    after_save(&mut *tx, ctx, ev).await?;
+    if customer(&mut *tx, ctx, ev.contact_id).await?.is_none_or(|p| p.cdd) {
+        return Ok(());
+    }
+    let in_case: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM aml_events WHERE company_id = $1 AND source_kind = $2 AND source_id = $3 \
+         AND case_id IS NOT NULL)",
+    )
+    .bind(ctx.id)
+    .bind(&ev.source_kind)
+    .bind(ev.source_id)
+    .fetch_one(tx)
+    .await?;
+    if in_case { Err(needs_identification()) } else { Ok(()) }
+}
+
 /// Refuses a sale's movement that reaches the threshold, alone or with the customer's linked ones, when the customer has no
 /// due-diligence record, or when no customer is named (the walk-in customer, whose movements are linked to nothing).
 /// Under the threshold, a purchase, and anything the profile ignores, is saved.
@@ -208,11 +235,7 @@ pub async fn before_save(st: &AppState, ctx: &CompanyCtx, ev: &Event) -> AppResu
     moves.retain(|m| m.0 != ev.source_id);
     let moves: Vec<_> = moves.into_iter().map(|m| (m.1, m.2)).chain([(ev.on, ev.amount)]).collect();
     if reached(&moves, ev.on, s.window()).is_some() {
-        return Err(AppError::conflict(
-            "cdd_required",
-            "AED 55,000 or more, in one payment or in several that are linked, needs the customer's identification before \
-             it can be saved",
-        ));
+        return Err(needs_identification());
     }
     Ok(())
 }
@@ -847,6 +870,16 @@ struct Movement {
     amount_aed: Decimal,
 }
 
+impl Movement {
+    /// Its `amount` in its document's `currency` at `rate`. A document changed since the case was opened no longer says it:
+    /// then the dirhams recorded stand.
+    fn worth(&mut self, currency: &str, amount: Decimal, rate: Decimal) {
+        if crate::calc::round2(amount * rate) == self.amount_aed {
+            (self.currency, self.amount) = (currency.into(), amount);
+        }
+    }
+}
+
 /// The movements of case `id`, each once, with the documents they are recorded on.
 async fn movements(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<Movement>> {
     let rows = sqlx::query(
@@ -897,7 +930,8 @@ async fn movements(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<M
                 m.direction = "paid";
             }
             if let Some(p) = paid {
-                (m.voucher, m.currency, m.amount) = (p.voucher.clone(), s.doc.input.currency.clone(), p.amount);
+                m.voucher.clone_from(&p.voucher);
+                m.worth(&s.doc.input.currency, p.amount, p.rate.unwrap_or_else(|| s.doc.fx()));
             }
         };
         found("pos", s.id, None);
@@ -905,7 +939,7 @@ async fn movements(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<M
     }
     for e in crate::expenses::load_range(st, ctx, None, None).await? {
         let d = &e.data;
-        let mut found = |kind: &str, source: Uuid, voucher: Option<&String>, amount: Decimal| {
+        let mut found = |kind: &str, source: Uuid, voucher: Option<&String>, amount: Decimal, rate: Decimal| {
             let Some(&i) = at.get(&(kind.to_owned(), source)) else { return };
             let m: &mut Movement = &mut out[i];
             (m.document, m.document_id) = (d.document_number.clone(), Some(e.id));
@@ -913,10 +947,13 @@ async fn movements(st: &AppState, ctx: &CompanyCtx, id: Uuid) -> AppResult<Vec<M
             if d.credit_note {
                 m.direction = "received";
             }
-            (m.voucher, m.currency, m.amount) = (voucher.cloned(), d.currency.clone(), amount);
+            m.voucher = voucher.cloned();
+            m.worth(&d.currency, amount, rate);
         };
-        found("expense", e.id, d.voucher.as_ref(), d.gross());
-        d.paid().iter().for_each(|p| found("expense_payment", p.id, p.voucher.as_ref(), p.amount));
+        found("expense", e.id, d.voucher.as_ref(), d.gross(), d.fx());
+        for p in d.paid() {
+            found("expense_payment", p.id, p.voucher.as_ref(), p.amount, p.rate.unwrap_or_else(|| d.fx()));
+        }
     }
     for m in out.iter_mut().filter(|m| m.source_kind.starts_with("deal")) {
         (m.document, m.document_id) = (crate::crm::deal_name(st, ctx, m.source_id).await?, Some(m.source_id));

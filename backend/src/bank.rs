@@ -250,6 +250,12 @@ fn is_income(code: &str, custom: &[ledger::CustomAccount]) -> bool {
     ledger::chart_of(custom).iter().any(|a| a.code == code && a.kind == ledger::AccountType::Income)
 }
 
+/// Whether `code` holds input VAT, recovered (1300) or suspended (the company's code of 1310): purchases alone move it, or
+/// a line would claim VAT no return shows.
+fn holds_input_vat(code: &str, custom: &[ledger::CustomAccount]) -> bool {
+    code == acct::VAT_INPUT || ledger::role_code(custom, acct::VAT_SUSPENDED).as_deref() == Some(code)
+}
+
 /// Income booked straight from a bank line, in AED as its posting (money in positive), with its VAT treatment. A line
 /// split across several income accounts (B077) gives one for each, numbered by `part` (1 for the first).
 #[derive(Clone, Debug)]
@@ -1865,6 +1871,40 @@ pub(crate) async fn stripe_comparison(st: &AppState, ctx: &CompanyCtx, day: Opti
     ))
 }
 
+impl Tx {
+    /// The payments its match left on their own day (`Link::kept`): the document, that day and the amount with the line's
+    /// sign, in AED and in the document's currency.
+    fn left_on_their_day(&self) -> impl Iterator<Item = (Uuid, Date, Decimal, Decimal)> {
+        let sign = if self.data.amount < Decimal::ZERO { -Decimal::ONE } else { Decimal::ONE };
+        self.data.links.iter().filter(|l| l.kept).filter_map(move |l| {
+            let day = l.moved.as_ref().and_then(|m| v::parse_date(&m.date))?;
+            Some((l.id, day, sign * l.rate.map_or(l.amount, |r| round2(l.amount * r)), sign * l.amount))
+        })
+    }
+}
+
+/// What the books moved on the account up to `day` though one of its `lines` after it tells it, in AED and in the account's
+/// currency: payments their match left on their day, and a transfer that had left the other account (`PostLine::bank_line`).
+fn told_later(a: &AccountData, lines: &[&Tx], postings: &[Posting], day: Date) -> (Decimal, Decimal) {
+    let mut sent: HashMap<Uuid, Decimal> = HashMap::new();
+    for l in postings.iter().filter(|p| p.date <= day).flat_map(|p| &p.lines).filter(|l| l.account == a.ledger_code) {
+        if let Some(line) = l.bank_line {
+            *sent.entry(line).or_default() += l.debit - l.credit;
+        }
+    }
+    let aed = a.currency == AED;
+    let (mut in_aed, mut own) = (Decimal::ZERO, Decimal::ZERO);
+    for t in lines.iter().filter(|t| t.date > day) {
+        for (_, _, x, amount) in t.left_on_their_day().filter(|x| x.1 <= day) {
+            (in_aed, own) = (in_aed + x, own + if aed { x } else { amount });
+        }
+        if let Some(x) = sent.get(&t.id) {
+            (in_aed, own) = (in_aed + x, own + if aed { *x } else { t.data.amount });
+        }
+    }
+    (in_aed, own)
+}
+
 /// The day up to which what the account holds is read from the books (`balances_of`): `today` while nothing was imported,
 /// else the day before its first imported line, when that comes after the opening day and the statement does not say that
 /// it began with the opening balance. An entry by hand is no statement: it is in the books beside whatever else was
@@ -2030,15 +2070,16 @@ async fn balances_of(st: &AppState, ctx: &CompanyCtx, archived: bool) -> AppResu
             (Some(b), _) if a.cash() => b,
             (_, Some(day)) => {
                 let by_books = moved_in_books(entries, a, &foreign, day);
+                let (told, own) = told_later(a, &lines, entries, day);
                 // What else the books have on it (a journal, salaries) is in dirhams only: worth today's rate.
                 let before = native.map_or_else(
-                    || balance(a, &[], day) + by_books,
-                    |f| f.balance(day) + (by_books - f.moved(day)) / rate,
+                    || balance(a, &[], day) + by_books - told,
+                    |f| f.balance(day) - own + (by_books - f.moved(day)) / rate,
                 );
                 // From its first line on the statement tells, which knows best what the bank held then.
                 let since: Vec<&Tx> = lines.iter().filter(|t| t.date > day && t.date <= today).copied().collect();
                 let first = since.iter().filter(|t| !t.data.manual).map(|t| t.date).min();
-                let bank = first.filter(|_| !by_books.is_zero()).and_then(|first| began_with(&since, first));
+                let bank = first.filter(|_| by_books != told).and_then(|first| began_with(&since, first));
                 bank.unwrap_or(before) + since.iter().map(|t| t.data.amount).sum::<Decimal>()
             }
             _ => balance(a, &lines, today),
@@ -3680,6 +3721,7 @@ struct Book {
 
 /// A payment recorded on a document that a bank line may be: money in on an invoice or a supplier's credit note, money
 /// out on a bill or a credit note.
+#[derive(Clone)]
 struct Receipt {
     doc: Uuid,
     /// Recorded on a purchase.
@@ -3703,6 +3745,16 @@ impl Receipt {
     /// The document's number, or whose it is.
     fn label(&self) -> String {
         if self.number.is_empty() { self.customer.clone() } else { self.number.clone() }
+    }
+
+    /// It in its document's currency and, when that is another, what it was worth in AED: a line in dirhams shows that.
+    fn also_in_aed(self, rate: Decimal) -> impl Iterator<Item = Receipt> {
+        let aed = (self.currency != AED).then(|| Receipt {
+            currency: AED.into(),
+            amount: round2(self.amount * rate),
+            ..self.clone()
+        });
+        std::iter::once(self).chain(aed)
     }
 
     fn available(&self, date: Date, currency: &str) -> bool {
@@ -3812,7 +3864,7 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
                 .filter(|p| !reconciled.contains(s.id, p))
                 .filter_map(move |p| {
                     let account = ledger::payment_account(p).to_string();
-                    Some(Receipt {
+                    let receipt = Receipt {
                         doc: s.id,
                         bought: false,
                         customer_id: s.doc.input.customer_id,
@@ -3826,28 +3878,36 @@ async fn load_book(st: &AppState, ctx: &CompanyCtx) -> AppResult<Book> {
                         in_hand: ledger::in_hand(&account),
                         account,
                         reference: p.reference.clone(),
-                    })
+                    };
+                    Some(receipt.also_in_aed(p.rate.unwrap_or(s.doc.fx())))
                 })
+                .flatten()
         })
         .chain(all_expenses.iter().filter(|e| e.is_bill() && e.booked()).flat_map(|e| {
             let sign = if e.data.credit_note { Decimal::ONE } else { Decimal::NEGATIVE_ONE };
-            e.data.paid().iter().filter(|p| typed_on_bank(p)).filter_map(move |p| {
-                Some(Receipt {
-                    doc: e.id,
-                    bought: true,
-                    customer_id: None,
-                    cutover: e.imported,
-                    payment: p.id,
-                    number: e.data.document_number.clone().unwrap_or_default(),
-                    customer: e.data.supplier_name.clone(),
-                    amount: sign * p.amount,
-                    currency: e.data.currency.clone(),
-                    date: v::parse_date(&p.date)?,
-                    in_hand: false,
-                    account: p.ledger_account()?.to_string(),
-                    reference: p.reference.clone(),
+            e.data
+                .paid()
+                .iter()
+                .filter(|p| typed_on_bank(p))
+                .filter_map(move |p| {
+                    let receipt = Receipt {
+                        doc: e.id,
+                        bought: true,
+                        customer_id: None,
+                        cutover: e.imported,
+                        payment: p.id,
+                        number: e.data.document_number.clone().unwrap_or_default(),
+                        customer: e.data.supplier_name.clone(),
+                        amount: sign * p.amount,
+                        currency: e.data.currency.clone(),
+                        date: v::parse_date(&p.date)?,
+                        in_hand: false,
+                        account: p.ledger_account()?.to_string(),
+                        reference: p.reference.clone(),
+                    };
+                    Some(receipt.also_in_aed(p.rate.unwrap_or(e.data.fx())))
                 })
-            })
+                .flatten()
         }))
         .collect();
     let accounts: HashMap<Uuid, AccountData> = load_accounts(st, ctx).await?.into_iter().collect();
@@ -4712,10 +4772,16 @@ async fn receipt_link(
         other => other?,
     };
     let kind = if t.data.amount > Decimal::ZERO { "invoice" } else { "credit_note" };
-    if !doc.issued() || doc.kind != kind || doc.doc.input.currency != a.currency {
+    if !doc.issued() || doc.kind != kind {
         return Err(AppError::field("links", "payment_not_matchable"));
     }
     let p = doc.doc.payments.iter().find(|p| p.id == pid).cloned().ok_or_else(invalid)?;
+    let in_hand = ledger::in_hand(ledger::payment_account(&p));
+    // Received in dirhams for a document in another currency: the line is what the payment was worth.
+    let rate = (doc.doc.input.currency != a.currency).then(|| p.rate.unwrap_or_else(|| doc.doc.fx()));
+    if rate.is_some() && (a.currency != AED || in_hand) {
+        return Err(AppError::field("links", "payment_not_matchable"));
+    }
     // Opening settlements stay in the opening journal. A later receipt must remain in the ledger.
     if doc.imported.is_some_and(|cut| t.date <= cut || v::parse_date(&p.date).is_none_or(|d| d <= cut)) {
         return Err(AppError::field("links", "before_cutover"));
@@ -4729,7 +4795,6 @@ async fn receipt_link(
     if l.amount.is_some_and(|x| round2(x) != p.amount) {
         return Err(AppError::field("links", "allocations_must_equal_amount"));
     }
-    let in_hand = ledger::in_hand(ledger::payment_account(&p));
     if in_hand && kind == "credit_note" {
         return Err(AppError::field("links", "payment_not_matchable")); // a refund paid in cash never was on a bank
     }
@@ -4761,6 +4826,7 @@ async fn receipt_link(
         label: doc.number.clone().unwrap_or_default(),
         moved,
         kept,
+        rate,
         ..Default::default()
     })
 }
@@ -4986,12 +5052,10 @@ async fn match_locked(
     // account is a transfer).
     let custom = ledger::settings(st, ctx).await?.accounts;
     let chart = ledger_accounts(&load_accounts(st, ctx).await?, &custom);
-    let suspended = ledger::role_code(&custom, acct::VAT_SUSPENDED);
     let difference_ok = |code: &str| {
         chart.iter().any(|(c, _)| c == code)
-            && ![acct::RECEIVABLES, acct::PAYABLES, acct::VAT_INPUT, acct::VAT_OUTPUT, acct::MARKETPLACE]
-                .contains(&code)
-            && suspended.as_deref() != Some(code)
+            && ![acct::RECEIVABLES, acct::PAYABLES, acct::VAT_OUTPUT, acct::MARKETPLACE].contains(&code)
+            && !holds_input_vat(code, &custom)
             && !is_income(code, &custom)
             && !module_code(code, &custom)
     };
@@ -5069,7 +5133,7 @@ async fn match_locked(
         for l in &links {
             if l.kind == "payment" {
                 let link = receipt_link(st, ctx, t, a, l, &reconciled).await?;
-                remaining -= link.amount;
+                remaining -= link.of_line();
                 out.push(link);
                 continue;
             }
@@ -5507,7 +5571,7 @@ async fn reconcile_payment(
     if l.moved.is_some()
         && let Some(p) = doc.doc.payments.iter().find(|p| p.id == pid)
     {
-        crate::aml::after_save(tx, ctx, &invoices::payment_movement(&doc.doc, p)).await?;
+        crate::aml::after_checked(tx, ctx, &invoices::payment_movement(&doc.doc, p)).await?;
     }
     Ok(Some(doc))
 }
@@ -5775,6 +5839,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: Option<Cr
             links = unknown_runs(st, ctx).await?.remove(&t.id).unwrap_or_default();
             need_areas(ctx, links.iter().map(|l| l.kind.as_str()))?;
         }
+        let a = load_account(st, ctx, t.account_id).await?;
         let mut tx = ctx.begin(&st.db).await?;
         let touched = Box::pin(undo_links(st, &mut tx, ctx, t.id, &links)).await?;
         match &made {
@@ -5788,7 +5853,7 @@ async fn reset_tx(st: &AppState, ctx: &CompanyCtx, t: &mut Tx, remove: Option<Cr
         t.data = TxData {
             links: Vec::new(),
             account: None,
-            ignored: false,
+            ignored: a.opened_after(t.date),
             by: None,
             rule_id: None,
             note: None,
@@ -6246,8 +6311,7 @@ async fn categorise_tx(
         x.note = x.note.take().map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         if own.is_some_and(|a| a.ledger_code == x.account) || !chart.iter().any(|(c, _)| *c == x.account) {
             e.add(field(i, "account"), "invalid");
-        } else if x.account == acct::VAT_INPUT {
-            // Input VAT is recovered through purchases only: a line on 1300 would claim VAT no return shows.
+        } else if holds_input_vat(&x.account, &custom) {
             e.add(field(i, "account"), "vat_account");
         } else if !single && (module_code(&x.account, &custom) || x.account == acct::MARKETPLACE) {
             e.add(field(i, "account"), "transfer"); // transfers and payouts are a whole line (`build_postings`)
@@ -6434,7 +6498,7 @@ async fn ignore(
     // An ignored line is a reconciling item of a signed-off statement (B078).
     reconciliation::ensure_open(&st, &ctx, t.account_id, t.date).await?;
     let from = t.data.status();
-    t.data.ignored = req.ignored;
+    t.data.ignored = req.ignored || load_account(&st, &ctx, t.account_id).await?.opened_after(t.date);
     let mut tx = ctx.begin(&st.db).await?;
     if !req.ignored {
         to_booked_day(&mut tx, &st, &ctx, &mut t).await?;
@@ -7377,7 +7441,7 @@ pub(crate) fn rule_errors(
         vat.as_deref().is_none_or(|v| income(code) && INCOME_TREATMENTS.contains(&v))
     };
     if let Some(code) = &r.account {
-        if !chart.iter().any(|(c, _)| c == code) || code == acct::VAT_INPUT {
+        if !chart.iter().any(|(c, _)| c == code) || holds_input_vat(code, custom) {
             e.add("account", "invalid");
         }
         if !vat_ok(code, &r.vat) {
@@ -7396,7 +7460,8 @@ pub(crate) fn rule_errors(
         for (i, x) in r.splits.iter_mut().enumerate() {
             if !chart.iter().any(|(c, _)| *c == x.account)
                 || module_code(&x.account, custom)
-                || [acct::VAT_INPUT, acct::MARKETPLACE].contains(&x.account.as_str())
+                || holds_input_vat(&x.account, custom)
+                || x.account == acct::MARKETPLACE
             {
                 e.add(format!("splits.{i}.account"), "invalid");
             }

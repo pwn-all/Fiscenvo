@@ -101,7 +101,7 @@ export type RunLine = {
 	pay_parts?: Pay[];
 	variable: string;
 	/** Of `variable`: wages of earlier months whose run was approved before the employee was registered. */
-	arrears?: { month: string; amount: string }[];
+	arrears?: { month: string; amount: string; pension?: { employee: string } }[];
 	deductions: string;
 	leave_days: number;
 	start: string;
@@ -132,11 +132,17 @@ export type RunLine = {
 };
 export type AttendanceApplied = { timesheets: string[]; months: string[]; overtime: string; deductions: string; unpaid_days: number; overtime_minutes: number; half_pay_days: number; /** Earlier months' unpaid and half-pay days taken back, and what the limits on deductions left out. */ overpaid?: string; overpaid_days?: number; unrecovered?: string; /** Leave days paid otherwise than approved, as leave recorded since for earlier days counts first, and what that owes the employee. */ recounted?: [string, string][]; owed?: string };
 
+/** The employee's pension share of the line's own days and of the earlier months it pays; `null` without a contribution. */
+export function pensionShare(l: Pick<RunLine, 'pension' | 'arrears'>): string | null {
+	const shares = [l.pension, ...(l.arrears ?? []).map((a) => a.pension)].filter((x) => x);
+	return shares.length ? sumAmounts(shares.map((x) => x!.employee)) : null;
+}
+
 /** What a line deducts besides its typed deductions: the pension share as far as the pay took it, and what timesheets take off.
  * Below 0: a settlement gives back a share for a month that does not count. */
-export function fixedDeductions(l: Pick<RunLine, 'pension' | 'pension_carried' | 'attendance'>): string {
+export function fixedDeductions(l: Pick<RunLine, 'pension' | 'pension_carried' | 'attendance' | 'arrears'>): string {
 	const carried = l.pension_carried ?? '0';
-	return sumAmounts([l.pension?.employee, carried.startsWith('-') ? carried.slice(1) : `-${carried}`, l.attendance?.deductions, l.attendance?.overpaid]);
+	return sumAmounts([pensionShare(l), carried.startsWith('-') ? carried.slice(1) : `-${carried}`, l.attendance?.deductions, l.attendance?.overpaid]);
 }
 export type Settlement = {
 	employee_id: string;

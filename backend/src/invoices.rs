@@ -5292,7 +5292,7 @@ pub(crate) async fn write_payment(
         payment_removed(st, &mut *tx, ctx, s, old).await?;
     }
     queue_payments(st, &mut *tx, ctx, s, &[p.id], p.was_paid).await?;
-    crate::aml::after_save(tx, ctx, &p.movement).await
+    crate::aml::after_checked(tx, ctx, &p.movement).await
 }
 
 /// The trail and the webhook of a payment taken off `s`, in the transaction that saves it.

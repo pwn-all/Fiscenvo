@@ -455,7 +455,7 @@ async fn amendments_keep_before_and_after() {
     assert_eq!(ceo.ok("GET", &hist("bank_transactions", &line_id), None).await.as_array().unwrap().len(), 2);
     assert_eq!(ceo.ok("POST", &archive, Some(json!({ "archived": false }))).await["archived"], false);
 
-    // --- Nothing reaches a filed VAT period: payments, bank reconciliation, stock, stamp costs, POS -------
+    // --- A filed VAT period takes no stock, stamp costs or till; closed books no payment or bank reconciliation either --
     let today = fiscenvo::filings::today();
     let day = today.to_string();
     // Before the current period is filed: a payment, a categorised bank line, goods, stamps and a till.
@@ -525,13 +525,6 @@ async fn amendments_keep_before_and_after() {
 
     let locked = |(status, err): (StatusCode, Value)| (status, err["error"].as_str().map(str::to_string));
     let want = (StatusCode::CONFLICT, Some("period_locked".to_string()));
-    let pay = json!({ "date": day, "amount": "10", "method": "30" });
-    assert_eq!(locked(ceo.call("POST", &format!("{base}/invoices/{inv_id}/payments"), Some(pay)).await), want);
-    assert_eq!(locked(ceo.call("DELETE", &format!("{base}/invoices/{inv_id}/payments/{pid}"), None).await), want);
-    let six = json!({ "account": "6600" });
-    assert_eq!(locked(ceo.call("POST", &format!("{bank}/transactions/{t2}/categorise"), Some(six)).await), want);
-    assert_eq!(locked(ceo.call("POST", &format!("{bank}/transactions/{t1}/reset"), None).await), want);
-    ceo.ok("POST", &format!("{bank}/transactions/{t2}/ignore"), Some(json!({ "ignored": true }))).await; // posts nothing
     let receipt = json!({ "kind": "receipt", "date": day, "quantity": "5", "unit_cost": "2" });
     assert_eq!(locked(ceo.call("POST", &format!("{base}/items/{paper}/movements"), Some(receipt)).await), want);
     let stamps = |cost: Option<&str>| json!({ "item_id": cigs, "first": "AE000000001", "last": "AE000000009", "date": day, "cost": cost });
@@ -539,6 +532,14 @@ async fn amendments_keep_before_and_after() {
     ceo.ok("POST", &format!("{base}/excise/stamps"), Some(stamps(None))).await; // without a cost nothing is posted
     let close = json!({ "counted": "0" });
     assert_eq!(locked(ceo.call("POST", &format!("{base}/pos/sessions/{sid}/close"), Some(close)).await), want);
+    ceo.ok("PUT", &format!("{l}/settings"), Some(json!({ "books_closed_until": day }))).await;
+    let pay = json!({ "date": day, "amount": "10", "method": "30" });
+    assert_eq!(locked(ceo.call("POST", &format!("{base}/invoices/{inv_id}/payments"), Some(pay)).await), want);
+    assert_eq!(locked(ceo.call("DELETE", &format!("{base}/invoices/{inv_id}/payments/{pid}"), None).await), want);
+    let six = json!({ "account": "6600" });
+    assert_eq!(locked(ceo.call("POST", &format!("{bank}/transactions/{t2}/categorise"), Some(six)).await), want);
+    assert_eq!(locked(ceo.call("POST", &format!("{bank}/transactions/{t1}/reset"), None).await), want);
+    ceo.ok("POST", &format!("{bank}/transactions/{t2}/ignore"), Some(json!({ "ignored": true }))).await; // posts nothing
 }
 
 /// A member of `base` with `role`, signed in with `PW`.
