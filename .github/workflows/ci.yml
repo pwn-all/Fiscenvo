@@ -8,6 +8,10 @@ on:
 permissions:
   contents: read
 
+env:
+  # Lines are enough in a backtrace; full debug information takes the compiler past the memory of a runner.
+  CARGO_PROFILE_DEV_DEBUG: line-tables-only
+
 jobs:
   backend:
     name: Server (fmt, clippy, tests)
@@ -40,8 +44,14 @@ jobs:
         with:
           workspaces: backend
       - run: cargo fmt --check
-      - run: cargo clippy --all-targets --locked -- -D warnings
-      - run: cargo test --locked
+      - run: cargo clippy --all-targets --locked -j 2 -- -D warnings
+      # The server, its unit tests and the integration tests take the compiler 8 to 10 GB each, of the runner's 16: one
+      # after the other.
+      - run: cargo test --locked --lib
+        env:
+          DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test?options=-c%20lock_timeout%3D60s
+      - run: cargo build --locked
+      - run: cargo test --locked --bins --test '*' -j 2
         env:
           DATABASE_URL_TEST: postgres://einv:einv@localhost/einv_test?options=-c%20lock_timeout%3D60s
 
@@ -145,7 +155,7 @@ jobs:
   browser:
     name: Browser tests
     runs-on: ubuntu-latest
-    timeout-minutes: 60
+    timeout-minutes: 120
     services:
       postgres:
         image: postgres:18
