@@ -2172,7 +2172,7 @@ async fn the_fta_account_follows_payments_credits_and_refunds() {
     let mailing = AppState::new(fiscenvo::db::connect(&url).await.unwrap(), cfg);
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("owner-{run}@falcon.ae");
-    let mail = mail_to(&inbox, &to).await;
+    let mail = common::without_ids(&mail_to(&inbox, &to).await).replace(&run, "");
     let unpaid = "The VAT return for the period ending 2026-09-30 was due on 2026-10-28 and is not paid in full";
     assert!(mail.contains(unpaid) && !mail.contains("7000"), "without the company key, so without the amount: {mail}");
     let before = inbox.lock().unwrap().iter().filter(|m| m.contains(&to)).count();
@@ -2494,7 +2494,7 @@ async fn fta_refunds_by_bank_line_and_their_guards() {
     let mailing = AppState::new(fiscenvo::db::connect(&url).await.unwrap(), cfg);
     fiscenvo::tax_account::send_reminders(&mailing).await.unwrap();
     let to = format!("owner-{run}@falcon.ae");
-    let mail = mail_to(&inbox, &to).await;
+    let mail = common::without_ids(&mail_to(&inbox, &to).await).replace(&run, "");
     let refund_by = lot["refund_by"].as_str().unwrap();
     assert!(mail.contains(&format!("can be claimed for refund until {refund_by}")) && !mail.contains("750"), "{mail}");
     // Without a mail server nothing is sent (or logged as sent).

@@ -192,7 +192,8 @@ async fn webhooks_deliver_signed_thin_events() {
             assert!(verify(&secret, headers, body), "signature checks out");
             assert!(headers.contains_key("fiscenvo-event-id"));
             // Ids, numbers and statuses only: no names, no amounts.
-            assert!(!body.contains("Oasis") && !body.contains("1050") && !body.contains("1000"), "{body}");
+            let told = common::without_ids(body);
+            assert!(["Oasis", "1050", "1000"].iter().all(|x| !told.contains(x)), "{body}");
         }
         let paid: Value = serde_json::from_str(&got[3].1).unwrap();
         assert_eq!(

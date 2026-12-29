@@ -106,6 +106,17 @@ pub fn random_ip() -> String {
     format!("10.{a}.{b}.{}", c.max(1))
 }
 
+/// `text` without the random ids in it: an amount found in what is left was written there.
+pub fn without_ids(text: &str) -> String {
+    let id = |i: &usize| text.get(*i..i + 36).is_some_and(|x| x.parse::<uuid::Uuid>().is_ok());
+    let (mut out, mut at) = (String::new(), 0);
+    while let Some(i) = (at..text.len()).find(id) {
+        out.push_str(&text[at..i]);
+        at = i + 36;
+    }
+    out + &text[at..]
+}
+
 /// `url` with a server setting other than the usual one.
 pub fn with_option(url: &str, option: &str) -> String {
     let mut url = url::Url::parse(url).unwrap();

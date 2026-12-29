@@ -1045,7 +1045,7 @@ async fn payroll_due_reminders_name_no_one() {
         }
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
     }
-    let text = decode_mail(&mail.expect("reminder emailed"));
+    let text = common::without_ids(&decode_mail(&mail.expect("reminder emailed"))).replace(&run, "");
     assert!(text.contains("Wage Protection System") && text.contains("final settlement"), "{text}");
     assert!(
         !text.contains("Zayed") && !text.contains("7000") && !text.contains("7,000"),
@@ -1625,10 +1625,8 @@ async fn payroll_through_the_bank() {
     .fetch_all(&db)
     .await
     .unwrap();
-    assert!(
-        !logged.is_empty() && logged.iter().all(|d| !d.contains("AE07") && !d.contains("8500") && !d.contains("Ravi")),
-        "{logged:?}"
-    );
+    let told = common::without_ids(&logged.join(" "));
+    assert!(!logged.is_empty() && ["AE07", "8500", "Ravi"].iter().all(|x| !told.contains(x)), "{logged:?}");
 
     // No answer: sent and unknown. Sending again asks the bank first, which has it: nothing goes a second time.
     let oct = approved_run(&mut ceo, &base, "2026-10").await;
