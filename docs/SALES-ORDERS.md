@@ -81,8 +81,8 @@ once). Retention the credit note does not name stays held and counts towards the
 The order's *invoiced* status, its contract, certificates, retention cap, deadlines, *Deliveries not invoiced* and what it
 holds of the customer's credit all follow. Bill it again with **Invoice delivered** or **Bill progress**, or use
 [credit and re-issue](E-INVOICING.md#credit-and-re-issue) on the invoice, whose copy takes the order over. Delivered goods
-billed again come first, name their own batches and serials, move no stock and are taxed on the new invoice's own day, as
-the credit note was: their first invoice was in the return of the delivery. A credit note that names batches or serials
+billed again come first, name their own batches and serials, move no stock and are taxed on the new invoice's own day,
+as the credit note is on its own day. A credit note that names batches or serials
 takes those units. When an order line is billed on several invoice lines, the credit note is matched to the line of its
 project, whose goods then cost the project they are billed to again. Close the order when the rest will not be billed.
 
@@ -138,9 +138,9 @@ the delivery date for a consumer. Orders, notes, the deliveries list (`?filter=t
 *Deliveries not invoiced* and the notification bell show it, and what is past it is marked overdue. What was
 invoiced is matched to the deliveries each invoice billed, the earliest that waited when it was issued; a note's lines
 show what is invoiced of each. Each invoice covers a single delivery day, its
-date of supply (Art. 59(1)(f)), so its VAT falls in that delivery's period; such an invoice
-cannot be issued into a filed period (`409 period_locked`): goods delivered in a filed period and never
-invoiced need a voluntary disclosure.
+date of supply (Art. 59(1)(f)). If the return for that day is filed (`409 supply_filed`), the same filer can
+[mark the draft as billed late](TAX-FILING.md#when-input-tax-is-recovered) and issue it. The invoice clears
+the delivery matching its stated supply day and counts in the return of its issue date.
 
 ## Deposits: tax invoices for advances
 
@@ -278,9 +278,9 @@ invoices, so a draft edited meanwhile can be issued with less retention, and mor
 
 VAT: FTA guide VATGRE1 says retention follows the continuous-supply rules of Decree-Law Art. 26(1); certification
 is not a tax point. Left off the tax invoice, the retention is a supply when its tax invoice is issued, when it falls
-due or is paid, and at the latest **one year after the work** (Art. 26(1)(d) as amended by Decree-Law 18/2022). The
-retention report shows that day for each invoice and the dashboard warns 30 days before it; issue the release
-invoice by then.
+due or is paid, and at the latest **one year from the date of supply**, even when billed after filing
+(Art. 26(1)(d) as amended by Decree-Law 18/2022). The retention report shows that day for each invoice and
+the dashboard warns 30 days before it. Issue the release invoice by then.
 
 **After the VAT registration.** Outside the registration no tax invoice is possible (Art. 65(1)): a release is billed out
 of scope (category `O`), whatever category the retention was held in, up to what is still held, and the invoice says so
@@ -416,7 +416,8 @@ Issuing the drafts stays a separate, confirmed step (`issue_invoice`).
 - **Cost of sales at delivery.** Control of the goods passes on delivery (IFRS 15.38), so their cost leaves
   stock then (IAS 2.34) and the invoice follows within 14 days. An order invoiced in the next month shows the
   cost a month before the revenue; the invoice's date of supply puts the revenue (accrued income 1150) and the
-  VAT back on the delivery date when it falls in an earlier month, so the books match on the accrual basis.
+  VAT back on the delivery date when it falls in an earlier month. For a sale billed after filing, revenue and VAT
+  count on issue. The delivery alone moves stock and cost of sales in either case.
 - **Goods are invoiced as delivered** (lines with item type other than `S`); services as ordered. Bill ahead
   with a deposit, not an invoice for undelivered goods, so stock never moves twice.
 - **Each delivery day has its own invoice.** Repeat the action and issue the drafts in delivery order.

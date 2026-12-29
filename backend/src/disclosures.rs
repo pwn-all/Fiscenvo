@@ -825,7 +825,7 @@ async fn with_returns(
     end: Date,
 ) -> AppResult<Value> {
     let held = counted(&figures);
-    let mut new = filings::filed_corrections(st, ctx, kind, start).await?;
+    let mut new = filings::filed_corrections(st, ctx, kind, start, None).await?;
     new.retain(|(to, _)| !held.contains(&to.to_string()));
     if new.is_empty() {
         return Ok(figures);
@@ -860,8 +860,9 @@ pub(crate) async fn corrected_in_returns(
     kind: &str,
     start: Date,
     own: Date,
+    sales: &[crate::invoices::Stored],
 ) -> AppResult<Decimal> {
-    let mut rows = filings::filed_corrections(st, ctx, kind, start).await?;
+    let mut rows = filings::filed_corrections(st, ctx, kind, start, Some(sales)).await?;
     rows.retain(|(to, _)| *to != own);
     if rows.is_empty() {
         return Ok(Decimal::ZERO);

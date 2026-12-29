@@ -2113,26 +2113,82 @@ fn ct_working_copy(kind: &str, data: &FilingData) -> Option<Value> {
     Some(figures)
 }
 
-/// What later filed `kind` returns corrected of the return starting `start`, each with the last day of the return that
-/// took it.
+/// What later filed returns corrected by row or late invoice, with the last day of the return that took it.
+/// A return has its other sales in hand. A disclosure reads the same sales of the original filer.
 pub(crate) async fn filed_corrections(
     st: &AppState,
     ctx: &CompanyCtx,
     kind: &str,
     start: Date,
+    sales: Option<&[Stored]>,
 ) -> AppResult<Vec<(Date, Correction)>> {
-    let end: Option<Date> =
-        sqlx::query_scalar("SELECT period_end FROM filings WHERE company_id = $1 AND kind = $2 AND period_start = $3")
-            .bind(ctx.id)
-            .bind(kind)
-            .bind(start)
-            .fetch_optional(&st.db)
-            .await?;
-    let ours = |c: &Correction| v::parse_date(&c.period).is_some_and(|d| start <= d && d <= end.unwrap_or(start));
+    // Match invoices to the days actually reported, including a member's part of a split VAT period.
+    let periods: Vec<(Date, Date, Date, Date)> = sqlx::query_as(
+        "SELECT period_start, period_end, COALESCE(reported_from, period_start), COALESCE(reported_until, period_end) \
+         FROM filings WHERE company_id = $1 AND kind = $2 AND (period_start = $3 OR (period_start > $3 AND status = 'filed'))",
+    )
+    .bind(ctx.id)
+    .bind(kind)
+    .bind(start)
+    .fetch_all(&st.db)
+    .await?;
+    let original = periods.iter().find(|p| p.0 == start);
+    let ours = |d: Date| start <= d && d <= original.map_or(start, |p| p.1);
     let later = (start.next_day().expect("period start"), Date::MAX);
     let stored = stored_returns(&st.db, ctx, kind, later, false).await?;
-    let filed = stored.into_iter().filter(|(_, data)| data.is_filed());
-    Ok(filed.flat_map(|(to, data)| data.corrections.into_iter().map(move |c| (to, c))).filter(|x| ours(&x.1)).collect())
+    let mut out = Vec::new();
+    let mut filed = BTreeMap::new();
+    for (to, data) in stored.into_iter().filter(|(_, data)| data.is_filed()) {
+        let rows = data.corrections.into_iter().filter(|c| v::parse_date(&c.period).is_some_and(ours));
+        out.extend(rows.map(|c| (to, c)));
+        filed.insert(to, data.approved.is_some_and(|a| a.figures["emirate_split"].is_array()));
+    }
+    let Some(&(_, end, from, until)) = original.filter(|_| kind == "vat" && !filed.is_empty()) else {
+        return Ok(out);
+    };
+    let mut include = |s: &Stored| {
+        if !s.late_supply_date().is_some_and(|d| from <= d && d <= until) {
+            return;
+        }
+        let Some(day) = tax_date(s) else { return };
+        let Some(&(_, to, _, _)) = periods.iter().find(|p| p.2 <= day && day <= p.3) else { return };
+        let Some(&split) = filed.get(&to) else { return };
+        let home = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
+        sale_boxes(s, home, split, |id, amount, vat, online| {
+            out.push((
+                to,
+                Correction {
+                    period: start.to_string(),
+                    box_id: id.into(),
+                    amount,
+                    vat,
+                    online,
+                    note: s.number.clone().unwrap_or_default(),
+                    ..Default::default()
+                },
+            ));
+        });
+    };
+    if let Some(sales) = sales {
+        sales.iter().for_each(include);
+    } else {
+        let group = crate::vat_group::participants(st, ctx, start, end).await?;
+        let members = group.as_ref().map_or(std::slice::from_ref(ctx), |(_, m)| m.as_slice());
+        for c in members {
+            for s in invoices::load_all(st, c).await? {
+                if s.issued()
+                    && in_returns(&s)
+                    && group.as_ref().is_none_or(|(g, _)| {
+                        tax_date(&s).is_some_and(|d| g.member(c.id).is_some_and(|m| m.covers(d)))
+                            && !g.internal_sale(c.id, &s)
+                    })
+                {
+                    include(&s);
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 /// A submitted disclosure must not repeat a correction a later return still open carries. It starts from what filed ones
@@ -2352,6 +2408,36 @@ fn flag_legacy(
     }
 }
 
+/// A sale's output boxes, including the online part of box 1. Reverse charge sales have no output box.
+fn sale_boxes(
+    s: &Stored,
+    establishment: Option<&str>,
+    split: bool,
+    mut add: impl FnMut(&'static str, Decimal, Decimal, bool),
+) -> (Decimal, bool) {
+    let box1 = emirate_box(Some(reporting_emirate(s, establishment, split)));
+    let online = split && s.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE);
+    let (fx, t) = (s.doc.fx(), s.doc.totals());
+    let (mut rc, mut margin) = (zero(), false);
+    for b in t.breakdown {
+        let amount = sign(s) * round2(b.taxable * fx);
+        match b.category.as_str() {
+            "S" => add(box1, amount, sign(s) * round2(b.tax * fx), online),
+            // VATGPM1 §6.2: selling price less the VAT on the margins, and that VAT.
+            "N" => {
+                margin = true;
+                let vat = sign(s) * t.margin_vat_aed;
+                add(box1, amount - vat, vat, online);
+            }
+            "Z" => add("4", amount, zero(), false),
+            "E" => add("5", amount, zero(), false),
+            "AE" => rc += amount,
+            _ => {}
+        }
+    }
+    (rc, margin)
+}
+
 fn vat_figures(
     profile: &CompanyProfile,
     inp: &Inputs,
@@ -2369,47 +2455,31 @@ fn vat_figures(
     let mut missing = Vec::new();
     let mut rc_sales = zero();
     let mut margin_scheme = false;
-    let mut late = BTreeMap::<String, Decimal>::new();
+    let mut late = BTreeMap::<String, Vec<Correction>>::new();
     for s in &inp.invoices {
-        // Box 1a-1g of the emirate of the establishment that made the supply (Executive Regulation Art. 72(2));
-        // documents issued before it was recorded, the company's.
-        let digital = split && s.doc.input.flag(crate::pint_ae::FLAG_ECOMMERCE);
-        let box1 = emirate_box(Some(reporting_emirate(s, profile.address.emirate.as_deref(), split)));
-        let fx = s.doc.fx();
-        let t = s.doc.totals();
-        if let Some((cal, day)) = inp.calendar.as_ref().zip(s.late_supply_date()) {
-            *late.entry(vat_period(cal, day).start.to_string()).or_default() += t.tax_total_aed + t.margin_vat_aed;
-        }
-        for b in t.breakdown {
-            let (amount, vat) = (sign(s) * round2(b.taxable * fx), sign(s) * round2(b.tax * fx));
-            if digital && matches!(b.category.as_str(), "S" | "N") {
+        let period = inp.calendar.as_ref().zip(s.late_supply_date()).map(|(cal, d)| vat_period(cal, d).start);
+        let (rc, margin) = sale_boxes(s, profile.address.emirate.as_deref(), split, |id, amount, vat, digital| {
+            add(id, amount, vat);
+            if let Some(start) = period {
+                late.entry(start.to_string()).or_default().push(Correction {
+                    box_id: id.into(),
+                    amount,
+                    vat,
+                    online: digital,
+                    ..Default::default()
+                });
+            }
+            if digital {
                 if delivery(s).is_none() && missing.last() != Some(&s.id.to_string()) {
                     missing.push(s.id.to_string())
                 }
-                let row = online.entry(box1).or_insert((zero(), zero(), zero()));
-                if b.category == "N" {
-                    row.0 += amount - sign(s) * t.margin_vat_aed;
-                    row.1 += sign(s) * t.margin_vat_aed
-                } else {
-                    row.0 += amount;
-                    row.1 += vat
-                }
+                let row = online.entry(id).or_insert((zero(), zero(), zero()));
+                row.0 += amount;
+                row.1 += vat;
             }
-            match b.category.as_str() {
-                "S" => add(box1, amount, vat),
-                // Profit margin scheme: the selling price less the VAT on the margins, and that VAT, in box 1
-                // of the emirate (FTA guide VATGPM1, January 2026, section 6.2).
-                "N" => {
-                    margin_scheme = true;
-                    let margin_vat = sign(s) * t.margin_vat_aed;
-                    add(box1, amount - margin_vat, margin_vat);
-                }
-                "Z" => add("4", amount, zero()),
-                "E" => add("5", amount, zero()),
-                "AE" => rc_sales += amount,
-                _ => {} // out of scope: not reported
-            }
-        }
+        });
+        rc_sales += rc;
+        margin_scheme |= margin;
     }
     // VAT Decree-Law Arts. 25 and 48. A later Art. 55 claim moves only the input side.
     for d in inp.liabilities.iter().flat_map(|e| e.data.parts()).filter(|d| d.self_assessed()) {
@@ -3025,8 +3095,8 @@ async fn foreign_corrections(
 /// - found on a day when an earlier return was not due yet: that return, or the one of the period it was found in,
 ///   whichever is earlier, takes it (Art. 10(1)(b)(1)).
 ///
-/// A late invoice raises the same return's tax as a correction row. Only a row can block approval.
-fn correction_checks(out: &mut Vec<Check>, inp: &Inputs, sales: &BTreeMap<String, Decimal>) {
+/// Late sales and rows change the same boxes of the original return. Only a row can block approval.
+fn correction_checks(out: &mut Vec<Check>, inp: &Inputs, sales: &BTreeMap<String, Vec<Correction>>) {
     let (cal, p) = (inp.calendar.as_ref(), &inp.period);
     // By the return each corrects: rows saved before `update` asked for its first day name any day of it.
     let mut by_period: BTreeMap<String, Vec<&Correction>> = BTreeMap::new();
@@ -3040,16 +3110,18 @@ fn correction_checks(out: &mut Vec<Check>, inp: &Inputs, sales: &BTreeMap<String
     }
     let mut warning = false;
     for (period, rows) in &by_period {
-        let net = rows.iter().map(|c| c.payable()).sum::<Decimal>() + sales.get(period).copied().unwrap_or_default();
+        let all = rows.iter().copied().chain(sales.get(period).into_iter().flatten());
+        let net = all.clone().map(Correction::payable).sum();
         let over = over_limit(net, inp.corrected_before.get(period).copied().unwrap_or_default());
-        warning |= over && sales.contains_key(period);
+        let boxes = all.map(|c| (c.box_id.as_str(), c.amount, c.vat));
+        let required = disclosure_for_boxes(boxes, net);
+        warning |= (over || required) && sales.contains_key(period);
         if rows.is_empty() {
             continue;
         }
-        let boxes = rows.iter().map(|c| (c.box_id.as_str(), c.amount, c.vat));
         if over {
             disclose.push(period.to_string());
-        } else if disclosure_for_boxes(boxes, net) {
+        } else if required {
             no_difference.push(period.to_string());
         } else if net < Decimal::ZERO {
             favour.push(period.to_string());
@@ -5844,22 +5916,9 @@ async fn figures(st: &AppState, ctx: &CompanyCtx, f: &Ctx) -> AppResult<(Value, 
             let corrected: std::collections::BTreeSet<_> =
                 days.chain(sales).map(|d| vat_period(cal, d).start).collect();
             for start in corrected {
-                let before = crate::disclosures::corrected_in_returns(st, ctx, "vat", start, f.period.end).await?;
+                let before =
+                    crate::disclosures::corrected_in_returns(st, ctx, "vat", start, f.period.end, &inp.others).await?;
                 inp.corrected_before.insert(start.to_string(), before);
-            }
-            // Filed sales are in box 1, outside the correction rows. Other open returns have yet to declare theirs.
-            if !inp.corrected_before.is_empty() {
-                let filed = filed_vat_returns(&st.db, ctx.id).await?;
-                for sale in &inp.others {
-                    let Some(day) = sale.late_supply_date() else { continue };
-                    let start = vat_period(cal, day).start.to_string();
-                    if let Some(before) = inp.corrected_before.get_mut(&start)
-                        && tax_date(sale).is_some_and(|d| filed.iter().any(|(a, b)| *a <= d && d <= *b))
-                    {
-                        let t = sale.doc.totals();
-                        *before += t.tax_total_aed + t.margin_vat_aed;
-                    }
-                }
             }
         }
         inp.prefilled = f.data.prefilled.clone();
@@ -11249,8 +11308,7 @@ mod tests {
         assert_eq!(listed.refs, [inp.income[0].id.to_string()]);
     }
 
-    #[test]
-    fn late_sales_and_rows_share_the_limit_only_for_the_same_return() {
+    fn late_sale(category: &str) -> Inputs {
         let cal = settings(3, date!(2026 - 01 - 01), 12);
         let mut inp = Inputs::empty(vat_period(&cal, date!(2026 - 07 - 01)));
         inp.calendar = Some(cal);
@@ -11260,7 +11318,7 @@ mod tests {
         doc.input.lines.push(invoices::Line {
             quantity: Decimal::ONE,
             unit_price: Decimal::from(100_000),
-            tax_category: "S".into(),
+            tax_category: category.into(),
             ..Default::default()
         });
         inp.invoices.push(Stored {
@@ -11273,6 +11331,12 @@ mod tests {
             created_at: OffsetDateTime::UNIX_EPOCH,
             updated_at: OffsetDateTime::UNIX_EPOCH,
         });
+        inp
+    }
+
+    #[test]
+    fn late_sales_and_rows_share_the_limit_only_for_the_same_return() {
+        let mut inp = late_sale("S");
         inp.corrected_before.insert("2026-01-01".into(), Decimal::from(1000));
         for (day, vat, over) in [("2026-04-01", 5000, false), ("2026-01-01", 4000, false), ("2026-03-10", 4001, true)] {
             inp.corrections = vec![Correction {
@@ -11285,6 +11349,34 @@ mod tests {
             let find = |code: &str| checks.iter().find(|c| c.code == code);
             assert_eq!(find("late_supplies").unwrap().severity, if over { "warning" } else { "info" });
             assert_eq!(find("correction_needs_voluntary_disclosure").is_some(), over);
+        }
+    }
+
+    #[test]
+    fn late_sales_and_rows_move_boxes_together() {
+        let row = |id: &str, amount: i32, vat: i32| Correction {
+            period: "2026-01-01".into(),
+            box_id: id.into(),
+            amount: amount.into(),
+            vat: vat.into(),
+            ..Default::default()
+        };
+        for (category, rows, required) in [
+            ("E", vec![], true),
+            ("Z", vec![], true),
+            ("O", vec![], false),
+            ("Z", vec![row("5", -100000, 0)], true),
+            ("E", vec![row("5", -100000, 0)], false),
+            ("S", vec![row("1a", -100000, -5000)], true),
+            ("S", vec![row("1b", -100000, -5000)], false),
+            ("Z", vec![row("1a", 100, 5)], false),
+        ] {
+            let mut inp = late_sale(category);
+            inp.corrections = rows;
+            let (_, checks) = vat_figures(&CompanyProfile::default(), &inp, &BTreeMap::new(), false);
+            let find = |code: &str| checks.iter().find(|c| c.code == code);
+            assert_eq!(find("late_supplies").unwrap().severity, if required { "warning" } else { "info" });
+            assert_eq!(find("correction_no_tax_difference").is_some(), required && !inp.corrections.is_empty());
         }
     }
 

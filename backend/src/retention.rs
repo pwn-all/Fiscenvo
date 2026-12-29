@@ -160,7 +160,7 @@ pub fn state_at(s: &Stored, docs: &[Stored], as_of: Date) -> Option<Held> {
         })
         .map(|d| d.date.clone());
     let vat_by = (r.vat == "on_release")
-        .then(|| crate::filings::tax_date(s).and_then(|d| crate::sales::add_months(d, 12)))
+        .then(|| invoices::supplied_on(s).and_then(|d| crate::sales::add_months(d, 12)))
         .flatten()
         .map(|d| d.to_string());
     let held = withheld - settled;

@@ -2186,6 +2186,34 @@ fn vat_box(f: &Value, id: &str) -> (String, String) {
 }
 
 #[tokio::test]
+async fn reissuing_a_sale_to_a_buyer_who_joined_later_keeps_its_vat() {
+    if std::env::var("DATABASE_URL_TEST").is_err() {
+        return;
+    }
+    let (_, mut b, [a, c, d], group) = vat_group_of_two("vg-copy").await;
+    b.ok("PUT", &group, Some(json!({"name":"Trading","companies":[a,c,d]}))).await;
+    let members = registration(
+        &a,
+        &[(&a, "2026-04-01", None, false), (&c, "2026-04-01", None, false), (&d, "2026-07-01", None, false)],
+    );
+    b.ok("PUT", &format!("{group}/vat-group"), Some(members)).await;
+    let north = customer(&mut b, &a, "Falcon North LLC", "100777888900003").await;
+    let sale = sell(&mut b, &a, &north, "2026-06-28", &[("S", "10000")]).await;
+    let path = format!("/api/companies/{a}/invoices");
+    let pair = b.ok("POST", &format!("{path}/{sale}/reissue"), Some(json!({}))).await;
+    let draft = pair["draft"]["id"].as_str().unwrap();
+    let copy = b.ok("POST", &format!("{path}/{draft}/issue"), None).await;
+    assert_eq!(copy["supply_dropped"], "2026-06-28");
+    for doc in [&pair["credit_note"], &copy] {
+        assert_eq!(doc["lines"][0]["tax_category"], "S");
+        assert_eq!(doc["totals"]["tax_total_aed"], "500.00");
+    }
+    let day = copy["issue_date"].as_str().unwrap();
+    let report = b.ok("GET", &format!("/api/companies/{a}/reports/vat?from={day}&to={day}"), None).await;
+    assert_eq!(report["boxes"]["box1_standard"]["vat"], "0.00");
+}
+
+#[tokio::test]
 async fn a_late_sale_follows_membership_on_delivery_and_stays_with_its_filer() {
     if std::env::var("DATABASE_URL_TEST").is_err() {
         return;

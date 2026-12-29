@@ -2407,6 +2407,86 @@ async fn late_sales_and_rows_correct_one_return_in_either_order() {
 }
 
 #[tokio::test]
+async fn a_disclosure_starts_from_the_late_sale_in_a_filed_return() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let sale = invoice(&buyer, "2026-04-21", json!([line("Work", "S", "100000", "S")]));
+    let path = mark_late(&mut b, &base, sale, "2026-03-10").await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+
+    let row = json!({"box":"1b","amount":"120000","vat":"6000","note":"Another sale"});
+    let body = json!({"rows":[row],"reason":"Omitted sale","aware_on":"2026-08-03"});
+    let vd = b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await;
+    assert_eq!(vd["before"]["corrected_in_returns"], "5000.00");
+    let held = &vd["before"]["corrections_in_returns"][0];
+    assert_eq!(
+        (&held["return_end"], &held["box"], &held["amount"]),
+        (&json!("2026-06-30"), &json!("1b"), &json!("100000.00"))
+    );
+    let path = format!("{base}/disclosures/{}", id(&vd));
+    b.ok("POST", &format!("{path}/approve"), None).await;
+    let submit = json!({"reference":"VD-1","submitted_on":"2026-08-20"});
+    b.ok("POST", &format!("{path}/submit"), Some(submit)).await;
+    for d in [&vd, &b.ok("GET", &path, None).await] {
+        assert_eq!((&d["route"], &d["difference"]), (&json!("required"), &json!("6000.00")));
+        for (side, amount, tax) in [("before", "100000.00", "5000.00"), ("after", "220000.00", "11000.00")] {
+            let r = d[side]["boxes"].as_array().unwrap().iter().find(|r| r["box"] == "1b").unwrap();
+            assert_eq!((&r["amount"], &r["vat"], &d[side]["payable"]), (&json!(amount), &json!(tax), &json!(tax)));
+        }
+    }
+    let account = b.ok("GET", &format!("{base}/tax-account"), None).await;
+    let owed = account["obligations"].as_array().unwrap().iter().find(|o| o["disclosure_id"] == vd["id"]).unwrap();
+    assert_eq!(owed["assessed"], "6000.00");
+    // A further error starts from the restated figures.
+    let third = json!({"period":"2026-01-01","box":"1b","amount":"140000","vat":"7000","note":"Third sale"});
+    let r = b
+        .ok("PUT", &format!("{base}/filings/vat/2026-07-01"), Some(json!({"adjustments":{},"corrections":[third]})))
+        .await;
+    assert!(check(&r, "correction_needs_voluntary_disclosure").is_none(), "{r}");
+}
+
+#[tokio::test]
+async fn late_exempt_rent_warns_of_a_disclosure_without_a_tax_difference() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let mut rent = line("Residential rent", "S", "50000", "E");
+    rent["exemption_code"] = json!("DL8.46.2");
+    let path = mark_late(&mut b, &base, invoice(&buyer, "2026-04-21", json!([rent])), "2026-03-28").await;
+    let sale = b.ok("POST", &format!("{path}/issue"), None).await;
+    let r = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(vat_box(&r, "5").0, "50000.00");
+    assert_eq!(refs(&r, "late_supplies"), [id(&sale)]);
+    assert_eq!(check(&r, "late_supplies").unwrap()["severity"], "warning");
+    assert!(check(&r, "correction_no_tax_difference").is_none());
+}
+
+#[tokio::test]
+async fn every_copy_states_the_day_of_the_late_supply() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    file_vat(&mut b, &base, "2026-04-01", "2026-07-20").await;
+    let work = invoice(&buyer, "2026-07-21", json!([line("Work", "S", "700", "S")]));
+    let mut path = mark_late(&mut b, &base, work, "2026-06-28").await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    for _ in 0..2 {
+        let pair = b.ok("POST", &format!("{path}/reissue"), Some(json!({}))).await;
+        assert_eq!(pair["draft"]["supply_dropped"], "2026-06-28");
+        path = format!("{base}/invoices/{}", id(&pair["draft"]));
+        let copy = b.ok("POST", &format!("{path}/issue"), None).await;
+        assert_eq!(copy["supply_dropped"], "2026-06-28");
+        assert!(copy["supply_date"].is_null());
+        let (_, xml) = b.call("GET", &format!("{path}/xml"), None).await;
+        assert!(xml.as_str().unwrap().contains("<cbc:TaxPointDate>2026-06-28</cbc:TaxPointDate>"), "{xml}");
+    }
+    let r = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(refs(&r, "late_supplies").len(), 1);
+    assert_eq!(vat_box(&r, "1b").1, "35.00");
+}
+
+#[tokio::test]
 async fn a_late_margin_sale_counts_the_vat_in_box_one() {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };
     let buyer = customer(&mut b, &base, json!({})).await;

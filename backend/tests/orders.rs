@@ -33,6 +33,10 @@ struct Setup {
 }
 
 async fn setup(url: String) -> Setup {
+    setup_at(url, today() - Duration::days(60)).await
+}
+
+async fn setup_at(url: String, opening_day: time::Date) -> Setup {
     fiscenvo::db::migrate(&url).await.unwrap();
     let db = fiscenvo::db::connect(&url).await.unwrap();
     let app = app(AppState::new(db, test_config(url)));
@@ -72,7 +76,7 @@ async fn setup(url: String) -> Setup {
         .as_str()
         .unwrap()
         .to_string();
-    let opening = json!({ "kind": "opening", "date": (today() - Duration::days(60)).to_string(), "quantity": "100", "unit_cost": "10" });
+    let opening = json!({ "kind": "opening", "date": opening_day.to_string(), "quantity": "100", "unit_cost": "10" });
     ceo.ok("POST", &format!("{base}/items/{paper}/movements"), Some(opening)).await;
     Setup { app, ceo, base, oasis, paper }
 }
@@ -1266,6 +1270,91 @@ async fn certificates_check_every_line_and_share_the_retention_cap() {
     let row = report["rows"].as_array().unwrap().iter().find(|r| r["order_id"] == so["id"]).unwrap().clone();
     assert_eq!(dec(&row["retention_held"]), Decimal::from(40), "{report}");
     assert_eq!(dec(&report["total_aed"]), Decimal::from(40));
+}
+
+async fn file_june(b: &mut Browser, base: &str) {
+    let calendar = json!({"vat_period_months":3,"vat_first_period_start":"2026-01-01","ct_year_end_month":12});
+    b.ok("PUT", &format!("{base}/tax-settings"), Some(calendar)).await;
+    let q = format!("{base}/filings/vat/2026-04-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q}/confirm"), Some(json!({"item": item}))).await;
+    }
+    b.ok("POST", &format!("{q}/approve"), None).await;
+    b.ok("POST", &format!("{q}/mark-filed"), Some(json!({"reference":"VAT-2","filed_at":"2026-07-20"}))).await;
+}
+
+#[tokio::test]
+async fn a_delivery_of_a_filed_period_is_billed_once() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup_at(url, time::macros::date!(2026 - 06 - 01)).await;
+    let mut body = order_body(&oasis, &paper);
+    body["issue_date"] = json!("2026-06-20");
+    body["lines"].as_array_mut().unwrap().truncate(1);
+    body["lines"][0]["unit_price"] = json!("70");
+    let order = b.ok("POST", &format!("{base}/sales-orders"), Some(body)).await;
+    let o = format!("{base}/sales-orders/{}", order["id"].as_str().unwrap());
+    b.ok("POST", &format!("{o}/status"), Some(json!({"status":"confirmed"}))).await;
+    b.ok("POST", &format!("{o}/deliver"), Some(json!({"date":"2026-06-28","deliver":true}))).await;
+    let delivered = trial(&mut b, &base).await;
+    file_june(&mut b, &base).await;
+    let doc = b.ok("POST", &format!("{o}/invoice"), None).await;
+    let path = format!("{base}/invoices/{}", doc["invoice_id"].as_str().unwrap());
+    let mut draft = b.ok("GET", &path, None).await;
+    assert_eq!(draft["supply_date"], "2026-06-28");
+    draft["issue_date"] = json!("2026-07-21");
+    b.ok("PUT", &path, Some(draft)).await;
+    b.ok("POST", &format!("{path}/late-supply"), None).await;
+    let sold = b.ok("POST", &format!("{path}/issue"), None).await;
+    assert_eq!(sold["supply_dropped"], "2026-06-28");
+    let order = b.ok("GET", &o, None).await;
+    assert_eq!(order["invoiced"], "full");
+    assert!(order["deadline"].is_null());
+    let waits = b.ok("GET", &format!("{base}/sales-orders/report?view=uninvoiced"), None).await;
+    assert_eq!(waits["rows"], json!([]));
+    let item = b.ok("GET", &format!("{base}/items/{paper}"), None).await;
+    assert_eq!(dec(&item["stock"]["on_hand"]), Decimal::from(90));
+    for tb in [delivered, trial(&mut b, &base).await] {
+        assert_eq!((account(&tb, "1200"), account(&tb, "5000")), (Decimal::from(900), Decimal::from(100)));
+    }
+    let q3 = b.ok("GET", &format!("{base}/filings/vat/2026-07-01"), None).await;
+    assert_eq!(dec(&q3["vat"]["payable"]), Decimal::from(35));
+    let q2 = b.ok("GET", &format!("{base}/filings/vat/2026-04-01"), None).await;
+    assert_eq!(q2["changed_since_approval"], false);
+}
+
+#[tokio::test]
+async fn late_billing_keeps_the_retention_limit_and_export_register_on_the_supply_day() {
+    let Ok(url) = std::env::var("DATABASE_URL_TEST") else { return };
+    let Setup { ceo: mut b, base, oasis, paper, .. } = setup(url).await;
+    file_june(&mut b, &base).await;
+    let mut work = order_body(&oasis, &paper);
+    work["lines"].as_array_mut().unwrap().remove(0);
+    work["retention"] = json!({"percent":"10","vat":"on_release"});
+    let buyer = json!({"kind":"business","name":"Riyadh Foods","legal_name":"Riyadh Foods Co.","legal_id":"1010123456",
+        "address":{"street":"King Fahd Road","city":"Riyadh","region":"Riyadh Province","country":"SA"}});
+    let saudi = b.ok("POST", &format!("{base}/customers"), Some(buyer)).await;
+    let mut goods = order_body(saudi["id"].as_str().unwrap(), &paper);
+    goods["lines"].as_array_mut().unwrap().truncate(1);
+    goods["lines"][0].as_object_mut().unwrap().remove("item_id");
+    goods["lines"][0]["tax_category"] = json!("Z");
+    goods["transaction_flags"] = json!("00000001");
+    for mut body in [work, goods] {
+        body["kind"] = json!("invoice");
+        body["issue_date"] = json!("2026-07-21");
+        body["supply_date"] = json!("2026-06-28");
+        let draft = b.ok("POST", &format!("{base}/invoices"), Some(body)).await;
+        let path = format!("{base}/invoices/{}", draft["id"].as_str().unwrap());
+        b.ok("POST", &format!("{path}/late-supply"), None).await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
+    let report = b.ok("GET", &format!("{base}/reports/retention"), None).await;
+    assert_eq!(report["rows"][0]["vat_by"], "2027-06-28");
+    let exports = format!("{base}/reports/vat-registers/exports");
+    let june = b.ok("GET", &format!("{exports}?from=2026-06-01&to=2026-06-30"), None).await;
+    assert_eq!(june["rows"][0][0], "2026-06-28");
+    assert_eq!(june["rows"][0][5], "2026-09-26");
+    let july = b.ok("GET", &format!("{exports}?from=2026-07-01&to=2026-07-31"), None).await;
+    assert_eq!(july["rows"], json!([]));
 }
 
 #[tokio::test]

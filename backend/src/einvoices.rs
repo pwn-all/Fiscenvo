@@ -1018,12 +1018,11 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     let today = invoices::today();
     (input.issue_date, input.due_date, input.supply_date) = (today.to_string(), None, None);
     input.issue_date_reason = None; // dated today: no other date to explain
-    let old = &orig.doc.input;
-    let rated_on = old.supply_date.as_deref().unwrap_or(&old.issue_date);
+    let rated_on = invoices::supplied_on(&orig);
     // It bills the same supply, so it states its day (Executive Regulation Art. 59(1)(f)). Not a day of an earlier VAT return:
     // the credit note counts in today's, and until then that VAT would be declared twice; nor one whose return is approved
     // or where nothing can be booked any more. The draft then says which day it left off.
-    let supplied = crate::validate::parse_date(rated_on).filter(|d| *d < today);
+    let supplied = rated_on.filter(|d| *d < today);
     let returns = crate::filings::settings(&st.db, ctx.id).await?;
     let registered = orig.doc.seller.as_ref().is_some_and(|s| s.vat_registered);
     // Without a filing calendar each month counts as a return of its own.
@@ -1051,7 +1050,7 @@ async fn reissue_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: ReissueIn)
     // The supply's rate stays, also where its day is left off (VAT Law Art. 69): the credit note takes back that much.
     let unchecked = match dropped {
         Some(_) => orig.doc.rate_unchecked,
-        None => invoices::generated_rate(st, ctx, &mut input, Some(rated_on)).await?.1,
+        None => invoices::generated_rate(st, ctx, &mut input, rated_on.map(|d| d.to_string()).as_deref()).await?.1,
     };
     // A new invoice: a value archived since (a branch closed) gives way to that dimension's defaults (docs/DIMENSIONS.md).
     let dims = crate::dimensions::load(st, ctx).await?;

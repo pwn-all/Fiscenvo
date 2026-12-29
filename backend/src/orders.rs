@@ -1492,11 +1492,14 @@ pub async fn check_invoice(
     let lines = &s.doc.input.lines;
     let tally = tallies(&book.notes, &book.invoices, Some(s.id));
     let mut e = Errors::default();
-    let on = crate::filings::tax_date(s);
-    let named = s.doc.input.supply_date.as_deref().and_then(v::parse_date);
+    let on = invoices::supplied_on(s);
+    let named = on.filter(|_| s.doc.input.supply_date.is_some() || s.late_supply_date().is_some());
     let wanted: Vec<OrderLine> = lines.iter().filter_map(|l| l.order_line).collect();
     let (group, quantities) = book.next_group(&wanted, false, named);
-    if group.as_ref().is_some_and(|g| if g.again { on < Some(g.day) } else { on != Some(g.day) }) {
+    if group
+        .as_ref()
+        .is_some_and(|g| if g.again { crate::filings::tax_date(s) < Some(g.day) } else { on != Some(g.day) })
+    {
         e.add("supply_date", "out_of_range");
     }
     let mut billed: HashMap<OrderLine, Decimal> = HashMap::new();

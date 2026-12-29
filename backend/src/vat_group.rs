@@ -101,7 +101,8 @@ pub(crate) fn decided_on(input: &crate::invoices::InvoiceInput) -> Option<Date> 
 }
 
 pub(crate) fn sale_day(s: &crate::invoices::Stored) -> Option<Date> {
-    s.late_supply_date().or_else(|| decided_on(&s.doc.input))
+    let i = &s.doc.input;
+    if i.credit() || i.debit_note.is_some() { decided_on(i) } else { crate::invoices::supplied_on(s) }
 }
 
 /// Whether a sale company `id` issues, or books as a customer raised it, to a buyer of TRN `trn` is between members of
@@ -928,6 +929,10 @@ mod tests {
         let marked = stored(invoice("2027-01-15"), group, Some(group), true);
         let mut late = stored(invoice("2026-04-21"), "100765432100003", Some(own), false);
         late.doc.supply_dropped = Some("2026-03-31".into());
+        assert!(!g.internal_sale(us, &late));
+        assert!(!internal_new(Some(&g), &profile, us, sale_day(&late), None, Some(own)));
+        late.doc.replaces = Some(Uuid::nil());
+        assert!(late.late_supply_date().is_none());
         assert!(!g.internal_sale(us, &late));
         assert!(!internal_new(Some(&g), &profile, us, sale_day(&late), None, Some(own)));
         let early = stored(invoice("2026-03-10"), "100765432100003", Some(own), false); // before joining

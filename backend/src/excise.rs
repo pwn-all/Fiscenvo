@@ -1777,7 +1777,7 @@ pub async fn figures(
     let mut over = Vec::new();
     for (month, tax) in by_month {
         let before = match v::parse_date(&month) {
-            Some(m) => crate::disclosures::corrected_in_returns(st, ctx, "excise", m, p.end).await?,
+            Some(m) => crate::disclosures::corrected_in_returns(st, ctx, "excise", m, p.end, &[]).await?,
             None => Decimal::ZERO,
         };
         if filings::over_limit(tax, before) {

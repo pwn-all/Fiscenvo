@@ -903,7 +903,7 @@ async fn register(
         "exports" => {
             let charged = charged_exports(all.iter(), today.min(to));
             let mut rows = Vec::new();
-            for s in all.iter().filter(|s| invoices::goods_export(s) && within(crate::filings::tax_date(s))) {
+            for s in all.iter().filter(|s| invoices::goods_export(s) && within(invoices::supplied_on(s))) {
                 let ev = s.doc.export_evidence.clone().unwrap_or_default();
                 let status = if invoices::export_evidenced(s) {
                     "evidenced"
@@ -916,7 +916,7 @@ async fn register(
                 };
                 let value: Decimal = s.doc.line_values_by_category(&s.doc.totals()).iter().sum();
                 rows.push(vec![
-                    crate::filings::tax_date(s).map(|d| d.to_string()).unwrap_or_default(),
+                    invoices::supplied_on(s).map(|d| d.to_string()).unwrap_or_default(),
                     opt(&s.number),
                     name(s),
                     s.doc.customer.as_ref().map(|c| c.data.address.country.clone()).unwrap_or_default(),
@@ -1258,6 +1258,17 @@ mod tests {
         );
         let b = s.doc.bad_debts();
         assert!(b.consistent && b.unrecovered == d("525"));
+    }
+
+    #[test]
+    fn retention_vat_waits_at_most_a_year_from_supply() {
+        let mut s = sale("1000", "S", "S");
+        s.doc.supply_dropped = Some("2026-11-30".into());
+        let r = Retention { percent: d("10"), vat: "on_release".into(), ..Default::default() };
+        let held = crate::invoices::retention_lines(&s.doc.input.lines, &r);
+        s.doc.input.retention = Some(r);
+        s.doc.input.lines.extend(held);
+        assert_eq!(crate::retention::state(&s, &[]).unwrap().vat_by.as_deref(), Some("2027-11-30"));
     }
 
     /// B151 with Art. 64: 1,000 + 50 VAT withholding 100 upfront, its 950 due written off. 100 paid while the retention
