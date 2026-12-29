@@ -12382,6 +12382,7 @@ export const zh: Record<string, string> = {
   "v.exceeds_order": "超过订单可用于预付款的余额（已计入其他预付款，包括草稿）",
   "v.before_vat": "阿联酋增值税自2018年1月1日起实施：请核对日期",
   "chk.expense_dated_ahead": "日期晚于今天的采购（年份输错会使其不计入任何申报表）",
+  "chk.invoice_dated_ahead": "在本期间开具但日期晚于本期间的发票。就增值税而言，税务发票按开具日或付款日中较早的一天计入：如果客户在期间结束前已收到，其增值税属于本申报表。请以贷项通知单冲销后按正确日期重新开具。",
   "v.not_a_statement": "这是 PDF、Excel 工作簿、图片或其他文件，不是对账单。请从银行下载 CSV、MT940、CAMT.053、OFX 或 QIF 格式的对账单。",
   "err.same_person": "本次工资批次中有两名员工在相同日期使用相同的劳工卡号或 Emirates ID，同一人会被支付两次。请为多余的记录设置离职日期或将其删除，然后重新创建工资批次。",
   "err.confirmation_expired": "此确认已失效。请先核对已完成的内容，然后重新开始该操作。",

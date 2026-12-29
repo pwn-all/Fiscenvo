@@ -2447,16 +2447,25 @@ async fn a_disclosure_starts_from_the_late_sale_in_a_filed_return() {
     assert!(check(&r, "correction_needs_voluntary_disclosure").is_none(), "{r}");
 }
 
-/// A sale of 220,000 + 11,000 of March billed in April: the first quarter's return is disclosed for it, and the second's,
-/// filed after that, holds the invoice and takes its VAT off again. Another disclosure starts from 11,000, not 22,000.
+/// 220,000 + 11,000 of March billed in April, in one invoice or two: the first quarter's return is disclosed for it in one
+/// row, and the second's, filed after that, holds the invoices and takes their VAT off again. Another disclosure starts from
+/// 11,000, not 22,000.
 #[tokio::test]
-async fn a_late_sale_already_disclosed_is_not_counted_again() {
+async fn late_sales_already_disclosed_are_not_counted_again() {
+    for sales in [&["220000"][..], &["100000", "120000"]] {
+        late_sales_disclosed_once(sales).await;
+    }
+}
+
+async fn late_sales_disclosed_once(sales: &[&str]) {
     let Some((_, mut b, base)) = setup(json!({})).await else { return };
     let buyer = customer(&mut b, &base, json!({})).await;
     file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
-    let sale = invoice(&buyer, "2026-04-21", json!([line("Work", "S", "220000", "S")]));
-    let path = mark_late(&mut b, &base, sale, "2026-03-10").await;
-    b.ok("POST", &format!("{path}/issue"), None).await;
+    for net in sales {
+        let sale = invoice(&buyer, "2026-04-21", json!([line("Work", "S", net, "S")]));
+        let path = mark_late(&mut b, &base, sale, "2026-03-10").await;
+        b.ok("POST", &format!("{path}/issue"), None).await;
+    }
     let disclose = async |b: &mut Browser, amount: &str, vat: &str| {
         let row = json!({"box":"1b","amount":amount,"vat":vat,"note":"Omitted sale"});
         let body = json!({"rows":[row],"reason":"Omitted sale","aware_on":"2026-04-21"});

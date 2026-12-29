@@ -840,6 +840,18 @@ async fn actions_widgets_and_a_payment_provider() {
             assert!(seen["online_payment"]["last_error"].as_str().is_some_and(|s| s.contains("advance")));
         }
     }
+    // An invoice issued today for tomorrow takes what the provider collected today.
+    let ahead = json!({ "kind": "invoice", "customer_id": customer, "issue_date": tomorrow, "currency": "AED",
+                        "payment_means": "30", "transaction_flags": "00000000",
+                        "lines": [{ "description": "Work", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                                    "unit_price": "1000", "tax_category": "S" }] });
+    let ahead = w.owner.ok("POST", &format!("{base}/invoices"), Some(ahead)).await["id"].as_str().unwrap().to_string();
+    w.owner.ok("POST", &format!("{base}/invoices/{ahead}/issue"), None).await;
+    w.owner.ok("POST", &format!("{base}/invoices/{ahead}/payment-link"), Some(json!({ "provider": id }))).await;
+    *w.fake.date.lock().unwrap() = fiscenvo::invoices::today().to_string();
+    for _ in 0..2 {
+        assert_eq!(paid(&w.owner.ok("GET", &format!("{base}/invoices/{ahead}"), None).await), 1, "once");
+    }
     let skipped: i64 = sqlx::query_scalar(
         "SELECT count(*) FROM audit_log WHERE company_id = $1 AND action = 'payments.misdated_skipped'",
     )

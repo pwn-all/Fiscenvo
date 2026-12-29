@@ -793,6 +793,11 @@ async fn an_invoice_dated_ahead_is_paid_from_the_day_it_was_issued() {
     let next = day.replace_day(last).unwrap().next_day().unwrap();
     let ahead = issue(&mut ceo, next).await;
     assert_eq!(early(&mut ceo, &ahead, day).await, "dated_later");
+    // This month's return says that it holds none of it.
+    let month = ceo.ok("GET", &format!("{base}/filings/vat/{}", day.replace_day(1).unwrap()), None).await;
+    let told = month["checks"].as_array().unwrap().iter().find(|c| c["code"] == "invoice_dated_ahead").unwrap().clone();
+    let id = ahead.trim_end_matches("/payments").rsplit('/').next().unwrap();
+    assert!(told["refs"].as_array().unwrap().contains(&json!(id)), "{told}");
     ceo.ok("POST", &ahead, Some(pay(next))).await;
 }
 

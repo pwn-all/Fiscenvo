@@ -629,6 +629,7 @@ with box 1 as a whole.
 | `correction_later_than_required` | A correction was found (`found_on`) when an earlier return was not due yet: it belongs in that return (warning). |
 | `late_supplies` | [Sales billed after filing](#when-input-tax-is-recovered) whose VAT is in this return. The invoices can be issued. The check warns when one return's combined corrections exceed AED 10,000 or require disclosure [without a tax difference](#corrections-of-earlier-returns). |
 | `expense_pending_approval` | Purchases dated in the period still wait for approval: they are not counted until approved. |
+| `invoice_dated_ahead` | Invoices issued in the period but dated after it. The tax invoice issued, or the payment, is their date of supply when it comes first (Decree-Law Art. 25(7)): if the buyer had one before the period ended, its VAT belongs in this return. Credit it and issue it again with the right date (warning). |
 | `expense_dated_ahead` | Purchases dated after today, in the books or waiting for approval, whatever the return's period: a mistyped year (2062) leaves them out of every return. Correct the date (warning). |
 | `previous_app_figures_missing` | The period holds the day the books were brought over, and the return says nothing of the days before it (error: approval is refused; `detail`: `[{company, from, to}]`): [The period you moved in](#the-period-you-moved-in). |
 | `previous_app_figures_unreported` | The same of a return approved or filed without them: declare them by reopening it, a correction or a voluntary disclosure (warning). |

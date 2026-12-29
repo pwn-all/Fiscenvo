@@ -12953,6 +12953,7 @@ export const es: Record<string, string> = {
   "v.exceeds_order": "Supera lo que queda del pedido para anticipos (cuentan sus otros anticipos, también los borradores)",
   "v.before_vat": "El IVA de los EAU se aplica desde el 1 de enero de 2018: compruebe la fecha",
   "chk.expense_dated_ahead": "Compras con fecha posterior a hoy (un año mal escrito las deja fuera de todas las declaraciones)",
+  "chk.invoice_dated_ahead": "Facturas emitidas en este período pero con fecha posterior a él. A efectos del IVA, una factura fiscal cuenta el día en que se emite o se cobra, lo que ocurra antes: si el cliente la tenía antes de que terminara el período, su IVA corresponde a esta declaración. En ese caso, abónela con una nota de crédito y emítala de nuevo con la fecha correcta.",
   "v.not_a_statement": "Es un PDF, un libro de Excel, una imagen u otro archivo, no un extracto. Descargue el extracto de su banco en CSV, MT940, CAMT.053, OFX o QIF.",
   "err.same_person": "En esta nómina hay dos empleados con el mismo número de tarjeta laboral o Emirates ID en los mismos días: se pagaría dos veces a la misma persona. Indique una fecha de baja en el registro sobrante o elimínelo y vuelva a crear la nómina.",
   "err.confirmation_expired": "Esta confirmación ya no es válida. Compruebe qué se ha hecho y vuelva a iniciar la acción.",

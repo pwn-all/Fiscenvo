@@ -1674,6 +1674,11 @@ impl Stored {
         self.status == "issued"
     }
 
+    /// The UAE day it was issued on, whatever day it is dated.
+    pub(crate) fn issued_day(&self) -> Option<Date> {
+        v::version(&self.doc.issued_at).ok()?.map(|t| t.to_offset(time::macros::offset!(+4)).date())
+    }
+
     /// A supply first invoiced after its return was filed. A replacement has an invoice in that return already.
     pub(crate) fn late_supply_date(&self) -> Option<Date> {
         let day = self.doc.supply_dropped.as_deref()?;
@@ -5177,8 +5182,7 @@ pub(crate) async fn check_receipt_date(
     };
     // Issued before the day it is dated (a month's bill some days early), it takes the money that comes from then on: that
     // is its date of supply (Decree-Law Art. 25(7)), which moves no VAT within one tax period.
-    let issued = v::version(&s.doc.issued_at)?.map(|t| t.to_offset(time::macros::offset!(+4)).date());
-    if issued.is_some_and(|issued| issued <= day) {
+    if s.issued_day().is_some_and(|issued| issued <= day) {
         let calendar = crate::filings::settings(&st.db, ctx.id).await?;
         let one_period = |c: &crate::filings::Settings| {
             crate::filings::vat_period(c, day).start == crate::filings::vat_period(c, supplied).start

@@ -2131,7 +2131,7 @@ Check codes ([TAX-FILING.md → Automatic checks](TAX-FILING.md#automatic-checks
 handled), `customer_missing_trn`, `einvoice_not_sent` (from 1 January 2027, documents not sent
 through a live provider), `einvoice_not_reported` (sent, but the provider has not confirmed the FTA's receipt of their
 tax data), `domestic_reverse_charge_sales`, `expense_recovery_percent_unknown`, `expense_import_suspended`,
-`bank_income`, `expense_pending_approval`, `expense_dated_ahead`, `income_outside_documents`, `box6_differs_from_customs`,
+`bank_income`, `expense_pending_approval`, `expense_dated_ahead`, `invoice_dated_ahead`, `income_outside_documents`, `box6_differs_from_customs`,
 `correction_needs_voluntary_disclosure`, `correction_no_tax_difference`, `correction_in_taxpayers_favour`,
 `correction_later_than_required`, `input_tax_deferred`, `input_tax_released`, `delivery_emirate_missing` (an
 e-commerce invoice without a UAE delivery emirate in a reporting window); excise: `excise_credit_notes`,

@@ -835,8 +835,8 @@ pub async fn sync_one(st: &AppState, ctx: &CompanyCtx, s: &mut Stored, force: bo
     // From its switch date a provider's receipts go to its clearing account (B062), paid out net of fees later.
     let clearing = if found.is_empty() { None } else { Some(crate::bank::Clearing::load(st, ctx).await?) };
     // A plugin reports dates itself: as for a manual payment, after any import cut-over (the opening
-    // balance holds what came before), and from the issue date to today.
-    let issued = crate::validate::parse_date(&s.doc.input.issue_date);
+    // balance holds what came before), and from the issue date, or the day it was issued if earlier, to today.
+    let issued = crate::validate::parse_date(&s.doc.input.issue_date).into_iter().chain(s.issued_day()).min();
     let date_ok = |d: &str| {
         crate::validate::parse_date(d).is_some_and(|d| {
             s.imported.is_none_or(|c| d > c) && issued.is_none_or(|i| d >= i) && d <= invoices::today()

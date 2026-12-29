@@ -1111,6 +1111,8 @@ struct Inputs {
     pending: Vec<Uuid>,
     /// VAT returns: purchases dated after today, whatever the period: a mistyped year leaves them out of every return.
     ahead: Vec<Uuid>,
+    /// VAT returns: invoices issued in the period but dated after it.
+    issued_ahead: Vec<Uuid>,
     /// Issued invoices of other periods (the wash-up of a tax year reads them).
     others: Vec<Stored>,
     /// One apportionment per VAT period, also for a report spanning several returns.
@@ -1244,7 +1246,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let all = invoices::load_all(st, ctx).await?;
     let in_period = |s: &Stored| tax_date(s).is_some_and(|d| d >= p.start && d <= p.end);
     let (mut invoices, mut drafts, mut others) = (Vec::new(), Vec::new(), Vec::new());
-    let (mut bad_debts, mut bad_debt_candidates) = (Vec::new(), Vec::new());
+    let (mut bad_debts, mut bad_debt_candidates, mut issued_ahead) = (Vec::new(), Vec::new(), Vec::new());
     let retention_held = crate::retention::untaxed(&all, p.end);
     let unanswered = invoices::charge::unanswered(&all, in_period);
     for s in all {
@@ -1270,6 +1272,10 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
         if !include(&s) {
             continue;
         }
+        let issued = s.issued_day().is_some_and(|d| p.start <= d && d <= p.end);
+        if s.status == "issued" && !s.doc.input.credit() && issued && tax_date(&s).is_some_and(|d| d > p.end) {
+            issued_ahead.push(s.id);
+        }
         if s.status == "issued" && in_period(&s) {
             invoices.push(s);
         } else if s.status == "issued" {
@@ -1283,7 +1289,7 @@ async fn inputs(st: &AppState, ctx: &CompanyCtx, p: &Period, include: fn(&Stored
     let mut expenses = expenses::load_range(st, ctx, Some(p.start), Some(p.end)).await?;
     expenses.retain(|e| e.imported.is_none()); // reported in the previous app's returns
     let pending = expenses::pending_ids(&st.db, ctx, p.start, p.end).await?;
-    let documents = Inputs { invoices, drafts, others, unanswered, ..Inputs::empty(*p) };
+    let documents = Inputs { invoices, drafts, others, unanswered, issued_ahead, ..Inputs::empty(*p) };
     Ok(Inputs { expenses, pending, bad_debts, bad_debt_candidates, retention_held, ..documents })
 }
 
@@ -1309,6 +1315,7 @@ impl Inputs {
             liabilities: Vec::new(),
             pending: Vec::new(),
             ahead: Vec::new(),
+            issued_ahead: Vec::new(),
             others: Vec::new(),
             recovery: Vec::new(),
             residual: Default::default(),
@@ -2198,6 +2205,14 @@ pub(crate) async fn filed_corrections(
             };
             if let Some(i) = late.iter().position(same) {
                 late.swap_remove(i);
+                continue;
+            }
+            // Or one row for all of them.
+            let of_box = |c: &Correction| c.box_id == r.box_id && c.online == r.online;
+            let all = late.iter().filter(|x| of_box(&x.1));
+            let sum = all.fold((Decimal::ZERO, Decimal::ZERO), |(a, v), (_, c)| (a + c.amount, v + c.vat));
+            if (round2(sum.0), round2(sum.1)) == (r.amount, r.vat) {
+                late.retain(|x| !of_box(&x.1));
             }
         }
     }
@@ -2710,6 +2725,8 @@ fn vat_figures(
     }
     check(&mut checks, "expense_pending_approval", "warning", inp.pending.iter().map(Uuid::to_string).collect());
     check(&mut checks, "expense_dated_ahead", "warning", inp.ahead.iter().map(Uuid::to_string).collect());
+    // The tax invoice issued is their date of supply (Decree-Law Art. 25(7)), when the buyer had it before the period ended.
+    check(&mut checks, "invoice_dated_ahead", "warning", inp.issued_ahead.iter().map(Uuid::to_string).collect());
     // Purchases one of whose lines matches.
     let lines = |f: &dyn Fn(&expenses::ExpenseData) -> bool| -> Vec<String> {
         inp.expenses.iter().filter(|e| e.data.parts().iter().any(f)).map(|e| e.id.to_string()).collect()
@@ -5714,6 +5731,7 @@ async fn group_inputs(
                 x.pending
                     .iter()
                     .chain(&x.ahead)
+                    .chain(&x.issued_ahead)
                     .chain(&x.income_journals)
                     .chain(&x.unreadable)
                     .chain(&x.bad_debt_candidates)
@@ -5727,6 +5745,7 @@ async fn group_inputs(
         all.liabilities.extend(x.liabilities);
         all.pending.extend(x.pending);
         all.ahead.extend(x.ahead);
+        all.issued_ahead.extend(x.issued_ahead);
         all.drafts.extend(x.drafts);
         all.unanswered.extend(x.unanswered);
         all.income.extend(x.income);
