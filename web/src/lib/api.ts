@@ -1,6 +1,6 @@
 // Signed fetch wrapper for the Fiscenvo API (see docs/API.md, "Session security").
 import { goto } from '$app/navigation';
-import { modals, signedOut } from './dialog.svelte';
+import { modals, saved, signedOut } from './dialog.svelte';
 import { hasUnsaved, reloadBehind, unanswered, type Unanswered } from './unsaved';
 import { fingerprint, sha256hex, signMessage, wirePath } from './device';
 
@@ -237,7 +237,10 @@ async function request<T>(method: string, path: string, body: string | undefined
 		throw lost();
 	}
 	unanswered.delete(write);
-	if (ask && !UPLOAD.test(at)) endUnanswered((w) => w.lost && w.at === at);
+	if (ask && !UPLOAD.test(at)) {
+		endUnanswered((w) => w.lost && w.at === at);
+		saved.from = { dialog: mine?.dialog };
+	}
 	return answer;
 }
 

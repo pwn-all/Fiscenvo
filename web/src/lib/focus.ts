@@ -13,7 +13,9 @@ export function giveFocusBack() {
 	const el = last;
 	if (!el) return;
 	const settled = () => {
-		if ((document.activeElement ?? document.body) !== document.body || !el.isConnected) return true;
+		const at = document.activeElement ?? document.body;
+		// For a moment the closed question still has it.
+		if ((at !== document.body && !at.closest?.('dialog:not([open])')) || !el.isConnected) return true;
 		if (el.matches(':disabled')) return false;
 		el.focus({ preventScroll: true });
 		return true;

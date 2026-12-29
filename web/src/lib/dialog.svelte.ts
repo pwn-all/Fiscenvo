@@ -22,6 +22,9 @@ export const dialog = $state<{ current: Pending | null }>({ current: null });
  * fields of the last refusal: the latest lists them at its top (Modal.svelte), so no toast. */
 export const modals = $state<{ open: HTMLDialogElement[]; refused: number; fields: Record<string, string> }>({ open: [], refused: 0, fields: {} });
 
+/** The dialog the last write that saved something came from (api.ts): what was sent there is no unsaved work any more. */
+export const saved = $state<{ from: { dialog?: HTMLDialogElement } }>({ from: {} });
+
 /** How often the company's page is to be loaded again behind what is open (unsaved.ts `reloadBehind`). */
 export const reloads = $state({ n: 0 });
 

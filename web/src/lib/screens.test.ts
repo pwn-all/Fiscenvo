@@ -157,6 +157,12 @@ test('After a question the focus is back on the button that asked, once it can t
 	mutated();
 	assert.deepEqual([seen, watching], [['save'], 0]);
 
+	// The close button of the question just closed still has it: the form's button takes it.
+	doc.activeElement = { closest: () => ({}) };
+	giveFocusBack();
+	assert.deepEqual(seen, ['save', 'save']);
+	seen.pop();
+
 	// Something else has the focus, or the button is gone: left alone.
 	giveFocusBack();
 	assert.deepEqual(seen, ['save']);

@@ -1,7 +1,7 @@
 <script lang="ts">
 	import { tick, untrack, type Snippet } from 'svelte';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
-	import { modals } from '#lib/dialog.svelte.ts';
+	import { modals, saved } from '#lib/dialog.svelte.ts';
 	import { discard, guardUnsaved, reloadBehind } from '#lib/unsaved.ts';
 	import { endUnanswered } from '#lib/api.ts';
 	import { isEdit, lightDismiss } from '#lib/dismiss.ts';
@@ -27,7 +27,20 @@
 
 	const uid = $props.id();
 	let el: HTMLDialogElement;
-	let edited = false;
+	/** The forms here with something typed (null: fields outside a form), and those sent, until what they hold is saved. */
+	const [typed, sent] = [new Set<HTMLFormElement | null>(), new Set<HTMLFormElement>()];
+	const note = (e: Event) => void (isEdit(e) && typed.add((e.target as Element).closest('form')));
+	/** A form taken away took what was typed there along. */
+	const edited = () => [...typed, ...sent].some((f) => !f || f.isConnected);
+	$effect(() => {
+		if (saved.from.dialog !== el) return;
+		if (sent.size) sent.clear();
+		else typed.delete(null);
+	});
+	function submitted(e: SubmitEvent) {
+		[problems, hidden] = [null, []];
+		if (typed.delete(e.target as HTMLFormElement)) sent.add(e.target as HTMLFormElement);
+	}
 	/** Field errors of a refused form here, listed at the top (null: none shown). */
 	let problems = $state<Problem[] | null>(null);
 	/** Of them, the refused fields no control here shows: named, after the others. */
@@ -35,7 +48,8 @@
 
 	$effect(() => {
 		if (open && !el.open) {
-			edited = false;
+			typed.clear();
+			sent.clear();
 			problems = null;
 			el.showModal();
 			untrack(() => (modals.open = [...modals.open.filter((d) => d !== el), el]));
@@ -86,12 +100,12 @@
 
 	/** The user closes (backdrop, Esc, ×, swipe): unsaved work is discarded only once they agree. Code closing never asks. */
 	async function dismiss() {
-		if ((dirty ?? edited) && !(await discard())) return;
+		if ((dirty ?? edited()) && !(await discard())) return;
 		open = false;
 	}
 
 	// Back, a link or reloading asks the same question. A form that saved and moves on (`goto`) does not.
-	guardUnsaved((how) => how !== 'goto' && open && (dirty ?? edited));
+	guardUnsaved((how) => how !== 'goto' && open && (dirty ?? edited()));
 
 	$effect(() => lightDismiss(el, dismiss));
 </script>
@@ -101,23 +115,23 @@
 	bind:this={el}
 	class:wide
 	aria-labelledby="{uid}-title"
-	oninput={(e) => (edited ||= isEdit(e))}
-	onchange={(e) => (edited ||= isEdit(e))}
+	oninput={note}
+	onchange={note}
 	onkeydown={(e) => {
 		// Esc on unsaved work asks first. Handled on keydown: browsers let a page cancel `cancel` only once per user activation.
-		if (e.key === 'Escape' && (dirty ?? edited) && !e.defaultPrevented && !el.querySelector(':popover-open')) {
+		if (e.key === 'Escape' && (dirty ?? edited()) && !e.defaultPrevented && !el.querySelector(':popover-open')) {
 			e.preventDefault();
 			dismiss();
 		}
 	}}
 	oncancel={(e) => {
 		// Other close requests (the Android back gesture).
-		if (dirty ?? edited) {
+		if (dirty ?? edited()) {
 			e.preventDefault();
 			dismiss();
 		}
 	}}
-	onsubmit={() => ((problems = null), (hidden = []))}
+	onsubmit={submitted}
 	onclose={(e) => {
 		if (e.currentTarget.open) return; // the event comes late: it is open again, with the next question
 		open = false;
