@@ -66,10 +66,9 @@ echo "POSTGRES_PASSWORD=$(openssl rand -hex 24)" > .env
 docker compose up -d --build
 ```
 
-The first run builds the web app and the server from source; give Docker at least 10 GB of memory. Measured on
-17 December 2026 with version 1.0.1-beta from an empty build cache on 3 CPU cores: 25 minutes with an 8 GB limit,
-then a second run out of memory at that limit, and 18 minutes with a 12 GB limit (peak 9.3 GB, page cache
-included). The image is about 290 MB. Update with `git pull` and `docker compose up -d --build`.
+The first run builds the web app and the server from source; give Docker at least 14 GB of memory: the compiler takes
+12.2 GB at its peak (measured on 29 December 2026). Version 1.0.1-beta took 18 minutes from an empty build cache on 3 CPU
+cores. The image is about 290 MB. Update with `git pull` and `docker compose up -d --build`.
 
 ## First setup
 
