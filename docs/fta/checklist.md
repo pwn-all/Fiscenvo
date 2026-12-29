@@ -302,12 +302,12 @@ simultaneous data editing)?"**
   with boxes 3 and 6 and the VAT accounts of the books (2100, 1300) with boxes 12 and 13, and warns when a
   box 7 figure has no row in the file, or when the return includes figures of the app used before the company
   moved to Fiscenvo (`previous_app_not_in_faf`): the file has no rows for them, and the summary names them and
-  counts them between the listings and the return. The VAT return refuses approval while corrections of an earlier return
-  need a voluntary disclosure (more than AED 10,000 of payable tax either way, or no tax difference under FTA
-  Decision 8/2024), and flags income booked by a manual journal that no box reads. The voluntary disclosure itself is prepared
-  from the filed return, with its deadline, penalty and sealed exports, and its rows reach the FAF on the day it was
-  submitted. From 10 November 2026 a disclosure lowering tax checks the corrected amount against any tax
-  assessed by the FTA for that return (Tax Procedures Law Art. 10(3), Federal Decree-Law 15/2026)
+  counts them between the listings and the return. The VAT return refuses approval while corrections entered for an
+  earlier return need a voluntary disclosure (more than AED 10,000 of payable tax either way, or no tax difference
+  under FTA Decision 8/2024), warns when sales billed late for that return need one, and flags income booked by a
+  manual journal that no box reads. The voluntary disclosure itself is prepared from the filed return, with its
+  deadline, penalty and sealed exports, and its rows reach the FAF on the day it was submitted. From 10 November
+  2026 a disclosure lowering tax checks the corrected amount against any tax assessed by the FTA for that return (Tax Procedures Law Art. 10(3), Federal Decree-Law 15/2026)
   ([TAX-FILING.md → Voluntary disclosures](../TAX-FILING.md#voluntary-disclosures)).
 - **Where:** Tax → FTA Audit File → Check (Screen 14); manual [§8.4](../manual/en.md#84-the-validation-summary);
   Evidence `faf/faf-check-not-correct.json`, `faf/vat-faf-summary.json`; `backend/src/faf.rs` (`verify`,
@@ -328,7 +328,7 @@ change of amount, deletion of an entry)?"**
   (runs, approval, payment) (`409 period_locked`). A filed return cannot be reopened. A filed mark set by mistake, on a return the FTA does not have, can be taken back by an owner or admin with a
   reason, audited, while no later return, disclosure, payment or closed books rest on it and no integrator confirmed the
   filing; closed books are reopened only by the owner, with a reason kept in the accounting settings'
-  history and the change in the audit log. Issued documents are immutable even before. Marking a VAT or
+  history and the change in the audit log. The amounts, tax and dates of issued documents are fixed even before. Marking a VAT or
   Excise return filed holds the company record while it commits: a write that checked the period before is
   refused once the filing commits (`409 period_locked`), and a filing whose books changed after approval is
   refused (`409 changed_since_approval`) unless the approver confirms that the approved figures were filed.
