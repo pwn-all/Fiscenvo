@@ -1120,11 +1120,22 @@ impl FxAccount {
         self.at(day, None).0
     }
 
-    /// Of `balance(day)`, what a line after `day` tells (`FxMovement::until`).
-    fn told_later(&self, day: Date) -> Decimal {
+    /// Of `balance(day)`, what a line after `day` tells (`FxMovement::until`), and what one of its `lines` still to
+    /// reconcile most likely is, as for an account in AED (`told_later`).
+    fn told_later(&self, lines: &[&Tx], day: Date) -> Decimal {
         let since = |m: &&FxMovement| m.day <= day && self.since.is_none_or(|s| m.day >= s);
-        let told = self.lines.iter().filter(since).filter(|m| m.until.is_some_and(|until| day < until));
-        told.map(|m| m.amount).sum()
+        let (later, mut open): (Vec<_>, Vec<_>) =
+            self.lines.iter().filter(since).partition(|m| m.until.is_some_and(|until| day < until));
+        let mut told: Decimal = later.iter().map(|m| m.amount).sum();
+        open.retain(|m| m.direct.is_some());
+        for t in lines.iter().filter(|t| !t.data.manual && t.data.status() == "unmatched") {
+            let near =
+                |m: &FxMovement| round2(m.amount) == t.data.amount && (1..=10).contains(&(t.date - m.day).whole_days());
+            if let Some(i) = (0..open.len()).filter(|i| near(open[*i])).max_by_key(|i| open[*i].day) {
+                told += open.swap_remove(i).amount;
+            }
+        }
+        told
     }
 
     /// What moved on it by `day` beside its opening balance, in AED as posted.
@@ -1911,11 +1922,18 @@ fn told_later(a: &AccountData, lines: &[&Tx], entries: &[(&Posting, Decimal)], d
             }
         }
     }
+    // What an entry by hand booked is on the account's own line already.
+    let own = |t: &&Tx| t.data.links.iter().map(|l| l.id).chain([t.id]).collect::<Vec<_>>();
+    let by_hand: HashSet<Uuid> = lines.iter().filter(|t| t.data.manual).flat_map(own).collect();
     for t in imported().filter(|t| t.data.status() == "unmatched") {
         let near = |i: &usize| {
             let (p, x) = entries[*i];
             let days = (t.date - p.date).whole_days();
-            !told[*i] && p.source != "journal" && x == round2(t.data.amount * t.rate(a)) && (1..=10).contains(&days)
+            !told[*i]
+                && p.source != "journal"
+                && p.source_id.is_none_or(|id| !by_hand.contains(&id))
+                && x == round2(t.data.amount * t.rate(a))
+                && (1..=10).contains(&days)
         };
         if let Some(i) = (0..entries.len()).filter(near).max_by_key(|i| entries[*i].0.date) {
             told[i] = true;
@@ -1955,6 +1973,16 @@ fn began_with(lines: &[&Tx], first: Date) -> Option<Decimal> {
         }
     }
     <[Decimal; 1]>::try_from(starts).ok().map(|[start]| start)
+}
+
+/// What the bank held at the end of `to` by the running balances of its `lines`, when they agree with the amounts from the
+/// first line to the last.
+fn as_stated(lines: &[&Tx], to: Date) -> Option<Decimal> {
+    let first = lines.iter().filter(|t| !t.data.manual).map(|t| t.date).min()?;
+    let start = began_with(lines, first)?;
+    let sum = |until: Date| lines.iter().filter(|t| t.date <= until).map(|t| t.data.amount).sum::<Decimal>();
+    let last = lines.iter().filter(|t| t.data.balance.is_some()).map(|t| t.date).max()?;
+    (statement_balance(lines)? == start + sum(last)).then(|| start + sum(to))
 }
 
 async fn accounts_overview(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
@@ -2107,7 +2135,7 @@ async fn balances_of(st: &AppState, ctx: &CompanyCtx, archived: bool) -> AppResu
                 // What else the books have on it (a journal, salaries) is in dirhams only: worth today's rate.
                 let before = native.map_or_else(
                     || balance(a, &[], day) + by_books - told(),
-                    |f| f.balance(day) - f.told_later(day) + (by_books - f.moved(day)) / rate,
+                    |f| f.balance(day) - f.told_later(&lines, day) + (by_books - f.moved(day)) / rate,
                 );
                 // From its first line on the statement tells, which knows best what the bank held then.
                 let since: Vec<&Tx> = lines.iter().filter(|t| t.date > day && t.date <= today).copied().collect();
@@ -2115,7 +2143,11 @@ async fn balances_of(st: &AppState, ctx: &CompanyCtx, archived: bool) -> AppResu
                 let bank = first.filter(|_| !by_books.is_zero()).and_then(|first| began_with(&since, first));
                 bank.unwrap_or(before) + since.iter().map(|t| t.data.amount).sum::<Decimal>()
             }
-            _ => balance(a, &lines, today),
+            // Nothing in the books before the statement: what the bank held then it says itself.
+            _ => in_books_until(a, &lines, today)
+                .filter(|day| *day < today)
+                .and_then(|day| as_stated(&lines.iter().filter(|t| t.date > day).copied().collect::<Vec<_>>(), today))
+                .unwrap_or_else(|| balance(a, &lines, today)),
         };
         let aed = round2(held * rate);
         let kind = if a.kind.is_empty() { "bank" } else { a.kind.as_str() };
@@ -4700,8 +4732,13 @@ fn require_open(t: &Tx) -> AppResult<()> {
 /// nothing and is not checked.
 async fn reconcilable(st: &AppState, ctx: &CompanyCtx, t: &Tx) -> AppResult<()> {
     crate::filings::ensure_books_open(&st.db, ctx.id, [t.date]).await?;
-    if load_account(st, ctx, t.account_id).await?.archived {
+    let a = load_account(st, ctx, t.account_id).await?;
+    if a.archived {
         return Err(archived());
+    }
+    // The opening balance holds it already: one imported before such lines came in as ignored.
+    if t.data.status() == "unmatched" && t.data.links.is_empty() && !a.cash() && a.opened_after(t.date) {
+        return Err(AppError::field("date", "before_opening"));
     }
     reconciliation::ensure_open(st, ctx, t.account_id, t.date).await
 }

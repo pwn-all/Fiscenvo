@@ -4945,6 +4945,93 @@ async fn a_purchase_paid_at_once_in_a_closed_month_counts_once() {
     }
 }
 
+/// The first statement of accounts the books knew before. What a later line clears is open at the end of November beside
+/// money typed earlier in the year; an entry by hand is not the payment of the same amount after it; a dollar account counts a
+/// payment once as one in dirhams does; running balances say what the bank held before them, while they add up; a line the
+/// bank moves before the opening day is not booked.
+#[tokio::test]
+async fn a_first_statement_is_told_from_what_the_books_hold() {
+    let Some((mut co, acc, ..)) = falcon_co("Falcon First Statement LLC").await else { return };
+    let base = co.base.clone();
+    let u = &mut co.owner;
+    let open = async |u: &mut support::User, account: Value| {
+        let a = u.post(&format!("{base}/bank/accounts"), account).await;
+        (support::id(&a), a["ledger_code"].clone())
+    };
+    let held = async |u: &mut support::User, id: &str| {
+        let all = u.get(&format!("{base}/bank/balances")).await;
+        support::d(&all["accounts"].as_array().unwrap().iter().find(|a| a["id"] == json!(id)).unwrap()["balance"])
+    };
+    let steel = |more: Value| {
+        let mut b = json!({ "date": "2026-11-30", "supplier_name": "Gulf Steel", "description": "Steel", "category": "other",
+            "document_number": "P-1", "net_amount": "2000", "vat_amount": "0", "treatment": "zero", "currency": "AED" });
+        b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        b
+    };
+    let opened = json!({ "name": "Current", "opening_balance": "50000", "opening_date": "2026-01-01" });
+    u.put(&format!("{base}/bank/accounts/{acc}"), opened).await;
+    for (date, memo, amount, against) in
+        [("2026-01-01", "Opening balances", "50000", "3000"), ("2026-03-15", "Received", "21000", "4100")]
+    {
+        let lines = json!([{ "account": "1010", "debit": amount }, { "account": against, "credit": amount }]);
+        u.post(&format!("{base}/ledger/journals"), json!({ "date": date, "memo": memo, "lines": lines })).await;
+    }
+    let bought = u.post(&format!("{base}/expenses"), steel(json!({ "payment_method": "bank_transfer" }))).await;
+    let line = &import_lines(u, &base, &acc, "01/12/2026;TT GULF STEEL P-1;E1;2000.00;\n").await["E1"];
+    if u.get(&format!("{base}/bank/transactions?line={line}")).await["items"][0]["status"] != "matched" {
+        let link = json!({ "links": [{ "kind": "expense", "id": bought["id"] }] });
+        u.post(&format!("{base}/bank/transactions/{line}/match"), link).await;
+    }
+    for (day, bank, open) in [("2026-11-30", "71000", 1), ("2026-12-31", "69000", 0)] {
+        let at = format!("{base}/bank/accounts/{acc}/reconciliation?date={day}&statement_balance={bank}");
+        let s = u.get(&at).await;
+        let got = (support::d(&s["difference"]), s["outstanding"].as_array().unwrap().len());
+        assert_eq!(got, (dec("0"), open), "{day}: {s}");
+    }
+
+    let (second, _) = open(u, json!({ "name": "Second" })).await;
+    let parking = json!({ "date": "2026-11-30", "amount": "-200", "description": "Parking", "account": "7100" });
+    u.post(&format!("{base}/bank/accounts/{second}/entries"), parking).await;
+    import_lines(u, &base, &second, "01/12/2026;FUEL;G1;200.00;\n").await;
+    assert_eq!(held(u, &second).await, dec("-400"), "the parking and the fuel");
+
+    let (stated, _) = open(u, json!({ "name": "Stated" })).await;
+    let lines = "01/12/2026;TT OASIS;K1;;10500.00;15500.00\n02/12/2026;FEE;K2;500.00;;15000.00\n";
+    for (lines, holds) in [(lines, "15000"), ("05/12/2026;LATER;K3;;100.00;99000.00\n", "10100")] {
+        let file = json!({ "content": format!("Date;Description;Reference;Debit;Credit;Balance\n{lines}") });
+        u.post(&format!("{base}/bank/accounts/{stated}/import"), file).await;
+        assert_eq!(held(u, &stated).await, dec(holds));
+    }
+
+    let (late, _) = open(u, json!({ "name": "Late", "opening_balance": "1000", "opening_date": "2026-12-05" })).await;
+    let ofx = |day: &str, id: &str, more: &str| {
+        let line = format!("<STMTTRN><DTPOSTED>{day}<TRNAMT>-100<FITID>{id}{more}<NAME>Shop</STMTTRN>");
+        json!({ "content": format!("<OFX><STMTRS><CURDEF>AED{line}</STMTRS></OFX>") })
+    };
+    u.post(&format!("{base}/bank/accounts/{late}/import"), ofx("20261206", "A", "")).await;
+    let moved = ofx("20261203", "B", "<CORRECTFITID>A<CORRECTACTION>REPLACE");
+    u.post(&format!("{base}/bank/accounts/{late}/import"), moved).await;
+    let line = u.get(&format!("{base}/bank/transactions?account_id={late}")).await["items"][0].clone();
+    assert_eq!((&line["date"], &line["status"]), (&json!("2026-12-03"), &json!("unmatched")));
+    let path = format!("{base}/bank/transactions/{}/categorise", line["id"].as_str().unwrap());
+    let err = u.fails(StatusCode::UNPROCESSABLE_ENTITY, "POST", &path, Some(json!({ "account": "7100" }))).await;
+    assert_eq!(err["fields"]["date"], "before_opening");
+
+    let (dollars, code) = open(u, json!({ "name": "Dollars", "currency": "USD", "exchange_rate": "3.6725" })).await;
+    let owed = json!({ "currency": "USD", "exchange_rate": "3.6725", "net_amount": "1000", "document_number": "P-2",
+                       "due_date": "2026-12-30" });
+    let owed = support::id(&u.post(&format!("{base}/expenses"), steel(owed)).await);
+    let paid = json!({ "date": "2026-11-30", "amount": "1000", "method": "bank_transfer", "account": code });
+    u.post(&format!("{base}/expenses/{owed}/payments"), paid).await;
+    u.put(&format!("{base}/ledger/settings"), json!({ "books_closed_until": "2026-11-30" })).await;
+    let line = &import_lines(u, &base, &dollars, "01/12/2026;TT GULF STEEL P-2;H1;1000.00;\n").await["H1"];
+    assert_eq!(held(u, &dollars).await, dec("-1000"));
+    if u.get(&format!("{base}/bank/transactions?line={line}")).await["items"][0]["status"] == "matched" {
+        u.post(&format!("{base}/bank/transactions/{line}/reset"), json!({})).await;
+        assert_eq!(held(u, &dollars).await, dec("-1000"), "undone");
+    }
+}
+
 /// Money sent from one own account to another is on both statements. The first side is reconciled and its month closed or
 /// its statement signed off before the second arrives: pairing them changes no entry, so it is taken, and undone, all the
 /// same. A second side that would move the entry is not.

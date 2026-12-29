@@ -75,7 +75,9 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   (payments typed until then) is in the balance too: as the statement's own running balance says it began, or, when its lines
   carry none, as the books have it, without what one of its lines tells: a payment, a purchase paid at once or a transfer
   that stayed on its day in closed books, and, while a line is still to reconcile, a payment of the same amount up to ten
-  days before it. A statement that begins with the opening balance counts only its lines.
+  days before it (what an entry by hand booked is on the account already). When the books moved nothing before the first
+  line, a statement whose running balances add up from its first line to its last says itself what the bank held then; one
+  that begins with the opening balance counts only its lines.
   A journal called *Opening balances*
   (or *Opening balance*), and its reversal, brings the opening balance whatever its amount; another journal of the opening
   day does when the amount is the same. A member who does not see payroll totals gets
@@ -85,7 +87,7 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
 - **Before the opening day.** The opening balance holds what came before its date. Lines of a file or feed dated earlier come
   in as ignored (the preview warns, `before_opening`): they are not counted, not matched and block no close, and stay so until
   the opening date moves. Moving it makes them lines to reconcile, or the other way round. An entry by hand is not dated
-  before it (`422 date: before_opening`).
+  before it, and an older line still to reconcile is not booked (`422 date: before_opening`): ignore it.
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It

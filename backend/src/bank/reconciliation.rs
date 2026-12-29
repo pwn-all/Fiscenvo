@@ -209,14 +209,14 @@ async fn compute(
     let told = told_later(&a, &lines.iter().collect::<Vec<_>>(), &entries, date);
     // What the books began with, and the last journal that brought it in: the opening day's, one of the days after, or of
     // the day before (books closed on 31 December, a bank account from 1 January).
-    let (mut outstanding, mut began, mut opener) = (Vec::new(), Decimal::ZERO, None);
+    let (mut outstanding, mut later, mut began, mut opener) = (Vec::new(), Vec::new(), Decimal::ZERO, None);
     for ((((p, amount), linked), opens), told) in entries.into_iter().zip(linked).zip(openers).zip(told) {
         let before = start.is_some_and(|s| p.date < s) && !told;
         if before || opens {
             began += amount;
             opener = if opens { Some(p) } else { opener };
         } else if !linked {
-            outstanding.push(item(p, amount));
+            if told { &mut later } else { &mut outstanding }.push(item(p, amount));
         }
     }
     // The ledger began with another amount than the bank (a cheque not presented yet): that much is outstanding.
@@ -236,7 +236,7 @@ async fn compute(
             id: Some(t.id),
         })
         .collect();
-    let mut expected = ledger_balance - outstanding.iter().map(|i| i.amount).sum::<Decimal>()
+    let mut expected = ledger_balance - outstanding.iter().chain(&later).map(|i| i.amount).sum::<Decimal>()
         + unmatched.iter().map(|i| i.amount).sum::<Decimal>();
     // What the books moved on the account before its first statement line (payments typed until the first import) is in the
     // balance the statement began with, when its closing balance says exactly that.
@@ -248,6 +248,7 @@ async fn compute(
         outstanding.retain(|i| !early(i));
         (expected, start) = (expected + held, first);
     }
+    outstanding.append(&mut later);
     // A second read can return same-day items in another order. Keep the preview and signed copy stable.
     outstanding.sort();
     let mut unmatched = unmatched;
