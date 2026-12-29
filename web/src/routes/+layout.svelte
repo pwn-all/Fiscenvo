@@ -31,7 +31,7 @@
 		return new Promise((resolve) => {
 			const change = document.startViewTransition(async () => {
 				resolve();
-				await nav.complete;
+				await nav.complete.catch(() => {}); // another navigation took over
 			});
 			change.ready.catch(() => {}); // the next page came before this one was drawn
 		});
