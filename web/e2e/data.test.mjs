@@ -41,6 +41,26 @@ test('customers and suppliers’ bills come in from spreadsheets, and wrong rows
 	for (const x of ['customers', 'invoices', 'expenses']) await download(p, () => main.locator('button').filter({ hasText: new RegExp(x, 'i') }).first().click());
 });
 
+test('dates that can be read two ways wait for the answer', async () => {
+	const y = year(-1);
+	const its = await company(p, { legal_name: 'Al Noor Prints LLC', legal_id: '880900' }); // its books stay its own
+	await data(its);
+	const box = main.locator('section, .card').filter({ has: p.locator('#io-kind') }).last();
+	await fill(p, { '#io-kind': 'expenses' });
+	await box.locator('input[type=file][accept^=".csv"]').last().setInputFiles(file('one.csv', `Date,Supplier,Number,Description,Net,VAT\n05/11/${y},Two Ways LLC,TW-1,Paper,100,5\n`));
+	await settle(p);
+	const check = box.locator('button').filter({ hasText: 'Check rows' });
+	await sees(p, `“05/11/${y}”`);
+	assert.ok(await check.isDisabled());
+	await fill(p, { '#io-date': 'MDY' });
+	await check.click();
+	await settle(p, 200);
+	await press(p, /^Import 1/, box);
+	await sees(p, '1 records imported');
+	const list = await its('GET', 'expenses');
+	assert.equal((list.items ?? list).find((x) => x.supplier_name === 'Two Ways LLC').date, `${y}-05-11`);
+});
+
 test('an old JSON backup is checked before it comes in', async () => {
 	await go(p, co.at('/settings?tab=data'));
 	await main.locator('summary').filter({ hasText: 'Backup file from an earlier version' }).click();
@@ -63,11 +83,13 @@ test('open invoices are brought over at a cut-over date', async () => {
 	const box = p.locator('section').filter({ has: p.getByRole('heading', { name: 'Open invoices and bills at the cut-over' }) });
 	await fill(p, { '#ob-kind': 'invoices', '#ob-cutover': `${year(-1)}-12-31` });
 	await press(p, /^Next$/, box);
-	await fill(p, { '#ob-date': 'YMD' });
 	await box.locator('input[type=file]').setInputFiles(file('open.csv', `Number,Date,Due date,Customer,TRN,Currency,Total,Open\nOLD-1,${year(-1)}-11-01,${year(-1)}-12-01,Blue Sky LLC,100888777600003,AED,1050.00,1050.00\nOLD-2,${year(-1)}-11-15,${year(-1)}-12-15,Blue Sky LLC,100888777600003,AED,2100.00,500.00\n`));
 	await settle(p);
 	for (const [f, column] of [['number', 'Number'], ['date', 'Date'], ['due_date', 'Due date'], ['contact', 'Customer'], ['trn', 'TRN'], ['currency', 'Currency'], ['total', 'Total'], ['open', 'Open']])
 		if (await p.locator(`#ob-map-${f}`).count()) await fill(p, { [`#ob-map-${f}`]: column });
+	// The file has no VAT of its own: what its totals hold is asked.
+	assert.ok(await box.locator('button').filter({ hasText: /^Check$/ }).isDisabled());
+	await fill(p, { '#ob-vat': 'included' });
 	await press(p, /^Check$/, box);
 	await settle(p, 200);
 	await press(p, /^Back$/, box);

@@ -71,8 +71,10 @@ statement, and nothing answers 5xx. A change that breaks one of them breaks the 
 
 `npm run test:browser` (in `web/`) drives the built web app in Chromium against a real server, the way a person does:
 each suite of `web/e2e/*.test.mjs` signs up its own user and company, fills in the forms, presses the buttons and checks
-the figures that appear, then opens its pages in Arabic and at 390 px. A console error, a page error, a 5xx answer or a
-page wider than the screen fails the test. The component checks of `web/scripts/*.test.mjs` run with them.
+the figures that appear, then opens its pages in Arabic, at 390 px and with their data not coming, and presses their
+buttons with and without the server taking anything. A console error, a page error, a 5xx answer, a page wider than the
+screen or one that says nothing about the lost connection fails the test. The component checks of
+`web/scripts/*.test.mjs` run with them.
 
 ```bash
 docker run -d -p 1025:1025 -p 8025:8025 axllent/mailpit   # the letters of the tests

@@ -1,5 +1,5 @@
 // The books: journals, every report, dimensions, fixed assets, leases, budgets, the forecast, custom reports and packs, the close.
-import { agree, assert, card, company, day, dismiss, download, everyPress, everyShape, fill, fits, go, mail, month, monthEnd, pick, press, sees, settle, signUp, submit, test, year } from './lib.mjs';
+import { agree, assert, card, company, day, dismiss, download, everyPress, everyShape, fill, fits, go, LOST, loseAnswer, mail, month, monthEnd, pick, press, sees, settle, signUp, submit, test, year } from './lib.mjs';
 import { PDF, bill, business, invoice, line } from './seed.mjs';
 
 const p = await signUp('Mariam Al Kaabi');
@@ -50,6 +50,22 @@ test('a journal is posted when it balances, and reversed', async () => {
 	await fill(p, { '#pj-from': month(-1), '#pj-to': day() });
 	await settle(p);
 	await sees(p, '7,000.00', 'main');
+});
+
+test('a journal whose answer is lost and that is changed after it is not posted twice', async () => {
+	await go(p, co.at('/accounting?tab=journal'));
+	await press(p, 'New journal entry', 'main');
+	await fill(p, { '#je-date': day(-1), '#je-ref': 'JV-9', '#je-memo': 'Accrued legal fee', '#je-acc-0': '6200', '#je-dr-0': '900', '#je-acc-1': '2500', '#je-cr-1': '900' });
+	await loseAnswer(p, /\/ledger\/journals$/);
+	await submit(p);
+	await sees(p, LOST);
+	await fill(p, { '#je-memo': 'Accrued legal fee of the year' });
+	await submit(p);
+	await sees(p, 'What you sent first was saved');
+	await dismiss(p);
+	await sees(p, 'Accrued legal fee', 'main');
+	const list = await co('GET', 'ledger/journals');
+	assert.deepEqual((list.items ?? list).filter((j) => j.reference === 'JV-9').map((j) => j.memo), ['Accrued legal fee']);
 });
 
 test('every report adds up, for any dates, columns and basis, and leaves as PDF, XLSX and CSV', async () => {
@@ -165,8 +181,11 @@ test('an asset is bought, depreciated by class, changed and sold; the roll-forwa
 	await go(p, co.at(`/invoices/new?asset=${van.id}`));
 	await sees(p, 'Delivery van');
 	await go(p, co.at('/accounting?tab=assets'));
-	await p.locator('main tr, main button').filter({ hasText: 'Delivery van' }).first().click();
+	// By keyboard: its name is a button.
+	await p.locator('main tbody button').filter({ hasText: 'Delivery van' }).first().focus();
+	await p.keyboard.press('Enter');
 	await settle(p);
+	assert.equal(await p.locator('#fa-name').inputValue(), 'Delivery van');
 	await p.locator('dialog[open] label').filter({ hasText: 'capital assets scheme' }).click();
 	await p.locator('dialog[open] label').filter({ hasText: 'A building' }).click();
 	await fill(p, { '#fa-w': '4500', '#fa-x': '100', '#fa-first-use': month(-9) });
@@ -178,7 +197,7 @@ test('an asset is bought, depreciated by class, changed and sold; the roll-forwa
 	await fill(p, { '#fa-disposed': day(-2), '#fa-proceeds': '70000' });
 	await submit(p);
 	// A sale for a price goes on an invoice: here it is written off.
-	await sees(p, 'goes on an invoice');
+	await sees(p, 'Invoice a separate sale');
 	await fill(p, { '#fa-proceeds': '0' });
 	await submit(p);
 	await sees(p, /Disposed/, 'main');
@@ -242,7 +261,9 @@ test('a budget is made from last year or by hand, and compared', async () => {
 	await press(p, 'New budget', 'main');
 	await fill(p, { '#bud-name': 'Second plan', '#bud-mode': 'actuals', '#bud-percent': '10' });
 	await p.locator('dialog[open] input[type=checkbox]').first().uncheck();
-	await submit(p);
+	await p.locator('dialog[open] button[type=submit]').last().dblclick();
+	await settle(p);
+	assert.equal((await co('GET', 'budgets')).filter((b) => b.name === 'Second plan').length, 1, 'a double click makes one');
 	await dismiss(p);
 	await press(p, 'Make default', 'main');
 	await p.locator('main button[aria-label=Delete]').first().click();

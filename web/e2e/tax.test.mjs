@@ -1,6 +1,6 @@
 // Tax: a VAT return from open to filed, its payment, the FTA account and a disclosure; Corporate Tax with its schedules;
 // excise with stamps; related parties; tax and VAT groups.
-import { agree, assert, card, closed, company, confirm, contents, day, dismiss, download, everyControl, everyPress, everyShape, fill, fits, go, month, monthEnd, pick, press, sees, settle, signUp, submit, test, unfold, year } from './lib.mjs';
+import { agree, assert, books, card, closed, company, confirm, contents, day, dismiss, download, everyControl, everyPress, everyShape, fill, fits, go, LOST, month, monthEnd, pick, press, sees, settle, signUp, submit, test, unfold, year } from './lib.mjs';
 import { DUBAI, PDF, bill, business, contacts, invoice, line } from './seed.mjs';
 
 const p = await signUp('Sara Haddad');
@@ -112,6 +112,125 @@ test('a filed return is corrected by a voluntary disclosure', async () => {
 	await sees(p, /15,000\.00|VAT/, 'main');
 });
 
+test('a disclosure someone changed meanwhile is shown again; one after an audit notice waits for the day of the assessment', async () => {
+	const its = await company(p, { legal_name: 'Old Errors LLC', legal_id: '7654344', trn: '100321456900003' }, { vat_first_period_start: '2025-01-01' });
+	const buyer = await its('POST', 'customers', { kind: 'business', name: 'Oasis Retail LLC', legal_name: 'Oasis Retail LLC', trn: '100765432100003', address: DUBAI });
+	await invoice(its, buyer, [line('Fit-out', '50000')], { issue_date: '2025-02-10' });
+	await bill(its, 'Slow Payer', 2000, { date: '2025-02-20', due_date: '2025-03-01', pay_later: true });
+	const ret = 'filings/vat/2025-01-01';
+	for (const c of (await its('GET', ret)).checklist) await its('POST', `${ret}/confirm`, { item: c.item });
+	await its('POST', `${ret}/approve`, {});
+	await its('POST', `${ret}/mark-filed`, { reference: 'VAT-OLD', filed_at: '2025-04-20' });
+	await go(p, its.at('/tax/disclosures/new?kind=vat&start=2025-01-01'));
+	await fill(p, { '#vd-box-0': '1b', '#vd-amount-0': '400000', '#vd-tax-0': '20000', '#vd-reason': 'Found by the inspector', '#vd-aware': '2026-02-01' });
+	await main.locator('label').filter({ hasText: 'audit' }).locator('input[type=checkbox]').check();
+	await press(p, 'Save draft', 'main');
+	await p.waitForURL(/disclosures\/[0-9a-f-]{36}/);
+	const id = /disclosures\/([0-9a-f-]{36})/.exec(p.url())[1];
+	const d = await its('GET', `disclosures/${id}`);
+	await its('PUT', `disclosures/${id}`, { rows: d.rows, reason: 'Found by a colleague', aware_on: d.aware_on, audit_notified: true, book_to: d.book_to, revision: d.revision });
+	await press(p, /^Approve/, 'main');
+	await agree(p);
+	await sees(p, 'Found by a colleague', 'main');
+	assert.equal((await its('GET', `disclosures/${id}`)).status, 'draft', 'what the screen did not show is not approved');
+	await press(p, /^Approve/, 'main');
+	await agree(p);
+	await main.locator('button.primary').last().click();
+	await fill(p, { '#vd-ref': 'VD-OLD', '#vd-on': '2026-02-10' });
+	await settle(p, 400);
+	await dialog.locator('button.primary').last().click();
+	await settle(p);
+	await fill(p, { '#vd-assessed-late': '2026-03-10' });
+	await press(p, /^Record/, 'main');
+	const done = await its('GET', `disclosures/${id}`);
+	// Half of the 20,000, and 4% of it for each month or part from 28 April 2025 to 10 March 2026: eleven.
+	assert.deepEqual([done.status, !!done.penalty.provisional, Number(done.penalty.amount)], ['submitted', false, 18800]);
+	// A bill of 2,000 due on 1 March and never paid gives its 100 back in the quarter of 1 September; 250 of a new one are claimed.
+	await bill(its, 'Fast Payer', 5000, { date: '2025-08-10' });
+	await go(p, its.at('/tax/vat/2025-07-01'));
+	await sees(p, 'Unpaid bills and cash payments', 'main');
+	assert.equal(Number((await its('GET', 'filings/vat/2025-07-01')).vat.payable), -150);
+	await main.locator('input[name=refund]').first().check({ force: true });
+	await press(p, 'Save changes', 'main');
+	await go(p, its.at('/tax/vat/2025-07-01'));
+	assert.ok(await main.locator('input[name=refund]').first().isChecked());
+});
+
+test('sales billed before a registration are declared: one with its VAT inside the price, one outside the scope', async () => {
+	const late = await company(p, { legal_name: 'Late Register LLC', legal_id: '7654355', vat_registered: false, trn: undefined, tin: '1003214567' }, null);
+	const buyer = await late('POST', 'customers', { kind: 'business', name: 'Oasis Retail LLC', legal_name: 'Oasis Retail LLC', trn: '100765432100003', legal_id: 'CN-55', legal_id_type: 'TL', legal_id_authority: 'DET', address: DUBAI });
+	const on = (d) => month(-4).slice(0, 8) + d;
+	const sell = (text, price, date) => invoice(late, buyer, [line(text, price, '1', { tax_category: 'O' })], { issue_date: date });
+	const [taxed, other] = [await sell('Fit-out', '10500', on('10')), await sell('Work abroad', '2000', on('20'))];
+	const { profile } = await late('GET', '');
+	await late('PUT', '', { profile: { ...profile, vat_registered: true, trn: '100321456700003' } });
+	await late('PUT', 'tax-settings', { vat_period_months: 3, vat_first_period_start: month(-4), vat_first_period_end: monthEnd(-2), ct_year_end_month: 12 });
+	await go(p, late.at(`/tax/vat/${month(-4)}`));
+	await sees(p, 'Sales billed before you were registered', 'main');
+	await fill(p, { [`#urs-${taxed.id}`]: 'the price includes the VAT', [`#urs-${other.id}`]: 'Outside the scope of VAT' });
+	await press(p, 'Declare them', 'main');
+	await confirm(p);
+	await main.locator('#sales-before-registration').waitFor({ state: 'detached' });
+	const { boxes } = (await late('GET', `filings/vat/${month(-4)}`)).vat;
+	const box = boxes.find((b) => b.box === '1b' || b.id === '1b');
+	assert.deepEqual([Number(box.amount), Number(box.vat)], [10000, 500]);
+});
+
+let moved;
+test('the return of the period a company moved in takes the figures of its previous app', async () => {
+	const its = await company(p, { legal_name: 'Moved House LLC', legal_id: '7654366', trn: '100321456800003' });
+	const cut = new Date(Date.parse(quarter) + 44 * 86400_000).toISOString().slice(0, 10);
+	moved = its.id;
+	await its('POST', 'ledger/journals', { date: cut, memo: 'Opening balances', lines: [{ account: '1100', debit: '1000' }, { account: '3000', credit: '1000' }] });
+	await go(p, its.at(`/tax/vat/${quarter}`));
+	const own = main.locator('#previous-app');
+	await sees(p, 'From your previous app', own);
+	await own.locator('input[type=checkbox]').check();
+	assert.equal(await own.locator('table').count(), 0);
+	await own.locator('input[type=checkbox]').uncheck();
+	const [amount, vat] = await own.locator('tr').filter({ hasText: /^\s*1b/ }).locator('input').all();
+	await amount.fill('100000');
+	await vat.fill('5000');
+	await press(p, 'Save changes', 'main');
+	await go(p, its.at(`/tax/vat/${quarter}`));
+	assert.equal(Number(await vat.inputValue()), 5000);
+	assert.equal(Number((await its('GET', `filings/vat/${quarter}`)).vat.payable), 5000);
+	await fits(p);
+});
+
+test('a filed mark is corrected, and taken back when it was set by mistake', async () => {
+	const its = books(p, moved);
+	const ret = `filings/vat/${quarter}`;
+	for (const c of (await its('GET', ret)).checklist) await its('POST', `${ret}/confirm`, { item: c.item });
+	await go(p, its.at(`/tax/vat/${quarter}`));
+	await press(p, /^Approve$/, 'main');
+	await confirm(p);
+	await press(p, 'Mark as filed', 'main');
+	await fill(p, { '#filed-ref': 'VAT-1', '#filed-at': day() });
+	await submit(p);
+	await press(p, 'Correct reference or date', 'main');
+	await fill(p, { '#fix-ref': '', '#fix-at': '2020-01-01' });
+	await submit(p);
+	assert.equal(await p.locator('dialog[open] [aria-invalid=true]').count(), 3);
+	await fill(p, { '#fix-ref': 'VAT-2', '#fix-at': day(), '#fix-reason': 'A digit was wrong' });
+	await submit(p);
+	assert.equal((await its('GET', ret)).filing.reference, 'VAT-2');
+	// A payment recorded against it goes first.
+	await fill(p, { '#pay-amount': '500', '#pay-date': day(), '#pay-ref': 'GIBAN-7' });
+	await press(p, /^Record$/, 'main');
+	await press(p, 'Take back', 'main');
+	await confirm(p, 'It was not sent');
+	await sees(p, 'GIBAN-7', main.locator('.hung'));
+	await go(p, its.at('/tax?tab=account'));
+	await main.locator('button').filter({ hasText: /^Remove$/ }).first().click();
+	await agree(p);
+	await go(p, its.at(`/tax/vat/${quarter}`));
+	await press(p, 'Take back', 'main');
+	await confirm(p, 'It was not sent');
+	assert.equal((await its('GET', ret)).status, 'approved');
+	await sees(p, 'It was not sent', 'main');
+});
+
 test('the FTA account takes payments, a credit brought in and a refund', async () => {
 	await go(p, co.at('/tax?tab=account'));
 	const entry = async (what, fields) => {
@@ -121,6 +240,7 @@ test('the FTA account takes payments, a credit brought in and a refund', async (
 		await fill(p, fields);
 		await p.locator('dialog[open] button.primary').click();
 		await settle(p);
+		await agree(p); // a date more than a year ago
 		const refused = await p.locator('dialog[open]').count();
 		if (refused) await dismiss(p);
 		return !refused;
@@ -335,6 +455,13 @@ test('a free zone company answers for its 0% income', async () => {
 	assert.equal(saved.qualifying_free_zone, true);
 	await go(p, zone.at(`/tax/ct/${ct}`));
 	for (const r of await main.locator('input[type=radio][name^=qz-]').all()) (await r.check({ force: true }), await settle(p));
+	// One answer after another, faster than they are saved: all are kept.
+	const met = await main.locator('.cond label:first-child input[type=radio]').all();
+	for (const r of met) await r.check({ force: true });
+	await settle(p, 500);
+	assert.equal(await p.locator('.toast.err').count(), 0);
+	await go(p, zone.at(`/tax/ct/${ct}`));
+	assert.equal(await main.locator('.cond label:first-child input[type=radio]:checked').count(), met.length);
 	const add = main.locator('button').filter({ hasText: /Qualifying IP|Add an? (IP|asset)|intellectual/i });
 	if (await add.count()) {
 		await add.first().click();
@@ -372,6 +499,8 @@ test('companies form a group: consolidation, a VAT group, a tax group and its fi
 	const out = await east('POST', 'customers', { kind: 'business', name: 'Oasis', legal_name: 'Oasis LLC', trn: '100765432100003', address: DUBAI });
 	await invoice(east, out, [line('Consultancy', '900000')], { issue_date: `${year(-1)}-05-11`, due_date: `${year(-1)}-06-10` });
 	await bill(west, 'Consultant', 200000, { date: `${year(-1)}-05-20` });
+	await go(p, east.at('/tax/group'));
+	await sees(p, 'Create a group of your companies first', 'main');
 	await go(p, east.at('/group'));
 	await press(p, 'New group', 'main');
 	await submit(p);
@@ -399,6 +528,13 @@ test('companies form a group: consolidation, a VAT group, a tax group and its fi
 		await settle(p);
 		await agree(p);
 	}
+	await go(p, west.at('/settings?tab=tax'));
+	const lent = main.locator('section').filter({ has: p.getByRole('heading', { name: 'VAT group return' }) }).locator('input[type=checkbox]');
+	await lent.check();
+	await sees(p, 'The representative can now prepare the group return.');
+	await lent.uncheck();
+	await sees(p, 'Access for the group return ended.');
+	await go(p, east.at('/group'));
 	await main.locator('#intercompany summary').click();
 	await settle(p);
 	await main.locator('button').filter({ hasText: 'Create purchase draft' }).first().click();
@@ -407,12 +543,43 @@ test('companies form a group: consolidation, a VAT group, a tax group and its fi
 	await go(p, east.at('/tax/group'));
 	await fill(p, { '#lt-start': ct });
 	await settle(p);
-	await fill(p, { '#lt-from': west.id, '#lt-to': east.id, '#lt-amount': '50000', '#lt-own': '100' });
+	await fill(p, { '#lt-from': west.id, '#lt-to': east.id, '#lt-amount': '50000' });
+	await press(p, /^Transfer$/, 'main');
+	assert.ok(await main.locator('[id^=lt-][aria-invalid=true]').count(), 'what the law asks for is asked');
+	await fill(p, { '#lt-from': west.id, '#lt-to': east.id, '#lt-amount': '50000', '#lt-owner': 'Yousef Al Falcon', '#lt-since': `${year(-3)}-01-01`, '#lt-own': '100' });
 	await main.locator('form label').last().click();
 	await press(p, /^Transfer$/, 'main');
 	await sees(p, '50,000.00', 'main');
 	await press(p, 'Take back', 'main');
 	await agree(p);
+	// Half owned is no Tax Group; the losses of before could not be read, so saving asks; and what was set up is taken away again.
+	const losses = /\/pre-grouping\?/;
+	const down = (r) => r.abort();
+	await p.route(losses, down);
+	await press(p, 'Set up the Tax Group', 'main');
+	await fill(p, { '#tg-parent': east.id });
+	await press(p, /^Next$/, 'main');
+	await fill(p, { [`[id="tg-own-${west.id}"]`]: '50' });
+	await press(p, /^Next$/, 'main');
+	await fill(p, { '#tg-from': ct });
+	await press(p, 'Save the Tax Group', 'main');
+	await agree(p);
+	assert.equal(await p.locator(`[id="tg-own-${west.id}"]`).getAttribute('aria-invalid'), 'true');
+	await p.unroute(losses, down);
+	await fill(p, { [`[id="tg-own-${west.id}"]`]: '100' });
+	await press(p, /^Next$/, 'main');
+	await press(p, 'Save the Tax Group', 'main');
+	await agree(p);
+	await settle(p, 400);
+	const unplug = (r) => r.abort();
+	await p.route(/\/tax-group$/, unplug);
+	await press(p, 'Remove the Tax Group', 'main');
+	await agree(p);
+	await sees(p, LOST);
+	await p.unroute(/\/tax-group$/, unplug);
+	await press(p, 'Remove the Tax Group', 'main');
+	await agree(p);
+	await sees(p, 'This group is not a Tax Group yet', 'main');
 	await press(p, 'Set up the Tax Group', 'main');
 	await fill(p, { '#tg-parent': east.id });
 	await press(p, /^Next$/, 'main');
@@ -433,6 +600,15 @@ test('companies form a group: consolidation, a VAT group, a tax group and its fi
 	await settle(p);
 	await sees(p, 'Falcon West LLC', 'main');
 	for (const f of ['CSV', 'XLSX', 'PDF']) await download(p, () => press(p, new RegExp(`^${f}$`), 'main'));
+	// Someone moves the group's books meanwhile: what this page shows is not marked filed.
+	await bill(west, 'Late consultant', 1000, { date: `${year(-1)}-06-20` });
+	await press(p, 'Mark as filed', 'main');
+	await fill(p, { '#tg-filed-on': day(), '#tg-filed-ref': 'CT-STALE' });
+	await submit(p);
+	await dismiss(p);
+	await go(p, east.at('/tax/group'));
+	if (await p.locator('#tg-period').count()) await p.locator('#tg-period').selectOption(ct);
+	await settle(p);
 	await press(p, 'Mark as filed', 'main');
 	await fill(p, { '#tg-filed-on': day(), '#tg-filed-ref': 'CT-WRONG' });
 	await submit(p);

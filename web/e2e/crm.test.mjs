@@ -1,6 +1,6 @@
 // Customers to win and work to do: the pipeline, tasks, contracts, an import, campaigns, projects with their time, files
 // with links and signatures, and the registers of the company.
-import { agree, assert, company, day, dismiss, download, everyControl, everyPress, everyShape, fill, fits, go, mail, open, pick, press, sees, settle, signUp, submit, test, unfold, year } from './lib.mjs';
+import { agree, assert, company, day, dismiss, download, drop, everyControl, everyPress, everyShape, fill, fits, go, mail, month, open, pick, press, sees, settle, signUp, submit, test, unfold, year } from './lib.mjs';
 import { PDF, bill, contacts, invoice, line, picture } from './seed.mjs';
 
 const p = await signUp('Yousef Al Hammadi');
@@ -119,6 +119,21 @@ test('a contract is uploaded, its terms filled in and an invoice linked to it', 
 	await dismiss(p);
 	const saved = (await co('GET', 'contracts')).items ?? (await co('GET', 'contracts'));
 	assert.equal(saved[0].notice_days, 30);
+	// The same contract on its customer's own page.
+	await go(p, co.at(`/customers/${who.oasis.id}?tab=contracts`));
+	await main.locator('button').filter({ hasText: 'Maintenance' }).first().click();
+	await fill(p, { '#ctr-title': 'Maintenance 24/7' });
+	await submit(p);
+	await sees(p, 'Maintenance 24/7', 'main');
+	await dismiss(p);
+	// The bank asks about a payment of theirs: the contract is linked from there.
+	const other = await invoice(co, who.oasis, [line('Site visit', '700')]);
+	await go(p, co.at(`/justify?invoice=${other.id}`));
+	await press(p, 'Link to the invoice', 'main');
+	await sees(p, 'Maintenance 24/7', 'main');
+	assert.equal(await main.locator('button').filter({ hasText: 'Link to the invoice' }).count(), 0);
+	await go(p, co.at('/crm'));
+	await tab('Contracts');
 	await main.locator('button').filter({ hasText: 'Maintenance' }).first().click();
 	await settle(p);
 	await dialog.locator('button[aria-label^=Unlink]').first().click();
@@ -141,13 +156,14 @@ test('customers, deals and tasks come over from another CRM', async () => {
 	const next = async () => (await dialog.locator('button').filter({ hasText: /^(Next|Check|Continue)/ }).last().click(), await settle(p));
 	await next();
 	const people = `Name,Email,Phone,Company\nLina Farah,lina@farah.example.com,+971501112233,Farah Design\nSami Aziz,sami@aziz.example.com,+971501112244,Aziz LLC\n`;
-	const deals = `Deal Name,Amount,Stage,Close Date,Company,Deal Owner\nKitchen,20000,Qualified,${day(20).split('-').reverse().join('/')},Farah Design,Yousef\n`;
+	const deals = `Deal Name,Amount,Stage,Close Date,Company,Deal Owner\nKitchen,20000,Qualified,20/${month(1).slice(5, 7)}/${month(1).slice(0, 4)},Farah Design,Yousef\n`;
 	await dialog.locator('input[type=file]').setInputFiles([{ name: 'contacts.csv', mimeType: 'text/csv', buffer: Buffer.from(people) }, { name: 'deals.csv', mimeType: 'text/csv', buffer: Buffer.from(deals) }]);
 	await settle(p);
 	await fill(p, { '#crmi-namespace': 'Old CRM' });
 	await unfold(p);
 	for (const [i, k] of [[0, /contact|people|compan/i], [1, /deal/i]]) await pick(p, `#crmi-kind-${i}`, k);
-	await fill(p, { '#crmi-date': 'DMY' });
+	// The 20th proves that the day comes first: nothing to choose.
+	assert.deepEqual([await p.locator('#crmi-date').inputValue(), await p.locator('#crmi-date').isDisabled()], ['DMY', true]);
 	await next();
 	for (const s of await dialog.locator('select').all()) if (!(await s.inputValue())) await s.selectOption({ index: 1 });
 	await next();
@@ -243,6 +259,9 @@ test('a campaign is written, started, paused and ended; its letters wait for app
 	assert.equal(await subject.count(), 0);
 	await mail('ap@oasis.example.com', /Your open invoice/);
 	await go(p, page);
+	await main.locator('ul button, .list-item').filter({ hasText: 'Oasis' }).first().click();
+	await sees(p, 'Your open invoice', dialog);
+	await dismiss(p);
 	await press(p, /^End$/, 'main');
 	await agree(p);
 	await press(p, 'Delete campaign', 'main');
@@ -354,6 +373,18 @@ test('files are kept in folders, tagged, versioned, linked, shared by link and s
 	await agree(p);
 	await go(guest, link);
 	await go(guest, link.replace(/#.*/, '#wrong'));
+	// Dropped on the page from the desktop; and the files that hang on records are read there too.
+	await go(p, co.at('/files'));
+	await drop(p, main.locator('.drop'), { name: 'dropped.pdf', mimeType: 'application/pdf', buffer: PDF });
+	await sees(p, 'dropped.pdf', 'main');
+	const { id: mill } = await bill(co, 'Paper Mill', 90);
+	await co('PUT', `expenses/${mill}/attachment`, { file: `data:application/pdf;base64,${PDF.toString('base64')}` });
+	await main.locator('button').filter({ hasText: 'From records' }).click();
+	await settle(p);
+	await main.locator('section button.item').first().click();
+	await p.locator('dialog[open] iframe.viewer').waitFor();
+	await sees(p, 'Open record', dialog);
+	await dismiss(p);
 });
 
 test('a document is asked for by link and arrives in its folder', async () => {
@@ -373,11 +404,15 @@ test('a document is asked for by link and arrives in its folder', async () => {
 	const guest = await open();
 	await go(guest, link);
 	await sees(guest, 'Trade licence');
-	await guest.locator('input[type=file]').setInputFiles({ name: 'licence.pdf', mimeType: 'application/pdf', buffer: PDF });
+	await drop(guest, guest.locator('.drop'), { name: 'licence.exe', mimeType: 'application/x-msdownload', buffer: PDF });
+	await guest.locator('main [role=alert], main .err').first().waitFor();
+	await drop(guest, guest.locator('.drop'), { name: 'licence.pdf', mimeType: 'application/pdf', buffer: PDF });
+	await settle(guest, 500);
+	await guest.locator('input[type=file]').setInputFiles({ name: 'stamp.png', mimeType: 'image/png', buffer: await picture(guest) });
 	await settle(guest, 500);
 	await go(p, co.at('/files'));
 	await tab(/request/i);
-	await sees(p, /1 files? received/, 'main');
+	await sees(p, /2 files? received/, 'main');
 	await main.locator('button[aria-label="Copy link"]').first().click();
 	await press(p, 'Revoke', 'main');
 	await agree(p);

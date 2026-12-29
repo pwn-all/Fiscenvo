@@ -31,8 +31,7 @@ test('closing the books saves the task just ticked before it signs', async (t) =
 	await page.goto(url, { waitUntil: 'networkidle' });
 	await page.getByRole('checkbox').check();
 	await page.getByRole('button', { name: 'Close the books' }).click();
-	await page.getByRole('dialog').getByRole('button', { name: 'Close the books' }).click();
-	await page.waitForLoadState('networkidle');
+	await Promise.all([page.waitForResponse((r) => r.request().method() === 'POST'), page.getByRole('dialog').getByRole('button', { name: 'Close the books' }).click()]);
 	assert.deepEqual(sent.map(([method]) => method), ['PUT', 'POST']);
 	assert.equal(sent[0][1].tasks[0].status, 'done');
 	assert.deepEqual(sent.map(([, body]) => body.updated_at), ['v1', 'v2'], 'each against the version shown');
@@ -45,8 +44,8 @@ test('closing the books saves the task just ticked before it signs', async (t) =
 	tasks = [...tasks, { id: '2', title: 'Check payroll accrual', assignee: null, status: 'open' }];
 	version++;
 	await page.getByRole('checkbox').check();
-	await page.getByRole('button', { name: 'Close the books' }).click();
-	await page.waitForLoadState('networkidle');
+	await Promise.all([page.waitForResponse((r) => r.request().method() === 'PUT'), page.getByRole('button', { name: 'Close the books' }).click()]);
+	await page.waitForTimeout(300); // what would be asked next
 	assert.deepEqual(sent.map(([method]) => method), ['PUT']);
 	assert.equal(await page.getByRole('dialog').count(), 0, 'closing is not asked for');
 	assert.deepEqual([closed, tasks.length], [false, 2]);

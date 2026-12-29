@@ -5,9 +5,11 @@ import { mountPage } from './mount-page.mjs';
 test('a line removed with its button is unsaved work until the save succeeds', async (t) => {
 	const { page, url, errors } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
+		import { askBeforeLeaving } from '/src/lib/unsaved.ts';
 		import InvoiceEditor from '/src/lib/components/InvoiceEditor.svelte';
 		const line = (description, unit_price) => ({ description, item_type: 'S', quantity: '1', unit_code: 'C62', unit_price, tax_category: 'S' });
 		app.company = { id: 'demo', role: 'owner', profile: { address: { country: 'AE', emirate: 'DXB' }, payment_terms_days: 30 } };
+		askBeforeLeaving(); // the root layout's part
 		mount(InvoiceEditor, { target: document.body, props: { cid: 'demo', invoice: { id: 'one', kind: 'invoice', status: 'draft', customer_id: 'c1',
 			issue_date: '2026-12-01', due_date: '2026-12-31', currency: 'AED', transaction_flags: '00000000', payment_means: '30',
 			lines: [line('First', '100'), line('Second', '900')], custom_fields: {}, updated_at: 'v1' } } });

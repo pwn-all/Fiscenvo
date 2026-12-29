@@ -33,9 +33,9 @@ test('a runnable filing plugin can be selected and used to submit an approved re
 	});
 	await page.goto(url + '?tab=tax', { waitUntil: 'networkidle' });
 	assert.deepEqual(errors, []);
-	assert.ok(await page.locator('input[name="fprov"]').count() >= 2);
 	const choice = page.getByRole('radio', { name: 'Filing partner' });
-	assert.equal(await choice.count(), 1);
+	await choice.waitFor({ state: 'attached' });
+	assert.ok(await page.locator('input[name="fprov"]').count() >= 2);
 	await choice.check();
 	await Promise.all([
 		page.waitForResponse((res) => res.url().endsWith('/filing-provider') && res.request().method() === 'PUT'),
@@ -48,7 +48,9 @@ test('a runnable filing plugin can be selected and used to submit an approved re
 		if (!enabled) providers = [];
 		await page.goto(url, { waitUntil: 'networkidle' });
 		assert.deepEqual(errors, []);
-		assert.equal(await page.getByRole('button', { name: 'Mark as filed' }).count(), 1);
+		await page.getByRole('button', { name: 'Mark as filed' }).waitFor();
+		if (enabled) await submit.waitFor();
+		await page.waitForLoadState('networkidle');
 		assert.equal(await submit.count(), enabled ? 1 : 0);
 	}
 });

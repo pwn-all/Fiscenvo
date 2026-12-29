@@ -1,6 +1,6 @@
 // Goods: the catalogue, price lists, locations and bins, batches and serials, transfers, counts, assemblies, landed costs,
 // reordering, marketplace sales, and the till from opening to the Z report.
-import { agree, assert, closed, company, day, dismiss, download, everyControl, everyPress, everyShape, expected, fill, fits, go, join, month, pick, press, sees, settle, signUp, submit, test, unfold } from './lib.mjs';
+import { agree, assert, closed, company, day, dismiss, download, everyControl, everyPress, everyShape, expected, fill, fits, go, join, month, open, pick, press, sees, settle, signIn, signUp, submit, test, unfold } from './lib.mjs';
 import { DUBAI, bill, contacts, doc, goods } from './seed.mjs';
 
 const p = await signUp('Rashid Al Suwaidi');
@@ -530,6 +530,10 @@ test('codes, serial numbers and unknown codes are typed or scanned at the till',
 	await submit(p);
 	await sees(p, 'SN-9');
 	await press(p, /^Clear$/, p.locator('body'));
+	// Two in a row, the second before the first is looked up.
+	for (const s of ['L-24', 'SN-2']) (await search.fill(s), await search.press('Enter'));
+	await sees(p, /L-24[\s\S]*SN-2|SN-2[\s\S]*L-24/, 'aside');
+	await press(p, /^Clear$/, p.locator('body'));
 });
 
 test('a card goes to the terminal first; what it took and no sale shows is used, paid back or closed with a reason', async () => {
@@ -622,6 +626,187 @@ test('a card goes to the terminal first; what it took and no sale shows is used,
 	const [closed] = (await co('GET', 'pos/sessions')).items ?? (await co('GET', 'pos/sessions'));
 	assert.equal(closed.status, 'closed');
 	await dismiss(p);
+});
+
+// Another shop with a till of its own, in a browser that keeps the app for the hours without a network.
+const uae = day();
+let till, shop, soap;
+const tile = (name) => till.locator('button.tile').filter({ hasText: name });
+const quantity = (n) => till.locator('aside input[aria-label=Quantity]').last().fill(n);
+/** Takes the money for the cart: exact cash, or what `money` fills in. */
+const cashUp = async (money) => {
+	await till.locator('aside button.primary').filter({ hasText: /^\s*Pay/ }).click();
+	const box = till.locator('dialog[open]').last();
+	if (money) await fill(till, money);
+	else await box.locator('button').filter({ hasText: 'Exact cash' }).click();
+	await box.locator('button').filter({ hasText: 'Complete sale' }).click();
+	await box.locator('button').filter({ hasText: 'New sale' }).click();
+};
+const register = async (name, float = '200') => {
+	await go(till, shop.at('/pos'));
+	await fill(till, { '#pos-float': float, '#pos-register': name });
+	await press(till, 'Open register');
+};
+const closeWith = async (counted) => {
+	await till.locator('button[aria-label="Close register"]').click();
+	await fill(till, counted);
+};
+const session = async () => (await shop('GET', 'pos')).session;
+const synced = () => till.locator('button.sync').waitFor({ state: 'detached' });
+
+test('a till without the network sells ten at the price of ten, keeps the sale over a reload and sends it as printed', async () => {
+	till = await open({ serviceWorkers: 'allow' });
+	till.person = p.person;
+	await go(till, '/login');
+	await signIn(till);
+	shop = await company(p, { legal_name: 'Corner Shop LLC', legal_id: '7654399', trn: '100555444300003' });
+	const piece = (name, price) => shop('POST', 'items', { name, item_type: 'G', unit_code: 'H87', tax_category: 'S', currency: 'AED', hs_code: '340111', price });
+	soap = await piece('Olive soap', '10');
+	await piece('Bath towel', '100');
+	const list = (name, currency, prices) => shop('POST', 'price-lists', { name, currency, items: prices.map(([min_quantity, price]) => ({ item_id: soap.id, min_quantity, price })) });
+	const kiosk = await list('Kiosk', 'AED', [['1', '9'], ['10', '8']]);
+	const dollars = await list('By the box', 'USD', [['5', '2']]);
+	await shop('PUT', 'pos/settings', {
+		prefix: 'POS-', cashier_max_discount: '0', cashier_refunds: false, currencies: [{ code: 'EUR', rate: '4', date: uae }],
+		registers: [{ name: 'Counter' }, { name: 'Kiosk', price_list_id: kiosk.id }, { name: 'Boxes', price_list_id: dollars.id }]
+	});
+	await register('Kiosk');
+	await till.evaluate(() => navigator.serviceWorker.ready.then(() => 0));
+	// One is 9.45 with its VAT, ten are 84.00.
+	await sees(till, '9.45', 'main');
+	await till.context().setOffline(true);
+	await tile('Olive soap').click();
+	await quantity('10');
+	await sees(till, '84.00', 'aside');
+	await cashUp();
+	await sees(till, '1 waiting');
+	await till.reload();
+	await sees(till, '1 waiting');
+	await sees(till, 'Olive soap');
+	// After a reload this browser does not say when the network is back: the till tries every 30 seconds, or when told to.
+	await till.context().setOffline(false);
+	await till.locator('button.sync').click();
+	await press(till, 'Send now');
+	await dismiss(till);
+	await synced();
+	const { report, documents } = await session();
+	assert.deepEqual([documents[0].total, report.offline, report.conflicts], ['84.00', 1, 0]);
+	await closeWith({ '#close-counted': '284' });
+	await submit(till);
+	assert.equal(await session(), null);
+});
+
+test('euros taken without the network keep the rate on the receipt; the count of the drawer agrees', async () => {
+	await register('Counter');
+	await till.context().setOffline(true);
+	const settings = (await shop('GET', 'pos')).settings;
+	await shop('PUT', 'pos/settings', { ...settings, currencies: [{ code: 'EUR', rate: '4.1', date: uae }] });
+	await tile('Bath towel').click();
+	// 105.00 of 30 euros at 4: 15.00 back.
+	await cashUp({ '#pay-fx': 'EUR', '#pay-fx-amount': '30' });
+	await sees(till, '1 waiting');
+	await till.context().setOffline(false);
+	await synced();
+	await settle(till);
+	await closeWith({ '#close-counted': '185', '#close-EUR': '30' });
+	await sees(till, /Difference\s*AED\s?0\.00/, 'dialog[open]');
+	await submit(till);
+	const [last] = (await shop('GET', 'pos/sessions')).items ?? (await shop('GET', 'pos/sessions'));
+	assert.deepEqual([last.status, Number(last.difference)], ['closed', 0]);
+});
+
+test('a refund waits for its amount, and a session closed with a filled cart leaves the next one nothing', async () => {
+	await register('Kiosk');
+	await tile('Olive soap').click();
+	await quantity('10');
+	await cashUp();
+	await settle(till);
+	await till.locator('button[aria-label=Refund]').click();
+	const box = till.locator('dialog[open]').last();
+	await box.locator('button').filter({ hasText: 'POS-' }).first().click();
+	const sent = [];
+	await till.route(/\/refund$/, async (r) => {
+		sent.push(!!r.request().postDataJSON().preview);
+		if (sent.length === 1) await new Promise((done) => setTimeout(done, 1500));
+		await r.continue();
+	});
+	await box.locator('input[aria-label^="Return"]').fill('1');
+	const pay = box.locator('button.block');
+	await pay.click({ timeout: 700 }).catch(() => {});
+	assert.ok(!sent.includes(false), 'nothing is paid back before the server said how much');
+	await sees(till, 'Refund AED 8.40', pay);
+	await pay.click();
+	await settle(till);
+	await till.unrouteAll();
+	assert.equal(Number((await session()).report.refunded), 8.4);
+	await dismiss(till);
+	await tile('Bath towel').click();
+	await closeWith({ '#close-counted': '275.60' });
+	await submit(till);
+	await fill(till, { '#pos-float': '200', '#pos-register': 'Kiosk' });
+	await press(till, 'Open register');
+	await sees(till, 'Olive soap');
+	assert.equal(await till.locator('aside .line').count(), 0, 'the cart is empty');
+	await closeWith({ '#close-counted': '200' });
+	await submit(till);
+});
+
+test('a register whose prices could not be read sells nothing; then it sells at its own', async () => {
+	await go(till, shop.at('/pos'));
+	await till.route(/\/pos\/items$/, (r) => r.abort());
+	await fill(till, { '#pos-float': '0', '#pos-register': 'Kiosk' });
+	await press(till, 'Open register');
+	await sees(till, 'The prices of this register have not been read yet');
+	assert.equal(await till.locator('button.tile').count(), 0);
+	await till.unrouteAll();
+	await till.context().setOffline(true);
+	await till.context().setOffline(false);
+	await sees(till, '9.45', tile('Olive soap'));
+	await closeWith({ '#close-counted': '0' });
+	await submit(till);
+});
+
+test('a quantity whose price is in another currency is not sold', async () => {
+	await register('Boxes', '0');
+	await tile('Olive soap').click();
+	const pay = till.locator('aside button.primary').filter({ hasText: /^\s*Pay/ });
+	assert.ok(await pay.isEnabled());
+	await quantity('5');
+	await sees(till, 'This item has no price in AED.', 'aside');
+	assert.ok(await pay.isDisabled());
+	await quantity('4');
+	assert.ok(await pay.isEnabled());
+	await till.locator('button').filter({ hasText: /^Clear$/ }).click();
+});
+
+test('every control of the till is on the screen of a phone, in both directions', async () => {
+	/** Controls that are drawn, belong to nothing that scrolls sideways, and reach outside the window. */
+	const outside = () => till.evaluate(() => [...document.querySelectorAll('.pos button, .pos a, .pos input, dialog[open] button, dialog[open] input')].filter((e) => {
+		const r = e.getBoundingClientRect();
+		const scrolls = (x) => x && (/auto|scroll/.test(getComputedStyle(x).overflowX) && x.scrollWidth > x.clientWidth ? true : scrolls(x.parentElement));
+		return r.width && (r.left < -0.5 || r.right > innerWidth + 0.5) && !scrolls(e.parentElement);
+	}).map((e) => e.getAttribute('aria-label') || e.textContent.trim()));
+	try {
+		for (const locale of ['en', 'ar']) {
+			await till.evaluate((l) => localStorage.setItem('locale', l), locale);
+			for (const width of [360, 390, 430]) {
+				await till.setViewportSize({ width, height: 800 });
+				await go(till, shop.at('/pos'));
+				await tile('Bath towel').click();
+				assert.deepEqual(await outside(), [], `${locale} ${width}`);
+				await till.locator('.cartbar').click();
+				await till.locator('aside .line').waitFor();
+				assert.deepEqual(await outside(), [], `the cart, ${locale} ${width}`);
+				await till.locator('aside button.primary').click();
+				await till.locator('#pay-cash').waitFor();
+				assert.deepEqual(await outside(), [], `paying, ${locale} ${width}`);
+				await dismiss(till);
+			}
+		}
+	} finally {
+		await till.evaluate(() => localStorage.setItem('locale', 'en'));
+		await till.setViewportSize({ width: 1440, height: 1000 });
+	}
 });
 
 test('a cashier reaches the till and nothing else', async () => {

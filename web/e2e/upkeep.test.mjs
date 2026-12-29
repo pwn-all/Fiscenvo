@@ -13,19 +13,28 @@ const row = async (text) => (await main.locator('button').filter({ hasText: text
 const staff = await join(p, co, 'Priya Nair', 'employee');
 
 test('the dashboard shows the money of each bank account and what is not matched yet', async () => {
-	const account = (id, name, kind, balance, more = {}) => ({ id, name, kind, bank: 'Emirates NBD', iban: null, currency: 'AED', balance, balance_aed: balance, books: balance, unmatched: 0, last_date: day(-1), ...more });
-	const totals = { bank: '286725.00', cash: '500.00', clearing: '0.00', card: '-1200.00' };
-	await p.route(`**/api/companies/${co.id}/bank/balances`, (r) => r.fulfill({ json: {
-		as_of: day(), totals, books: { ...totals, bank: '281725.00' }, unassigned: '310.00',
-		accounts: [account('a', 'ENBD Current', 'bank', '250000.00', { unmatched: 3, books: '245000.00' }), account('b', 'Wio USD', 'bank', '10000.00', { currency: 'USD', balance_aed: '36725.00' }), account('c', 'Petty cash', 'cash', '500.00'), account('d', 'Corporate Visa', 'card', '-1200.00')]
-	} }));
-	await go(p, co.at());
+	const its = await company(p, { legal_name: 'Al Noor Gulf LLC', legal_id: '7654388', trn: '100777888900003' });
+	const add = (body) => its('POST', 'bank/accounts', body);
+	const enbd = await add({ name: 'ENBD Current', bank: 'Emirates NBD', iban: 'AE250260001015333439601', opening_balance: '250000', opening_date: day(-60) });
+	await add({ name: 'Wio USD', bank: 'Wio Bank', currency: 'USD', exchange_rate: '3.6725', opening_balance: '10000', opening_date: day(-60) });
+	const float = await add({ name: 'Petty cash', kind: 'cash', custodian: 'Priya Nair' });
+	await its('POST', 'ledger/journals', { date: day(-5), memo: 'Cash of the owner', lines: [{ account: float.ledger_code, debit: '500' }, { account: '3000', credit: '500' }] });
+	const visa = await add({ name: 'Corporate Visa', kind: 'card', bank: 'Emirates NBD' });
+	const bring = (account, amount) => its('POST', `bank/accounts/${account.id}/import`, { content: `Date,Description,Reference,Amount\n${day(-2)},LINE,R1,${amount}\n`, filename: 'lines.csv' });
+	await bring(enbd, '-5000.00');
+	await bring(visa, '-1200.00');
+	await go(p, its.at());
 	const card = p.locator('section[aria-labelledby=dash-bank]');
-	// What is owed on a card is a positive figure; foreign money has its dirhams beside it.
-	for (const s of ['286,725', '281,725.00', 'Owed on cards: AED 1,200.00', '3 to reconcile', '36,725.00', '310.00']) await sees(p, s, 'section[aria-labelledby=dash-bank]');
-	assert.equal(await card.locator('li').count(), 5);
+	// 245,000 in dirhams and 10,000 dollars at 3.6725; the float and the card are not in the bank. What is owed on a card is a
+	// positive figure; foreign money has its dirhams beside it.
+	for (const s of ['281,725', 'Cash floats: AED 500.00', 'Owed on cards: AED 1,200.00', '2 to reconcile', '36,725.00', '245,000.00']) await sees(p, s, card);
+	assert.equal(await card.locator('li').count(), 4);
+	assert.equal(Number((await its('GET', 'bank/balances')).totals.bank), 281725);
 	await fits(p);
-	await p.unrouteAll();
+	await p.context().setOffline(true);
+	await sees(p, 'You are offline');
+	await p.context().setOffline(false);
+	await p.waitForFunction(() => !document.querySelector('.offline'));
 });
 
 test('a document and a certificate the employee sent are accepted or refused with the reason', async () => {

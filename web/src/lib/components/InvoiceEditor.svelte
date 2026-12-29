@@ -343,6 +343,7 @@
 		e.preventDefault();
 		const raw = code.trim();
 		if (!raw) return;
+		code = ''; // the next scan comes before this one is looked up
 		let m: Pick<LookupMatch, 'item_id' | 'lot'> | undefined;
 		try {
 			m = (await get<{ matches: LookupMatch[] }>(`/api/companies/${cid}/stock/lookup?code=${encodeURIComponent(raw)}`)).matches[0];
@@ -351,9 +352,11 @@
 			const it = catalogue.find((x) => x.barcode === raw || x.sku === raw);
 			m = it && { item_id: it.id, lot: null };
 		}
-		if (!m || !catalogue.some((x) => x.id === m!.item_id)) return void toast(t('pos.not_found', { code: raw }), 'err');
+		if (!m || !catalogue.some((x) => x.id === m!.item_id)) {
+			code ||= raw;
+			return void toast(t('pos.not_found', { code: raw }), 'err');
+		}
 		const { item_id, lot } = m;
-		code = '';
 		let line = inv.lines.findLast((l) => l.item_id === item_id);
 		const fresh = !line;
 		if (!line) {

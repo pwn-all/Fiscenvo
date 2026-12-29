@@ -179,6 +179,37 @@ test('each line finds its document, its account or its reason', async () => {
 	await dismiss(p);
 });
 
+test('a line shows what it was matched to; undoing one asks about the purchase or the invoice it made', async () => {
+	const sheet = p.locator('dialog[open]').last();
+	for (const [text, tab, what] of [['TRANSFER OASIS', 'Matched', sale.number], ['ACCOUNT FEE', 'Categorised', '6200'], ['INTEREST', 'Categorised', '4150']]) {
+		await openLine(text, tab);
+		await sees(p, what, sheet);
+		await dismiss(p);
+	}
+	await openLine('OFFICE WORLD', 'Matched');
+	await press(p, /^\s*Undo$/);
+	await sees(p, /Office World|OW-7/, sheet.locator('[role=alert]').first());
+	await press(p, 'Undo, keep it in the books');
+	await isNow('O1', 'unmatched');
+	await dismiss(p);
+	const bought = async () => ((await co('GET', 'expenses')).items ?? (await co('GET', 'expenses'))).filter((x) => x.document_number === 'OW-7').length;
+	assert.equal(await bought(), 1, 'kept');
+	// The purchase that stayed is what the line is then offered.
+	await openLine('OFFICE WORLD');
+	await sheet.locator('ul.sugg button').first().click();
+	await settle(p);
+	await isNow('O1', 'matched');
+	await dismiss(p);
+	await openLine('CONSULTING ABROAD', 'Matched');
+	await press(p, /^\s*Undo$/);
+	await press(p, 'Undo and issue a credit note');
+	await agree(p);
+	await isNow('A1', 'unmatched');
+	await dismiss(p);
+	const notes = (await co('GET', 'invoices?kind=credit_note'));
+	assert.equal((notes.items ?? notes).filter((x) => x.kind === 'credit_note').length, 1);
+});
+
 test('rules with conditions sort lines by themselves', async () => {
 	await go(p, co.at('/bank'));
 	await press(p, 'Rules', 'main');
@@ -219,6 +250,46 @@ test('a rule tried says each amount in the currency of its account', async () =>
 	await press(p, 'Try on the last 90 days', p.locator('dialog[open] form').last());
 	const said = (await p.locator('dialog[open] [role=status] li').allInnerTexts()).filter((x) => /USD/.test(x));
 	assert.equal(said.length, 1, 'one of the two lines is in dollars');
+	await dismiss(p);
+});
+
+test('a split rule asks for the VAT treatment of each income part, and a double click saves it once', async () => {
+	await go(p, co.at('/bank'));
+	await press(p, 'Rules', 'main');
+	await press(p, 'Add rule');
+	const box = p.locator('dialog[open] form').last();
+	await fill(p, { '#rl-contains': 'DEPOSIT INCOME', '#rl-dir': 'in', '#rl-action': 'split' });
+	await fill(p, { '#rl-s-a-0': '4150', '#rl-s-a-1': '4100', '#rl-s-v-1': '40' });
+	const before = (await co('GET', 'bank/rules')).length;
+	const save = box.locator('button[type=submit]');
+	await save.click();
+	for (const i of [0, 1]) assert.equal(await p.locator(`#rl-s-vat-${i}`).getAttribute('aria-invalid'), 'true', `part ${i}`);
+	assert.equal((await co('GET', 'bank/rules')).length, before);
+	await fill(p, { '#rl-s-vat-0': 'out_of_scope', '#rl-s-vat-1': 'exempt' });
+	await save.dblclick();
+	await settle(p);
+	const rules = (await co('GET', 'bank/rules')).filter((r) => r.contains === 'DEPOSIT INCOME');
+	assert.equal(rules.length, 1);
+	assert.deepEqual(rules[0].splits.map((s) => [s.account, s.vat]), [['4150', 'out_of_scope'], ['4100', 'exempt']]);
+	await dismiss(p);
+});
+
+test('the header row of a bank file is chosen by what it says', async () => {
+	await go(p, co.at('/bank'));
+	await press(p, 'Import statement', 'main');
+	const csv = `Statement of account;December;;\nPrinted for;Al Noor Trading;;\nPosted;Narrative;Taken;Given\n${uae(day(-3))};CARD FEE;25.00;\n${uae(day(-2))};REFUND SHOP;;75.00\n`;
+	await fill(p, { '#bi-account': usd.id, 'dialog[open] input[type=file]': { name: 'dollars.csv', mimeType: 'text/csv', buffer: Buffer.from(csv) } });
+	await settle(p);
+	if (!(await p.locator('#bi-hr').isVisible())) await p.locator('dialog[open] summary').filter({ hasText: 'Columns' }).click();
+	await fill(p, { '#bi-hr': '3. Posted · Narrative · Taken · Given' });
+	await fill(p, { '#bi-date': 'Posted', '#bi-debit': 'Taken', '#bi-credit': 'Given', '#bi-df': 'dmy' });
+	const what = p.locator('dialog[open] label.chip').filter({ hasText: 'Narrative' }).locator('input');
+	if (!(await what.isChecked())) await what.check();
+	await press(p, 'Update preview');
+	await sees(p, 'CARD FEE');
+	await p.locator('dialog[open] button.primary').last().click();
+	await settle(p);
+	assert.deepEqual((await lines(usd.id)).map((l) => Number(l.amount)).sort((a, b) => a - b), [-25, 75]);
 	await dismiss(p);
 });
 

@@ -95,6 +95,8 @@ function watch(page) {
 			page.cdp = cdp;
 			await cdp.send('Profiler.enable');
 			await cdp.send('Profiler.startPreciseCoverage', { callCount: true, detailed: true });
+		}).catch((e) => {
+			if (!page.isClosed()) throw e; // a window that was gone before it was ready
 		});
 }
 
@@ -225,6 +227,45 @@ export async function signIn(page, password = PASSWORD) {
 	await page.waitForURL((u) => !/login/.test(u.pathname));
 	await settle(page);
 }
+
+/** Drops a file on a place of the page, as from the desktop. */
+export async function drop(page, place, { name, mimeType, buffer }) {
+	const data = await page.evaluateHandle(([name, type, bytes]) => {
+		const t = new DataTransfer();
+		t.items.add(new File([Uint8Array.from(atob(bytes), (c) => c.charCodeAt(0))], name, { type }));
+		return t;
+	}, [name, mimeType, buffer.toString('base64')]);
+	for (const type of ['dragover', 'drop']) await place.dispatchEvent(type, { dataTransfer: data });
+	await settle(page, 300);
+}
+
+/** Ends the session of this page's browser, as when it has expired: the next request finds out. */
+export const loseSession = (page) => page.context().clearCookies();
+/** Signs in again over the page (<SignInAgain>), after a wrong password. */
+export async function signInOver(page) {
+	const box = page.locator('dialog[open][aria-labelledby=again-title]');
+	const send = () => box.locator('button[type=submit]').click({ timeout: 2000 }).catch(() => {}); // the last digit may send it
+	await fill(page, { '#again-password': 'not the password' });
+	await send();
+	await box.locator('[role=alert]').waitFor();
+	await fill(page, { '#again-password': PASSWORD });
+	await send();
+	await fill(page, { '#again-totp': await freshCode(page.person.secret) });
+	await send();
+	await box.waitFor({ state: 'detached' });
+	await settle(page);
+}
+/** The server gets and does the next such write; its answer is lost on the way back. */
+export async function loseAnswer(page, url, method = 'POST') {
+	let done = false; // taken away while it works, the route would let the request through
+	await page.route(url, async (r) => {
+		if (done || r.request().method() !== method) return r.fallback();
+		done = true;
+		await r.fetch();
+		await r.abort();
+	});
+}
+export const LOST = 'The server’s answer was lost';
 
 /** Invites someone into the company and joins as them, through the letter and the screens; returns their page. */
 export async function join(owner, co, name, role) {
@@ -439,20 +480,48 @@ export async function fits(page, name = page.url()) {
 	assert.equal(over, null, `${name} is ${over}`);
 }
 
-/** One test per page: nothing on it breaks when pressed (`everyControl`). */
+/** One test per page: nothing on it breaks when pressed (`everyControl`), first while no write reaches the server. */
 export function everyPress(page, paths, options) {
-	for (const [i, path] of paths.entries()) test(`nothing breaks when pressed: ${typeof path === 'function' ? `record ${i}` : path || 'the dashboard'}`, () => everyControl(page, page.co.at(typeof path === 'function' ? path() : path), options));
+	const shut = (r) => (r.request().method() === 'GET' ? r.fallback() : r.abort());
+	for (const [i, path] of paths.entries()) {
+		const at = () => page.co.at(typeof path === 'function' ? path() : path);
+		const what = typeof path === 'function' ? `record ${i}` : path || 'the dashboard';
+		test(`nothing breaks when nothing is taken: ${what}`, async () => {
+			await page.route('**/api/**', shut);
+			await everyControl(page, at(), options).finally(() => page.unroute('**/api/**', shut));
+		});
+		test(`nothing breaks when pressed: ${what}`, () => everyControl(page, at(), options));
+	}
+}
+
+/** The pages whose data does not come say so, and do not wait for ever. */
+async function everyOutage(page, paths) {
+	// The company itself is there; what the page reads of it is not, and what the frame around the page reads is not its matter.
+	const data = /\/api\/groups|\/api\/companies\/[^/]+\/(?!logo|notifications|setup$|automation|idempotency|[a-z-]+\/count)/;
+	const silent = [];
+	for (const path of paths) {
+		let asked = 0;
+		const shut = (r) => (asked++, r.abort());
+		await page.route(data, shut);
+		await go(page, path);
+		const said = await page.locator('[role=alert]:visible, .toast:visible').allInnerTexts();
+		if (asked && !said.some((x) => /network/i.test(x))) silent.push(path.replace(/.*\/c\/[^/]+/, ''));
+		await page.unroute(data, shut);
+	}
+	assert.deepEqual(silent, [], 'these pages say nothing');
 }
 
 /** Every page in English, in Arabic and on a phone: it answers, draws a heading and is not wider than the screen. */
 export function everyShape(page, name, paths) {
+	const all = () => (typeof paths === 'function' ? paths() : paths);
+	test(`${name}: every page says when its data does not come`, () => everyOutage(typeof page === 'function' ? page() : page, all()));
 	for (const [shape, locale, size] of [['in Arabic', 'ar', [1440, 1000]], ['on a phone', 'en', [390, 844]], ['in Arabic on a phone', 'ar', [390, 844]]])
 		test(`${name}: every page ${shape}`, async () => {
 			const p = typeof page === 'function' ? page() : page;
 			await p.evaluate((l) => localStorage.setItem('locale', l), locale);
 			await p.setViewportSize({ width: size[0], height: size[1] });
 			try {
-				for (const path of typeof paths === 'function' ? paths() : paths) {
+				for (const path of all()) {
 					await go(p, path);
 					assert.equal(await p.locator('html').getAttribute('dir'), locale === 'ar' ? 'rtl' : 'ltr', path);
 					await p.locator('h1, h2').first().waitFor({ state: 'attached' }).catch(() => assert.fail(`${path} has no heading`));

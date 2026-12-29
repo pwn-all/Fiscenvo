@@ -1,5 +1,5 @@
 // A company from nothing: the wizard, the team, and every way in and out of an account.
-import { agree, assert, books, company, confirm, contents, day, dismiss, everyShape, fill, go, mail, open, PASSWORD, pick, press, securityKey, sees, settle, signIn, signUp, submit, test, unfold } from './lib.mjs';
+import { agree, assert, books, company, confirm, contents, day, dismiss, everyShape, fill, go, loseSession, mail, open, PASSWORD, pick, press, securityKey, sees, settle, signIn, signInOver, signUp, submit, test, unfold } from './lib.mjs';
 
 let owner, co, recoveryKey, clerk;
 const KEY = /[A-Z0-9]{4,}(-[A-Z0-9]{4,})+/i;
@@ -180,6 +180,27 @@ test('signing out and in again asks for the code, wrong ones are refused', async
 	await owner.locator('[role=alert]').first().waitFor();
 	await signIn(owner);
 	await owner.waitForURL(new RegExp(`/c/${co.id}`));
+});
+
+test('a session that ends under an open form is signed in again over it; what was typed is saved', async () => {
+	await go(owner, co.at('/expenses?new=1'));
+	await fill(owner, { '#ex-date': day(-1), '#ex-supplier': 'Night Print', '#ex-doc': 'NP-1', '#ex-desc': 'Banners', '#ex-net': '200' });
+	await loseSession(owner);
+	await submit(owner);
+	await owner.locator('#again-password').waitFor();
+	// Leaving asks about the form under it; no is no.
+	await owner.locator('dialog[aria-labelledby=again-title] button').last().click();
+	await sees(owner, 'Discard unsaved changes?');
+	await owner.keyboard.press('Escape');
+	await signInOver(owner);
+	const form = owner.locator('dialog[open]').last();
+	assert.equal(await owner.locator('dialog[open]').count(), 1);
+	assert.equal(await form.locator('[role=alert]:visible, .err:visible, .alert.danger:visible').count(), 0, 'no red text is left');
+	assert.equal(await owner.locator('#ex-supplier').inputValue(), 'Night Print');
+	await submit(owner);
+	await agree(owner);
+	const list = await co('GET', 'expenses');
+	assert.equal((list.items ?? list).filter((x) => x.document_number === 'NP-1').length, 1);
 });
 
 test('a passkey is added, renamed and used to sign in', async () => {

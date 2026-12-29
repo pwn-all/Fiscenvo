@@ -145,6 +145,48 @@ test('right after the WPS file is downloaded the approval is taken back; the nex
 	await co('DELETE', `payroll/runs/${id}?updated_at=${encodeURIComponent(run.updated_at)}`);
 });
 
+test('a payment and an approval given too early are taken back, and the run is a draft again', async () => {
+	await go(p, co.at('/payroll'));
+	await main.locator('ul button, .list button').first().click();
+	await settle(p);
+	await press(p, 'Take back the payment');
+	await agree(p);
+	await press(p, 'Take back the approval');
+	await confirm(p, 'A shift was left out');
+	await press(p, 'The bank did not get it'); // its file was downloaded
+	await sees(p, 'Approvals taken back');
+	const id = (await co('GET', 'payroll/runs')).find((r) => r.month === last).id;
+	const run = await co('GET', `payroll/runs/${id}`);
+	assert.deepEqual([run.status, run.taken_back.map((x) => x.reason)], ['draft', ['A shift was left out']]);
+	// A raise since the draft was made is offered to it, and new bank details to the approved run.
+	const rajesh = async (more) => {
+		const { id: who } = (await co('GET', 'employees')).find((e) => e.name === 'Rajesh Kumar');
+		await co('PUT', `employees/${who}`, { ...(await co('GET', 'employees')).find((e) => e.id === who), ...more });
+		await go(p, co.at('/payroll'));
+		await main.locator('ul button, .list button').first().click();
+		await settle(p);
+	};
+	await rajesh({ basic: '5200', pay_from: `${last}-01` });
+	await press(p, 'Make the draft again');
+	assert.equal(Number((await co('GET', `payroll/runs/${id}`)).lines.find((l) => l.name === 'Rajesh Kumar').basic), 5200);
+	await press(p, /^Approve$/);
+	await agree(p);
+	if (await p.locator('#prl-override').count()) {
+		await fill(p, { '#prl-override': 'Agreed with the ministry' });
+		await press(p, 'Approve anyway');
+		await agree(p);
+	}
+	await rajesh({ iban: iban(77) });
+	await press(p, 'Use the new details');
+	await agree(p);
+	assert.equal((await co('GET', `payroll/runs/${id}`)).lines.find((l) => l.name === 'Rajesh Kumar').iban, iban(77));
+	await fill(p, { '#prl-paid': day() });
+	await press(p, 'Mark as paid');
+	await agree(p);
+	assert.equal((await co('GET', `payroll/runs/${id}`)).status, 'paid');
+	await dismiss(p);
+});
+
 test('a register of another payroll system is imported', async () => {
 	await go(p, co.at('/payroll'));
 	await press(p, 'Import from your payroll system', 'main');
@@ -158,6 +200,8 @@ test('a register of another payroll system is imported', async () => {
 		const col = options.find(([, text]) => text === want[id.slice(8)]);
 		if (col && !value) await p.locator(`[id="${id}"]`).selectOption(col[0]);
 	}
+	await sees(p, 'Nothing in the file shows whether its dates start with the day or the month');
+	await fill(p, { '#pim-date': 'DMY' });
 	await fill(p, { '#pim-preset-name': 'Our HR system' });
 	await press(p, 'Save preset');
 	await press(p, 'Check rows');
@@ -257,6 +301,16 @@ test('HR keeps the record: documents, steps, assets, certificates; the person se
 			if (await p.locator('#hr-reject-note').count()) (await fill(p, { '#hr-reject-note': 'Unreadable' }), await submit(p));
 		}
 	}
+});
+
+test('a salary slip opens from the letter, without signing in', async () => {
+	const { id } = (await co('GET', 'payroll/runs')).find((r) => r.month === last);
+	await co('POST', `payroll/runs/${id}/payslips/send`, {});
+	const guest = await open();
+	await go(guest, await mail(staff.person.email, /https?:\/\/\S+\/s\/\S+/));
+	await sees(guest, 'Priya Nair');
+	await sees(guest, /8,500\.00/);
+	await fits(guest);
 });
 
 test('a new employee is added from HR in two steps', async () => {

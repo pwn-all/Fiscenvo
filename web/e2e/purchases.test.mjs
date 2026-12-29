@@ -1,6 +1,6 @@
 // Buying: a supplier with its checks and portal, orders received and billed, bills paid, claims, approvals, the inbox of
 // e-invoices and payment batches.
-import { agree, assert, company, contents, day, dismiss, download, everyPress, everyShape, fill, fits, go, join, mail, open, pick, press, sees, settle, signUp, submit, test } from './lib.mjs';
+import { agree, assert, closed, company, contents, day, dismiss, download, drop, everyPress, everyShape, fill, fits, go, join, LOST, loseAnswer, mail, open, pick, press, sees, settle, signUp, submit, test, unfold } from './lib.mjs';
 import { DUBAI, IBAN, bill, catalogue, PDF, contacts, invoice, line, picture } from './seed.mjs';
 
 const p = await signUp('Fatima Al Hashemi');
@@ -16,11 +16,11 @@ let supplier;
 test('a supplier is entered with its address, offices, licence and representative, and checked step by step', async () => {
 	await go(p, co.at('/suppliers'));
 	await press(p, 'New supplier', 'main');
-	await settle(p);
+	await submit(p);
+	assert.ok(await p.locator('dialog[open] [role=alert]').count(), 'a name is asked for');
+	await fill(p, { '#supn-name': 'Falcon Steel' });
+	await submit(p);
 	await p.waitForURL(/\/suppliers\/[0-9a-f-]{36}$/);
-	if (!idIn('suppliers')) {
-		await go(p, co.at(`/suppliers/${who.paper.id}`));
-	}
 	supplier = idIn('suppliers');
 	await fill(p, { '#sup-name': 'Falcon Steel LLC', '#sup-trn': '100999888700003', '#sup-email': 'sales@falcon.example.com', '#sup-iban': IBAN, '#sup-bic': 'EBILAEAD', '#sup-einv': day(-30), '#sup-lic': 'CN-5', '#sup-lic-auth': 'DET', '#sup-lic-exp': day(200), '#sup-lic-act': 'Trading in steel', '#sup-rep': 'Omar Saleh', '#sup-rep-type': 'emirates_id', '#sup-rep-id': '784-1985-1234567-1', '#sup-rep-exp': day(400), '#sup-expected': '500000' });
 	if (await p.locator('main button').filter({ hasText: 'Add the address' }).count()) await press(p, 'Add the address', 'main');
@@ -36,7 +36,7 @@ test('a supplier is entered with its address, offices, licence and representativ
 	assert.equal(saved.offices.length, 1);
 	await press(p, 'Record a check', 'main');
 	await fill(p, { '#vf-on': day() });
-	for (const label of ['Its incorporation is verified', 'I hold a valid Emirates ID or passport of the director']) await p.locator('dialog[open] label').filter({ hasText: label }).click();
+	for (const label of ['I checked incorporation against official records', 'I hold a valid Emirates ID or passport of the director']) await p.locator('dialog[open] label').filter({ hasText: label }).click();
 	await submit(p);
 	await pick(p, '#vf-premises', /./);
 	await p.locator('dialog[open] label').filter({ hasText: 'fits the supplier' }).click();
@@ -146,6 +146,91 @@ test('an expense is entered, split into lines and read back', async () => {
 	await fill(p, { '#ex-notes': 'With the client' });
 	await submit(p);
 	await agree(p);
+});
+
+/** How many purchases have this number. */
+const booked = async (number) => (await expenses()).filter((x) => x.document_number === number).length;
+const typed = (number, more = {}) => fill(p, { '#ex-date': day(-2), '#ex-supplier': 'Office World', '#ex-doc': number, '#ex-desc': 'Paper', '#ex-category': 'office', '#ex-net': '100', ...more });
+
+/** From another page of the app, so that the browser's Back stays in it. */
+const toExpenses = async () => {
+	await go(p, co.at('/suppliers'));
+	await p.locator(`a[href="${co.at('/expenses')}"]`).first().evaluate((a) => a.click());
+	await p.waitForURL(/\/expenses$/);
+	await settle(p);
+};
+
+test('a double click opens one form and saves one purchase; leaving a form with text in it asks', async () => {
+	await toExpenses();
+	const dialogs = p.locator('dialog[open]');
+	await p.locator('main button').filter({ hasText: 'New expense' }).first().dblclick();
+	await settle(p);
+	assert.equal(await dialogs.count(), 1);
+	await typed('OW-20');
+	// Esc asks, Esc again takes the question back.
+	await p.keyboard.press('Escape');
+	await sees(p, 'Discard unsaved changes?');
+	await p.keyboard.press('Escape');
+	await p.waitForFunction(() => document.querySelectorAll('dialog[open]').length === 1);
+	// Back asks too, and so does the browser on F5.
+	await p.goBack({ timeout: 1500 }).catch(() => {});
+	await sees(p, 'Discard unsaved changes?');
+	await dialogs.last().locator('button').filter({ hasText: 'Cancel' }).click();
+	const asked = p.waitForEvent('dialog');
+	void p.evaluate(() => location.reload()).catch(() => {});
+	const question = await asked;
+	assert.equal(question.type(), 'beforeunload');
+	await question.dismiss();
+	assert.equal(await p.locator('#ex-doc').inputValue(), 'OW-20');
+	await dialogs.last().locator('button[type=submit]').last().dblclick();
+	await settle(p);
+	await closed(p);
+	assert.equal(await booked('OW-20'), 1);
+});
+
+test('a date far away is asked about once; a question over another one is answered first', async () => {
+	const sent = [];
+	const watch = (r) => r.method() === 'POST' && /\/expenses$/.test(r.url()) && sent.push(1);
+	p.on('request', watch);
+	const box = p.locator('dialog[open]').last();
+	const [far, farther] = [`${Number(day().slice(0, 4)) - 3}-03-04`, `${Number(day().slice(0, 4)) - 4}-03-05`];
+	await toExpenses();
+	await press(p, 'New expense', 'main');
+	await typed('OW-21', { '#ex-date': far });
+	if (!(await p.locator('#ex-supply-date').isVisible().catch(() => false))) await unfold(p);
+	await fill(p, { '#ex-supply-date': farther });
+	await submit(p);
+	await sees(p, /Is .*4 Mar.* right\?|Is .*Mar.* 4.* right\?/);
+	// Back while it waits: the later question is on top, and no leaves the form as it was.
+	await p.goBack({ timeout: 1500 }).catch(() => {});
+	await sees(p, 'Discard unsaved changes?', box);
+	await p.keyboard.press('Escape');
+	await p.waitForFunction(() => document.querySelectorAll('dialog[open]').length === 1);
+	await submit(p);
+	await press(p, 'The date is right');
+	// The second question of the same save, turned down.
+	await sees(p, /right\?/, box);
+	await p.keyboard.press('Escape');
+	await p.waitForFunction(() => document.querySelectorAll('dialog[open]').length === 1);
+	assert.equal(sent.length, 0);
+	await submit(p);
+	await press(p, 'The date is right');
+	await settle(p);
+	await closed(p);
+	p.off('request', watch);
+	assert.deepEqual([sent.length, await booked('OW-21')], [1, 1]);
+});
+
+test('a bill whose answer is lost is saved once', async () => {
+	await go(p, co.at('/expenses'));
+	await press(p, 'New expense', 'main');
+	await typed('OW-22', { '#ex-method': 'bank_transfer' });
+	await loseAnswer(p, /\/expenses$/);
+	await submit(p);
+	await sees(p, LOST);
+	await submit(p);
+	await closed(p);
+	assert.equal(await booked('OW-22'), 1);
 });
 
 test('a receipt is read on this device into a purchase for a project, paid from the petty cash', async () => {
@@ -332,6 +417,8 @@ test('photos and files wait in the inbox until they become a purchase', async ()
 	await go(p, co.at('/documents'));
 	await p.locator('main input[type=file][multiple]').first().setInputFiles([{ name: 'receipt.png', mimeType: 'image/png', buffer: await picture(p) }, { name: 'bill.pdf', mimeType: 'application/pdf', buffer: PDF }]);
 	await sees(p, 'bill.pdf');
+	await drop(p, p.locator('main .drop'), { name: 'dropped.pdf', mimeType: 'application/pdf', buffer: PDF });
+	await sees(p, 'dropped.pdf');
 	await press(p, 'Photograph pages', 'main');
 	const pages = p.locator('dialog[open] input[type=file]');
 	await pages.setInputFiles([{ name: 'one.png', mimeType: 'image/png', buffer: await picture(p) }, { name: 'two.png', mimeType: 'image/png', buffer: await picture(p) }]);
@@ -380,7 +467,8 @@ test('a supplier’s e-invoice is uploaded, read and recorded once', async () =>
 	await press(p, 'Create expense');
 	await agree(p);
 	assert.ok((await expenses()).some((x) => x.document_number === sale.number));
-	const wrong = await invoice(seller, buyer, [line('Not ordered', '90')]);
+	const stranger = await seller('POST', 'customers', { kind: 'business', name: 'Somebody Else LLC', legal_name: 'Somebody Else LLC', trn: '100765432100003', address: DUBAI });
+	const wrong = await invoice(seller, stranger, [line('Not ordered', '90')]);
 	await go(p, seller.at(`/invoices/${wrong.id}`));
 	const other = await download(p, () => press(p, 'Download XML', 'main'));
 	await go(p, co.at('/purchases'));
@@ -388,6 +476,7 @@ test('a supplier’s e-invoice is uploaded, read and recorded once', async () =>
 	await settle(p, 400);
 	if (!(await p.locator('dialog[open]').count())) await p.locator('main button').filter({ hasText: 'Falcon Steel' }).first().click();
 	await settle(p);
+	await sees(p, 'Needs review', p.locator('dialog[open]').last()); // it is for somebody else
 	await press(p, 'Dismiss');
 	await agree(p);
 	assert.equal((await expenses()).some((x) => x.document_number === wrong.number), false);
@@ -399,6 +488,89 @@ test('a supplier’s e-invoice is uploaded, read and recorded once', async () =>
 	await agree(p);
 	await p.locator('main input[type=file]').setInputFiles({ name: 'broken.xml', mimeType: 'application/xml', buffer: Buffer.from('<Invoice/>') });
 	await settle(p, 300);
+});
+
+test('an order says which of two suppliers of one name it is for', async () => {
+	const twin = (trn) => co('POST', 'suppliers', { name: 'Al Futtaim Supplies', trn, address: DUBAI, allow_duplicate: true });
+	const [first, second] = [await twin('100444555600003'), await twin('100444555700003')];
+	await go(p, co.at('/purchase-orders/new'));
+	await fill(p, { '#po-sup-name': 'Al Futtaim Supplies' });
+	await p.locator('#po-sup-name').press('Tab');
+	await sees(p, 'Which supplier is it for?');
+	await fill(p, { '#po-sup-profile': second.id });
+	assert.equal(await p.locator('#po-sup-trn').inputValue(), '100444555700003');
+	await fill(p, { '#po-date': day(), '#po-desc-0': 'Shelves', '#po-qty-0': '2', '#po-price-0': '150' });
+	await submit(p, form);
+	await p.waitForURL(/\/purchase-orders\/[0-9a-f-]{36}$/);
+	assert.equal((await co('GET', `purchase-orders/${idIn('purchase-orders')}`)).supplier_id, second.id);
+	// One sent without saying so is asked about on its own page.
+	const vague = await co('POST', 'purchase-orders', { supplier: { name: 'Al Futtaim Supplies' }, issue_date: day(), currency: 'AED', lines: [{ description: 'Hooks', quantity: '10', unit_code: 'C62', unit_price: '3', tax_category: 'S' }] });
+	await co('POST', `purchase-orders/${vague.id}/mark-sent`, {});
+	await go(p, co.at(`/purchase-orders/${vague.id}`));
+	const which = p.locator('main .which');
+	await which.locator('select').selectOption(first.id);
+	await press(p, /^Save$/, which);
+	assert.equal((await co('GET', `purchase-orders/${vague.id}`)).supplier_id, first.id);
+	assert.equal(await which.count(), 0);
+});
+
+test('goods from abroad are received by batch and serial number and billed with their customs value', async () => {
+	const goods = (name, tracking) => co('POST', 'items', { name, item_type: 'G', unit_code: 'H87', tax_category: 'S', currency: 'AED', hs_code: '340111', price: '20', cost: '10', track_stock: true, tracking });
+	const [cream, scale] = [await goods('Hand cream', 'batch'), await goods('Kitchen scale', 'serial')];
+	const row = (item, quantity) => ({ item_id: item.id, description: item.name, quantity, unit_code: 'H87', unit_price: '10', tax_category: 'S' });
+	const po = await co('POST', 'purchase-orders', { supplier: { name: 'Lotus Cosmetics Sarl', country: 'FR' }, issue_date: day(-5), currency: 'AED', lines: [row(cream, '30'), row(scale, '2')] });
+	await co('POST', `purchase-orders/${po.id}/mark-sent`, {});
+	await go(p, co.at(`/purchase-orders/${po.id}`));
+	await press(p, 'Receive goods', 'main');
+	const box = p.locator('dialog[open]').last();
+	await submit(p);
+	await sees(p, 'Some fields need attention', box);
+	assert.doesNotMatch(await box.locator('.summary').innerText(), /›/, 'by the names on the screen');
+	const [batch, serials] = await box.locator('.lots-row').all();
+	if (!(await batch.locator('input[type=date]').count())) await press(p, /batch/i, batch);
+	await batch.locator('label.l input').fill('HC-7');
+	await batch.locator('input[type=date]').fill(day(400));
+	await batch.locator('label.q input').fill('30');
+	const code = serials.locator('input').last();
+	for (const s of ['KS-1', 'KS-2']) (await code.fill(s), await code.press('Enter')); // as fast as a scanner
+	await serials.locator('.chips li').nth(1).waitFor();
+	await submit(p);
+	assert.equal((await co('GET', `purchase-orders/${po.id}`)).status, 'received');
+	await press(p, 'Create purchase', 'main');
+	await fill(p, { '#po-bill-date': day(-1), '#po-bill-number': 'LC-55' });
+	for (const how of ['not_declared', 'paid_at_customs', 'reverse_charge']) await fill(p, { '#po-customs-0': how, '#po-customs-1': how });
+	await fill(p, { '#po-import-0': '350', '#po-bill-permit': '101-77' });
+	await submit(p);
+	await agree(p);
+	assert.equal(await booked('LC-55'), 1);
+});
+
+test('a received e-invoice takes over what was entered for the expected bill, and lets it be changed', async () => {
+	const seller = await company(p, { legal_name: 'Harbour Towers LLC', trn: '100888999100003', legal_id: '7654377' });
+	const buyer = await seller('POST', 'customers', { kind: 'business', name: 'Al Noor Trading LLC', legal_name: 'Al Noor Trading LLC', trn: '100123456700003', address: DUBAI });
+	const project = await co('POST', 'projects', { name: 'Harbour office', billing: 'non_billable' });
+	await co('POST', 'recurring-bills', { name: 'Rent', frequency: 'monthly', interval: 1, start_date: day(), book: false, bill: {
+		supplier_name: 'Harbour Towers LLC', supplier_trn: '100888999100003', description: 'Office rent', category: 'rent', currency: 'AED', net_amount: '3000', vat_amount: '150', treatment: 'standard', project_id: project.id, private_percent: '10'
+	} });
+	await co('POST', 'automation/run', {});
+	assert.equal((await expenses()).find((x) => x.supplier_name === 'Harbour Towers LLC')?.approval, 'expected');
+	const rent = await invoice(seller, buyer, [line('Office rent', '3020')]);
+	await go(p, seller.at(`/invoices/${rent.id}`));
+	const xml = await download(p, () => press(p, 'Download XML', 'main'));
+	await go(p, co.at('/purchases'));
+	await p.locator('main input[type=file]').setInputFiles({ name: 'rent.xml', mimeType: 'application/xml', buffer: await contents(xml) });
+	await settle(p, 400);
+	if (!(await p.locator('dialog[open]').count())) await p.locator('main button').filter({ hasText: 'Harbour Towers' }).first().click();
+	await sees(p, 'Taken over from the expected bill');
+	assert.deepEqual([await p.locator('#kept-l0-cat').inputValue(), await p.locator('#kept-project').inputValue(), Number(await p.locator('#kept-private').inputValue())], ['rent', project.id, 10]);
+	await fill(p, { '#kept-start': day(), '#kept-end': day(30), '#kept-private': '20' });
+	if (await p.locator('#inb-confirm').count()) await fill(p, { '#inb-confirm': 'Checked by phone' });
+	await press(p, 'Create expense');
+	await agree(p);
+	const [one, ...more] = (await expenses()).filter((x) => x.supplier_name === 'Harbour Towers LLC');
+	assert.equal(more.length, 0, 'the expected bill is gone');
+	const got = await co('GET', `expenses/${one.id}`);
+	assert.deepEqual([got.document_number, got.category, got.project_id, Number(got.private_percent), got.service_end, Number(got.net_amount)], [rent.number, 'rent', project.id, 20, day(30), 3020]);
 });
 
 test('bills and journals that repeat are scheduled', async () => {

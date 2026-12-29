@@ -1,6 +1,6 @@
 // Selling: a customer, a quote, an order delivered and billed, invoices paid, credited, held back and written off, recurring
 // ones, and what the customer sees of it (share link, portal).
-import { agree, assert, company, confirm, day, dismiss, everyPress, everyShape, fill, fits, go, mail, month, monthEnd, open, press, sees, settle, signUp, submit as send, test, unfold } from './lib.mjs';
+import { agree, assert, closed, company, confirm, day, dismiss, everyPress, everyShape, fill, fits, go, LOST, loseAnswer, mail, month, monthEnd, open, press, sees, settle, signUp, submit as send, test, unfold } from './lib.mjs';
 import { DUBAI, PDF, bill, catalogue, contacts, doc, goods, invoice, line } from './seed.mjs';
 
 const p = await signUp('Khalid Mansoori');
@@ -141,6 +141,8 @@ test('every kind of supply shows its own fields: abroad, margin, agent, deemed, 
 	await fill(p, { '#xp-on': day(), '#xp-cd': 'BOE-77', '#xp-td': 'AWB-1' });
 	await submit();
 	await sees(p, 'BOE-77');
+	await go(p, co.at('/reports/vat-registers?kind=exports'));
+	await sees(p, /Bavaria Technik/, 'main');
 });
 
 test('special supplies are kept with what the law asks of each', async () => {
@@ -183,6 +185,10 @@ test('special supplies are kept with what the law asks of each', async () => {
 		await p.locator('main label').filter({ hasText: 'Old lamps shop' }).locator('input').check();
 	}, { '#l0-type': 'G', '#l0-hs': '940520' });
 	assert.deepEqual(second.lines[0].margin_sources, [used.id]);
+	await go(p, co.at(`/expenses?open=${used.id}`));
+	const paper = p.waitForEvent('download');
+	await press(p, 'Purchase invoice (margin scheme)');
+	assert.match((await paper).suggestedFilename(), /^margin-purchase/);
 	// A buyer met while writing the invoice.
 	await go(p, co.at('/invoices/new'));
 	await press(p, 'New customer', 'main');
@@ -267,6 +273,65 @@ test('an old debt is written off after the notice, and the write-off is taken ba
 	}
 });
 
+test('a payment whose answer is lost is recorded once; closing its dialog tells that it went through', async () => {
+	const inv = await invoice(co, who.oasis, [line('Survey', '1000')]);
+	const payments = async () => (await paid(inv.id)).payments.map((x) => Number(x.amount));
+	await go(p, co.at(`/invoices/${inv.id}`));
+	const pay = async (amount) => {
+		await press(p, 'Record payment');
+		await fill(p, { '#pay-date': day(), '#pay-amount': amount, '#pay-method': '30' });
+		await loseAnswer(p, new RegExp(`/invoices/${inv.id}/payments$`));
+		await submit();
+		await sees(p, LOST);
+	};
+	await pay('300');
+	await submit();
+	await closed(p);
+	assert.deepEqual(await payments(), [300]);
+	await pay('200');
+	await dismiss(p);
+	await sees(p, 'Your earlier action went through');
+	assert.deepEqual(await payments(), [300, 200]);
+	await sees(p, '550.00', 'main');
+});
+
+test('an amount that could be two numbers is asked about in Russian and Spanish; a stored one is not', async () => {
+	const stored = await co('POST', 'invoices', { kind: 'invoice', due_date: day(30), ...doc(who.oasis, [line('Resin', '1.500')]) });
+	const form = p.locator('main form').first();
+	const sent = [];
+	const watch = (r) => /POST|PUT/.test(r.method()) && /\/invoices(\/[0-9a-f-]{36})?$/.test(r.url()) && sent.push(r.method());
+	p.on('request', watch);
+	try {
+		for (const [locale, asked] of [['ru', /«15\.000» может значить 15000 или 15,0/], ['es', /«15\.000» puede significar 15000 o 15,0/]]) {
+			await p.evaluate((l) => localStorage.setItem('locale', l), locale);
+			await go(p, co.at('/invoices/new'));
+			await fill(p, { '#inv-customer': who.oasis.id, '#inv-due': day(30), '#l0-desc': 'Resin', '#l0-price': '15.000' });
+			await p.locator('#l0-price').press('Tab');
+			await sees(p, asked);
+			await submit(form);
+			assert.deepEqual(sent, [], 'nothing goes out');
+			assert.equal(await p.locator('#l0-price').getAttribute('aria-invalid'), 'true');
+			await fill(p, { '#l0-price': '15000' });
+			await submit(form);
+			await p.waitForURL(/\/invoices\/[0-9a-f-]{36}$/);
+			assert.equal((await paid(idIn('invoices'))).totals.tax_exclusive, '15000.00');
+			await go(p, co.at(`/invoices/${stored.id}/edit`));
+			assert.equal(await p.locator('#l0-price').inputValue(), '1.500');
+			await p.locator('#l0-price').focus();
+			await p.locator('#l0-price').press('Tab');
+			await fill(p, { '#l0-desc': `Resin, ${locale}` });
+			await submit(form);
+			await p.waitForURL(/\/invoices\/[0-9a-f-]{36}$/);
+			const now = await paid(stored.id);
+			assert.deepEqual([now.lines[0].description, Number(now.lines[0].unit_price)], [`Resin, ${locale}`, 1.5]);
+			sent.length = 0;
+		}
+	} finally {
+		p.off('request', watch);
+		await p.evaluate(() => localStorage.setItem('locale', 'en'));
+	}
+});
+
 let quote;
 test('a quote is written, sent and becomes an order', async () => {
 	await go(p, co.at('/quotes/new'));
@@ -294,8 +359,9 @@ test('a quote is written, sent and becomes an order', async () => {
 	await p.waitForURL(/\/orders\/[0-9a-f-]{36}/);
 });
 
+let order, note, plan;
 test('the order takes a deposit, is delivered in two parts, signed for and billed', async () => {
-	const id = idIn('orders');
+	const id = (order = idIn('orders'));
 	await press(p, 'Confirm order');
 	await agree(p);
 	await press(p, 'Request deposit');
@@ -313,8 +379,8 @@ test('the order takes a deposit, is delivered in two parts, signed for and bille
 	await fill(p, { 'dialog[open] input[aria-label=Quantity]': '4' });
 	await submit();
 	await go(p, co.at(`/orders/${id}`));
-	let order = await co('GET', `sales-orders/${id}`);
-	assert.equal(Number(order.progress[0].delivered), 4);
+	let now = await co('GET', `sales-orders/${id}`);
+	assert.equal(Number(now.progress[0].delivered), 4);
 	await p.locator('main a[href*="/deliveries/"]').first().click();
 	await settle(p);
 	await fill(p, { '#pf-by': 'Ahmed at the gate', '#pf-at': day() });
@@ -333,16 +399,16 @@ test('the order takes a deposit, is delivered in two parts, signed for and bille
 	await p.locator('dialog[open] label').filter({ has: p.locator('input[type=checkbox]') }).last().click();
 	await submit();
 	await go(p, co.at(`/orders/${id}`));
-	const note = (await co('GET', `sales-orders/${id}`)).deliveries.find((d) => d.status === 'draft');
-	await go(p, co.at(`/deliveries/${note.id}`));
+	const rest = (await co('GET', `sales-orders/${id}`)).deliveries.find((d) => d.status === 'draft');
+	await go(p, co.at(`/deliveries/${rest.id}`));
 	await press(p, 'Edit', 'main');
 	await fill(p, { 'dialog[open] input[aria-label=Quantity]': '6' });
 	await submit();
 	await press(p, 'Mark', 'main');
 	await submit();
 	await go(p, co.at(`/orders/${id}`));
-	order = await co('GET', `sales-orders/${id}`);
-	assert.equal(Number(order.progress[0].delivered), 10);
+	now = await co('GET', `sales-orders/${id}`);
+	assert.equal(Number(now.progress[0].delivered), 10);
 	await press(p, 'Add variation', 'main');
 	await fill(p, { '#vr-desc': 'Second visit', '#vr-qty': '1', '#vr-price': '150' });
 	await submit();
@@ -406,7 +472,7 @@ test('a delivery note without an order is delivered and billed', async () => {
 	await mugs('5');
 	await submit(p.locator('main form').first());
 	await p.waitForURL(/\/deliveries\/[0-9a-f-]{36}$/);
-	const left = idIn('deliveries');
+	const left = (note = idIn('deliveries'));
 	await press(p, /^Edit$/, 'main');
 	await p.locator('dialog[open] #dl-q0').fill('6');
 	await submit();
@@ -454,6 +520,11 @@ test('a subscription bills itself, changes its plan and ends', async () => {
 	await go(p, co.at('/reports/subscriptions'));
 	await sees(p, /1,[05]00\.00/);
 	await go(p, co.at(`/recurring/${id}`));
+	await go(p, co.at('/recurring'));
+	await sees(p, /Monitoring[\s\S]*1,575\.00/, 'main');
+	await p.locator('main').locator('a.list-item').filter({ hasText: 'Monitoring' }).click();
+	await p.waitForURL(new RegExp(id));
+	await settle(p);
 	await press(p, /^Pause$/, 'main');
 	await press(p, 'Resume', 'main');
 	await press(p, 'Cancel subscription', 'main');
@@ -473,7 +544,13 @@ test('the customer opens the shared invoice and answers the quote in the portal'
 	const q = await co('POST', 'quotes', doc(who.oasis, [line('Kitchen fit-out', '96000')], { due_date: day(20) }));
 	const q2 = await co('POST', 'quotes', doc(who.oasis, [line('Bathroom fit-out', '40000')], { due_date: day(20) }));
 	for (const x of [q, q2]) await co('POST', `quotes/${x.id}/status`, { status: 'sent' });
+	// Part of it is paid, with a receipt voucher; and a plan runs: the portal shows both.
+	await co('POST', `invoices/${inv.id}/payments`, { date: day(), amount: '100', method: '30' });
+	plan = await co('POST', 'recurring', { name: 'Care plan', template: { kind: 'invoice', ...doc(who.oasis, [line('Care plan', '250')]) }, frequency: 'monthly', interval: 1, start_date: day(9), subscription: { plan: 'Care' } });
 	await go(p, co.at(`/invoices/${inv.id}`));
+	const voucher = p.waitForEvent('download');
+	await p.locator('button[aria-label="Receipt voucher"]').first().click();
+	await voucher;
 	await press(p, 'Create link');
 	const share = await p.locator('input[aria-label="Customer link"]').inputValue();
 	await press(p, 'Copy link');
@@ -504,6 +581,7 @@ test('the customer opens the shared invoice and answers the quote in the portal'
 	await mail('cc@oasis.example.com', /Everything in one place/);
 	await go(guest, portal);
 	await sees(guest, inv.number);
+	await sees(guest, 'Care');
 	const got = guest.waitForEvent('download');
 	await guest.locator(`button[aria-label*="${inv.number}"]`).first().click();
 	await got;
@@ -528,6 +606,11 @@ test('the customer opens the shared invoice and answers the quote in the portal'
 });
 
 test('the customer’s page keeps notes, tasks, deals and a statement', async () => {
+	const held = await co('GET', `customers/${who.gulf.id}`);
+	await co('PUT', `customers/${who.gulf.id}`, { ...held, credit_hold: true, credit: undefined, overpaid: undefined });
+	await go(p, co.at(`/customers/${who.gulf.id}`));
+	await sees(p, 'On credit hold', 'main');
+	await co('PUT', `customers/${who.gulf.id}`, { ...(await co('GET', `customers/${who.gulf.id}`)), credit_hold: false, credit: undefined, overpaid: undefined });
 	await go(p, co.at(`/customers/${who.oasis.id}`));
 	await fill(p, { '#note-text': 'Called about the late delivery' });
 	await press(p, /^Add$/, 'main form');
@@ -571,4 +654,4 @@ test('the customer’s page keeps notes, tasks, deals and a statement', async ()
 
 everyPress(p, ['/customers', '/quotes', '/orders', '/deliveries', '/recurring', '/invoices', () => `/customers/${who.oasis.id}`, () => `/invoices/${sale}`, () => `/quotes/${quote}`, '/reports/retention', '/reports/subscriptions']);
 
-everyShape(p, 'Sales', () => ['/customers', `/customers/${who.oasis.id}`, '/quotes', `/quotes/${quote}`, '/orders', '/deliveries', '/recurring', '/invoices', `/invoices/${sale}`, '/invoices/new', '/orders/new', '/quotes/new', '/deliveries/new', '/recurring/new'].map((x) => co.at(x)));
+everyShape(p, 'Sales', () => ['/customers', `/customers/${who.oasis.id}`, '/quotes', `/quotes/${quote}`, '/orders', '/deliveries', '/recurring', `/quotes/${quote}/edit`, `/orders/${order}`, `/orders/${order}/edit`, `/deliveries/${note}`, `/recurring/${plan.id}`, `/recurring/${plan.id}/edit`, '/invoices', `/invoices/${sale}`, '/invoices/new', '/orders/new', '/quotes/new', '/deliveries/new', '/recurring/new'].map((x) => co.at(x)));

@@ -1,7 +1,7 @@
 <script lang="ts">
 	// Purchase order editor (drafts only): supplier, dates, currency, lines from the catalogue or free text.
 	import { onMount } from 'svelte';
-	import { get, post, put } from '#lib/api.ts';
+	import { ApiError, get, post, put } from '#lib/api.ts';
 	import { changedMeanwhile } from '#lib/changed.ts';
 	import { trackEdits } from '#lib/dismiss.ts';
 	import { guardUnsaved } from '#lib/unsaved.ts';
@@ -40,7 +40,8 @@
 	let locs = $state<Locations | null>(null);
 
 	onMount(() => {
-		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), () => {});
+		// A member who may not see the items types the lines; items that did not come are said, or stock would be left out.
+		get<Item[]>(`/api/companies/${cid}/items`).then((x) => (catalogue = x), (e) => e instanceof ApiError && e.status === 0 && toastError(e));
 		get<Supplier[]>(`/api/companies/${cid}/purchase-orders/suppliers`).then((x) => (suppliers = x), () => {});
 		get<Profile[]>(`/api/companies/${cid}/suppliers`).then((x) => (profiles = x), () => {});
 		get<Locations>(`/api/companies/${cid}/stock/locations`).then((l) => {

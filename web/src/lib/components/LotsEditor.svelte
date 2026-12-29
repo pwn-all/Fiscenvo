@@ -65,6 +65,7 @@
 	async function add() {
 		const raw = code.trim();
 		if (!raw) return;
+		code = ''; // the next scan comes before this one is looked up
 		let lot = raw;
 		let expiry: string | null = null;
 		try {
@@ -75,12 +76,13 @@
 			if (hit) {
 				lot = hit.lot!;
 				expiry = hit.expiry;
-			} else if (mine.length) return void toast(t(serial ? 'lot.scan_serial' : 'lot.scan_batch'), 'err');
-			else if (r.matches.length) return void toast(t('lot.other_item', { name: r.matches[0]!.name }), 'err');
+			} else if (r.matches.length) {
+				code ||= raw;
+				return void toast(mine.length ? t(serial ? 'lot.scan_serial' : 'lot.scan_batch') : t('lot.other_item', { name: r.matches[0]!.name }), 'err');
+			}
 		} catch {
 			// No lookup (offline, no access): the code is the batch or serial number as typed.
 		}
-		code = '';
 		const at = value.findIndex((l) => (l.lot ?? '') === lot);
 		if (serial) {
 			if (at >= 0) return void toast(t('lot.duplicate', { lot }), 'err');
@@ -186,8 +188,11 @@
 				<div class="scan row grow">
 					<input
 						class="grow"
+						id="{id}-scan"
+						data-field={prefix}
 						bind:value={code}
 						onkeydown={onkey}
+						aria-invalid={!!errors[prefix]}
 						dir="ltr"
 						autocomplete="off"
 						placeholder={t(serial ? 'lot.scan_serial_ph' : 'lot.scan_batch_ph')}
@@ -203,7 +208,7 @@
 				<button type="button" class="btn sm ghost" disabled={busy} onclick={suggest}><Icon name="refresh" size={16} />{t('lot.suggest')}</button>
 			{/if}
 		</div>
-		{#if errors[prefix]}<span class="err" role="alert">{tc('v', errors[prefix])}</span>{/if}
+		{#if errors[prefix]}<span class="err" id="{id}-scan-err" role="alert">{tc('v', errors[prefix])}</span>{/if}
 		{#if short}<div class="alert warn small" role="status">{t('lot.short', { n: num(short) })}</div>{/if}
 		{#if direction === 'out' && tracking === 'batch' && left > 0}<span class="hint">{t('lot.rest_fefo')}</span>{/if}
 	</div>

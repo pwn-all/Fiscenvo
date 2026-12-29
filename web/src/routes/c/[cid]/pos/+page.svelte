@@ -247,10 +247,13 @@
 		}
 	}
 	async function scanLot(code: string) {
+		q = '';
 		const m = await lookup(code);
 		const it = m && items.find((i) => i.id === m.item_id);
+		const next = q; // scanned or typed while this one was looked up
 		if (it) add(it, m.lot ?? undefined);
 		else toast(t('pos.not_found', { code }), 'err');
+		q = next || (it ? '' : code);
 	}
 
 	// A serial item is sold one serial number per unit: added without one, the till asks for it.

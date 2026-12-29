@@ -1,6 +1,6 @@
 // Every tab of the settings, the assistant and online payments (against stand-ins for the AI provider and Stripe), the
 // company's own fields and rules, API tokens and webhooks, the backup, and the books of the first day.
-import { agree, assert, card, closed, company, confirm, day, dismiss, everyControl, everyPress, everyShape, fill, fits, freshCode, go, mail, month, open, PASSWORD, pick, press, sees, settle, signUp, submit, test, unfold, year } from './lib.mjs';
+import { agree, api, assert, card, closed, company, confirm, day, dismiss, everyControl, everyPress, everyShape, fill, fits, freshCode, go, mail, month, open, PASSWORD, pick, press, securityKey, sees, settle, signIn, signUp, submit, test, unfold, year } from './lib.mjs';
 import { PDF, bill, catalogue, contacts, doc, invoice, line, picture } from './seed.mjs';
 
 const p = await signUp('Huda Al Shamsi');
@@ -499,6 +499,33 @@ test('the password and the code are changed, other devices signed out, language 
 	for (const lang of await p.locator('input[name=lang]').all()) (await lang.check({ force: true }), await settle(p, 200), await fits(p));
 	await p.locator('input[name=lang]').first().check({ force: true });
 	await settle(p);
+});
+
+test('another device is signed out from here; the authenticator app is replaced once a passkey stands in for it', async () => {
+	const q = await open();
+	q.person = p.person;
+	await go(q, '/login');
+	await signIn(q, `${PASSWORD} plus`);
+	await tabs('security');
+	const others = main.locator('li.session').filter({ hasNot: p.locator('.badge.ok') });
+	const before = await others.count();
+	assert.ok(before);
+	await press(p, 'Sign out', others.first());
+	assert.equal(await others.count(), before - 1);
+	await go(q, co.at());
+	await q.waitForURL(/login/);
+	await securityKey(p);
+	await press(p, 'Add a passkey', 'main');
+	await agree(p, `${PASSWORD} plus`);
+	const turn = async (word) => {
+		await fill(p, { '#totp-code': await freshCode(p.person.secret), '#totp-pw': `${PASSWORD} plus` });
+		await press(p, word, 'main');
+	};
+	await turn('Disable two-factor');
+	await press(p, /^\s*Set up$/, main.locator('section').filter({ has: p.getByRole('heading', { name: 'Two-factor' }) }));
+	p.person.secret = (await main.locator('.secret').innerText()).replace(/\s/g, '');
+	await turn(/^Enable/);
+	assert.equal((await api(p, 'GET', '/api/me')).json.user.totp_enabled, true);
 });
 
 test('data comes in from files and goes out as a backup', async () => {

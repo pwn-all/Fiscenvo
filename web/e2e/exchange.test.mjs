@@ -124,29 +124,40 @@ test('a card payment is recorded once Stripe has it, and refunded to the card', 
 	await agree(p);
 	await press(p, 'Record refund', 'main');
 	await p.locator('#rf-to').click();
-	await p.locator('#rf-to-list [role=option]').first().click();
-	await fill(p, { '#pay-amount': '1050' });
+	await p.locator('#rf-to-list [role=option]').nth(1).click(); // the first is another way than the card
+	assert.equal(await p.locator('#pay-amount').inputValue(), '1050.00');
 	await submit(p);
 	await sees(p, '1,050.00', 'main');
 	await happen('refunded');
-	// A day later nobody has confirmed it: the owner reads Stripe's dashboard and closes it by hand.
-	await p.route(/\/api\/companies\/[^/]+\/invoices\/[0-9a-f-]{36}$/, async (route) => {
-		if (route.request().method() !== 'GET') return route.fallback();
-		const answer = await route.fetch();
-		const json = await answer.json();
-		for (const r of json.online_refunds ?? []) [r.status, r.created_at] = ['pending', new Date(Date.now() - 2 * 86400_000).toISOString()];
-		await route.fulfill({ response: answer, json });
+	// A day later nobody has confirmed it: the owner reads Stripe's dashboard and closes it by hand. Then Stripe sends the money
+	// back, and the recorded refund is reversed. The days between are played.
+	let play = { status: 'pending', created_at: new Date(Date.now() - 2 * 86400_000).toISOString() };
+	const asked = [];
+	let shown;
+	await p.route(/\/api\/companies\/[^/]+\/invoices\/[0-9a-f-]{36}(\/refunds\/[^/]+\/(resolve|reverse))?$/, async (route) => {
+		const [request, act] = [route.request(), /\/(resolve|reverse)$/.exec(route.request().url())?.[1]];
+		if (act) asked.push([act, request.postDataJSON().outcome]);
+		else if (request.method() !== 'GET') return route.fallback();
+		if (act) play = act === 'resolve' ? { status: 'refunded', returned_at: new Date().toISOString(), message: 'The card is closed' } : { status: 'failed' };
+		const json = act ? shown : (shown = await (await route.fetch()).json());
+		for (const r of json.online_refunds ?? []) Object.assign(r, play);
+		await route.fulfill({ status: 200, json });
 	});
 	await p.reload();
 	await settle(p);
-	if (await main.locator('button').filter({ hasText: 'Close refund' }).count()) {
-		await press(p, 'Close refund', 'main');
-		await submit(p);
-		assert.ok(await dialog.locator('.err').count(), 'what was checked is asked for');
-		await pick(p, '#rf-outcome', /not/i);
-		await dismiss(p);
-	}
-	await p.unroute(/\/api\/companies\/[^/]+\/invoices\/[0-9a-f-]{36}$/);
+	await press(p, 'Close refund', 'main');
+	await submit(p);
+	assert.ok(await dialog.locator('.err').count(), 'what was checked is asked for');
+	await pick(p, '#rf-outcome', 'It was not refunded');
+	await pick(p, '#rf-outcome', 'It was refunded');
+	await fill(p, { '#rf-ref': 're_77', '#rf-note': 'Seen in the dashboard' });
+	await submit(p);
+	await sees(p, 'The card is closed', 'main');
+	await press(p, 'Reverse the recorded refund', 'main');
+	await agree(p);
+	await settle(p);
+	assert.deepEqual(asked, [['resolve', 'refunded'], ['reverse', undefined]]);
+	await p.unrouteAll();
 });
 
 test('more than the total is a credit on the customer', async () => {

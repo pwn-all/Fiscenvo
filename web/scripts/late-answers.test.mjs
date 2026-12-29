@@ -28,9 +28,9 @@ test('the bank lines of the account before cannot be opened while the next ones 
 	});
 	await page.goto(url, { waitUntil: 'networkidle' });
 	const row = (name) => page.getByRole('button', { name });
-	assert.equal(await row(/Big receipt/).count(), 1);
+	await row(/Big receipt/).waitFor();
 	await row(/Second bank/).click();
-	assert.equal(await row(/Big receipt/).count(), 0, 'inert: no button to press or to focus');
+	assert.ok(await row(/Big receipt/).evaluate((b) => (b.focus(), b.closest('[inert]') && document.activeElement !== b)), 'inert: no button to press or to focus');
 	release();
 	await row(/Fee/).waitFor();
 	assert.equal(await page.getByText('Big receipt').count(), 0);

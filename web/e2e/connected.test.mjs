@@ -139,7 +139,12 @@ test('salaries go to the bank as a file and MOHRE’s records are compared', asy
 });
 
 test('a customer signs a mandate, is debited in instalments and gets an IBAN of its own', async () => {
-	await co('PUT', 'direct-debits/settings', { enabled: true, account_id: enbd.id });
+	await go(p, co.at('/settings?tab=payments'));
+	const settings = await card(p, 'dd-settings');
+	await settings.locator('label').filter({ hasText: 'Collect invoices by direct debit' }).locator('input').check();
+	await fill(p, { '#dd-account': enbd.id });
+	await submit(p, settings);
+	assert.equal((await co('GET', 'direct-debits')).settings.account_id, enbd.id);
 	const debt = await invoice(co, who.oasis, [line('Maintenance', '800')], { issue_date: day(-5), due_date: day(5) });
 	await go(p, co.at(`/customers/${who.oasis.id}?tab=statement`));
 	await main.locator('[role=tab]').filter({ hasText: 'Statement' }).click();
@@ -196,10 +201,12 @@ test('a customer signs a mandate, is debited in instalments and gets an IBAN of 
 });
 
 /** The example plugin of the repository, packed and signed as its publisher does (docs/PLUGINS.md). */
-function helloPlugin() {
-	const { privateKey, publicKey } = generateKeyPairSync('ed25519');
+const publisher = generateKeyPairSync('ed25519');
+function helloPlugin(more = () => {}) {
+	const { privateKey, publicKey } = publisher;
 	const manifest = JSON.parse(readFileSync('../plugins/examples/hello/manifest.json', 'utf8'));
 	manifest.publisher.key = publicKey.export({ type: 'spki', format: 'der' }).subarray(-32).toString('base64');
+	more(manifest);
 	const bytes = Buffer.from(JSON.stringify(manifest));
 	const wasm = readFileSync('../backend/tests/fixtures/hello.wasm');
 	const digest = (b) => createHash('sha256').update(b).digest();
@@ -242,6 +249,55 @@ test('a plugin is installed with the permissions it asks for, greets from the da
 		await settle(p);
 	}
 	await fits(p);
+	await press(p, 'Uninstall', 'main');
+	await agree(p);
+});
+
+test('a newer version of a plugin asks for more; its settings, its addresses and its work are the owner’s to give and to stop', async () => {
+	const label = (en) => ({ en, ar: en });
+	const install = async (more) => {
+		await go(p, co.at('/settings?tab=plugins'));
+		await main.locator('input[type=file]').setInputFiles({ name: 'hello.fpk', mimeType: 'application/json', buffer: helloPlugin(more) });
+		await settle(p, 400);
+		for (const box of await dialog.locator('input[type=checkbox]:enabled').all()) await box.check();
+		await dialog.locator('button').last().click();
+		await settle(p, 400);
+		await agree(p);
+	};
+	const first = (m) => {
+		m.permissions.push({ id: 'secrets.store', required: true, reason: 'Keeps a key' });
+		m.settings.push({ key: 'token', type: 'secret', label: label('Token') }, { key: 'loud', type: 'boolean', label: label('Loud') }, { key: 'tone', type: 'select', options: ['warm', 'formal'], label: label('Tone') });
+	};
+	await install(first);
+	const all = await co('GET', 'plugins');
+	const { id } = (all.plugins ?? all)[0];
+	const own = co.at(`/settings/plugins/${id}`);
+	await go(p, own);
+	await fill(p, { '#ps-token': 'sesame', '#ps-tone': 'formal' });
+	await main.locator('label').filter({ hasText: 'Loud' }).locator('input').check();
+	await submit(p, main.locator('form').first());
+	const kept = (await co('GET', `plugins/${id}`)).settings;
+	assert.deepEqual(['token', 'loud', 'tone'].map((k) => kept.find((s) => s.key === k)).map((s) => s.set ?? s.value), [true, true, 'formal']);
+	await install((m) => {
+		first(m);
+		m.version = '1.1.0';
+		m.permissions.push({ id: 'webhooks.receive', required: false, reason: 'Hears of news' });
+		m.webhooks = ['news'];
+	});
+	await go(p, own);
+	await sees(p, '1.1.0', 'main');
+	const review = main.locator('button').filter({ hasText: /^Review$/ });
+	if (await review.count()) {
+		await review.click();
+		for (const box of await dialog.locator('input[type=checkbox]:enabled').all()) await box.check();
+		await press(p, 'Allow selected', dialog);
+		await agree(p);
+	}
+	await main.locator('section[aria-labelledby=plg-hooks] button').filter({ hasText: 'Copy' }).click();
+	assert.match(await p.evaluate(() => navigator.clipboard.readText()), /\/api\/plugin-hooks\//);
+	await press(p, 'Stop background work', 'main');
+	await agree(p);
+	assert.ok(!(await co('GET', `plugins/${id}`)).granted.includes('webhooks.receive'));
 	await press(p, 'Uninstall', 'main');
 	await agree(p);
 });

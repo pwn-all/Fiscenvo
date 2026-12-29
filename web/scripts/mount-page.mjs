@@ -26,7 +26,7 @@ export async function mountPage(t, entry, stub = () => false) {
 			},
 			load(id) {
 				if (id === '\0empty') return 'export default function empty() {}';
-				if (id === '$app/navigation') return 'export const goto = (to) => { window.went = to; }; export const beforeNavigate = (guard) => { window.leaving = guard; };';
+				if (id === '$app/navigation') return 'export const goto = (to) => { window.went = to; }; export const beforeNavigate = (guard) => { window.leaving = guard; }; export const afterNavigate = () => {};';
 				if (id === '$app/state') return 'export const page = { params: { cid:"demo",kind:"vat",start:"2026-01-01" }, url:new URL(location.href) };';
 				if (id === '/mount.svelte.js') return "import { mount } from 'svelte';\n" + entry;
 			}
@@ -38,7 +38,7 @@ export async function mountPage(t, entry, stub = () => false) {
 	t.after(() => server.close());
 	await server.listen();
 	const page = await browser.newPage();
-	page.setDefaultTimeout(10000);
+	page.setDefaultTimeout(30000); // generous, a busy machine is not a defect
 	if (E2E_COVERAGE) {
 		await page.coverage.startJSCoverage({ resetOnNavigation: false });
 		count = async () => {

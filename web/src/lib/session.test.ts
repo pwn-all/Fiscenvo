@@ -349,6 +349,7 @@ test('Previews, the till’s sales and routes without a session are never asked 
 	const net = 'Network error. Check your connection.';
 	assert.equal(await lost('/api/companies/c1/payment-batches?preview=true', { n: 1 }, { n: 2 }), net);
 	assert.equal(await lost('/api/companies/c1/import/customers', { rows: [1], dry_run: true }, { rows: [1], dry_run: false }), net);
+	assert.equal(await lost('/api/companies/c1/justification', { invoice: 1 }, { invoice: 2 }), net);
 	assert.equal(await lost('/api/careers/j1/apply', { n: 1 }, { n: 2 }), net);
 	assert.match(await lost('/api/companies/c1/pos/sales', { seq: 1 }, { seq: 2 }), /answer was lost/);
 });
