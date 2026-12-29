@@ -26,8 +26,8 @@ chooses otherwise ([OPERATIONS.md](OPERATIONS.md#local-mode)).
 | `fiscenvo-v<version>-windows-x86_64.zip` | Windows 10 or 11, 64-bit Intel or AMD (`fiscenvo.exe`) |
 | `fiscenvo-v<version>-macos-arm64.zip` | Mac with Apple silicon (M1 or later) |
 | `fiscenvo-v<version>-macos-x86_64.zip` | Mac with an Intel processor |
-| `fiscenvo-v<version>-linux-x86_64.tar.gz` | Linux, 64-bit Intel or AMD, glibc 2.36 or later (Ubuntu 24.04, Debian 12, Fedora 37 or newer) |
-| `fiscenvo-v<version>-linux-aarch64.tar.gz` | Linux on 64-bit ARM, glibc 2.36 or later |
+| `fiscenvo-v<version>-linux-x86_64.tar.gz` | Linux, 64-bit Intel or AMD, glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39 or newer) |
+| `fiscenvo-v<version>-linux-aarch64.tar.gz` | Linux on 64-bit ARM, glibc 2.38 or later |
 
 Each archive holds the program and a short `README.txt`. The same program runs as a server when
 `DATABASE_URL` is set, with the web app inside it (`WEB_DIR` still overrides it).
@@ -35,7 +35,7 @@ Each archive holds the program and a short `README.txt`. The same program runs a
 **The beta.** `1.0.1-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
 trying Fiscenvo and reporting problems before a stable release. Keep your own backups (the data folder and
 the in-app backup of each company, [OPERATIONS.md](OPERATIONS.md#backups-in-local-mode)); later versions
-upgrade the data in place.
+upgrade the data in place, and the notes of each release say what to do before and after.
 
 **Other devices.** The owner can open the install to other devices in Settings → Preferences → Who can open
 Fiscenvo, always over https: on the local network with the install's own certificate authority, or on the
@@ -122,7 +122,7 @@ matching the signed checksums of a release, below.
 The workflow `.github/workflows/release.yml` runs when the vendor pushes a tag `v<version>`. It checks that
 the tag matches `backend/Cargo.toml`, builds the web app once, then on GitHub's own machines for each system
 (Linux x86_64 and ARM64, macOS Apple silicon and Intel, Windows x86_64) builds the program with the web app
-and PostgreSQL inside (cargo feature `desktop`) and the official build arguments, and builds the container
+and PostgreSQL inside (cargo feature `desktop`) and the official build arguments, starts it once there, and builds the container
 image from the `Dockerfile`. It attaches to the GitHub release (a pre-release for versions like
 `1.0.1-beta`):
 
@@ -164,7 +164,8 @@ that every system builds before tagging.
 ### Making a release (vendor)
 
 1. Set the version in `backend/Cargo.toml` and `web/package.json` (then `cargo update -w`), merge to `main`,
-   and wait for CI (its security job fuzzes every API endpoint and every parser with 100 payloads each).
+   and wait for CI (its security job checks every API route with hostile input and fuzzes
+   the import endpoints, 100 payloads each, and the parsers, 300 or more each).
 2. Run the workflow by hand on `main` and check its artifacts (above).
 3. Tag that commit `v<version>` and push the tag. The workflow publishes the release and the image on GHCR.
    The first time, check that the package `ghcr.io/pwn-all/fiscenvo` is public (its page on GitHub → Package
@@ -206,6 +207,9 @@ Then check the server you use runs that program:
    ```
 
    The result must equal the same line of `SHA256SUMS`.
+
+On an arm64 server the program is another one and has no line in `SHA256SUMS`: check the signature of the image instead
+([below](#the-container-image)).
 
 For the vendor's hosted service, the vendor keeps the deployment record (release, image ID, date) as
 evidence ([HOSTING.md](HOSTING.md#evidence-for-the-fta-and-auditors)).

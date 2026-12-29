@@ -164,7 +164,7 @@ differ, this section is newer.
 
 ### Fiscenvo, for the same rows
 
-Updated on 15 December 2026 for version 1.0.1-beta.
+Updated on 29 December 2026 for version 1.0.1-beta.
 
 - Source published on 10 Dec 2026; the first build, `v0.1.0-beta.1`, tagged on 12 Dec 2026; the current version,
   `1.0.1-beta`, is still a beta (a pre-release, [RELEASES.md](RELEASES.md)). Not on the FTA register and not an

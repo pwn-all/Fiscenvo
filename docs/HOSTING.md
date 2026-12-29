@@ -56,17 +56,17 @@ PostgreSQL with TLS); it then has no redundancy and the RTO of a restore.
 ## The application image
 
 1. Download the release, verify it ([RELEASES.md](RELEASES.md#verifying-a-release-users-and-auditors)),
-   then `gunzip -c fiscenvo-<version>-image.tar.gz | docker load`.
+   then `gunzip -c fiscenvo-v<version>-image.tar.gz | docker load`.
 2. Push the image to a private registry in the same UAE region and deploy it by digest
    (`<registry>/fiscenvo@sha256:…`), so every instance runs the same bytes.
-3. With Compose on one machine, set `FISCENVO_IMAGE=fiscenvo:<version>` in `.env`; Compose then uses the
-   loaded image instead of building one.
+3. With Compose on one machine, set `FISCENVO_IMAGE=fiscenvo:v<version>` in `.env`; Compose then uses the
+   loaded image instead of pulling one.
 
 The image runs as a non-root user on a distroless base (no shell, no package manager) and listens on
-port 8080. Upgrades: note the point-in-time recovery position, stop the old instances, then start the
-new release image; the first new instance runs the database migrations. An older program is not
-guaranteed to work with a newer schema, so do not mix versions, and roll back by restoring to the noted
-position.
+port 8080. Upgrades: stop the old instances, note the point-in-time recovery position, then start the
+new release image; the first new instance runs the database migrations. An older program does not start on a
+database that a newer one has upgraded, and one still running is not guaranteed to work with it, so do not mix
+versions, and roll back by restoring to the noted position.
 
 ## PostgreSQL
 
@@ -87,8 +87,9 @@ Follow [OPERATIONS.md → Backups and point-in-time recovery](OPERATIONS.md#back
 - the backup repository is in a second UAE location, encrypted, and not reachable from the internet;
 - keep the full backups long enough to cover the restore window you promise customers; the tax
   records themselves stay in the live database for as long as the customer's account exists (the app
-  purges only what a user moved to the trash, after 30 days, and never the audit log), and customers
-  export their data when they leave (Settings → Import / Export);
+  purges drafts and never-booked records a user moved to the trash, after 30 days, rejected job applicants
+  after the company's retention period and assistant chats after 90 days, never issued documents or the audit
+  log), and customers export their data when they leave (Settings → Import / Export);
 - run the restore drill every quarter and keep its record;
 - the backups contain only ciphertext for business data; the company keys are held by the customers'
   members, never by the vendor (see [OPERATIONS.md → Recovery-key custody](OPERATIONS.md#recovery-key-custody)).
@@ -171,7 +172,7 @@ Keep, for as long as the tax records they relate to (at least 5 years for VAT, 7
 Tax):
 
 - **Deployment record**, one line per deployment: date and time, release tag, the server program's line
-  (`fiscenvo-<version>-server-linux-x86_64`) of `SHA256SUMS`, image digest, who deployed, change reference.
+  (`fiscenvo-v<version>-server-linux-x86_64`) of `SHA256SUMS`, image digest, who deployed, change reference.
 - **Restore drill records** (OPERATIONS.md).
 - **Monitoring and incident records.**
 - **The provider's attestation of the data centre location** (contract or compliance report).

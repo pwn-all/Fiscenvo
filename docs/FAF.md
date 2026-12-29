@@ -358,8 +358,8 @@ supply listing's TaxCode is `String[2]`.
 
 | Code | Meaning |
 | ---- | ------- |
-| `T` | Excise due: an import, a release from a zone |
-| `D` | Deductible: an export of duty-paid goods |
+| `T` | Excise due: an import, a release from a zone; also a correction of these in an earlier return |
+| `D` | Deductible: an export of duty-paid goods; also a correction of deductions in an earlier return |
 | `S` | Duty suspended: imported into, or exported from, a designated zone (ours) |
 | `P` | Duty paid earlier: a purchase from a registered supplier or a UAE sale from a duty-paid location (ours) |
 

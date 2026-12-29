@@ -12,7 +12,7 @@ source, the vendors' plans and the open questions are in [MARKET-RESEARCH.md](MA
 |  | Fiscenvo | Zoho Books | QuickBooks | Xero | Odoo | Wafeq |
 | --- | :---: | :---: | :---: | :---: | :---: | :---: |
 | Open source, self-hostable | ✅ AGPL | – | – | – | Community¹ | – |
-| On the market since | 2026 (1.0.1-beta) | 2011 | 2000 | 2006 | 2005 | 2019 |
+| On the market since | 2026 (beta) | 2011 | 2000 | 2006 | 2005 | 2019 |
 | FTA tax accounting software register² | – | Expired (Nov 2026) | – | ✅ to Mar 2027 | Expired (Jun 2025) | Expired (Aug 2026) |
 | E-invoicing (PINT AE) | Any ASP, no markup³ | Own ASP, packs from AED 41 per 100 | Via Fonoa | Via Casim, in plan | Not for the UAE yet⁴ | Own ASP, in plan |
 | Arabic UI + bilingual invoices | ✅ | ✅ | UI ✅, invoices ? | English UI, invoices ? | ✅ | ✅ |
@@ -46,8 +46,8 @@ vendor-neutral bridge; you pay the ASP directly. Native adapters for A-Cube and 
 ⁵ Zoho opened UAE data centres in January 2026 but does not say Books runs there; Xero's statement is on an
 older GDPR page; Odoo's Middle East region runs in India and Saudi Arabia.<br>
 ⁶ Wafeq's pricing page says unlimited; one of its blog posts lists 2 and 5 users on the lower plans.<br>
-⁷ Statement files (CSV, MT940, CAMT.053) are built in; live feeds need a bank bridge deployed separately,
-with its adapters distributed under their own terms.<br>
+⁷ Statement files (CSV, MT940, CAMT.053, OFX, QIF) are built in; live feeds need a bank bridge deployed
+separately, with its adapters distributed under their own terms.<br>
 ⁸ Every version of a module counts separately.<br>
 ⁹ Not yet independently audited.<br>
 ¹⁰ Zoho's help adds that batches, serials and bins need a paid Zoho Inventory organisation.</sub>

@@ -97,12 +97,12 @@ tax code?"**
   | `SR` | VAT | Standard rated (5%), supplies and purchases |
   | `ZR` | VAT | Zero rated: exports of goods and services (GCC states included), other zero-rated supplies and purchases |
   | `EX` | VAT | Exempt supplies and purchases |
-  | `RC` | VAT | Reverse charge: imported services, domestic reverse charge (gold, electronic devices, hydrocarbons), and imports of goods through customs |
-  | `OS` | VAT | Out of scope supplies and purchases (also purchases from suppliers not registered for VAT) |
-  | `OA` | VAT | Correction of an earlier return's output figures (boxes 1a–1g, 3, 4, 5; box 6 is prefilled by customs, adjusted in box 7) reported in a later return |
-  | `IA` | VAT | Correction of an earlier return's input tax (boxes 9, 10) reported in a later return |
-  | `T` | Excise | Excise due: an import, a release from a designated zone |
-  | `D` | Excise | Deductible: an export of duty-paid goods |
+  | `RC` | VAT | Reverse charge: imported services, domestic reverse charge (gold and other precious metals and stones, electronic devices, hydrocarbons, metal scrap), and imported goods whose VAT is declared in the return (VAT paid at customs is `SR`) |
+  | `OS` | VAT | Out of scope supplies and purchases (also purchases from suppliers not registered for VAT, and goods under a customs suspension or in a designated zone, not imported for VAT yet) |
+  | `OA` | VAT | Correction of an earlier return's output figures, reported in a later return (boxes 1a–1g, 3, 4, 5; box 6 is prefilled by customs, adjusted in box 7) or by a voluntary disclosure (box 6 too) |
+  | `IA` | VAT | Correction of an earlier return's input tax (boxes 9, 10), reported in a later return or by a voluntary disclosure |
+  | `T` | Excise | Excise due: an import, a release from a designated zone; also a correction of these in an earlier return |
+  | `D` | Excise | Deductible: an export of duty-paid goods; also a correction of deductions in an earlier return |
   | `S` | Excise | Duty suspended: imported into, or exported from, a designated zone |
   | `P` | Excise | Duty paid earlier: bought from a registered supplier or sold from a duty-paid location |
 
@@ -123,8 +123,9 @@ tax code?"**
 transaction value and the Tax amount are captured in the FAF."**
 
 - **Answer: Yes.** Every purchase and supply row has the AED value and VAT (`PurchaseValueAED`,
-  `VATValueAED`, `SupplyValueAED`) and, for foreign currency, the currency code and both amounts in
-  that currency (`FCYCode`, `PurchaseFCY`/`SupplyFCY`, `VATFCY`); the general ledger is in AED.
+  `VATValueAED`, `SupplyValueAED`) and, for a document in foreign currency, the currency code and both
+  amounts in that currency (`FCYCode`, `PurchaseFCY`/`SupplyFCY`, `VATFCY`). Corrections of earlier returns
+  and the VAT due again on a recovered bad debt are rows in AED only. The general ledger is in AED.
 - **Where:** Evidence `faf/100123456700003_FAF_2026-10-01_2026-12-31.csv` (rows of `CC-2026-10` and
   `INV-00003`); `backend/tests/fta_faf.rs`.
 
@@ -224,9 +225,11 @@ into the system (e.g. submission of a transaction without filling in all the man
 the system (e.g. submission of a transaction with the same invoice number as an earlier transaction which
 was processed)?"**
 
-- **Answer: Yes.** Sales documents get their number from the system in a gapless sequence per series
-  when issued, and the database refuses a repeated number; an issued document cannot be issued again.
-  A purchase with the same supplier document as one already recorded (not in the trash; waiting for
+- **Answer: Yes.** Sales documents issued in Fiscenvo get their number from the system in a gapless
+  sequence per series when issued; documents a customer self-bills and open invoices brought over from
+  another app keep their own numbers (with the customer's TIN or TRN added, or a suffix where the number is
+  taken). The database refuses a repeated number, and an issued document cannot be issued again. A purchase
+  with the same supplier document as one already recorded (not in the trash and not reversed; waiting for
   approval or rejected ones count) is refused with `409 duplicate`, whether it is typed in, saved from a
   scanned receipt, entered by the AI assistant or converted from a received e-invoice. "The same" means
   the same document kind and number (case and surrounding spaces aside) from the same supplier, by TRN when both
@@ -237,7 +240,7 @@ was processed)?"**
   repeated receipt in an employee claim, including a match with another receipt in that claim.
   CSV imports apply the same rule and import a flagged row only once the user ticks it
   (`allow_duplicates`); a restore keeps every purchase of the backup; bank statement lines already imported
-  are skipped.
+  in the same format are skipped (keep to one format for an account).
 - **Where:** Evidence `input-validation.md` (the refusal, and the explicit confirmation); manual
   [§5.2](../manual/en.md#52-expenses); tests `backend/tests/fta_gaps.rs`
   (`duplicate_purchases_need_a_confirmation`, `imported_and_restored_duplicate_purchases`), `full_backup.rs`,
@@ -250,7 +253,9 @@ transactions by batches)?"**
 
 - **Answer: Yes.** Each document is validated and stored in one database transaction when saved or
   issued; the ledger, reports, VAT return and FAF are derived from the stored documents when they are
-  opened, so they always include every recorded transaction.
+  opened, so they include every transaction recorded in Fiscenvo. A filed return keeps its approved figures.
+  In the period a company moved from another app, the return also has that app's figures for the days before
+  the move, entered per box; the FAF names them in its summary and has no rows for them.
 - **Where:** [LEDGER.md](../LEDGER.md); manual [§9.3](../manual/en.md#93-how-corrections-keep-the-history).
 
 **2.19 "If no, does the software have the capability to ensure the integrity of the batched transactions
@@ -292,10 +297,12 @@ simultaneous data editing)?"**
 - **Answer: Yes.** Every FAF is read back against RD Appendix 5 (markers, number of fields, data types and
   lengths, footer totals and counts) and reconciled with the VAT return and the trial balance; the Excise FAF
   likewise against Appendix 6, its stock file included, and with the excise returns. Problems
-  are listed in red by file line and FTA field, the page tells the user not to send the file, and the
+  are listed by file line and FTA field under a red message that tells the user not to send the file, and the
   audit entry of the download records `ok: false`. The FAF summary also reconciles the reverse charge listed
   with boxes 3 and 6 and the VAT accounts of the books (2100, 1300) with boxes 12 and 13, and warns when a
-  box 7 figure has no row in the file. The VAT return refuses approval while corrections of an earlier return
+  box 7 figure has no row in the file, or when the return includes figures of the app used before the company
+  moved to Fiscenvo (`previous_app_not_in_faf`): the file has no rows for them, and the summary names them and
+  counts them between the listings and the return. The VAT return refuses approval while corrections of an earlier return
   need a voluntary disclosure (more than AED 10,000 of payable tax either way, or no tax difference under FTA
   Decision 8/2024), and flags income booked by a manual journal that no box reads. The voluntary disclosure itself is prepared
   from the filed return, with its deadline, penalty and sealed exports, and its rows reach the FAF on the day it was
@@ -313,12 +320,12 @@ change of amount, deletion of an entry)?"**
 
 - **Answer: Yes.** A period is closed in two ways: its VAT return is marked filed, or an owner or admin
   closes the books up to a date (**Accounting → Settings → Close the books**), which also works for a
-  company not registered for VAT and for a month inside an open VAT quarter. Nothing dated in a filed
-  period or on or before the close date can be added, changed or deleted: invoices and credit notes,
-  expenses (and their trash and restore), imports, journals and their reversals, payments, applied credit
-  and refunds, bank reconciliation, stock movements and counts, fixed assets (acquisition, depreciation,
-  disposal) and payroll (runs, approval, payment) (`409 period_locked`). A filed return cannot be
-  reopened. A filed mark set by mistake, on a return the FTA does not have, can be taken back by an owner or admin with a
+  company not registered for VAT and for a month inside an open VAT quarter. In a filed period nothing its
+  VAT return reads can be added, changed or deleted: invoices and credit notes, expenses (and their trash and
+  restore), imports, stock movements and counts, and bank income booked as zero-rated or exempt. On or before
+  the close date nothing that changes the books can: also journals and their reversals, payments, applied
+  credit and refunds, bank reconciliation, fixed assets (acquisition, depreciation, disposal) and payroll
+  (runs, approval, payment) (`409 period_locked`). A filed return cannot be reopened. A filed mark set by mistake, on a return the FTA does not have, can be taken back by an owner or admin with a
   reason, audited, while no later return, disclosure, payment or closed books rest on it and no integrator confirmed the
   filing; closed books are reopened only by the owner, with a reason kept in the accounting settings'
   history and the change in the audit log. Issued documents are immutable even before. Marking a VAT or
@@ -379,7 +386,8 @@ adjusting the journal entries:"**
   settings and every file (logo, receipts, attachments, contracts, inbox documents), as AES-256 zip parts
   of a chosen size. An owner restores it completely into a new company: documents keep their numbers,
   frozen details and XML, and the ledger and VAT figures are identical to the original. Credentials of
-  connected services, members and the audit log are deliberately not in the file (listed in it).
+  connected services, members and their assistant chats, public and portal links, the registration in a VAT
+  group and the audit log are deliberately not in the file (listed in it).
 - **Where:** Settings → Import / Export (Screen 18); manual [§11](../manual/en.md#11-backup-and-restore);
   [BACKUP.md](../BACKUP.md); [OPERATIONS.md → Backups](../OPERATIONS.md#backups-and-point-in-time-recovery);
   test `backend/tests/full_backup.rs` (a company with data in every module exported in three parts,
@@ -462,7 +470,7 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 | (5) Prevent concurrent file update | Yes | 2.20 |
 | (6) Notify users of relevant outputs | Yes | FAF check, VAT data checks, filing reminders |
 | (7) Audit trail: date, person, previous and current entry | Yes | 2.24; chained, so a deleted or edited entry is detected (2.26); readable by auditors without other powers (2.12) |
-| (8) No automatic purging of a customer's data | Yes | Only drafts and never-booked records a user deleted are purged, after 30 days; inbox documents that became purchases, a purchase's earlier files and the audit log are never purged |
+| (8) No automatic purging of a customer's data | Yes | No accounting record is purged automatically. Drafts and never-booked records a user deleted are purged after 30 days, assistant chats 90 days after the last message, and rejected job applicants with their CVs after the period the company sets (180 days by default). Inbox documents that became purchases, a purchase's earlier files and the audit log are never purged |
 | (9) Data archival and backup | Yes | 2.25, 2.26: complete in-app backup and restore, checked by SHA-256 and HMAC |
 | (10) Hierarchy of users | Yes | Owner > admin > accountant > viewer |
 | (11) Multiple user profiles with different access rights | Yes | 2.12 |
@@ -472,12 +480,15 @@ The minimum non-functional requirements of RD 3.2.4 (p. 8–9) and the principle
 
 **VAT rounding (RD Appendix 1, p. 15).** Fiscenvo rounds by simple arithmetic: half away from zero to two
 decimals, per line for display and per tax category on each document for the VAT that is charged and
-reported (`backend/src/calc.rs`, unit tested). The FAF spreads each document's category rounding over
+reported (`backend/src/calc.rs`, unit tested). A credit note for part of an invoice, or a progress certificate of
+a contract, can carry up to 0.02 more or less than that, so that the parts add up to the VAT of the invoice or the
+contract; the document prints it as *VAT rounding difference*
+([E-INVOICING.md](../E-INVOICING.md#one-credit-note-for-several-invoices)). The FAF spreads each document's category rounding over
 its lines so that the lines add up to the return exactly ([FAF.md → Supply listing](../FAF.md#3-supply-listing)).
 
 **Excise rounding.** Excise per unit is rounded to four decimals half away from zero, then the total to the fils
-(simple arithmetic rules), except movements of excise returns approved before migration 0097, which keep
-their earlier rounding so filed months do not change ([EXCISE.md](../EXCISE.md)).
+(simple arithmetic rules), except movements of excise returns approved, and of books closed, before migration
+0097, which keep their earlier rounding so filed and closed months do not change ([EXCISE.md](../EXCISE.md)).
 
 ## Gaps
 
@@ -498,7 +509,8 @@ the numbers used elsewhere stay valid.
 2. **Automatic filing on the FTA portal (test case 5; RD 3.1.1, section 5 option 2).** Not possible: there
    is no public EmaraTax filing API. The return is filed by typing the figures, by uploading EmaraTax's
    offline template filled from the approved return
-   ([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template)), or sent to an FTA-approved integrator through
+   ([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template); not for a return that splits box 1 into e-commerce
+   and other supplies, which is typed), or sent to an FTA-approved integrator through
    the prepared bridge ([TAX-FILING.md](../TAX-FILING.md)). The RD says the integration "is not an immediate
    need" (p. 13). On 15 December 2026 a template filled by Fiscenvo was uploaded into EmaraTax and every box was
    read as filled ([test-cases.md](test-cases.md#case-3-vat-return-file-in-the-fta-format)). Left: filing itself
@@ -521,7 +533,9 @@ the numbers used elsewhere stay valid.
    supplier, kind, number and date). The import checks and inserts under the lock manual entry takes, so a purchase
    typed in at the same moment is recorded once (`fta_gaps.rs`, `an_import_and_a_purchase_typed_in_at_once`).
 5. **Concurrency of expenses, customers and items (2.20).** Closed.
-6. **Fixed assets and payroll under the period lock (2.22).** Closed.
+6. **Fixed assets and payroll under the period lock (2.22).** Closed: closing the books locks them. A filed VAT
+   return alone does not, as it reads neither (except the entries of the VAT capital assets scheme); close the books
+   when the work of the period is done ([LEDGER.md](../LEDGER.md#closing-the-books)).
 7. **Closing the books up to a date (2.22).** Closed.
 8. **Corrections by adjusting entries only (2.23).** Closed, with the company setting on
    (**Reverse and re-enter** for purchases, fixed assets and journals; on from the start for a VAT-registered
@@ -533,8 +547,9 @@ the numbers used elsewhere stay valid.
    user but not granted above the role (by design, so nobody gains power over members or security).
 10. **In-app restore (2.25).** Closed: the full backup holds every module and file, and the in-app restore
     brings it all back into a new company ([BACKUP.md](../BACKUP.md)). It does not restore into a company
-    that already has records, and connected-service credentials, members and the audit log are re-entered
-    or stay on the original server by design.
+    that already has records, and connected-service credentials, members, public and portal links, a VAT group's
+    registration and the audit log are re-entered or stay on the original server by design. Automatic work stays
+    paused in the restored company until an owner or admin resumes it.
 11. **Backup integrity (2.26).** Closed: every part carries the manifest with each file's SHA-256 and an
     HMAC; a damaged or altered backup is refused before anything is restored.
 12. **Open source (2.27).** The example in the question ("source codes are not provided to users") does

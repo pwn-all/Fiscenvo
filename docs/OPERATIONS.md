@@ -187,8 +187,9 @@ archive_timeout = 60
 - The in-app full backup (Settings → Import / Export, [BACKUP.md](BACKUP.md)) is a portable copy of one company:
   every module and file as AES-256 zip parts under a password the user chooses, checked by SHA-256 and an
   HMAC on restore. It is not a replacement for database backups: it is made by a member when they choose,
-  and it leaves out credentials of connected services, members and the audit log. After a restore, enter
-  the credentials again and invite the members.
+  and it leaves out credentials of connected services, members, public and portal links, a VAT group's registration and
+  the audit log. After a restore, enter the credentials again, invite the members and choose **Resume automatic work** in
+  the notice at the top of the app: until then the restored company issues and sends nothing by itself.
 - The full backup needs temporary disk space for the backup's size on the instance that runs the job
   (`TMPDIR`, by default `/tmp`), and stores the parts in PostgreSQL (`backup_chunks`) until they are
   downloaded or an hour has passed. Size the database volume for the largest company backup that may be
@@ -439,14 +440,15 @@ The data folder is the whole install, and backing it up is the user's job:
    database cannot be opened) and `lan/`. Keep the copy on another disk, encrypted: it holds the instance
    keys and the database (business data in it is encrypted with company keys, metadata is not). To restore,
    stop Fiscenvo and put the folder back.
-2. **The in-app backup** of each company (Settings → Import / Export): portable to any Fiscenvo, including a
-   server or another operating system (the database folder itself only works on the same system and
+2. **The in-app backup** of each company (Settings → Import / Export): portable to any Fiscenvo of the
+   same or a newer version, including a server or another operating system (the database folder itself only works on the same system and
    processor type).
 3. **The recovery key** of each company, on paper ([below](#recovery-key-custody)).
 
 The panel shows the data folder's path to the install's owner with this reminder.
 
-**Upgrades.** Replace the program file and start it; the migrations run at start-up. A new PostgreSQL minor
+**Upgrades.** Copy the data folder first (above): an older program does not start on data that a newer one has upgraded,
+so the copy is the only way back. Then replace the program file and start it; the migrations run at start-up. A new PostgreSQL minor
 version replaces the old one in `postgresql/`. PostgreSQL stays on major version 18: a move to a new major version needs
 `pg_upgrade` and will be announced with its own steps.
 

@@ -26,7 +26,7 @@ English & Arabic (interface also in Russian, Chinese, Hindi, Spanish) · install
 
 > [!IMPORTANT]
 > UAE e-invoicing becomes mandatory on **1 January 2027** for businesses with revenue of AED 50 M or
-> more, and on **1 July 2027** for everyone else, who must appoint an Accredited Service Provider by
+> more, and on **1 July 2027** for other businesses, which must appoint an Accredited Service Provider by
 > 31 March 2027. Fiscenvo generates the required PINT AE documents and connects to an ASP of
 > your choice. [Details →](docs/E-INVOICING.md)
 
@@ -63,8 +63,8 @@ How it compares with Zoho Books, QuickBooks, Xero, Odoo and Wafeq, row by row wi
   QIF), reconciliation rules, post-dated cheques, loans and letters of credit. [BANK.md](docs/BANK.md)
 - **Payroll, attendance and HR.** WPS salary files, gratuity, GPSSA pensions, clock-in, leave and employee
   documents with expiry reminders. [PAYROLL.md](docs/PAYROLL.md)
-- **AI and integrations.** An optional assistant on your own API key, an MCP server, 20 plugins (17 payment
-  providers, Shopify, Amazon.ae, WooCommerce), webhooks, Zapier and Make. [PLUGINS.md](docs/PLUGINS.md)
+- **AI and integrations.** An optional assistant on your own API key, an MCP server, 20 plugins (17 for
+  payments, Shopify, Amazon.ae, WooCommerce), webhooks, Zapier and Make. [PLUGINS.md](docs/PLUGINS.md)
 - **Records you can prove.** An audit trail, hash-chained documents, signed return files and a 30-day trash;
   full encrypted backups. [SECURITY-MODEL.md](docs/SECURITY-MODEL.md)
 

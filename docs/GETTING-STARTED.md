@@ -49,9 +49,11 @@ your account and follow the company wizard.
 
 - The app listens on `127.0.0.1:8080` only; the database is reachable from the app container only.
 - `.env` holds the database password (keep it; the database volume needs it) and any variable of
-  [Configuration](#configuration); [`.env.example`](../.env.example) lists them all with comments.
+  [Configuration](#configuration) but `DATABASE_URL`, `BIND_ADDR` and `WEB_DIR`, which `docker-compose.yml` and the image
+  set; [`.env.example`](../.env.example) lists them with comments.
 - Stop with `docker compose down`; the data stays in the `pgdata` volume. Update with `docker compose pull` and
-  `docker compose up -d`.
+  `docker compose up -d`, after `docker compose stop app` and a dump of the database: an older version does not start on a
+  database that a newer one has upgraded.
 - `latest` moves to each new release. To stay on one, set `FISCENVO_IMAGE=ghcr.io/pwn-all/fiscenvo:1.0.1-beta`
   (or its `@sha256:` digest) in `.env`; a release image loaded with `docker load` works the same way
   ([RELEASES.md](RELEASES.md)).
@@ -73,9 +75,9 @@ cores. The image is about 290 MB. Update with `git pull` and `docker compose up 
 ## First setup
 
 After the recovery key, the wizard's last step, **Set up services**, lists what a company can connect:
-email (SMTP), the e-invoicing provider (ASP), the AI assistant, online payments (Stripe or a payment
-plugin), phone calls (Twilio), messenger bots, the bank, moving from another accounting app, importing
-customers and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay in the
+email (SMTP), the e-invoicing provider (ASP), corrections by adjusting entries only, the AI assistant, online
+payments (Stripe or a payment plugin), phone calls (Twilio), messenger bots, the bank, exchange rates, moving from
+another accounting app, importing customers, UAE PASS signatures and team invites. Set each one up right there or skip it. Skipped and unfinished steps stay in the
 notification bell under **Finish setting up** until you hide it, and every service stays in Settings.
 Only owners and admins see this checklist.
 
@@ -91,9 +93,10 @@ What each service needs, and what stays on the server, is in
        reverse_proxy 127.0.0.1:8080
    }
    ```
-2. Set `TRUST_PROXY=true` and keep `COOKIE_SECURE=true`. In this mode the server refuses to start on a
-   plaintext link: `PUBLIC_URL` must be https, and PostgreSQL must use TLS (`sslmode=require` or
-   `verify-full`) unless it runs on the same machine. Docker Compose sets this up for you.
+2. Set `PUBLIC_URL` to your https address (unset, it is `http://localhost:8080`, and links in emails point there)
+   and `TRUST_PROXY=true`, and keep `COOKIE_SECURE=true`. In this mode the server refuses to start on a plaintext link
+   to another machine: `PUBLIC_URL` must be https, and PostgreSQL must use TLS (`sslmode=require` or `verify-full`)
+   unless it runs on the same machine. Docker Compose sets up the TLS to PostgreSQL for you.
 3. Host the server, the database and the backups in a UAE region, and encrypt their disks at rest (LUKS
    or the cloud provider's KMS). Business data is encrypted with company keys, but users' emails and
    names, document numbers, statuses and dates are plaintext metadata. To keep processing in the UAE

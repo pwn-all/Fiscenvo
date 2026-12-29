@@ -6,8 +6,8 @@ Start
             "More info", then "Run anyway" (the program is not yet code-signed).
   macOS:    double-click fiscenvo. If macOS says it cannot check the developer, open System
             Settings, Privacy & Security, and choose "Open Anyway" (Fiscenvo is not yet notarized).
-  Linux:    run ./fiscenvo in a terminal (as your normal user, not root). Needs glibc 2.36 or later
-            (Ubuntu 24.04, Debian 12, Fedora 37 or newer).
+  Linux:    run ./fiscenvo in a terminal (as your normal user, not root). Needs glibc 2.38 or later
+            (Ubuntu 24.04, Debian 13, Fedora 39 or newer).
 
   The first start sets up the database (up to a minute), then opens Fiscenvo in your browser at
   http://localhost:<port>. Keep the window open while you work; close it or press Ctrl+C to stop.

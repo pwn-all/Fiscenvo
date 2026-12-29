@@ -106,7 +106,9 @@ The file EmaraTax itself takes is its offline VAT 201 template: Fiscenvo fills i
 (every box's input cells, the refund and profit margin scheme answers; the rest of the workbook byte for byte)
 and refuses any other layout ([TAX-FILING.md](../TAX-FILING.md#emaratax-offline-template); test
 `backend/tests/fta_gaps.rs` `the_emaratax_template_is_filled_from_the_approved_return`, golden test
-`backend/src/emaratax.rs` against the template in `backend/tests/fixtures/emaratax/`).
+`backend/src/emaratax.rs` against the template in `backend/tests/fixtures/emaratax/`). The return of a qualifying
+e-commerce registrant, whose box 1 is split into e-commerce and other supplies, is not filled into the template; its
+figures are typed in on EmaraTax.
 
 **Upload to EmaraTax: done on 15 December 2026.** The VAT 201 offline template EmaraTax offered (marked "last
 updated 06/09/2022") was filled by Fiscenvo from the approved return of a demo company for August to October 2026
@@ -142,7 +144,7 @@ number are written once set; the number is assigned at certification.
 vendors. The user types the approved figures into EmaraTax, or uploads EmaraTax's offline template that
 Fiscenvo filled from the approved return (tried on EmaraTax on 15 December 2026, case 3), and records the FTA
 reference with **Mark as filed**, which locks the period. A bridge to an FTA-approved tax integrator is prepared
-(**Settings → Tax & filing → Integrator**). The RD itself calls this integration "not an immediate need"
+(**Settings → Tax & filing → How returns are filed → Through a tax integrator**). The RD itself calls this integration "not an immediate need"
 (p. 13) ([Gap 2](checklist.md#gaps)).
 
 **Evidence.** `vat-return/2026Q3-filed.json` (a return marked filed with its reference).
@@ -163,7 +165,7 @@ reference with **Mark as filed**, which locks the period. A bridge to an FTA-app
 | 6 | "Locations of suppliers" | Supplier country on each purchase; the supplier profile's address (emirate in the UAE) and offices, and on each purchase the address it was dealt with | The RD purchase table has no location column ([FAF.md](../FAF.md#open-points) point 2); the companion file's supplier file has them ([FAF.md](../FAF.md#master-files-and-cross-reference)) |
 | 7 | "Reverse charges" | Expense treatment | `TaxCode` = `RC` |
 | 8 | "Locations of customers" | Customer address (emirate or country) | `Country` on zero-rated supplies to customers outside the UAE; the companion file's customer file |
-| 9 | "Tax codes" | Line category and expense treatment | `TaxCode` (`SR`, `ZR`, `EX`, `RC`, `OS`) |
+| 9 | "Tax codes" | Line category and expense treatment; corrections of earlier returns | `TaxCode` (`SR`, `ZR`, `EX`, `RC`, `OS`, `OA`, `IA`) |
 | 10 | "Invoice numbers" | Document numbers | `InvoiceNo` |
 | 11 | "Invoice dates" | Issue date, date of supply | `InvoiceDate` |
 | 12 | "Permit numbers" | Customs declaration number on imported goods | `PermitNo` |
@@ -259,7 +261,9 @@ and the check reports `too_long` for `SupplyValueAED` on line 7 and every total 
 > "System should produce tax invoices"
 
 **Steps.** **Sales → Invoices → New** → customer, dates, lines → **Issue**. The number is assigned on
-issue; the document can no longer be edited. **Download PDF**; for a business buyer, the PINT AE XML.
+issue; amounts, tax and dates can no longer be edited. Only an e-invoice refused before the buyer or the FTA had it can have
+its other details corrected under its number, with the previous version kept
+([E-INVOICING.md](../E-INVOICING.md#correcting-a-refused-e-invoice)). **Download PDF**; for a business buyer, the PINT AE XML.
 
 **Expected result.** A bilingual tax invoice with the particulars of Executive Regulation Art. 59
 ("Tax Invoice" / "فاتورة ضريبية", supplier and recipient TRN, sequential number, dates, description,
@@ -303,7 +307,7 @@ as a record of attempts. The evidence generator makes those attempts through the
 | ---- | ----------------- | ------------------ |
 | `access-control.md` | System Access | A viewer recording an expense or exporting the FAF, an accountant approving a return, downloading a backup, reading the audit log or inviting a user, an account without a second factor, short, common and reused passwords: all refused |
 | `input-validation.md` | Data Capture | Non-numeric amounts, an impossible date, an invalid TRN, empty forms, issuing twice, a repeated purchase (same supplier, kind and document number): refused. The repeated purchase is accepted only with an explicit confirmation |
-| `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses, posting a journal, issuing an invoice, adding a fixed asset and running payroll in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused. The books closed up to 31 October 2026 (inside the open Q4): an expense and a journal refused, reopening refused to the admin and to the owner without a reason, then done by the owner with a reason |
+| `period-lock.md` | Data Security Controls | Changing, moving, deleting and adding expenses and issuing an invoice in the filed Q3 2026, editing an issued invoice, reopening the filed return: all refused. The books closed up to 31 October 2026 (inside the open Q4): an expense, a journal, a fixed asset and a payroll run refused, reopening refused to the admin and to the owner without a reason, then done by the owner with a reason |
 | `amendments/expense-history.json`, `amendments/journals.json` | Data Security Controls | An expense amended by the admin (who, when, before, after); a journal on the wrong account, reversed and posted again |
 | `backup/fiscenvo-backup.json`, `backup/restore-report.json` | Backup Controls | A full backup restored into a new company: 4 customers, 11 invoices and 12 expenses, all present after the restore |
 | `audit-log.json` | Audit trail | Every audit entry of all of the above, as the sealed export of Team → Audit trail writes it (Tax → Check a return file verifies it) |
