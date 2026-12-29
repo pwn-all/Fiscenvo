@@ -5598,6 +5598,7 @@ async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
     let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
     let owed = s["settlement"]["unrecovered"].as_str().map_or(d("0"), d);
     assert_eq!((dec(&s["lines"][0]["net"]), owed), (d("2387.10"), d("0")), "{s}");
+    assert_eq!(dec(&s["lines"][0]["arrears"][0]["amount"]), d("2000"), "what November owes, also in the calendar");
     w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
 
     let leaving = json!({ "employee_id": sara["id"], "last_day": "2026-12-10", "reason": "resignation", "leave_days": "0",
