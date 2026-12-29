@@ -302,13 +302,15 @@ CodeQL findings reviewed and dismissed on GitHub, each with this reason:
 
 | Rule | Where | Why it is not a vulnerability |
 | ---- | ----- | ----------------------------- |
-| `rust/hard-coded-cryptographic-value` | `backend/tests`, `#[cfg(test)]` modules | Fixed passwords and keys in test fixtures. `backend/tests` is excluded from scanning (`.github/codeql/codeql-config.yml`). |
+| `rust/hard-coded-cryptographic-value` | `backend/tests`, `#[cfg(test)]` modules | Fixed passwords and keys in test fixtures. `backend/tests` and the browser tests (`web/e2e`) are excluded from scanning (`.github/codeql/codeql-config.yml`). |
 | `rust/hard-coded-cryptographic-value` | HKDF calls in `crypto.rs`, `team.rs`, `consolidation.rs`, `messengers.rs`, `outreach.rs` | The constant is the HKDF salt or `info` label (domain separation, RFC 5869), not a secret. The input key is a random 256-bit key or an Argon2id output with a per-user random salt. |
 | `rust/hard-coded-cryptographic-value` | `messengers.rs` (`"telegram"`, `"whatsapp"`) | The platform name goes into the AEAD associated data and the chat-hash input as a domain label; the key is the operator's random `MESSENGER_KEY`. |
 | `rust/hard-coded-cryptographic-value` | `auth.rs`, `verify_password` | A dummy salt for unknown accounts, so sign-in spends the same Argon2id time and does not reveal which emails exist. It protects nothing. |
 | `rust/cleartext-logging` | `migrate.rs`, `MigrateConfig::from_env` | The start-up panic names the two environment variables that must be set together; it never prints their values. |
 | `rust/weak-sensitive-data-hashing` | `crypto.rs`, `sha256` | The hashed value is a 256-bit key derived from the password with Argon2id, not the password; passwords are only ever hashed with Argon2id. |
 | `rust/unsafe-deserialization` | `integrations.rs` (OAuth, MCP), `messengers.rs` (webhooks, after the signature or secret check) | JSON parsed into `serde_json::Value`: memory-safe, with no object or gadget deserialization. The body size is limited and every field is validated after parsing. |
+| `rust/unsafe-deserialization` | `expenses.rs` (`ExpenseData::asked`), `sales.rs` (`schedule_in`) | A purchase or a schedule parsed into its typed struct: numbers, texts and lists, no code runs. The body size is limited, and both are validated before anything is stored. |
+| `rust/cleartext-logging` | `#[cfg(test)]` modules | Messages of assertions about the figures of a fixture. |
 
 New findings are triaged the same way: fix real issues; dismiss a false positive only with a written
 reason on the alert, and add the pattern here.

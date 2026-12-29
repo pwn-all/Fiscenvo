@@ -36,7 +36,7 @@ const UNHEARD = new Set(['busy', 'request_running', 'mfa_setup_required', 'passw
 /** Writes of a session: done once under their key. The routes used without one take no key. */
 const KEYED = /^\/api\/(companies|groups|practice|local|oauth\/authorize|invitations\/accept)(\/|$)/;
 /** What saves nothing yet (a preview, a check, a text read from a file, a piece of an upload, the facts of a payment) … */
-const DRY = /[?&]preview=true|\/(preview|test|check|check-file|inspect|extract|suggest|draft|transcribe|speak|bill-inquiry|chunks|justification)$/;
+const DRY = /[?&]preview=true|(\/(preview|test|check|check-file|inspect|extract|suggest|draft|transcribe|speak|bill-inquiry|chunks|justification)$)/;
 const dry = (path: string, text: string) => DRY.test(path) || /"(dry_run|preview)":true/.test(text);
 /** … and the till's sales, card payments and closing, which find their own way back (offline.ts, pos.ts). */
 const TILL = /\/pos\/(sales|terminal|sessions\/[^/]+\/close)(\/|$)/;
