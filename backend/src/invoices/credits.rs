@@ -410,8 +410,8 @@ fn allocate(note: &Stored, balances: &mut Balances, debits: &Debits) -> bool {
     })
 }
 
-/// What can still be credited of the invoices a note names, for the refusal: the net of each VAT category it credits, the
-/// VAT, and the units of goods it takes back too many of. Written with codes: the pages show it in every language.
+/// What can still be credited of the invoices a note names, for the refusal: the net of each VAT rate it credits, the VAT,
+/// and the units of goods it takes back too many of. Without words: the pages show it in every language.
 fn left_to_credit(note: &Stored, balances: &Balances, debits: &Debits) -> String {
     let ids: Vec<Uuid> = references(note).iter().flat_map(|id| with_debits(id, debits)).collect();
     let mut ids: Vec<&Uuid> = ids.iter().collect();
@@ -426,17 +426,21 @@ fn left_to_credit(note: &Stored, balances: &Balances, debits: &Debits) -> String
     };
     let i = &note.doc.input;
     let mut parts: Vec<String> = Vec::new();
-    for b in note.doc.totals().breakdown {
-        parts.push(format!("{}: {} {}", b.category, i.currency, left(&Limit::Net(b.category.clone()))));
+    let money = |limit: Limit| format!("{} {}", i.currency, crate::sales::grouped(left(&limit)));
+    let breakdown = note.doc.totals().breakdown;
+    for b in &breakdown {
+        let rate = b.rate.map_or_else(|| b.category.clone(), |r| format!("{}%", r.normalize()));
+        let rate = if breakdown.len() > 1 { format!("{rate}: ") } else { String::new() };
+        parts.push(format!("{rate}{}", money(Limit::Net(b.category.clone()))));
     }
-    parts.push(format!("VAT: {} {}", i.currency, left(&Limit::Tax)));
+    parts.push(format!("VAT {}", money(Limit::Tax)));
     for (limit, asked) in Balance::of(note).available {
         if let Limit::Goods(item, _, unit) = &limit
             && left(&limit) < asked
         {
             let named = i.lines.iter().find(|l| l.item_id == *item && l.unit_code == *unit);
             let named = named.map(|l| l.description.as_str()).unwrap_or_default();
-            parts.push(format!("{named}: {} {unit}", left(&limit).normalize()));
+            parts.push(format!("{named} × {}", left(&limit).normalize()));
         }
     }
     parts.join(" · ")

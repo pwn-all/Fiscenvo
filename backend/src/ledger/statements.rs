@@ -1622,7 +1622,14 @@ pub(super) async fn report(
         return Ok(Json(out).into_response());
     }
     let payroll = crate::payroll::left_out(&st, &ctx).await?;
-    let note = format!("{} basis · {}{payroll}", if basis == Basis::Cash { "Cash" } else { "Accrual" }, out.layout);
+    // As the page names them (`st.layout.*`).
+    let layout = match out.layout {
+        "ifrs18" => " · IFRS 18",
+        "ias1" => " · IFRS (IAS 1)",
+        "ifrs_smes" => " · IFRS for SMEs",
+        _ => "",
+    };
+    let note = format!("{} basis{layout}{payroll}", if basis == Basis::Cash { "Cash" } else { "Accrual" });
     download(&st, &ctx, format, &format!("{}-{to}", kind.replace('_', "-")), sheet(&out, note)).await
 }
 
