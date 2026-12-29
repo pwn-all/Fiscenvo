@@ -3740,7 +3740,8 @@ async fn paid_held(st: &AppState, ctx: &CompanyCtx, id: Uuid, date: Date) -> App
     let mut tx = ctx.begin(&st.db).await?;
     run.updated_at = save_run_in(&mut tx, ctx, &run, "approved").await?;
     let claims = crate::claims::settle_run(&mut tx, ctx, id, date, &account).await?;
-    ctx.audit_tx(&mut tx, "payroll.run_paid", json!({ "run_id": id, "date": date, "claims": claims })).await?;
+    ctx.audit_tx(&mut tx, "payroll.run_paid", json!({ "run_id": id, "date": date.to_string(), "claims": claims }))
+        .await?;
     tx.commit().await?;
     Ok(Json(run_json(st, ctx, &run).await?))
 }

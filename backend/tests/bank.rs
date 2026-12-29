@@ -4926,7 +4926,7 @@ async fn a_purchase_paid_at_once_in_a_closed_month_counts_once() {
         b.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
         b
     };
-    let paid = json!({ "payment_method": "bank_transfer", "paid_account": "1010" });
+    let paid = json!({ "payment_method": "bank_transfer" });
     let paid = support::id(&u.post(&format!("{base}/expenses"), bought("P-1", "2000", paid)).await);
     let owed = json!({ "due_date": "2026-12-30" });
     let owed = support::id(&u.post(&format!("{base}/expenses"), bought("P-2", "3000", owed)).await);
