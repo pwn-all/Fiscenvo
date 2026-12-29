@@ -454,7 +454,7 @@
 			<div class="tabs" role="tablist">
 				{#each STATUSES as s (s)}
 					<button role="tab" aria-selected={status === s} onclick={() => filter(selected, s)}>
-						{tc('bank.status', s)}{#if s === 'unmatched' && unmatchedTotal} <span class="count">{unmatchedTotal}</span>{/if}
+						{tc('bank.status', s)}{#if s === 'unmatched' && unmatchedTotal}{' '}<span class="count">{unmatchedTotal}</span>{/if}
 					</button>
 				{/each}
 			</div>

@@ -189,7 +189,7 @@
 		{#if !nf.full}
 			<div class="pick-list stack tight">
 				{#each items as it (it.id)}
-					<label class="check small"><input type="checkbox" bind:group={nf.item_ids} value={it.id} /><span>{it.name}{#if it.sku} <span class="muted mono">{it.sku}</span>{/if}</span></label>
+					<label class="check small"><input type="checkbox" bind:group={nf.item_ids} value={it.id} /><span>{it.name}{#if it.sku}{' '}<span class="muted mono">{it.sku}</span>{/if}</span></label>
 				{/each}
 			</div>
 			{#if errs['item_ids.0']}<span class="err" role="alert">{tc('v', errs['item_ids.0'])}</span>{/if}

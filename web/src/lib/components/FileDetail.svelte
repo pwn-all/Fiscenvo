@@ -471,7 +471,7 @@
 					{#each f.history as v, i (v.id)}
 						<li class="row between">
 							<span class="stack tight grow">
-								<span class="strong name">{v.filename}{#if i === 0} <span class="badge ok">{t('fl.current')}</span>{/if}</span>
+								<span class="strong name">{v.filename}{#if i === 0}{' '}<span class="badge ok">{t('fl.current')}</span>{/if}</span>
 								<span class="small muted"><bdi>{dateTime(v.created_at)}</bdi>{' · '}{v.uploaded_by}{' · '}<bdi>{size(v.size)}</bdi></span>
 								{#if v.signature}
 									{@const by = signedBy(v.signature)}

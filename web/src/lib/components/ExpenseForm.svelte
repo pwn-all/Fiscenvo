@@ -661,10 +661,10 @@
 			{:else if scanning}
 				<p class="small muted" aria-live="polite">{t('exp.scanning')}</p>
 			{/if}
-			<p class="small muted">{t('rcpt.privacy')}{#if aiEnabled} {t('rcpt.cloud_privacy')}{/if}</p>
+			<p class="small muted">{t('rcpt.privacy')}{#if aiEnabled}{' '}{t('rcpt.cloud_privacy')}{/if}</p>
 			{#if scan}
 				<p class="small" role="status">
-					{engine === 'gemini-nano' ? t('rcpt.done_nano') : engine === 'ocr' ? t('rcpt.done_ocr') : t('exp.scan_done')}{#if scan.notes} {scan.notes}{/if}
+					{engine === 'gemini-nano' ? t('rcpt.done_nano') : engine === 'ocr' ? t('rcpt.done_ocr') : t('exp.scan_done')}{#if scan.notes}{' '}{scan.notes}{/if}
 				</p>
 			{/if}
 			{#if scanError}<p class="err" role="alert">{scanError}</p>{/if}

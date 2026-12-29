@@ -264,7 +264,7 @@
 				{#each st.people as p (p.employee_id)}
 					{@const pe = personErrors[p.employee_id] ?? {}}
 					<fieldset class="person stack">
-						<legend class="strong">{p.name}{#if p.department} <span class="small muted">· {p.department}</span>{/if}</legend>
+						<legend class="strong">{p.name}{#if p.department}{' '}<span class="small muted">· {p.department}</span>{/if}</legend>
 						<div class="grid c2">
 							<Picker id="pp-{p.employee_id}-user" label={t('att.signs_in_as')} value={p.user_id ?? ''} options={memberOptions} onchange={(v) => (p.user_id = v || null)} error={pe.user_id} />
 							<Picker id="pp-{p.employee_id}-sched" label={t('att.schedule')} value={p.schedule_id ?? ''} options={scheduleOptions} onchange={(v) => (p.schedule_id = v || null)} error={pe.schedule_id} />

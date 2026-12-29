@@ -877,7 +877,7 @@
 					{#each f.checklist as c (c.item)}
 						<li class="row between check-row">
 							<span class="stack tight grow">
-								<span class:strong={!c.confirmed_by}>{#if c.confirmed_by}<span class="ok-mark">✓</span> {/if}{tc('cl', `${kind}.${c.item}`)}</span>
+								<span class:strong={!c.confirmed_by}>{#if c.confirmed_by}<span class="ok-mark">✓</span>{' '}{/if}{tc('cl', `${kind}.${c.item}`)}</span>
 								{#if c.confirmed_by}<span class="small muted">{t('fw.confirmed_by', { name: c.confirmed_by, date: dateTime(c.confirmed_at) })}</span>{/if}
 								{#if c.note}<span class="small">{c.note}</span>{/if}
 							</span>

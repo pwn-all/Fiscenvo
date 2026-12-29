@@ -95,7 +95,7 @@
 										{#if d.id}
 											<a class="list-item" href={href(d)}>
 												<Icon name={d.kind.startsWith('expense') ? 'receipt' : 'file'} size={18} />
-												<span class="grow">{tc('mkt.doc', d.kind)}{#if d.number} <span class="mono">{d.number}</span>{/if} · {date(d.date)}</span>
+												<span class="grow">{tc('mkt.doc', d.kind)}{#if d.number}{' '}<span class="mono">{d.number}</span>{/if} · {date(d.date)}</span>
 												<span class="num">{money(d.total)}</span>
 											</a>
 										{:else}

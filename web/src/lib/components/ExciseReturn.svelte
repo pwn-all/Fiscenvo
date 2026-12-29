@@ -140,7 +140,7 @@
 	<div class="tabs seg scroll" role="tablist" aria-label={t('ex.declarations')}>
 		{#each DECLS as k (k)}
 			{@const n = ex.declarations[k].length}
-			<button role="tab" aria-selected={decl === k} onclick={() => (decl = k)}>{t(`ex.decl.${k}`)}{#if n} <span class="badge">{n}</span>{/if}</button>
+			<button role="tab" aria-selected={decl === k} onclick={() => (decl = k)}>{t(`ex.decl.${k}`)}{#if n}{' '}<span class="badge">{n}</span>{/if}</button>
 		{/each}
 	</div>
 	{#if decl === 'zone_movements'}

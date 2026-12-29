@@ -97,8 +97,8 @@
 						{#each data.balances as b (b.employee_id)}
 							<tr>
 								<td class="strong">{b.name}</td>
-								<td class="num">{b.annual.accrued}{#if Number(b.annual.adjustment)} <span class="small muted">({Number(b.annual.adjustment) > 0 ? '+' : ''}{b.annual.adjustment})</span>{/if}</td>
-								<td class="num">{b.annual.taken}{#if Number(b.annual.encashed)} <span class="small muted">({t('att.encashed', { n: b.annual.encashed })})</span>{/if}</td>
+								<td class="num">{b.annual.accrued}{#if Number(b.annual.adjustment)}{' '}<span class="small muted">({Number(b.annual.adjustment) > 0 ? '+' : ''}{b.annual.adjustment})</span>{/if}</td>
+								<td class="num">{b.annual.taken}{#if Number(b.annual.encashed)}{' '}<span class="small muted">({t('att.encashed', { n: b.annual.encashed })})</span>{/if}</td>
 								<td class="num">{b.annual.pending}</td>
 								<td class="num strong">{b.annual.balance}</td>
 								<td class="num">{b.sick.full + b.sick.half + b.sick.unpaid} / {b.sick.max}</td>

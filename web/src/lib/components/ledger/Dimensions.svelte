@@ -79,7 +79,7 @@
 			{#each list as d (d.id)}
 				<li class="row between wrap" class:muted={d.archived}>
 					<div class="stack tight">
-						<span class="strong">{d.name}{#if d.archived} <span class="badge">{t('dim.archived')}</span>{/if}</span>
+						<span class="strong">{d.name}{#if d.archived}{' '}<span class="badge">{t('dim.archived')}</span>{/if}</span>
 						<span class="chips">
 							{#each d.values as v (v.id)}<span class="badge" class:muted={v.archived}>{v.name}</span>{/each}
 						</span>

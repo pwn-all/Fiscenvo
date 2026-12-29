@@ -220,7 +220,7 @@
 						{/if}
 						{#if isAdmin()}
 							<details>
-								<summary>{t('aml.retention')}{#if c.on_hold} <span class="badge warn">{t('aml.hold')}</span>{/if}</summary>
+								<summary>{t('aml.retention')}{#if c.on_hold}{' '}<span class="badge warn">{t('aml.hold')}</span>{/if}</summary>
 								<div class="stack">
 									<p class="small muted">{t('aml.retain_hint')}</p>
 									{#if c.status === 'filed' || c.status === 'not_reportable'}

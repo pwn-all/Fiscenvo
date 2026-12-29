@@ -216,7 +216,7 @@
 				<tbody>
 					{#each rows.slice(0, 8) as r, i (i)}
 						<tr>
-							<td class="mono">{r.number}{#if r.credit === null} <span class="badge warn">{t('v.invalid')}</span>{:else if r.credit} <span class="badge">{t('ob.credit')}</span>{/if}</td>
+							<td class="mono">{r.number}{#if r.credit === null}{' '}<span class="badge warn">{t('v.invalid')}</span>{:else if r.credit}{' '}<span class="badge">{t('ob.credit')}</span>{/if}</td>
 							<td dir="auto">{r.contact}</td>
 							<td>{r.date}</td>
 							<td>{r.due_date ?? ''}</td>

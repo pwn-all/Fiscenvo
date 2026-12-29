@@ -150,7 +150,7 @@
 				<li>
 					<button type="button" class="list-item row-btn" disabled={!isAdmin()} onclick={() => edit(l)}>
 						<span class="grow stack tiny">
-							<span class="strong">{label(l)}{#if l.code} <span class="muted mono small">{l.code}</span>{/if}</span>
+							<span class="strong">{label(l)}{#if l.code}{' '}<span class="muted mono small">{l.code}</span>{/if}</span>
 							{#if l.address}<span class="small muted">{l.address}</span>{/if}
 							{#if l.bins?.length}<span class="small muted">{t('lot.bins')}: <span dir="ltr">{l.bins.slice(0, 6).join(', ')}{l.bins.length > 6 ? '…' : ''}</span></span>{/if}
 						</span>

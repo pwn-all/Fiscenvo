@@ -926,7 +926,7 @@
 							{@const p = shown?.lines[i]}
 							<tr class:flagged={run.under_85.includes(l.employee_id)}>
 								<td>
-									<span class="strong">{l.name}</span>{#each l.arrears ?? [] as a (a.month)} <span class="badge info">{t('prl.arrears', { month: `${monthLabel(a.month)} ${a.month.slice(0, 4)}`, amount: money(a.amount) })}</span>{/each}{#if run.under_85.includes(l.employee_id)} <span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
+									<span class="strong">{l.name}</span>{#each l.arrears ?? [] as a (a.month)}{' '}<span class="badge info">{t('prl.arrears', { month: `${monthLabel(a.month)} ${a.month.slice(0, 4)}`, amount: money(a.amount) })}</span>{/each}{#if run.under_85.includes(l.employee_id)}{' '}<span class="badge warn" title={t('wps.under_85_line')}>&lt;85%</span>{/if}
 									<br /><span class="small muted mono">{l.person_id}</span>
 									{#if l.pay_parts?.length}<br /><span class="small muted pays">{t('prl.pay_changed', { pays: payList(l.pay_parts), amount: money((p ?? l).fixed_paid) })}</span>{/if}
 								</td>

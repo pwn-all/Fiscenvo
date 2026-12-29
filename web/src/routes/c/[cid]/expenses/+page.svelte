@@ -258,7 +258,7 @@
 					<li>
 						<button type="button" class="list-item item" onclick={() => edit(e)}>
 							<span class="grow stack tight">
-								<span class="strong">{e.supplier_name}{#if e.locked} <Icon name="lock" size={14} />{/if}</span>
+								<span class="strong">{e.supplier_name}{#if e.locked}{' '}<Icon name="lock" size={14} />{/if}</span>
 								<span class="small muted">{date(e.date)} · {e.description}</span>
 								<span class="row badges">
 									<span class="badge">{tc('cat', e.category)}</span>

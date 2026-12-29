@@ -220,7 +220,7 @@
 		{#if pause !== undefined}
 			<h3 class="sub">{t('rcv.reminders')}</h3>
 			{#if paused}
-				<p class="small"><span class="badge warn">{paused.until ? t('rcv.paused_until', { date: date(paused.until) }) : t('rcv.paused')}</span>{#if paused.reason} <span class="muted">{paused.reason}</span>{/if}</p>
+				<p class="small"><span class="badge warn">{paused.until ? t('rcv.paused_until', { date: date(paused.until) }) : t('rcv.paused')}</span>{#if paused.reason}{' '}<span class="muted">{paused.reason}</span>{/if}</p>
 				{#if canWrite()}<div><button class="btn sm" onclick={() => setPause(null)} disabled={!!busy}>{t('rcv.resume')}</button></div>{/if}
 			{:else if canWrite()}
 				{#if pauseOpen}

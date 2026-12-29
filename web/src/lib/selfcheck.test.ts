@@ -98,6 +98,7 @@ import { Till, deviceId, memoryStore, seal, sessionKey, unseal, type Queued } fr
 import type { PosItem } from './pos.ts';
 import { customColumns, DAYS, display, EVENTS, OBJECTS, passes, pruneValues, RECORD_OF, RECORDS, RULE_FIELDS, type FieldDef } from './custom.ts';
 import { readFileSync } from 'node:fs';
+import { parse } from 'svelte/compiler';
 import { i18n } from './i18n/index.svelte.ts';
 import { money, num } from './format.ts';
 import { ar, en } from './i18n/dicts.ts';
@@ -3419,6 +3420,31 @@ test('refusal: a control reading two refused fields names the one it shows', () 
 		}
 	}
 	assert.deepEqual(fixed, []);
+});
+
+// The compiler drops a space at the edge of a condition or a loop: `{name}{#if late} <b>late</b>{/if}` reads "Saralate".
+test('screens: no space that keeps two words apart stands at the edge of a condition', () => {
+	type Node = { type: string; data?: string; nodes?: Node[]; [key: string]: unknown };
+	const src = new URL('../../src/', import.meta.url);
+	const lost: string[] = [];
+	for (const file of (readdirSync(src, { recursive: true }) as string[]).filter((f) => f.endsWith('.svelte')).sort()) {
+		const text = readFileSync(new URL(file, src), 'utf8');
+		// `before`, `after`: content stands right beside the fragment outside its block.
+		const walk = (nodes: Node[], before: boolean, after: boolean) => {
+			if (before && /^ +(?!\s)/.test(nodes[0]?.data ?? '')) lost.push(`${file}: ${text.slice(nodes[0]!.start as number).slice(0, 60)}`);
+			if (after && /\S +$|^ $/.test(nodes.at(-1)?.data ?? '')) lost.push(`${file}: ${text.slice(0, nodes.at(-1)!.end as number).slice(-60)}`);
+			nodes.forEach((n, i) => {
+				const beside = (x: Node | undefined, edge: RegExp, outside: boolean) => (x ? !(x.type === 'Text' && edge.test(x.data!)) : outside);
+				const [prev, next] = [beside(nodes[i - 1], /\s$/, before), beside(nodes[i + 1], /^\s/, after)];
+				for (const [key, child] of Object.entries(n)) {
+					const inner = (child as Node | null)?.nodes;
+					if (inner) walk(inner, n.type.endsWith('Block') && key !== 'fallback' && prev, n.type.endsWith('Block') && key !== 'fallback' && next);
+				}
+			});
+		};
+		walk((parse(text, { modern: true }) as unknown as { fragment: Node }).fragment.nodes!, false, false);
+	}
+	assert.deepEqual(lost, []);
 });
 
 import { followDevice, resolveTheme, themeChoice, type Theme } from './theme.ts';

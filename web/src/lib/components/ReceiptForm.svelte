@@ -231,7 +231,7 @@
 			{#if scanning}
 				<progress max="100" value={stage === 'reading' ? pct : undefined} aria-label={t('rcpt.scanning')}></progress>
 			{/if}
-			<p class="small muted" aria-live="polite">{scanNote || t('rcpt.privacy')}{#if aiEnabled && !scanNote} {t('rcpt.cloud_privacy')}{/if}</p>
+			<p class="small muted" aria-live="polite">{scanNote || t('rcpt.privacy')}{#if aiEnabled && !scanNote}{' '}{t('rcpt.cloud_privacy')}{/if}</p>
 		</div>
 	{/if}
 

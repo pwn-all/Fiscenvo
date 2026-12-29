@@ -1152,7 +1152,7 @@
 								<p class="hint">{t('mg.sources_hint')}</p>
 								<div class="sources">
 									{#each marginSources as s (s.id)}
-										<label class="check small"><input type="checkbox" checked={line.margin_sources?.includes(s.id)} onchange={(e) => toggleSource(line, s.id, e.currentTarget.checked)} /><span>{#if s.goods}<span class="badge info">{t('mg.goods')}</span> {/if}{s.label}</span></label>
+										<label class="check small"><input type="checkbox" checked={line.margin_sources?.includes(s.id)} onchange={(e) => toggleSource(line, s.id, e.currentTarget.checked)} /><span>{#if s.goods}<span class="badge info">{t('mg.goods')}</span>{' '}{/if}{s.label}</span></label>
 									{/each}
 								</div>
 								{#if lineErr(i, 'margin_sources')}<span class="err">{tc('v', lineErr(i, 'margin_sources'))}</span>{/if}
