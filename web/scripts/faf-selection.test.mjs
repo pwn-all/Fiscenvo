@@ -4,7 +4,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('a late VAT check cannot replace the selected Excise file', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, quiet } = await mountPage(t, `
 		import FafExport from '/src/lib/components/FafExport.svelte';
 		mount(FafExport, { target: document.body, props: { cid: 'demo', excise: true } });
 	`);
@@ -17,7 +17,7 @@ test('a late VAT check cannot replace the selected Excise file', async (t) => {
 	await page.getByRole('tab').last().click();
 	const part = { ok: true, lines: 1 };
 	await route.fulfill({ json: { ok: true, supplies: part, purchases: part, ledger: part, warnings: [] } });
-	await page.waitForLoadState('networkidle');
+	await quiet();
 	assert.deepEqual(errors, []);
 	assert.equal(await page.locator('tbody tr').count(), 0);
 	assert.ok(await check.isEnabled());

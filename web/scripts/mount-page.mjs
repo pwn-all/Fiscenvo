@@ -52,5 +52,12 @@ export async function mountPage(t, entry, stub = () => false) {
 	page.on('pageerror', (err) => errors.push(err.message));
 	const url = server.resolvedUrls.local[0] + 'test.html';
 	await page.route(url + '**', (route) => route.fulfill({ contentType: 'text/html', body: '<body><script type="module" src="/mount.svelte.js"></script></body>' }));
-	return { page, url, errors };
+	// Nothing asked for a while: `networkidle` holds from its first time on, whatever a click asks for later.
+	let [open, last] = [0, 0];
+	const moved = (n) => () => ([open, last] = [open + n, Date.now()]);
+	page.on('request', moved(1)).on('requestfinished', moved(-1)).on('requestfailed', moved(-1));
+	const quiet = async () => {
+		for (last = Date.now(); open > 0 || Date.now() - last < 300; ) await page.waitForTimeout(50);
+	};
+	return { page, url, errors, quiet };
 }

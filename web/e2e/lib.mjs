@@ -38,16 +38,21 @@ export async function open(options = {}) {
 			// a sandboxed frame has no storage
 		}
 	});
-	// A request is signed before it leaves (device.ts): `settle` waits for that too.
+	// What the page still waits for, for `settle`: a request being signed (device.ts), on its way, or its answer being read.
 	await ctx.addInitScript(() => {
-		window.signing = 0;
-		for (const name of ['digest', 'sign']) {
-			const real = SubtleCrypto.prototype[name];
-			SubtleCrypto.prototype[name] = function (...given) {
-				window.signing++;
-				return real.apply(this, given).finally(() => setTimeout(() => window.signing--));
-			};
-		}
+		window.waiting = 0;
+		const count = (of, ...names) => {
+			for (const name of names) {
+				const real = of[name];
+				of[name] = function (...given) {
+					window.waiting++;
+					return real.apply(this, given).finally(() => setTimeout(() => window.waiting--));
+				};
+			}
+		};
+		count(window, 'fetch');
+		count(Response.prototype, 'json', 'text', 'blob', 'arrayBuffer');
+		if (window.SubtleCrypto) count(SubtleCrypto.prototype, 'digest', 'sign'); // an empty page has none
 	});
 	ctx.on('page', async (page) => {
 		watch(page);
@@ -159,8 +164,8 @@ export async function settle(page, quiet = 150) {
 		if (page.pending.size) [calm, last] = [Date.now(), [...page.pending]];
 		else if (Date.now() - calm > quiet) {
 			// Quiet on the wire; on a busy machine the page may still have to draw it, and ask for more.
-			const signing = await page.evaluate(() => new Promise((done) => requestIdleCallback(() => done(window.signing), { timeout: 1000 }))).catch(() => 0);
-			if (!signing && !page.pending.size) break;
+			const waiting = await page.evaluate(() => new Promise((done) => requestIdleCallback(() => done(window.waiting), { timeout: 1000 }))).catch(() => 0);
+			if (!waiting && !page.pending.size) break;
 		}
 	}
 	if (process.env.E2E_TRACE && Date.now() - start > 900) console.log(`  ${Date.now() - start} ms for ${last.map((r) => `${r.method()} ${r.url()}`).join(', ')}`);
@@ -389,8 +394,14 @@ export async function pick(page, trigger, text) {
 
 /** Presses the first visible button, link or tab with this text in what is on top, and waits for the answer. */
 export async function press(page, text, scope) {
-	const within = scope ? (typeof scope === 'string' ? page.locator(scope) : scope) : await top(page);
-	await within.locator('button:visible, a:visible, summary:visible, [role=tab]:visible, label.btn:visible').filter({ hasText: text }).first().click();
+	let button;
+	// What is on top may change meanwhile: a question comes once the server answered.
+	for (const end = Date.now() + PATIENCE; ; await page.waitForTimeout(50)) {
+		const within = scope ? (typeof scope === 'string' ? page.locator(scope) : scope) : await top(page);
+		button = within.locator('button:visible, a:visible, summary:visible, [role=tab]:visible, label.btn:visible').filter({ hasText: text }).first();
+		if ((await button.count()) || Date.now() > end) break;
+	}
+	await button.click();
 	await settle(page);
 }
 /** Answers a question (<ConfirmHost>): its main button, after the password or the reason when it asks for one. */
@@ -441,7 +452,7 @@ export async function contents(file) {
 const QUESTION = 'dialog[open] form:not(:has(input:not([id^=confirm-]), select, textarea:not([id^=confirm-]), [role=combobox])):has(> .row.end > button[type=submit])';
 /** Answers yes when a question came up. */
 export async function agree(page, answer) {
-	for (let i = 0; i < 5; i++) {
+	for (let i = 0; i < 10; i++) {
 		if (await page.locator(QUESTION).count()) return confirm(page, answer);
 		await page.waitForTimeout(50);
 	}

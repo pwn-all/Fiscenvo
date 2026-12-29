@@ -4,7 +4,7 @@ import test from 'node:test';
 import { mountPage } from './mount-page.mjs';
 
 test('a runnable filing plugin can be selected and used to submit an approved return', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, quiet } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Settings from '/src/routes/c/[cid]/settings/+page.svelte';
 		import ReturnPage from '/src/routes/c/[cid]/tax/[kind]/[start]/+page.svelte';
@@ -50,7 +50,7 @@ test('a runnable filing plugin can be selected and used to submit an approved re
 		assert.deepEqual(errors, []);
 		await page.getByRole('button', { name: 'Mark as filed' }).waitFor();
 		if (enabled) await submit.waitFor();
-		await page.waitForLoadState('networkidle');
+		await quiet();
 		assert.equal(await submit.count(), enabled ? 1 : 0);
 	}
 });

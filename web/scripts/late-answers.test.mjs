@@ -38,7 +38,7 @@ test('the bank lines of the account before cannot be opened while the next ones 
 });
 
 test('an error of the postings stays with them', async (t) => {
-	const { page, url, errors } = await mountPage(t, `
+	const { page, url, errors, quiet } = await mountPage(t, `
 		import { app } from '/src/lib/state.svelte.ts';
 		import Journal from '/src/lib/components/ledger/Journal.svelte';
 		app.company = { id: 'demo', role: 'owner', profile: {} };
@@ -55,7 +55,7 @@ test('an error of the postings stays with them', async (t) => {
 	await page.getByRole('tab', { name: 'All postings' }).click();
 	await page.getByRole('tab', { name: 'Manual entries' }).click();
 	release();
-	await page.waitForLoadState('networkidle');
+	await quiet();
 	assert.equal(await page.getByRole('alert').count(), 0);
 	await page.getByRole('tab', { name: 'All postings' }).click();
 	await page.getByRole('alert').waitFor();
