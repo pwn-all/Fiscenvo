@@ -1211,6 +1211,15 @@ fn deposits_left(docs: &[Stored], skip: Option<Uuid>) -> HashMap<Uuid, BTreeMap<
             }
         }
     }
+    // What a bill inside a VAT group deducted, out of scope, comes off the categories the advance was taxed in.
+    for left in out.values_mut() {
+        let Some(mut over) = left.get("O").map(|o| -*o).filter(|over| *over > Decimal::ZERO) else { continue };
+        left.remove("O");
+        for x in left.values_mut().filter(|x| **x > Decimal::ZERO) {
+            let taken = over.min(*x);
+            (*x, over) = (*x - taken, over - taken);
+        }
+    }
     out
 }
 

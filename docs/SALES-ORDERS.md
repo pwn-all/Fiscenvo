@@ -188,7 +188,8 @@ happens). The document for it is a **tax invoice**, due within 14 days like any 
   `deposit: true` is refused on those schemes and with reverse-charge lines (`422 deposit: invalid`).
 - **Credit notes and refunds.** A credit note of a deposit (cancelled order) gives the advance back:
   Dr 2400; refund it as any credit note. It moves no goods and deducts nothing, whatever its draft said, and
-  gives back at most what is left of the advance in each category (`422 lines.N.unit_price: out_of_range`):
+  gives back at most what is left of the advance in each category (`422 lines.N.unit_price: out_of_range`; what a bill
+  inside a VAT group deducted out of scope comes off the categories the advance was taxed in):
   an advance a final invoice deducted already left 2400 and had its VAT reduced there, so it comes back by
   crediting that invoice. A credit note of a final invoice copies its deduction lines, so the advance is
   available again: at most what that invoice deducted of each deposit, less what its other credit notes gave

@@ -3641,7 +3641,17 @@ async fn ready(
             seller.trn = Some(g.trn.clone());
         }
     }
-    s.doc.intra_group = group_sale(g.as_ref(), &seller, ctx.id, &s, corrected.as_ref(), &mut customer)?;
+    // A copy of an invoice to the same buyer, of the same day, is what that sale was: the buyer's card may name the group
+    // it joined since.
+    let replaced = match s.doc.replaces.filter(|_| corrected.is_none()) {
+        Some(id) => load(st, ctx, id).await.ok().filter(|o| {
+            o.doc.input.customer_id == s.doc.input.customer_id
+                && crate::vat_group::sale_day(o) == crate::vat_group::sale_day(&s)
+        }),
+        None => None,
+    };
+    let as_sold = corrected.as_ref().or(replaced.as_ref());
+    s.doc.intra_group = group_sale(g.as_ref(), &seller, ctx.id, &s, as_sold, &mut customer)?;
     if s.doc.intra_group {
         if self_billed || s.doc.input.agent() || s.doc.input.margin() || s.doc.deemed {
             return Err(AppError::field("customer_id", "invalid"));
