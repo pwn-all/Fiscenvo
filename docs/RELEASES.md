@@ -32,7 +32,7 @@ chooses otherwise ([OPERATIONS.md](OPERATIONS.md#local-mode)).
 Each archive holds the program and a short `README.txt`. The same program runs as a server when
 `DATABASE_URL` is set, with the web app inside it (`WEB_DIR` still overrides it).
 
-**The beta.** `1.0.1-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
+**The beta.** `1.1.0-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
 trying Fiscenvo and reporting problems before a stable release. Keep your own backups (the data folder and
 the in-app backup of each company, [OPERATIONS.md](OPERATIONS.md#backups-in-local-mode)); later versions
 upgrade the data in place, and the notes of each release say what to do before and after.
@@ -124,7 +124,7 @@ the tag matches `backend/Cargo.toml`, builds the web app once, then on GitHub's 
 (Linux x86_64 and ARM64, macOS Apple silicon and Intel, Windows x86_64) builds the program with the web app
 and PostgreSQL inside (cargo feature `desktop`) and the official build arguments, starts it once there, and builds the container
 image from the `Dockerfile`. It attaches to the GitHub release (a pre-release for versions like
-`1.0.1-beta`):
+`1.1.0-beta`):
 
 | File | Content |
 | ---- | ------- |
@@ -135,7 +135,7 @@ image from the `Dockerfile`. It attaches to the GitHub release (a pre-release fo
 | `SHA256SUMS.sigstore.json` | The signature of `SHA256SUMS` (Sigstore bundle) |
 
 It also publishes the container image on the GitHub Container Registry as `ghcr.io/pwn-all/fiscenvo:<version>`
-(for example `1.0.1-beta`, without the `v`) and `ghcr.io/pwn-all/fiscenvo:latest`, for linux/amd64 and
+(for example `1.1.0-beta`, without the `v`) and `ghcr.io/pwn-all/fiscenvo:latest`, for linux/amd64 and
 linux/arm64, signed the same way (`cosign sign`). The amd64 image is `fiscenvo-v<version>-image.tar.gz` above with
 OCI labels added and the same layers, so its program is the `server-linux-x86_64` line of `SHA256SUMS`; the arm64
 image is built from the same commit on GitHub's arm64 machines. `docker-compose.yml` runs `latest` by default
@@ -178,7 +178,7 @@ You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 
 `sha256sum`. Download the release files into an empty folder, then:
 
 ```bash
-V=v1.0.1-beta     # the release you check
+V=v1.1.0-beta     # the release you check
 
 # 1. The checksums were signed by the release workflow of pwn-all/Fiscenvo for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -219,7 +219,7 @@ evidence ([HOSTING.md](HOSTING.md#evidence-for-the-fta-and-auditors)).
 The image on GHCR carries a keyless signature from the same release workflow. Check it before you run it:
 
 ```bash
-V=v1.0.1-beta     # the release you check
+V=v1.1.0-beta     # the release you check
 
 cosign verify "ghcr.io/pwn-all/fiscenvo:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo/.github/workflows/release.yml@refs/tags/$V" \

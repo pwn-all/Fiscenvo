@@ -3,7 +3,7 @@
 Fiscenvo checked line by line against the FTA *Requirements Document for Tax Accounting Software* (October
 2017, "RD"): sections 3 to 5, Appendix 7 (which transactions go in which VAT return box), both parts of
 Appendix 8 (the VAT and Excise Tax returns) and Appendices 1 and 2 (key data elements). The RD was read
-again on 13 December 2026, and the code is as of 29 December 2026 (version 1.0.1-beta).
+again on 13 December 2026, and the code is as of 29 December 2026 (version 1.1.0-beta).
 `backend/tests/fta_pack.rs` checks that the code lists, the functions and the tests this pack names exist (code is
 named by function, never by line). The checklist answers are in [checklist.md](checklist.md) and the test cases in
 [test-cases.md](test-cases.md).
