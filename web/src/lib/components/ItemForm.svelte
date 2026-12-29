@@ -67,6 +67,9 @@
 		};
 	};
 	let d = $state<ItemData>(initial());
+	// The version the form starts from: a stock movement beside it brings the item again, with what others saved meanwhile.
+	// svelte-ignore state_referenced_locally
+	const version = item?.updated_at;
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -223,7 +226,7 @@
 		error = '';
 		try {
 			// An edit names the version it started from: a change someone saved meanwhile is refused, not overwritten.
-			const edit = item && { ...body, updated_at: item.updated_at };
+			const edit = item && { ...body, updated_at: version };
 			onsaved(item ? await put<Item>(`/api/companies/${cid}/items/${item.id}`, edit) : await post<Item>(`/api/companies/${cid}/items`, body));
 		} catch (err) {
 			if (item && onreload && (await changedMeanwhile(err, onreload))) return;

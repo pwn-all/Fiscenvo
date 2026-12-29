@@ -210,11 +210,14 @@
 				<button role="tab" aria-selected={tab === 'stock'} onclick={() => (tab = 'stock')}>{t('items.tab_stock')}</button>
 			</div>
 		{/if}
-		{#if tab === 'stock' && detail.track_stock}
-			<ItemStock {cid} item={detail} onchange={stockChanged} />
-		{:else if canWrite()}
-			{#key `${detail.id} ${reads}`}<ItemForm {cid} item={detail} onreload={async () => ((detail = await get<ItemDetail>(`/api/companies/${cid}/items/${detail!.id}`)), reads++)} onsaved={saved} oncancel={() => (detailOpen = false)} />{/key}
-		{:else}
+		{@const onStock = tab === 'stock' && detail.track_stock}
+		<!-- Hidden, not taken away, under the other tab: each keeps what was typed. -->
+		{#if detail.track_stock}<div hidden={!onStock}><ItemStock {cid} item={detail} onchange={stockChanged} /></div>{/if}
+		{#if canWrite()}
+			<div hidden={onStock}>
+				{#key `${detail.id} ${reads}`}<ItemForm {cid} item={detail} onreload={async () => ((detail = await get<ItemDetail>(`/api/companies/${cid}/items/${detail!.id}`)), reads++)} onsaved={saved} oncancel={() => (detailOpen = false)} />{/key}
+			</div>
+		{:else if !onStock}
 			<dl class="facts">
 				<dt>{t('items.type')}</dt><dd>{tc('item', detail.item_type)}</dd>
 				<dt>{t('items.price')}</dt><dd>{money(detail.price, detail.currency)} · {t('items.per_unit', { unit: tc('unit', detail.unit_code) })}</dd>
@@ -225,7 +228,7 @@
 				{#if detail.description}<dt>{t('items.description')}</dt><dd>{detail.description}</dd>{/if}
 			</dl>
 		{/if}
-		{#if tab !== 'stock' || !detail.track_stock}{#key detail.id}<History {cid} kind="items" id={detail.id} />{/key}{/if}
+		{#if !onStock}{#key detail.id}<History {cid} kind="items" id={detail.id} />{/key}{/if}
 	{/if}
 </Modal>
 
