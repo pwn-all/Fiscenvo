@@ -5589,6 +5589,18 @@ async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
     let settled = p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()));
     w.ceo.approve_payroll(&settled).await;
 
+    // Five of fifteen days unpaid and two days of December: 2,000 and 387.10. Pay not earned is no debt of hers.
+    let noor = person("Noor", "376", "IN", "2026-11-16", "6000", "0", None);
+    let noor = w.ceo.ok("POST", &p("employees"), Some(noor)).await;
+    timesheet(&mut w.ceo, &base, &noor, "2026-11", &[], ("2026-11-23", "2026-11-27")).await;
+    let leaving = json!({ "employee_id": noor["id"], "last_day": "2026-12-02", "reason": "resignation", "leave_days": "0",
+                          "salary_days": 2 });
+    let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
+    let owed = s["settlement"]["unrecovered"].as_str().map_or(d("0"), d);
+    assert_eq!((dec(&s["lines"][0]["net"]), owed), (d("2387.10"), d("0")), "{s}");
+    w.ceo.ok("DELETE", &p(&format!("payroll/runs/{}", s["id"].as_str().unwrap())), None).await;
+    w.ceo.ok("DELETE", &p(&format!("employees/{}", noor["id"].as_str().unwrap())), None).await;
+
     let leaving = json!({ "employee_id": sara["id"], "last_day": "2026-12-10", "reason": "resignation", "leave_days": "0",
                           "salary_days": 10 });
     let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;

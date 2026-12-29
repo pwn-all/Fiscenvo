@@ -406,7 +406,9 @@ Example: joined 1 Jan 2021, basic AED 10,000, fixed pay AED 15,000, 12 unused le
   `absence` deduction (`settlement.half_pay_on`; without it that run is refused, `409 salary_paid_by_settlement`). Sick 1 to 16
   November on 9,000, the last day at half: November is 8,850 in either order of approval (test
   `half_pay_days_cost_the_same_in_either_order`). The same holds for an earlier month no run was approved for yet: the
-  settlement pays its overtime, that month's run leaves the days out, with their dates (the line's `settled_on`). Salary days above the days worked by it are refused (`422 salary_days:
+  settlement pays its overtime, that month's run leaves the days out, with their dates (the line's `settled_on`). Where the
+  settlement pays that month's wages itself (someone registered after its run), its unpaid days are pay not earned: an
+  `absence` deduction, no overpayment. Salary days above the days worked by it are refused (`422 salary_days:
   exceeds_days_worked`). `without_timesheets` (a tick in the form) leaves them out, for time given back as days off.
   Last day 31 October, October paid in full, then 16 hours on rest days and 5 unpaid days approved, on 10,000: 1,000.00
   of overtime, 1,612.90 taken back, 5 days less of service (test `a_settlement_takes_the_timesheets_no_run_took`).

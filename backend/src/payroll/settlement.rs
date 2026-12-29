@@ -36,6 +36,7 @@ use crate::validate::{self as v, Errors, Input};
 pub const REASONS: &[&str] = &["resignation", "termination", "contract_expiry", "dismissal", "death"];
 /// What half-pay days take off the pay of the month's run or the settlement, whichever pays them.
 pub(super) const HALF_PAY_NOTE: &str = "Half-pay sick and maternity days of the last month";
+const EARLIER_NOTE: &str = "Unpaid and half-pay days of earlier months";
 /// Kinds a settlement takes besides the loans, which it takes by itself.
 const OWED: &[&str] = &["penalty", "overpayment", "damage", "iloe_fine", "other"];
 
@@ -494,6 +495,11 @@ async fn draft(
         }
     }
     let mut applied = super::suggest(&line, &sheets.iter().collect::<Vec<_>>(), &rates, runs);
+    // Those of a month the settlement pays itself are pay not earned, not wages paid too much.
+    let owed = sheets.iter().filter(|s| here.contains(&super::month_key(s.month).as_str())).collect::<Vec<_>>();
+    let owed = super::suggest(&line, &owed, &rates, runs);
+    (applied.overpaid, applied.overpaid_days) =
+        (applied.overpaid - owed.overpaid, applied.overpaid_days - owed.overpaid_days);
     // Days of the month its run left unpaid are not left unpaid again; those of them the service leaves out through the run
     // (`own_unpaid`) are not left out twice.
     let mut by_run = run.map_or(0, |l| l.leave_days);
@@ -561,6 +567,9 @@ async fn draft(
     if !unearned.is_zero() {
         line.deduction_items.push(item("absence", unearned, HALF_PAY_NOTE));
     }
+    if !owed.overpaid.is_zero() {
+        line.deduction_items.push(item("absence", owed.overpaid, EARLIER_NOTE));
+    }
     line.recompute();
     // The last month's run is booked at its end, after the last day; no later one can take these shares back.
     s.pension_owed = super::pension_owed(runs, id, month_bounds(last).1);
@@ -583,7 +592,7 @@ async fn draft(
         take(&mut line, &mut s, item("other", days_of(at_end.data.fixed(), req.notice_days.into()), &note));
     }
     let earlier = std::mem::take(&mut applied.overpaid);
-    take(&mut line, &mut s, item("overpayment", earlier, "Unpaid and half-pay days of earlier months"));
+    take(&mut line, &mut s, item("overpayment", earlier, EARLIER_NOTE));
     if !applied.timesheets.is_empty() || !applied.recounted.is_empty() {
         line.attendance = Some(applied);
     }
