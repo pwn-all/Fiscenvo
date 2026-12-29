@@ -61,7 +61,7 @@
 	// A trial balance and the changes in equity cover one period; a balance sheet needs a start only for columns.
 	const shaped = $derived(view === 'pl' || view === 'bs' || view === 'cf');
 	const shape = $derived(!shaped || mode === 'one' ? '' : mode.startsWith('previous') ? `&compare=${mode}&count=${count}` : `&columns=${mode}`);
-	const ranged = $derived(view === 'pl' || view === 'cf' || view === 'eq' || view === 'gl' || view === 'fx' || (view === 'bs' && shape !== '' && mode !== 'previous_year'));
+	const ranged = $derived(view === 'pl' || view === 'cf' || view === 'eq' || view === 'fx' || (view === 'bs' && shape !== '' && mode !== 'previous_year'));
 	const path = $derived(
 		(kind
 			? `statement?kind=${kind}${ranged ? `&from=${from}` : ''}&to=${to}${shape}`
