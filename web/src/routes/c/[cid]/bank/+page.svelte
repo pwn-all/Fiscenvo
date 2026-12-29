@@ -573,7 +573,7 @@
 			{#if form.currency !== 'AED'}
 				<FxRate {cid} id="ba-rate" label={t('bank.rate', { currency: form.currency })} currency={form.currency} date={form.opening_date} vat={false} bind:value={form.exchange_rate} error={formErrors.exchange_rate} />
 			{/if}
-			{#if form.kind !== 'cash'}<Field id="ba-ob" field="opening_balance" label={t(form.kind === 'card' ? 'bank.opening_owed' : 'bank.opening_balance')} bind:value={form.opening_balance} inputmode={form.kind === 'bank' ? undefined : 'decimal'} dir="ltr" error={formErrors.opening_balance} />{/if}
+			{#if form.kind !== 'cash'}<Field id="ba-ob" field="opening_balance" label={t(form.kind === 'card' ? 'bank.opening_owed' : 'bank.opening_balance')} bind:value={form.opening_balance} decimal inputmode={form.kind === 'bank' ? undefined : 'decimal'} dir="ltr" error={formErrors.opening_balance} />{/if}
 			{#if form.kind === 'clearing'}
 				<Field id="ba-od" field="opening_date" label={t('mny.since')} type="date" bind:value={form.opening_date} hint={t('mny.since_hint')} error={formErrors.opening_date} />
 			{:else}

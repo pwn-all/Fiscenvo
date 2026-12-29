@@ -391,6 +391,12 @@ export function suggestVat(net: string, treatment: string, customs = 'reverse_ch
 	return vat ? percentOf(base, 5) : '0.00';
 }
 
+/** The net of a purchase paid in one amount (a bank line): 5/105 of it is VAT where the supplier charged it. */
+export function netOfTotal(total: string, treatment: string): string {
+	const cents = BigInt(Math.round(Number(total) * 100));
+	return fmtCents(treatment === 'standard' ? cents - marginVat(cents, '1', '0') : cents);
+}
+
 /**
  * What designated zones say a line's VAT category is (Decree-Law Art. 51; Executive Regulation Art. 30(3) and 51;
  * docs/TAX-FILING.md "Designated zones"), with the reason to show: `null` when no zone is involved. Services are taxed

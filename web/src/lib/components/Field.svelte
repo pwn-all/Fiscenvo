@@ -16,6 +16,7 @@
 		placeholder,
 		autocomplete,
 		inputmode,
+		decimal = false,
 		maxlength,
 		dir,
 		readonly = false,
@@ -40,6 +41,8 @@
 		placeholder?: string;
 		autocomplete?: any;
 		inputmode?: any;
+		/** An amount that can be negative: a phone's decimal keys have no minus sign, so `inputmode` does not say it. */
+		decimal?: boolean;
 		maxlength?: number;
 		dir?: 'ltr' | 'rtl' | 'auto';
 		readonly?: boolean;
@@ -54,7 +57,7 @@
 
 	const describedBy = $derived([error ? `${id}-err` : '', hint ? `${id}-hint` : ''].filter(Boolean).join(' ') || undefined);
 	// Amounts read left to right in Arabic too: "-100" stays "-100" while typed.
-	const textDir = $derived(dir ?? (inputmode === 'decimal' ? 'ltr' : undefined));
+	const textDir = $derived(dir ?? (inputmode === 'decimal' || decimal ? 'ltr' : undefined));
 </script>
 
 <div class="field">
@@ -80,6 +83,7 @@
 			{placeholder}
 			{autocomplete}
 			{inputmode}
+			data-decimal={decimal || undefined}
 			{maxlength}
 			{readonly}
 			{disabled}

@@ -555,6 +555,10 @@
 	const amt = (v: string | number) => new Intl.NumberFormat(intlLocale(), { minimumFractionDigits: 2, maximumFractionDigits: 2 }).format(Number(v));
 </script>
 
+{#snippet refused(id: string, field: string)}
+	{#if lineErrors[field]}<br /><span class="small err" id="{id}-err">{tc('v', lineErrors[field])}</span>{/if}
+{/snippet}
+
 <svelte:head><title>{t('prl.title')} · {t('app.name')}</title></svelte:head>
 
 <div class="page">
@@ -932,9 +936,9 @@
 								</td>
 								<td class="num">{l.days}</td>
 								{#if editable}
-									<td class="num"><input class="cell" type="number" min="0" max={l.days} inputmode="numeric" aria-label="{t('prl.leave_days')} · {l.name}" bind:value={ed.leave_days} aria-invalid={!!lineErrors[`lines.${i}.leave_days`]} /></td>
+									<td class="num"><input id="lv-{i}" data-field="lines.{i}.leave_days" class="cell" type="number" min="0" max={l.days} inputmode="numeric" aria-label="{t('prl.leave_days')} · {l.name}" bind:value={ed.leave_days} aria-invalid={!!lineErrors[`lines.${i}.leave_days`]} aria-describedby="lv-{i}-err" />{@render refused(`lv-${i}`, `lines.${i}.leave_days`)}</td>
 									<td class="num">{amt(l.fixed)}</td>
-									<td class="num"><input class="cell amount" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} />{#if p && extrasOf(p)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(p))}</span>{/if}</td>
+									<td class="num"><input id="vp-{i}" data-field="lines.{i}.variable" class="cell amount" inputmode="decimal" dir="ltr" aria-label="{t('prl.variable')} · {l.name}" bind:value={ed.variable} aria-invalid={!!lineErrors[`lines.${i}.variable`]} aria-describedby="vp-{i}-err" />{@render refused(`vp-${i}`, `lines.${i}.variable`)}{#if p && extrasOf(p)}<br /><span class="small muted" dir="ltr" title={t('hx.incl_extras_draft')}>+{amt(extrasOf(p))}</span>{/if}</td>
 									<td class="num">
 										<button type="button" class="btn sm ghost ded-toggle" aria-expanded={openItems === l.employee_id} aria-label="{t('prl.deductions')} · {l.name}" class:invalid={Object.keys(lineErrors).some((k) => k.startsWith(`lines.${i}.deduction`))} onclick={() => (openItems = openItems === l.employee_id ? null : l.employee_id)}>{p ? amt(p.deductions) : '…'}{#if ed.items.length}<span class="small muted"> ({ed.items.length})</span>{/if}</button>
 									</td>

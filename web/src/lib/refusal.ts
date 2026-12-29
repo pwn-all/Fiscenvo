@@ -58,5 +58,5 @@ export function hiddenProblems(fields: Record<string, string>, shown: Problem[],
 		const best = same.reduce<(typeof same)[number] | undefined>((b, f) => (!b || likeness(f.name, p.id) > likeness(b.name, p.id) ? f : b), undefined);
 		if (best) left.splice(left.indexOf(best), 1);
 	}
-	return left.map((f) => ({ id: '', label: f.name.split('.').map((s) => s.replace(/_/g, ' ')).join(' › '), message: f.message }));
+	return left.map((f) => ({ id: '', label: f.name.split('.').map((s) => (/^\d+$/.test(s) ? String(Number(s) + 1) : s.replace(/_/g, ' '))).join(' › '), message: f.message }));
 }

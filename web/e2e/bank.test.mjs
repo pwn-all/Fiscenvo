@@ -248,9 +248,10 @@ test('a rule tried says each amount in the currency of its account', async () =>
 	await press(p, 'Add rule');
 	await fill(p, { '#rl-contains': 'NOL CARD', '#rl-dir': 'out', '#rl-account': '6900' });
 	await press(p, 'Try on the last 90 days', p.locator('dialog[open] form').last());
-	const said = (await p.locator('dialog[open] [role=status] li').allInnerTexts()).filter((x) => /USD/.test(x));
-	assert.equal(said.length, 1, 'one of the two lines is in dollars');
+	const said = (await p.locator('dialog[open] [role=status] li').allInnerTexts()).map((x) => [/\$/.test(x), /AED/.test(x)]);
+	assert.deepEqual(said, [[true, false], [false, true]], 'one of the two lines is in dollars');
 	await dismiss(p);
+	for (const account of [main, usd]) for (const l of (await lines(account.id)).filter((x) => x.description === 'NOL CARD')) await co('DELETE', `bank/transactions/${l.id}`);
 });
 
 test('a split rule asks for the VAT treatment of each income part, and a double click saves it once', async () => {

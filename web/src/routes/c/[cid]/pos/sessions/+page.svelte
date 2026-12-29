@@ -4,7 +4,7 @@
 	import { page } from '$app/state';
 	import { downloadBlob, get, getBlob, put } from '#lib/api.ts';
 	import { changedMeanwhile } from '#lib/changed.ts';
-	import { errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
+	import { canSell, errorText, fieldErrors, isAdmin, toast, toastError } from '#lib/state.svelte.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, dateTime, money } from '#lib/format.ts';
 	import { reportFile, zNumber, type PosCurrency, type PosRegister, type PosState, type SessionSummary } from '#lib/pos.ts';
@@ -113,7 +113,7 @@
 			<h1>{t('pos.title')}</h1>
 			<p class="muted small">{t('pos.sub')}</p>
 		</div>
-		<a class="btn primary" href="/c/{cid}/pos"><Icon name="cart" size={18} />{t('pos.open_till')}</a>
+		{#if canSell()}<a class="btn primary" href="/c/{cid}/pos"><Icon name="cart" size={18} />{t('pos.open_till')}</a>{/if}
 	</div>
 
 	{#if error}<div class="alert danger" role="alert">{error}</div>{/if}
@@ -257,7 +257,12 @@
 		padding-block-start: var(--s2);
 		border-block-start: 1px solid var(--border);
 	}
-	/* Code and rate stay readable: the day goes to a second line where the card is narrow. */
+	/* Code and rate stay readable: the day goes to a second line where the card is narrow. An input's own least width is
+	   that of twenty letters. */
+	.rate,
+	.day {
+		min-width: 0;
+	}
 	.code {
 		width: 76px;
 		text-transform: uppercase;

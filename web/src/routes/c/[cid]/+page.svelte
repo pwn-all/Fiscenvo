@@ -2,7 +2,8 @@
 	import { untrack } from 'svelte';
 	import { page } from '$app/state';
 	import { get, post } from '#lib/api.ts';
-	import { app, errorText, level, toast } from '#lib/state.svelte.ts';
+	import { app, canWrite, errorText, level, toast } from '#lib/state.svelte.ts';
+	import { areaOf } from '#lib/access.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { date, money } from '#lib/format.ts';
 	import { dashboardPeriods } from '#lib/dates.ts';
@@ -136,12 +137,17 @@
 			.map((w) => w[0]!.toUpperCase())
 			.join('');
 
-	const quick = $derived<{ href: string; label: string; icon: IconName }[]>([
-		{ href: `/c/${cid}/invoices/new`, label: t('inv.new'), icon: 'plus' },
-		{ href: `/c/${cid}/expenses?new=1`, label: t('exp.new'), icon: 'receipt' },
-		{ href: `/c/${cid}/documents`, label: t('doc.upload'), icon: 'camera' },
-		{ href: `/c/${cid}/customers?new=1`, label: t('cust.new'), icon: 'user-plus' }
-	]);
+	// Nothing to fill in for who may only read: the server refuses it at the end.
+	const quick = $derived(
+		(
+			[
+				{ href: `/c/${cid}/invoices/new`, label: t('inv.new'), icon: 'plus' },
+				{ href: `/c/${cid}/expenses?new=1`, label: t('exp.new'), icon: 'receipt' },
+				{ href: `/c/${cid}/documents`, label: t('doc.upload'), icon: 'camera' },
+				{ href: `/c/${cid}/customers?new=1`, label: t('cust.new'), icon: 'user-plus' }
+			] satisfies { href: string; label: string; icon: IconName }[]
+		).filter((q) => canWrite(areaOf(q.href.split('?')[0]!)))
+	);
 
 	function setRange(r: 6 | 12) {
 		range = r;

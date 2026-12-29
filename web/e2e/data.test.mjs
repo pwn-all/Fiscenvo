@@ -24,6 +24,7 @@ test('customers and suppliers’ bills come in from spreadsheets, and wrong rows
 		await fill(p, { '#io-kind': kind });
 		await box.locator('input[type=file][accept^=".csv"]').last().setInputFiles(file(`${kind}.csv`, csv));
 		await settle(p);
+		if (await p.locator('#io-paid').count()) await fill(p, { '#io-paid': 'paid' }); // rows that do not say so
 		await press(p, 'Check rows', box);
 		await settle(p, 200);
 		const button = box.locator('button').filter({ hasText: /^Import \d+/ });
@@ -53,6 +54,8 @@ test('dates that can be read two ways wait for the answer', async () => {
 	await sees(p, `“05/11/${y}”`);
 	assert.ok(await check.isDisabled());
 	await fill(p, { '#io-date': 'MDY' });
+	assert.ok(await check.isDisabled(), 'nor does the row say whether it was paid');
+	await fill(p, { '#io-paid': 'paid' });
 	await check.click();
 	await settle(p, 200);
 	await press(p, /^Import 1/, box);
@@ -327,6 +330,12 @@ test('a viewer reads and cannot write; an employee sees their own', async () => 
 	const viewer = await join(p, co, 'Vera Viewer', 'viewer');
 	for (const x of ['', '/invoices', '/customers', '/expenses', '/bank', '/accounting', '/tax', '/items', '/settings', '/payroll', '/files', '/orders', '/quotes', '/suppliers', '/crm', '/projects']) (await go(viewer, co.at(x)), await fits(viewer, x));
 	assert.equal(await viewer.locator('main button').filter({ hasText: /^New / }).count(), 0);
+	await go(viewer, co.at());
+	assert.equal(await viewer.locator('main a[href*="/new"], main a[href*="new=1"]').count(), 0, 'nothing to fill in that the server refuses');
+	await go(viewer, co.at('/no-such-page'));
+	await sees(viewer, 'Page not found');
+	await press(viewer, 'Go to the start page', 'main, body');
+	await viewer.waitForURL(`**${co.at()}`);
 	const guest = await open();
 	await go(guest, '/login?reason=session_expired');
 	await fits(guest);

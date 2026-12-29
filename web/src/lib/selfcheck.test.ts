@@ -1,7 +1,7 @@
 // Run with `npm test` (node --test with built-in TypeScript stripping, no extra deps).
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { amountReadings, asTyped, normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
+import { netOfTotal, amountReadings, asTyped, normalizeDigits, unclearAmount, automaticAdjustment, beforeRetention, categoryVat, equalDecimals, importDifference, computeTotals, decimalInput, lineNet, fmtCents, marginVat, percentOf, spreadAnnual, suggestCategory, sumAmounts, suggestVat } from './calc.ts';
 import { consumerContact, isTrn, isTin, isLei, isDuns, isIban, isPhone, isDecimal, isHttpsUrl, lineQuantity, recoveryPercent } from './validators.ts';
 import { autoMap, columnCells, dateOrder, decode, emirateCode, mapCustomer, mapExpense, mapPayroll, mapSettlement, normDate, normDecimal, paidUnsaid, parseCsv, parseSchedule, presetKind, readText, readXlsx, settlementMapping } from './importers.ts';
 import { countryCode, countryOptions, flag } from './countries.ts';
@@ -453,6 +453,8 @@ test('foreign reverse charge keeps sub-cent VAT until conversion to dirhams', ()
 
 test('expense helpers: VAT suggestion, recoverable share, sums', () => {
 	assert.equal(suggestVat('1000', 'standard'), '50.00');
+	// A bank line of 52.50: VAT is in it when the supplier charged it, and only then.
+	for (const [total, treatment, net] of [['52.50', 'standard', '50.00'], ['52.50', 'exempt', '52.50'], ['52.50', 'reverse_charge', '52.50'], ['0.01', 'standard', '0.01']] as const) assert.equal(netOfTotal(total, treatment), net);
 	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51
 	assert.equal(suggestVat('1000', 'import_goods'), '50.00');
 	assert.equal(suggestVat('400', 'import_goods', 'reverse_charge', 'AED', '900'), '45.00');
@@ -3371,7 +3373,7 @@ test('a refused field no control shows (a hidden section) is listed by its name 
 	);
 	// Abbreviated ids still name their field; two refused lines, one shown.
 	const desc = [{ id: 'l1-desc', label: 'Description', message: 'Required' }];
-	assert.deepEqual(hiddenProblems({ 'lines.0.account': 'required', 'lines.1.description': 'required' }, desc, message), [{ id: '', label: 'lines › 0 › account', message: 'Required' }]);
+	assert.deepEqual(hiddenProblems({ 'lines.0.account': 'required', 'lines.1.description': 'required' }, desc, message), [{ id: '', label: 'lines › 1 › account', message: 'Required' }]);
 	// A shown field the server did not refuse (checked in the browser) accounts for nothing.
 	assert.deepEqual(hiddenProblems({ iban: 'invalid_iban' }, [{ id: 'emp-iban', label: 'IBAN', message: 'Required' }], message), [{ id: '', label: 'iban', message: 'Not a valid IBAN' }]);
 	// An id that names no word of its field (`emp-pid` shows `person_id`) says it with `data-field`.
@@ -3420,6 +3422,24 @@ test('refusal: a control reading two refused fields names the one it shows', () 
 		}
 	}
 	assert.deepEqual(fixed, []);
+});
+
+import { holidayName } from './holidays.ts';
+
+test('holidays: every one the server names has a name in each language', () => {
+	const server = (path: string) => readFileSync(new URL(`../../../backend/${path}`, import.meta.url), 'utf8');
+	const names = new Set([
+		...[...server('src/attendance.rs').matchAll(/\("(?:holiday|ramadan)", "([^"]+)"|fixed\("([^"]+)"/g)].map((m) => (m[1] ?? m[2])!),
+		...[...server('migrations/0115_vat_return_core.sql').matchAll(/^ {4}\('\d{4}-\d\d-\d\d', '((?:[^']|'')+)'/gm)].map((m) => m[1]!.replaceAll("''", "'"))
+	]);
+	assert.ok(names.size >= 8, [...names].join());
+	i18n.locale = 'ar';
+	try {
+		for (const name of names) assert.match(holidayName(name), /[\u0600-\u06ff]/, name);
+		assert.equal(holidayName('Company picnic'), 'Company picnic');
+	} finally {
+		i18n.locale = 'en';
+	}
 });
 
 // The compiler drops a space at the edge of a condition or a loop: `{name}{#if late} <b>late</b>{/if}` reads "Saralate".

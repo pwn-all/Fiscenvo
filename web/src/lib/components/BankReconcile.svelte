@@ -359,6 +359,7 @@
 		<ExpenseForm
 			{cid}
 			{prefill}
+			total={Math.abs(Number(tx.amount)).toFixed(2)}
 			bankKind={account.kind}
 			save={saveExpense}
 			onsaved={() => toast(t('bank.matched'))}

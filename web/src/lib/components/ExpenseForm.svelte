@@ -7,7 +7,7 @@
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import { dateIsRight } from '#lib/datecheck.ts';
 	import { money, today } from '#lib/format.ts';
-	import { recoverableVatAed, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
+	import { netOfTotal, recoverableVatAed, purchaseVatDp, suggestVat, sumPurchaseVat } from '#lib/calc.ts';
 	import { clean, isDate, isDecimal, length, optTrn, recoveryPercent } from '#lib/validators.ts';
 	import {
 		BLOCKED_CATEGORIES,
@@ -48,6 +48,7 @@
 		expense = null,
 		aiEnabled = false,
 		prefill,
+		total,
 		bankKind,
 		save,
 		onsaved,
@@ -62,6 +63,8 @@
 		aiEnabled?: boolean;
 		/** Values to start from (e.g. an AI-parsed document); highlighted as AI-filled. */
 		prefill?: Partial<ExpenseInput>;
+		/** What a bank line paid: net and VAT follow the treatment and add up to it, until one of them is typed. */
+		total?: string;
 		bankKind?: import('#lib/bank.ts').BankAccount['kind'];
 		/** Custom persistence (document inbox converts instead of creating); hides the scan and attachment UI. */
 		save?: (body: ExpenseInput) => Promise<Expense>;
@@ -267,7 +270,7 @@
 		// Posted under "corrections by adjusting entries only": what reaches the books stays (docs/LEDGER.md).
 		frozen: !!expense?.adjusting_only && !correcting,
 		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
-		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency, expense.import_value) : filledFrom(prefill).includes('vat_amount'),
+		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency, expense.import_value) : filledFrom(prefill).includes('vat_amount') && !(total && prefill!.vat_amount === suggestVat(prefill!.net_amount ?? '', prefill!.treatment ?? 'standard')),
 		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
 	});
 	const { readOnly, frozen } = init();
@@ -281,11 +284,15 @@
 	});
 	const offices = $derived(supplierProfile?.offices ?? []);
 	let lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}|${x.import_value}`;
+	let lastTreatment = x.treatment;
+	let netTouched = false;
 	let lastCategory = x.category;
 	$effect(() => {
 		const key = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}|${x.import_value}`;
 		if (key === lastVatKey) return;
-		lastVatKey = key;
+		const treated = x.treatment !== lastTreatment;
+		[lastVatKey, lastTreatment] = [key, x.treatment];
+		if (total && treated && !vatTouched && !netTouched) x.net_amount = netOfTotal(total, x.treatment);
 		const s = suggestVat(x.net_amount, x.treatment, x.customs, x.currency, x.import_value);
 		// Goods under a customs suspension carry no VAT: the suggestion wins even over a typed amount.
 		if ((!vatTouched || (x.treatment === 'import_goods' && x.customs === 'suspended')) && s) x.vat_amount = s;
@@ -805,7 +812,7 @@
 					</div>
 				</div>
 			{:else}
-			<div class:ai={ai('net_amount')}><Field id="ex-net" disabled={frozen} label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} /></div>
+			<div class:ai={ai('net_amount')}><Field id="ex-net" disabled={frozen} label={t('exp.net_amount')} bind:value={x.net_amount} inputmode="decimal" dir="ltr" error={errors.net_amount} oninput={() => (netTouched = true)} /></div>
 			<div class:ai={ai('vat_amount')}>
 				<Field
 					id="ex-vat"

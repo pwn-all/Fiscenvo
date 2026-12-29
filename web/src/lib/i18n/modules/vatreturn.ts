@@ -1,6 +1,16 @@
 // Strings for the VAT return core: official holidays for deadlines, boxes 2, 6 and 7 as EmaraTax fills them, the reconciliation with the books, correction routing, filing and the EmaraTax offline template. `ar` must cover every key of `en`.
 export const en = {
 	'hol.title': 'Official holidays for tax deadlines',
+	'hol.day.new_years_day': 'New Year\'s Day',
+	'hol.day.ramadan': 'Ramadan',
+	'hol.day.eid_al_fitr': 'Eid Al Fitr',
+	'hol.day.arafah_day': 'Arafah Day',
+	'hol.day.arafah_day_and_eid_al_adha': 'Arafah Day and Eid Al Adha',
+	'hol.day.eid_al_adha': 'Eid Al Adha',
+	'hol.day.hijri_new_year': 'Hijri New Year',
+	'hol.day.prophets_birthday': 'Prophet\'s Birthday',
+	'hol.day.national_day': 'National Day',
+	'hol.day.national_day_federal_government': 'National Day (federal government)',
 	'hol.hint': 'A return or payment due on a weekend or an official holiday of the Federal Government is due on the next business day. Fiscenvo uses the holiday list kept on this server; Islamic holidays show their expected dates until they are announced. When a date is announced or moved before the list is updated, correct it here: the correction applies to this company’s deadlines only. Filed returns keep their due dates.',
 	'hol.year': 'Year',
 	'hol.expected': 'Expected',
@@ -133,6 +143,16 @@ export const en = {
 
 export const ar: Record<keyof typeof en, string> = {
 	'hol.title': 'العطلات الرسمية التي تؤثر على المواعيد النهائية الضريبية',
+	'hol.day.new_years_day': 'رأس السنة الميلادية',
+	'hol.day.ramadan': 'شهر رمضان',
+	'hol.day.eid_al_fitr': 'عيد الفطر',
+	'hol.day.arafah_day': 'يوم عرفة',
+	'hol.day.arafah_day_and_eid_al_adha': 'يوم عرفة وعيد الأضحى',
+	'hol.day.eid_al_adha': 'عيد الأضحى',
+	'hol.day.hijri_new_year': 'رأس السنة الهجرية',
+	'hol.day.prophets_birthday': 'المولد النبوي الشريف',
+	'hol.day.national_day': 'عيد الاتحاد',
+	'hol.day.national_day_federal_government': 'عيد الاتحاد (الحكومة الاتحادية)',
 	'hol.hint': 'إذا وقع موعد تقديم الإقرار أو سداد الدفعة في عطلة نهاية الأسبوع أو في عطلة رسمية للحكومة الاتحادية، فيتم تأجيل الموعد إلى يوم العمل التالي. يستخدم برنامج Fiscenvo قائمة العطلات المخزنة على هذا الخادم؛ وتظهر تواريخ العطلات الإسلامية المتوقعة حتى يتم الإعلان عنها. عندما يتم الإعلان عن تاريخ ما أو تغييره قبل تحديث القائمة، قم بتصحيحه هنا: ينطبق التصحيح على المواعيد النهائية لهذه الشركة فقط. أما الإقرارات التي تم تقديمها، فتحتفظ بمواعيد استحقاقها.',
 	'hol.year': 'السنة',
 	'hol.expected': 'المتوقع',

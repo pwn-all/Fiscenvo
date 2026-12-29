@@ -363,7 +363,7 @@
 							<Icon name="search" size={18} />
 							<input type="search" bind:value={q} placeholder={t('fl.search')} aria-label={t('fl.search')} />
 						</label>
-						<button class="btn sm ghost" aria-expanded={filtersOpen} onclick={() => (filtersOpen = !filtersOpen)}><Icon name="sliders" size={16} /><span class="txt">{t('fl.filters')}</span></button>
+						<button class="btn sm ghost" aria-label={t('fl.filters')} aria-expanded={filtersOpen} onclick={() => (filtersOpen = !filtersOpen)}><Icon name="sliders" size={16} /><span class="txt">{t('fl.filters')}</span></button>
 					</div>
 					{#if allTags.length}
 						<div class="row tags">
@@ -424,7 +424,7 @@
 									{#if here.managed_archive}<span class="badge info"><bdi>{t('fl.managed')}</bdi></span>{/if}
 									{#if here.keep_years}<span class="badge info"><Icon name="clock" size={12} />{t('fl.kept_years', { n: here.keep_years })}</span>{/if}
 									{#if here.can_write && canWrite('files')}
-										<button class="btn sm ghost" onclick={() => (shareOpen = true)}><Icon name="link" size={16} /><span class="txt">{t('fl.share_folder')}</span></button>
+										<button class="btn sm ghost" aria-label={t('fl.share_folder')} onclick={() => (shareOpen = true)}><Icon name="link" size={16} /><span class="txt">{t('fl.share_folder')}</span></button>
 										<button class="btn sm ghost icon" aria-label={t('fl.edit_folder')} onclick={() => editFolder(here!)}><Icon name="settings" size={16} /></button>
 										{#if !here.managed_archive}<button class="btn sm ghost icon" aria-label={t('fl.delete_folder')} onclick={() => deleteFolder(here!)}><Icon name="trash" size={16} /></button>{/if}
 									{/if}

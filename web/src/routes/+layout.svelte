@@ -43,7 +43,7 @@
 	const changed = new WeakSet<EventTarget>();
 	function commitDecimal(e: Event) {
 		const el = e.target;
-		if (!(el instanceof HTMLInputElement) || el.inputMode !== 'decimal' || el.type === 'number') return;
+		if (!(el instanceof HTMLInputElement) || (el.inputMode !== 'decimal' && !el.dataset.decimal) || el.type === 'number') return;
 		const enter = e instanceof KeyboardEvent;
 		if (enter && e.key !== 'Enter') return;
 		const typed = changed.delete(el);

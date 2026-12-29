@@ -79,8 +79,22 @@ test('stock comes in, is corrected and written down; batches and serials are nam
 	await go(p, co.at(`/items?open=${lamp.id}&tab=stock`));
 	await tab('Stock', dialog);
 	await press(p, 'Opening stock', dialog);
+	assert.equal(await p.locator('#mv-in-journal').isChecked(), false, 'the books hold no stock of another app');
 	await fill(p, { '#mv-date': day(-60), '#mv-qty': '60', '#mv-cost': '80' });
 	await submit(p, dialog.locator('form').first());
+	// What was typed is saved: the dialog closes without a question. What is typed and not saved is asked about.
+	await p.keyboard.press('Escape');
+	await settle(p);
+	assert.equal(await p.locator('dialog[open]').count(), 0, 'nothing typed is left');
+	await go(p, co.at(`/items?open=${lamp.id}&tab=stock`));
+	await tab('Stock', dialog);
+	await press(p, 'Receive stock', dialog);
+	await fill(p, { '#mv-qty': '7' });
+	await p.keyboard.press('Escape');
+	await sees(p, 'Discard unsaved changes?');
+	await agree(p);
+	await go(p, co.at(`/items?open=${lamp.id}&tab=stock`));
+	await tab('Stock', dialog);
 	await press(p, 'Receive stock', dialog);
 	await fill(p, { '#mv-date': day(-30), '#mv-qty': '20', '#mv-cost': '100' });
 	await submit(p, dialog.locator('form').first());
@@ -162,7 +176,8 @@ test('stock moves between the shops, is counted and assembled', async () => {
 	// Between a Designated Zone and the mainland the movement bears the reference of the FTA, also after it was sent.
 	const { locations } = await co('GET', 'stock/locations');
 	const shop = locations.find((l) => l.name === 'Marina shop');
-	await co('PUT', `stock/locations/${shop.id}`, { ...shop, designated_zone: 'DZ-0001' });
+	const zone = async (designated_zone) => co('PUT', `stock/locations/${shop.id}`, { ...(await co('GET', 'stock/locations')).locations.find((l) => l.id === shop.id), designated_zone });
+	await zone('DZ-0001');
 	await go(p, co.at('/inventory'));
 	await tab('Transfers');
 	await main.locator('ul button, tr button, .list-item').filter({ hasText: 'Marina shop' }).first().click();
@@ -171,7 +186,7 @@ test('stock moves between the shops, is counted and assembled', async () => {
 	await press(p, /^Save$/, dialog);
 	await dismiss(p);
 	assert.equal((await co('GET', 'stock/transfers')).find((x) => x.to_location_id === shop.id).fta_reference, 'FTA-DZ-7');
-	await co('PUT', `stock/locations/${shop.id}`, { ...shop, designated_zone: null });
+	await zone(null);
 	const there = (await co('GET', `items/${lamp.id}`)).stock;
 	assert.ok(Object.values(there.locations).map(Number).includes(12), JSON.stringify(there));
 	await tab(/count/i);

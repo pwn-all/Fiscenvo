@@ -5,6 +5,7 @@
 	import { latest } from '#lib/latest.ts';
 	import { date } from '#lib/format.ts';
 	import { t } from '#lib/i18n/index.svelte.ts';
+	import { holidayName } from '#lib/holidays.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import type { PublicHoliday } from '#lib/types.ts';
 	import Field from './Field.svelte';
@@ -78,7 +79,7 @@
 			{#each list as h (h.day)}
 				<li class="row between wrap holiday" class:off={!h.holiday}>
 					<span class="stack tight">
-						<span><span class="strong nowrap">{date(h.day)}</span> · {h.name || '—'}</span>
+						<span><span class="strong nowrap">{date(h.day)}</span> · {holidayName(h.name) || '—'}</span>
 						<span class="row tight wrap">
 							{#if !h.confirmed}<span class="badge warn">{t('hol.expected')}</span>{/if}
 							{#if h.own && h.holiday}<span class="badge accent">{t('hol.yours')}</span>{/if}

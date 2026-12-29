@@ -7,6 +7,7 @@
 	import { latest } from '#lib/latest.ts';
 	import { canWrite, errorText, fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
 	import { intlLocale, t, tc } from '#lib/i18n/index.svelte.ts';
+	import { holidayName } from '#lib/holidays.ts';
 	import { date, hijri } from '#lib/format.ts';
 	import { hm, weekdays, type CalException, type Holiday, type Person, type Schedule, type Settings } from '#lib/attendance.ts';
 	import Field from './Field.svelte';
@@ -242,7 +243,7 @@
 						<li class="list-item">
 							<span class="badge {x.kind === 'holiday' ? 'info' : x.kind === 'ramadan' ? 'accent' : ''}">{t(`att.exc.${x.kind}`)}</span>
 							<span class="grow stack tight">
-								<span class="strong">{x.name}</span>
+								<span class="strong">{holidayName(x.name)}</span>
 								<span class="small muted">{date(x.from)}{#if x.to !== x.from}{' – '}{date(x.to)}{/if} · {who(x)}{#if x.kind === 'short_day'}{' · '}{t('att.hours_n', { n: x.hours ?? '' })}{/if}{#if x.kind === 'event'}{' · '}<span dir="ltr">{x.start}–{x.end}</span>{#if x.extra}{' · '}{t('att.extra_time')}{/if}{/if}</span>
 							</span>
 							{#if writable}
@@ -320,11 +321,11 @@
 			<p class="small muted">{t('att.holidays_hint')}</p>
 			{#each holidays as h, i (h.name + i)}
 				<div class="hol">
-					<label class="check"><input type="checkbox" bind:checked={h.pick} /><span class="strong">{h.name}</span>{#if h.moon}<span class="badge warn">{t('att.moon')}</span>{/if}</label>
+					<label class="check"><input type="checkbox" bind:checked={h.pick} /><span class="strong">{holidayName(h.name)}</span>{#if h.moon}<span class="badge warn">{t('att.moon')}</span>{/if}</label>
 					{#if h.moon && hijri(h.from)}<span class="small muted">{hijri(h.from)}</span>{/if}
 					<div class="row">
-						<input type="date" aria-label="{h.name} · {t('att.from')}" bind:value={h.from} />
-						<input type="date" aria-label="{h.name} · {t('att.to')}" bind:value={h.to} />
+						<input type="date" aria-label="{holidayName(h.name)} · {t('att.from')}" bind:value={h.from} />
+						<input type="date" aria-label="{holidayName(h.name)} · {t('att.to')}" bind:value={h.to} />
 					</div>
 				</div>
 			{/each}
