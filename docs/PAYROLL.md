@@ -668,11 +668,16 @@ the difference is lawful deductions (Art. 2(2)): deductions explain a gap down t
 - **Wages no run pays.** Someone who worked in a month and was registered after its run was approved is on no run of that
   month. The run lists them with the wage of their days (`left_unpaid`), the calendar counts them (`missing`,
   `missing_amount`; its workers, `outstanding`, `under_85` and ratio include them) and keeps the month open, and the bell
-  gives their number (`wages_unpaid`). The draft of a later month offers every such wage of the year before it
-  (`arrears`): **Add to this run** puts it into the line's variable pay under its month (`lines[].arrears`), and the
-  approval settles that month. Nothing is added by itself, as the wage may have been paid another way: record what was
-  paid by hand as an [advance](#loans-and-advances) of its day and recover it in the same run. Test:
-  `a_joiner_registered_after_the_run_is_owed_the_month`.
+  gives their number (`wages_unpaid`). That starts with the month they joined, when a run was made here for it: somebody
+  who joined earlier was paid another way until they were registered. The draft of a later month offers every such wage of
+  the year before it (`arrears`): **Add to this run** puts it into the line's variable pay under its month
+  (`lines[].arrears`), with the pension and savings contributions of those days, a row each in the funds' schedules. The
+  final settlement of a leaver holds what is left of them, less the unpaid days of their approved timesheets. Nothing is
+  added to a run by itself, as the wage may have been paid another way: record what was paid by hand as an
+  [advance](#loans-and-advances) of its day and recover it in the same run. The month closes when the run that took the
+  wage is paid, and shows how late that was. An imported register takes none. Tests:
+  `a_joiner_registered_after_the_run_is_owed_the_month`,
+  `arrears_carry_their_months_contributions_and_a_leaver_is_paid_them`.
 - `under_85`: the workers whose transfer is below 85% of the wage due, whatever the deductions. `wps_ratio`: what the
   whole run transfers (before it is paid: is to transfer), as a percentage of the wages due (cut to two decimals); below
   85 the run warns. The wage due is
@@ -1098,7 +1103,8 @@ days, amount }`, `air_ticket`, `provision { leave_days, leave, ticket }` (measur
 from, rate, salary, amount }`, `pension_carried`, `attendance { …, overpaid, overpaid_days, unrecovered, unpaid_on, insured_days }` (the
 dates of the unpaid days; those of them that are sick leave), `allowances` (`[housing, transport, other]` of the fixed pay), `pay_parts` (the pays of a line whose pay changed within
 it, each with its first day), `taken_over { gratuity, leave, ticket }`,
-`hours_ratio`, `temporary` and `arrears: [{ month, amount }]` (part of `variable`); `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `without_consent`, `pension_owed`, `unpaid_on`, `half_pay_on` and `known_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`,
+`hours_ratio`, `temporary` and `arrears: [{ month, amount, start, end, pension?, scheme? }]` (part of `variable`, with the
+contributions of those days); `settlement` also `overtime`, `without_timesheets`, `unrecovered`, `without_consent`, `pension_owed`, `unpaid_on`, `half_pay_on` and `known_on`; `PUT …/runs/:id` takes `lines[].leave_encashment_days`,
 `lines[].air_ticket` and `lines[].arrears: ["YYYY-MM"]` (months the draft offers, their wages included in `variable`; else
 `422 lines.N.arrears: invalid`). Employees carry `hours_per_week`, `eos { scheme: dews | savings, from, basic? }`, `air_ticket
 { amount, every_months }` and (read only) `iloe { category, monthly_premium }`; payroll settings `full_time_hours` and

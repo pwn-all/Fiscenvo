@@ -292,8 +292,8 @@ before you file, and the return declares its VAT.
 **Write-off.** Retention that will never be paid is written off on a date (Dr bad debts 6950 / Cr 1105). Upfront
 retention carried VAT on its invoice: to claim it back, release it first and write the invoice off as a bad debt
 (docs/TAX-FILING.md "Bad debt relief"). On-release retention was never invoiced and carries no VAT. A release or
-write-off entered by mistake is undone (`DELETE`), in an open period; dates in a filed or closed period answer
-`409 period_locked`. A release a later bad-debt write-off took stays while the write-off does (`409
+write-off entered by mistake is undone (`DELETE`). Neither moves VAT by itself, so a filed return leaves them alone; dates in
+closed books answer `409 period_locked`. A release a later bad-debt write-off took stays while the write-off does (`409
 bad_debt_written_off`: without it the write-off would be more than was owed on its day, and its VAT relief too), and
 so does one whose removal would change a recovery in a filed or closed period (`409 period_locked`). A release dated
 before a payment makes that payment settle it rather than recover a bad debt written off, or the reverse: one that

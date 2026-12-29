@@ -439,8 +439,9 @@ day of the six months leaves nothing to reduce; one on the first day after reduc
   end gives back half its input tax, and each later payment recovers its share, in the return of the day it is paid,
   until the last one recovers the rest (each step rounded on the running total, so the pieces add up exactly).
 - For a [register cheque](BANK.md#cheques) handed over against the bill by the end of its six months,
-  the instalment runs from the later of the bill's due date and the date written on the cheque. A missing
-  cheque date leaves the bill's due date in force. Payment counts when the bank clears the cheque.
+  the instalment runs from the later of the bill's due date and the date written on the cheque. A payment
+  recorded before payments kept that date has the register's, unless the bill's six months ended on a day the company
+  had closed by its `ledger_rules2_from`. Payment counts when the bank clears the cheque.
   On rent due 1 January, a cheque handed over that day, dated 1 October and cleared 15 October leaves
   the input tax in place. A cheque first handed over in November leaves the 2 July reduction in place
   until bank clearance recovers the tax.

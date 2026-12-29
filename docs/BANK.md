@@ -73,7 +73,9 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   between them has a realised difference (7300) or none.
   When the first statement starts later than the opening day, what the books moved on the account between the two
   (payments typed until then) is in the balance too: as the statement's own running balance says it began, or, when its lines
-  carry none, as the books have it. A statement that begins with the opening balance counts only its lines.
+  carry none, as the books have it, without what one of its lines tells: a payment, a purchase paid at once or a transfer
+  that stayed on its day in closed books, and, while a line is still to reconcile, a payment of the same amount up to ten
+  days before it. A statement that begins with the opening balance counts only its lines.
   A journal called *Opening balances*
   (or *Opening balance*), and its reversal, brings the opening balance whatever its amount; another journal of the opening
   day does when the amount is the same. A member who does not see payroll totals gets
@@ -82,7 +84,8 @@ The dashboard's **Bank accounts** card and the Bank page show every account in u
   balance beside them (`statement_balance`).
 - **Before the opening day.** The opening balance holds what came before its date. Lines of a file or feed dated earlier come
   in as ignored (the preview warns, `before_opening`): they are not counted, not matched and block no close, and stay so until
-  the opening date moves. Moving it makes them lines to reconcile, or the other way round.
+  the opening date moves. Moving it makes them lines to reconcile, or the other way round. An entry by hand is not dated
+  before it (`422 date: before_opening`).
 - **Total bank balance**: the bank accounts in AED. Cash floats, money with payment providers and what is owed on cards
   have their own totals. Archived accounts are in none.
 - **In the books**: the ledger balance of the account's code in AED, as the statement of financial position has it. It
@@ -314,7 +317,8 @@ against the **ledger balance** of the account's code, with what lies between:
   date that no reconciled line of the account stands for, e.g. a cheque handed over and not cleared, a payment
   recorded by hand (a line stands for one payment of a document: of two transfers on one invoice on the same day, the
   one no line reconciled stays outstanding); entries before the statement's start (the account's opening date, else its first line) are in the
-  balance it starts from. When the first line comes later than the opening date and the bank's balance is exactly the
+  balance it starts from, but for those a later line tells ([Balances](#balances-and-totals): a payment of a closed month whose line
+  came with the first statement is outstanding at the month's end). When the first line comes later than the opening date and the bank's balance is exactly the
   books' with everything booked before that line, those entries are in the balance the statement began with too (`start` is
   then the first line's day). What the opening journal has more or less than the account's opening balance (a cheque not
   presented when the books began) is one of them, also when that journal is dated before the opening day;
@@ -500,7 +504,8 @@ own account holds the code keeps it, the role takes the next free one. For the s
 instalment to the later of the bill's due date and the cheque date kept on the payment (`cheque_date`).
 Correcting the date updates each bill payment in the same transaction. A change to closed books or a
 filed return is refused (`409 period_locked`). A bounce, return or cancellation ends the extension on
-that day. A late handover or a missing cheque date leaves the bill's own deadline in force. Payment counts
+that day. A late handover leaves the bill's own deadline in force. A payment recorded before payments kept the cheque's date
+has the register's, unless the bill's six months ended on a day the company had closed by its `ledger_rules2_from`. Payment counts
 on bank clearance ([TAX-FILING.md](TAX-FILING.md#unpaid-bills-and-cash-payments)). The register's cheques settle documents in their own currency at the document's rate (no exchange
 difference on foreign-currency cheques). Refunds by cheque to customers (credit notes) are recorded as payments on the
 credit note, not in the register.
