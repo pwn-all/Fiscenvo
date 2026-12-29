@@ -113,7 +113,8 @@ Each line is **to reconcile**, **matched**, **categorised** or **ignored**.
   a realised exchange difference ([LEDGER.md](LEDGER.md#exchange-differences)). On a dirham account such a document is
   suggested when the bank's text names its number or party and the line is within 5% of what it is worth.
   A match follows the rules of a payment entered by hand on the line's day: not before the supply (`422 date:
-  advance_required`; a payment of the invoice it [replaces](E-INVOICING.md#credit-and-re-issue) fits on its own day), nor before the write-off of a bad debt it would recover (`before_write_off`); money for a debt written
+  advance_required`; a payment of the invoice it [replaces](E-INVOICING.md#credit-and-re-issue) fits on its own day, one of
+  an invoice dated ahead from the day it was issued, `dated_later` when its date is in a later VAT period), nor before the write-off of a bad debt it would recover (`before_write_off`); money for a debt written
   off brings it back. A [cash float](#cash-floats-and-entries-by-hand) receives in cash (means 10).
 - **Matched to recorded payments** (`payment`, see [Recorded receipts](#recorded-receipts)).
 - **Money back on a supplier credit note** (money in, `{ kind: "expense", id: <credit note> }`): a supplier's refund of

@@ -117,7 +117,7 @@
 		if (!inv) return;
 		const { id: draft, updated_at } = inv;
 		const path = base;
-		const ok = !confirm || (await ask({ title: t('view.issue_title'), body: t('view.issue_body'), confirm: t('view.issue') }));
+		const ok = !confirm || (await ask({ title: t('view.issue_title'), body: inv.issue_date > today() ? t('view.issue_ahead', { date: date(inv.issue_date) }) : t('view.issue_body'), confirm: t('view.issue') }));
 		if (!ok || inv?.id !== draft || base !== path) return;
 		busy = 'issue';
 		problems = [];

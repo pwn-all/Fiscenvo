@@ -761,6 +761,41 @@ async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
     }
 }
 
+/// A bill dated some days ahead takes the money that comes from the day it was issued, not before; one dated in the next VAT
+/// period does not: its VAT is due in the period it is paid in.
+#[tokio::test]
+async fn an_invoice_dated_ahead_is_paid_from_the_day_it_was_issued() {
+    let Some((_, _, _, mut ceo, base, _)) = company("ahead").await else { return };
+    let buyer = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
+    let issue = async |ceo: &mut Browser, day: time::Date| {
+        let line = json!({ "description": "Consulting", "item_type": "S", "quantity": "1", "unit_code": "C62",
+                           "unit_price": "1000", "tax_category": "S" });
+        let draft = json!({ "kind": "invoice", "customer_id": buyer, "issue_date": day.to_string(), "currency": "AED",
+                            "payment_means": "30", "transaction_flags": "00000000", "lines": [line] });
+        let id = ceo.ok("POST", &format!("{base}/invoices"), Some(draft)).await["id"].as_str().unwrap().to_string();
+        ceo.ok("POST", &format!("{base}/invoices/{id}/issue"), None).await;
+        format!("{base}/invoices/{id}/payments")
+    };
+    let day = fiscenvo::invoices::today();
+    let pay = |on: time::Date| json!({ "date": on.to_string(), "amount": "1050", "method": "30" });
+    let early = async |ceo: &mut Browser, path: &str, on: time::Date| {
+        let (status, err) = ceo.call("POST", path, Some(pay(on))).await;
+        assert_eq!(status.as_u16(), 422, "{err}");
+        err["fields"]["date"].as_str().unwrap().to_string()
+    };
+    let ahead = issue(&mut ceo, day.next_day().unwrap()).await;
+    assert_eq!(early(&mut ceo, &ahead, day.previous_day().unwrap()).await, "advance_required");
+    let paid = ceo.ok("POST", &ahead, Some(pay(day))).await;
+    assert_eq!(paid["totals"]["due"], "0.00", "{paid}");
+    let months = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
+    ceo.ok("PUT", &format!("{base}/tax-settings"), Some(months)).await;
+    let last = time::util::days_in_month(day.month(), day.year());
+    let next = day.replace_day(last).unwrap().next_day().unwrap();
+    let ahead = issue(&mut ceo, next).await;
+    assert_eq!(early(&mut ceo, &ahead, day).await, "dated_later");
+    ceo.ok("POST", &ahead, Some(pay(next))).await;
+}
+
 #[tokio::test]
 async fn pre_issue_receipts_are_customer_credits() {
     let Some((_, _, _, mut ceo, base, _)) = company("early").await else { return };

@@ -5175,6 +5175,20 @@ pub(crate) async fn check_receipt_date(
     let Some(supplied) = supply(s).filter(|d| !s.doc.input.credit() && day < *d) else {
         return Ok(());
     };
+    // Issued before the day it is dated (a month's bill some days early), it takes the money that comes from then on: that
+    // is its date of supply (Decree-Law Art. 25(7)), which moves no VAT within one tax period.
+    let issued = v::version(&s.doc.issued_at)?.map(|t| t.to_offset(time::macros::offset!(+4)).date());
+    if issued.is_some_and(|issued| issued <= day) {
+        let calendar = crate::filings::settings(&st.db, ctx.id).await?;
+        let one_period = |c: &crate::filings::Settings| {
+            crate::filings::vat_period(c, day).start == crate::filings::vat_period(c, supplied).start
+        };
+        let taxed = crate::filings::purchase_registration(st, ctx).await?(supplied);
+        return match !taxed || calendar.as_ref().is_none_or(one_period) {
+            true => Ok(()),
+            false => Err(AppError::field("date", "dated_later")),
+        };
+    }
     let early = s.doc.payments.iter().filter(|p| p.applied_with.is_none());
     let early = early.filter(|p| v::parse_date(&p.date).is_some_and(|d| d < supplied)).map(|p| p.amount);
     let paid = early.sum::<Decimal>() + amount;
