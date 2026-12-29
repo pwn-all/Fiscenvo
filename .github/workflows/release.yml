@@ -144,6 +144,23 @@ jobs:
           esac
           rm -r "$NAME"
           ls -l
+      # Unpacked and started as its user does it: a first run with its own PostgreSQL and the web app.
+      - name: Start it once
+        run: |
+          mkdir try && cd try
+          case "$RUNNER_OS" in
+            Linux) tar -xzf "../dist/$NAME.tar.gz"; data="$HOME/.local/share/fiscenvo" ;;
+            macOS) unzip -q "../dist/$NAME.zip"; data="$HOME/Library/Application Support/Fiscenvo" ;;
+            Windows) 7z x -bso0 "../dist/$NAME.zip"; data="$(cygpath "$APPDATA")/Fiscenvo" ;;
+          esac
+          "$NAME/fiscenvo" > log 2>&1 &
+          for _ in $(seq 180); do
+            sleep 1
+            port=$(sed -n 's/.*"port": *\([0-9]*\).*/\1/p' "$data/config.json" 2>/dev/null) || continue
+            if curl -fs "http://localhost:$port/api/health" && curl -fs "http://localhost:$port/" | grep -q '<title>'; then exit 0; fi
+          done
+          cat log
+          exit 1
       - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.name }}
