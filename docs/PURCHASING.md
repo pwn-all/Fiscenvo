@@ -89,7 +89,9 @@ the order is billed (turned into a purchase).
     received e-invoices. Each delivery takes its share into 1200. Of 100 units billed at AED 10 on 28 September,
     all AED 1,000 are an asset at 30 September. Receiving 60 on 3 October leaves AED 400 in transit and no cost
     of sales. Closing the delivery short charges that AED 400 to the bill line's account and dimensions on the
-    closing day and releases it for other receipts or landed costs. The cash basis follows payments and receipts.
+    closing day and releases it for other receipts or landed costs. An advance paid before the bill in another
+    currency changes the cost of the units still in transit on the day it is applied. Delivery or a short close
+    clears their adjusted cost. The cash basis follows payments and receipts.
   - goods of an order in another currency come in at the order's price and the Central Bank's rate of the day they are
     received (IAS 21.21-22; the order's rate on its own day, and when none can be had), kept on the receipt
     (`exchange_rate`) with the line's amount in that currency (`foreign`), which is converted and rounded once. When their bill comes later, what the rate moved in between is an exchange difference on 7300 on the
@@ -147,8 +149,9 @@ without it being seen.
 **A bill that leaves the books leaves its order.** A bill reversed without a corrected copy, deleted or rejected stays in the
 list, marked `out`, and bills nothing: its quantities are free again, the order has the status and the actions it would
 have without it (bill it again, or cancel it when nothing arrived), and the goods it covered meet the order's other bills
-in recording order, else they are received and not billed (also where another bill could only take them inside a closed
-period, which never changes). All of it is one transaction. Restoring a deleted bill, approving a rejected one or submitting it again claims the
+in recording order. If linking them would change a closed day, they stay unbilled where that preserves the
+other bills' entries, including goods in transit. If neither allocation preserves those entries, the removal
+is refused (`409 period_locked`). All of it is one transaction. Restoring a deleted bill, approving a rejected one or submitting it again claims the
 same quantities, behind the bills that are there by then; `409 order_billed` when they leave no room for them. On an order
 cancelled meanwhile the bill stands on its own. An order with bills recorded against it is not deleted (`409 has_bills`).
 Orders that a deleted, reversed or rejected bill still holds are put right by the next `POST /automation/run`
@@ -418,13 +421,16 @@ payment terms, else its date). A bill is owed (2000 Accounts payable) from its t
 recorded on it settle it, past its due date too (`overdue` on output); a date passing never pays it.
 
 - **Payments** (`payments`, set by the server): `{ id, date, amount, method, reference?, account?, applied_with?,
-  by? }` in the bill's currency, posted at its rate (the payment that settles it takes the exchange rounding).
+  by?, cheque?, cheque_date? }` in the bill's currency, posted at its rate (the payment that settles it takes the exchange rounding).
   Recorded by bank matches (part payments: a line pays what it allocates, up to the open balance), payment
   batches, by hand (`POST /expenses/:id/payments`: a cheque, cash) or by credit applied. Accrual: Dr 2000 / Cr
   the account (a bank account's code, 1000 cash), per payment. Cash basis: each payment recognises the same
   share of every line's cost, of its input VAT and of its self-assessed VAT, rounded on the running total so the
   shares add up and the last payment takes the rest (MD 114/2023 cash basis); a credit note applied takes its own lines
   and VAT off first ([LEDGER.md](LEDGER.md#credit-applied-on-the-cash-basis)).
+- **Issued cheques** carry the instalment date on each payment (`cheque_date`). The
+  [six months for input tax](TAX-FILING.md#unpaid-bills-and-cash-payments) depend on when the cheque
+  is handed over, its date and any return. Payment for input tax counts on bank clearance.
 - **Open balance** (`open_balance`): what is left; a part-paid bill stays in the payables lists for the rest.
 - **Applying credit:** `POST /expenses/:id/apply-credit { credit_note_id, amount? }` applies an open supplier
   credit note (one entered to pay later) or an advance of the same supplier and currency to the bill, today: the

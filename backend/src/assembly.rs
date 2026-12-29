@@ -935,6 +935,7 @@ pub(crate) async fn postings(
                 date,
                 amount,
                 part: 0,
+                advances: Vec::new(),
                 legacy: !l.doc.cash_by_payment,
                 landed_number: Some(l.number),
                 memo: format!("Landed cost ({}) cleared", l.doc.charge),

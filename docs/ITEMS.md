@@ -130,6 +130,8 @@ Stock tracking and the catalogue cost shape an item's stock postings back to its
 tracking cannot be turned off once the item has stock history (`409 stock_history`; archive it
 instead), and turning it on or changing the cost is refused when it would change postings in a closed
 period (`409 period_locked`; e.g. cost of sales for units sold there before the first receipt).
+A bill can put goods in transit before the first movement. Switching tracking on or off is refused
+if adding or removing those entries would change a closed day (`409 period_locked`).
 
 Catalogue cost is always in AED. A purchase order or deemed supply in another currency divides that cost
 by the document's AED exchange rate, to four decimal places per unit (VAT Decree-Law Arts. 37 and 69).
@@ -288,14 +290,15 @@ entry would land in a closed period, `409 ct_return_approved` when an approved C
 | Receipt (owed to the supplier until billed) | 1200 Inventory | 2000 Payables |
 | Receipt of goods produced (excise event `production`): owed to nobody | 1200 Inventory | 5180 Production costs absorbed |
 | Ordered stock billed before arrival, on the bill's booking day (accrual) | 1250 Goods in transit | the bill line's account and dimensions |
-| Those units arrive, on the receipt date (accrual) | 2000 Payables | 1250 Goods in transit |
+| Advance at a lower rate applied while units are in transit (accrual, reversed at a higher rate) | the bill line's account and dimensions | 1250 Goods in transit |
+| Those units arrive, at their adjusted cost on the receipt date (accrual) | 2000 Payables | 1250 Goods in transit |
 | Delivery closed short, for the units still outstanding (accrual) | the bill line's account and dimensions | 1250 Goods in transit |
 | Other linked receipts, when both the receipt and purchase have posted (on payment for the cash basis) | 2000 Payables | the matching line's account and dimensions (5000 for cost of sales) |
 | Goods of an order in another currency billed after they came in: what the rate rose by between the two days (the other way round when it fell), on the bill's posting date ([PURCHASING.md](PURCHASING.md)) | 7300 Exchange differences | 2000 Payables |
 | The bill charges more than the price the goods came in at (`price`, on the later of the receipt and the bill's posting date): the share still in the average cost of the stock / the rest | 1200 Inventory / 5000 Cost of sales | 2000 Payables |
 | The bill charges less: the same shares | 2000 Payables | 1200 Inventory / 5000 Cost of sales |
 | The bill changes the price of units written down: the share still in stock, up to their loss when it charges less | 5100 Stock adjustments / 2000 | 2000 Payables / 5100 |
-| An advance paid before the bill at a lower rate (the other way round at a higher one), from the day it is applied: as a bill that charges less; its clearing, on both bases | 2000 / the line's account | 1200, 5000 or 5100 / 2000 |
+| On units already received, an advance paid before the bill at a lower rate (the other way round at a higher one), from the day it is applied: as a bill that charges less; its clearing, on both bases | 2000 / the line's account | 1200, 5000 or 5100 / 2000 |
 | The same on goods that came in after the advance and before their bill: the exchange difference of the part paid ahead goes, as nothing was owed for it (the other way round when the rate fell) | 1200, 5000 or 5100 | 7300 Exchange differences |
 | An advance paid once the goods were in, and before their bill: it settles what is owed for them, so what it was paid at above or below the bill's rate is an exchange difference (IAS 21.28); its clearing as above | 2000 | 7300 Exchange differences |
 | Receipt covering units sold before they arrived (difference to the cost they were sold at) | 1200 / 5000 | 5000 / 1200 |
@@ -353,6 +356,12 @@ at 3.90, received at 4.00 and billed at 4.10:
 | Advance, bill, receipt | 15,600 + 24,600 = 40,200 | – |
 | Receipt, bill, advance | 40,000 | 1,000 - 800 = 200 |
 | Bill, then the advance and the receipt in either order | 41,000 | -800 |
+
+For the advance followed by the bill, 1250 holds AED 41,000 from 1 December, the bill date.
+Applying the advance on 10 December reduces 1250 by AED 800 to AED 40,200 if all units are still
+on their way. Neither 5000 nor 7300 has a balance from the purchase. Each delivery takes its share
+of the adjustment into stock. Rounding the cost and adjustment on cumulative quantities to fils
+lets the final receipt or a short close clear 1250 in full.
 
 Goods and exchange differences come to the 15,600 paid and the 24,600 owed each time (test
 `goods_cost_what_was_paid_ahead_in_any_order`). A receipt that keeps its own price (entered on the item, `expense_id`) takes the part of

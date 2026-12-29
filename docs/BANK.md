@@ -496,10 +496,12 @@ guarantee pays.
 
 1120 and 2060 are accounts reserved for a role ([LEDGER.md](LEDGER.md#accounts-reserved-for-a-role)): a company whose
 own account holds the code keeps it, the role takes the next free one. For the six-month rule on unpaid bills
-(Executive Regulation Art. 54(2)), each instalment runs from the later of the bill's due date and the cheque date
-kept on its payment (`cheque_date`). The bank's clearing date determines when it is paid. A bounce, return or
-cancellation leaves that part unpaid from the bill's due date. Payments without a cheque date use the bill's due
-date ([TAX-FILING.md](TAX-FILING.md#unpaid-bills-and-cash-payments)). The register's cheques settle documents in their own currency at the document's rate (no exchange
+(Executive Regulation Art. 54(2)), a cheque given against the bill within those six months extends its
+instalment to the later of the bill's due date and the cheque date kept on the payment (`cheque_date`).
+Correcting the date updates each bill payment in the same transaction. A change to closed books or a
+filed return is refused (`409 period_locked`). A bounce, return or cancellation ends the extension on
+that day. A late handover or a missing cheque date leaves the bill's own deadline in force. Payment counts
+on bank clearance ([TAX-FILING.md](TAX-FILING.md#unpaid-bills-and-cash-payments)). The register's cheques settle documents in their own currency at the document's rate (no exchange
 difference on foreign-currency cheques). Refunds by cheque to customers (credit notes) are recorded as payments on the
 credit note, not in the register.
 

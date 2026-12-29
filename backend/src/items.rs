@@ -669,14 +669,26 @@ impl ReceiptBill {
         self
     }
 
+    /// The share of each advance on its application day, even for units still on their way.
+    fn advances(&self, bill: &StoredExpense) -> Vec<(Date, Decimal)> {
+        let Some(from) = bill.data.tax_point() else { return Vec::new() };
+        ledger::paid_ahead(bill)
+            .into_iter()
+            .map(|a| (a.day.max(from), self.of_lines(bill, &a.added)))
+            .filter(|x| !x.1.is_zero())
+            .collect()
+    }
+
     /// The cost of receipt `id` that `bill` clears.
     fn linked(&self, bill: &StoredExpense, id: Uuid, date: Date, memo: String) -> Option<LinkedCost> {
         let amount = self.cost(bill);
-        (amount > Decimal::ZERO).then_some(LinkedCost {
+        let advances = self.advances(bill);
+        (amount > Decimal::ZERO || !advances.is_empty()).then_some(LinkedCost {
             id,
             bill: bill.id,
             date,
             amount,
+            advances,
             part: self.part,
             legacy: self.legacy_cash,
             landed_number: None,
@@ -2582,6 +2594,7 @@ pub(crate) struct LinkedCost {
     pub bill: Uuid,
     pub date: Date,
     pub amount: Decimal,
+    pub advances: Vec<(Date, Decimal)>,
     pub part: usize,
     pub legacy: bool,
     pub landed_number: Option<String>,
@@ -2590,9 +2603,24 @@ pub(crate) struct LinkedCost {
 
 #[derive(Default)]
 struct Transit {
-    received: Decimal,
+    billed: Decimal,
     awaited: Decimal,
     closed: Option<Date>,
+    advances: BTreeMap<Date, Decimal>,
+}
+
+impl Transit {
+    /// Only units still outstanding on the application day carry the adjustment through 1250.
+    fn adjust(&mut self, advances: &[(Date, Decimal)], until: Option<Date>) -> Decimal {
+        let mut total = Decimal::ZERO;
+        for &(day, added) in advances {
+            if until.is_none_or(|end| day < end) {
+                *self.advances.entry(day).or_default() += added;
+                total += added;
+            }
+        }
+        total
+    }
 }
 
 /// Clear each cost against the account that booked it, never before the
@@ -2616,7 +2644,10 @@ fn clearings(
     for (link, closed) in orders.pending {
         let Some(e) = bills.get(&link.expense_id).filter(|e| booked(e).is_some()) else { continue };
         let line = transit.entry((e.id, link.part)).or_default();
-        line.awaited += link.cost(e);
+        let cost = link.cost(e);
+        line.billed += cost;
+        let added = line.adjust(&link.advances(e), closed);
+        line.awaited += cost + added;
         line.closed = closed;
     }
     costs.sort_by_key(|c| (c.date, c.id));
@@ -2631,7 +2662,9 @@ fn clearings(
         let via =
             c.landed_number.is_none() && orders.receipts.contains(&c.id) && booked(e).is_some_and(|day| day < c.date);
         let held = if via {
-            transit.entry((e.id, c.part)).or_default().received += c.amount;
+            let line = transit.entry((e.id, c.part)).or_default();
+            line.billed += c.amount;
+            line.adjust(&c.advances, Some(c.date));
             Some(ledger::role_code_for(custom, acct::GOODS_IN_TRANSIT)?)
         } else {
             None
@@ -2639,7 +2672,7 @@ fn clearings(
         let reference = c.landed_number.or_else(|| e.data.document_number.clone()).unwrap_or_default();
         let mut post = |basis, day: Date, amount: Decimal| {
             let credit = match &held {
-                Some(code) if basis == Basis::Accrual => ledger::signed(code, -amount),
+                Some(code) if basis == Basis::Accrual && day < c.date => ledger::signed(code, -amount),
                 _ => ledger::signed(&account, -amount).with_dims(&dims),
             };
             out.push((
@@ -2655,6 +2688,14 @@ fn clearings(
             ));
         };
         for basis in [Basis::Accrual, Basis::Cash] {
+            // The payment changes the bill's cost on either basis. Clear its share when the units arrive
+            // or the advance is applied, whichever comes last (`ledger::on_cost`).
+            for &(day, added) in &c.advances {
+                post(basis, day, added);
+            }
+            if c.amount.is_zero() {
+                continue;
+            }
             if basis == Basis::Cash && e.data.credit_note && e.is_bill() {
                 // Its cost is taken back as the supplier pays it. A bill it is applied to has that much less to pay, so what
                 // the bill took goes with the bill's own payments (`ledger::cash_steps`); before the rule, on that day.
@@ -2705,8 +2746,7 @@ fn clearings(
         let e = &bills[&id];
         let Some(day) = booked(e) else { continue };
         let Some(part) = e.data.parts().into_iter().nth(part) else { continue };
-        let held = line.received + line.awaited;
-        if held.is_zero() {
+        if line.billed.is_zero() && line.advances.is_empty() {
             continue;
         }
         let code = ledger::role_code_for(custom, acct::GOODS_IN_TRANSIT)?;
@@ -2724,7 +2764,14 @@ fn clearings(
                 },
             ));
         };
-        post(day, held, "Goods in transit");
+        if !line.billed.is_zero() {
+            post(day, line.billed, "Goods in transit");
+        }
+        for (on, added) in line.advances {
+            if !added.is_zero() {
+                post(on, added, "Goods paid ahead in transit");
+            }
+        }
         if let Some(closed) = line.closed.filter(|_| !line.awaited.is_zero()) {
             post(day.max(closed), -line.awaited, "Short delivery");
         }
@@ -2787,9 +2834,17 @@ pub(crate) async fn bill_effects(
 
 /// Where a purchase's effects differ (`before`, `after`): the first day a receipt's price does, and the days of entries.
 fn effect_days(before: &[BillEffect], after: &[BillEffect]) -> (Option<Date>, Vec<Date>) {
-    let gone = before.iter().filter(|e| !after.contains(e));
-    let new = after.iter().filter(|e| !before.contains(e));
-    let (prices, entries): (Vec<_>, Vec<_>) = gone.chain(new).partition(|e| e.0.is_none());
+    // Two lines of the same bill can post identical amounts on the same day. Match each only once.
+    let mut new: Vec<_> = after.iter().collect();
+    let mut gone = Vec::new();
+    for entry in before {
+        if let Some(i) = new.iter().position(|e| *e == entry) {
+            new.swap_remove(i);
+        } else {
+            gone.push(entry);
+        }
+    }
+    let (prices, entries): (Vec<_>, Vec<_>) = gone.into_iter().chain(new).partition(|e| e.0.is_none());
     (prices.iter().map(|e| e.1).min(), entries.iter().map(|e| e.1).collect())
 }
 
@@ -2898,22 +2953,6 @@ pub async fn postings(st: &AppState, ctx: &CompanyCtx) -> AppResult<Vec<(Option<
                             reference: a.reference.clone(),
                             memo: format!("Exchange difference on goods received: {}", i.data.name),
                             lines: vec![loss, ledger::signed(acct::PAYABLES, -exchange)],
-                        };
-                        out.push((None, posting));
-                    }
-                    // The bill's account has them with the payment (`ledger::on_cost`), on either basis.
-                    for (date, added, _) in share.ahead(bill, a.date).into_iter().filter(|x| !x.1.is_zero()) {
-                        let Some(part) = bill.data.parts().into_iter().nth(share.part) else { continue };
-                        // The account `clearings` takes the receipt's cost from.
-                        let account = if share.legacy_cash { bill.data.cost_account() } else { part.cost_account() };
-                        let cost = ledger::signed(&account, -added).with_dims(&part.dims);
-                        let posting = Posting {
-                            date,
-                            source: "stock",
-                            source_id: Some(a.source_id),
-                            reference: a.reference.clone(),
-                            memo: format!("Goods paid ahead: {}", i.data.name),
-                            lines: vec![ledger::signed(acct::PAYABLES, added), cost],
                         };
                         out.push((None, posting));
                     }
@@ -4002,6 +4041,15 @@ async fn update(
     let before = load_item(&st, &ctx, id).await?;
     ensure_stock_kept(&st, &ctx, &before, &data).await?;
     crate::excise::ensure_item_unchanged(&st, &ctx, &before, &data).await?;
+    // A bill can put the item in transit before its first movement. Count it as tracked to find
+    // the same bills whichever way the switch goes.
+    let bills = if before.data.track_stock != data.track_stock {
+        let stock = crate::purchasing::stock_for(&mut *tx, &ctx, &BTreeSet::from([id])).await?;
+        stock.pending.into_iter().map(|(link, _)| link.expense_id).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let effects = crate::purchasing::effects(&mut tx, &ctx, &bills).await?;
     crate::revisions::track(&mut tx, &ctx, "items", id, &data).await?;
     sqlx::query(
         "UPDATE items SET data = $3, updated_at = greatest(now(), updated_at + interval '1 microsecond') \
@@ -4017,6 +4065,10 @@ async fn update(
         Some(_) => AppError::conflict("item_changed", "This item was changed meanwhile; reload it"),
         None => AppError::not_found(),
     })?;
+    if !bills.is_empty() {
+        let after = crate::purchasing::effects(&mut tx, &ctx, &bills).await?;
+        ensure_effects_open(&st, &ctx, &effects, &after).await?;
+    }
     ctx.audit_tx(&mut tx, "item.updated", json!({ "item_id": id })).await?;
     tx.commit().await?;
     crate::rules::emit(&st, ctx.id, "item", id, "updated", &changed, &[]).await;
@@ -5397,6 +5449,7 @@ mod tests {
             date: Date::from_calendar_date(2026, time::Month::March, 3).unwrap(),
             amount: d("-200"),
             part: 0,
+            advances: Vec::new(),
             legacy: false,
             landed_number: Some("LC-1".into()),
             memo: String::new(),
@@ -5457,6 +5510,7 @@ mod tests {
                 date: day(received),
                 amount: d("1000"),
                 part: 0,
+                advances: Vec::new(),
                 legacy: false,
                 landed_number: None,
                 memo: String::new(),
@@ -5529,6 +5583,74 @@ mod tests {
         assert_eq!(run(2, Some(day(4))), [booked, received, (day(4), d("-33.33"))]);
     }
 
+    #[test]
+    fn advances_follow_the_units_still_in_transit() {
+        let bill = purchase("2026-12-01", "10000", |e| {
+            (e.currency, e.exchange_rate) = ("EUR".into(), Some(d("4.1")));
+            e.payments = Some(vec![expenses::BillPayment {
+                id: Uuid::now_v7(),
+                date: "2026-12-10".into(),
+                amount: d("4000"),
+                method: "advance".into(),
+                rate: Some(d("3.9")),
+                paid_on: Some("2026-11-01".into()),
+                ..Default::default()
+            }]);
+        });
+        let id = bill.id;
+        let bills = HashMap::from([(id, bill)]);
+        let day = |n| Date::from_calendar_date(2026, time::Month::December, n).unwrap();
+        let share = |through: i64, units: i64| ReceiptBill {
+            expense_id: id,
+            quantity: units.into(),
+            amount: Decimal::ZERO,
+            part: 0,
+            billed: Some((through.into(), d("3"))),
+            rate: None,
+            foreign: None,
+            legacy_cash: false,
+        };
+        let books = |deliveries: &[u8], closed, through| {
+            let bill = &bills[&id];
+            let mut orders = OrderStock::default();
+            let mut costs = Vec::new();
+            for (i, &on) in deliveries.iter().enumerate() {
+                let receipt = Uuid::now_v7();
+                orders.receipts.insert(receipt);
+                costs.extend(share(i as i64 + 1, 1).linked(bill, receipt, day(on), String::new()));
+            }
+            orders.pending.push((share(3, 3 - deliveries.len() as i64), closed));
+            let mut entries = ledger::expense_postings(bill, Basis::Accrual);
+            for (basis, p) in clearings(costs, &bills, None, orders, &[]).unwrap() {
+                assert!(p.is_balanced());
+                if basis == Some(Basis::Accrual) {
+                    entries.push(p);
+                } else {
+                    assert!(p.lines.iter().all(|l| l.account != "1250"));
+                }
+            }
+            ["1250", "5000", "7300"].map(|account| {
+                entries
+                    .iter()
+                    .filter(|p| p.date <= day(through))
+                    .flat_map(|p| &p.lines)
+                    .filter(|l| l.account == account)
+                    .map(|l| l.debit - l.credit)
+                    .sum::<Decimal>()
+            })
+        };
+        let held = |aed| [d(aed), Decimal::ZERO, Decimal::ZERO];
+        assert_eq!(books(&[], None, 9), held("41000"));
+        assert_eq!(books(&[], None, 10), held("40200"));
+        assert_eq!(books(&[15, 16, 17], None, 10), held("40200"));
+        assert_eq!(books(&[15, 16, 17], None, 17), held("0"));
+        assert_eq!(books(&[5], None, 10), held("26800"));
+        assert_eq!(books(&[5, 15], None, 10), held("26800"));
+        assert_eq!(books(&[5, 15], None, 15), held("13400"));
+        assert_eq!(books(&[5, 15], Some(day(20)), 20), ["0", "13400", "0"].map(d));
+        assert_eq!(books(&[5], Some(day(8)), 10), ["0", "26800", "0"].map(d));
+    }
+
     /// A credit note of 200 applied on 5 March to a bill of 1,000 is no cost on the cash basis while the bill is not paid: its
     /// own account gets the 200 back with the bill's payments, 400 of the 800 left and then the rest. On days closed before
     /// the rule it did so when applied.
@@ -5560,6 +5682,7 @@ mod tests {
                 date: Date::from_calendar_date(2026, time::Month::March, 3).unwrap(),
                 amount: d("-200"),
                 part: 0,
+                advances: Vec::new(),
                 legacy: false,
                 landed_number: Some("LC-1".into()),
                 memo: String::new(),

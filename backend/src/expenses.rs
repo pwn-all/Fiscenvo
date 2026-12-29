@@ -2063,23 +2063,31 @@ impl StoredExpense {
             "retention" if six && p.amount < Decimal::ZERO => v::parse_date(&p.date).map(unpaid_reduced_on),
             _ => p.money_day(),
         };
-        // Only a live instalment extends the bill's terms. A return cancels the holding before it, leaving
-        // earlier collections and any fresh presentation on their own dates (cheques::live).
-        let mut returned = std::collections::HashSet::new();
+        let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
+        // The part a cheque pays has the date on it, if it was handed over before the bill's own six months ended, and until
+        // it comes back. Walk back to pair each holding with its own return, leaving earlier collections and fresh
+        // presentations separate (cheques::live).
+        let mut returned = std::collections::HashMap::new();
         let instalments: Vec<_> = d
             .paid()
             .iter()
             .rev()
             .filter_map(|p| {
                 let id = p.cheque?;
+                let day = v::parse_date(&p.date)?;
                 if p.amount < Decimal::ZERO {
-                    returned.insert(id);
+                    returned.insert(id, day);
                     return None;
                 }
-                if returned.contains(&id) && p.cleared.is_none() {
+                if day >= reduced_on? {
                     return None;
                 }
-                let until = unpaid_reduced_on(v::parse_date(p.cheque_date.as_deref()?)?);
+                let mut until = unpaid_reduced_on(v::parse_date(p.cheque_date.as_deref()?)?);
+                if p.cleared.is_none()
+                    && let Some(back) = returned.get(&id)
+                {
+                    until = until.min(*back);
+                }
                 Some((until, p.money_day(), p.amount))
             })
             .collect();
@@ -2095,7 +2103,6 @@ impl StoredExpense {
                 .sum();
             (payable - paid - waiting).max(Decimal::ZERO)
         };
-        let reduced_on = d.due_date.as_deref().and_then(v::parse_date).map(unpaid_reduced_on);
         let reduced_on = reduced_on.filter(|r| current || self.imported.is_none_or(|cut| *r > cut));
         // Of what a bill brought over still asked, the part whose input tax the previous app had taken back.
         let taken = match (self.imported, d.vat_taken_back) {
@@ -2268,7 +2275,11 @@ pub async fn load_ids(st: &AppState, ctx: &CompanyCtx, ids: &[Uuid]) -> AppResul
 }
 
 /// An advance applied before its day was kept with the application (`BillPayment::paid_on`) says it itself.
-async fn date_advances(db: impl sqlx::PgExecutor<'_>, ctx: &CompanyCtx, bills: &mut [StoredExpense]) -> AppResult<()> {
+pub(crate) async fn date_advances(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    bills: &mut [StoredExpense],
+) -> AppResult<()> {
     let undated = bills.iter().flat_map(|e| e.data.paid()).filter(|p| p.method == "advance" && p.paid_on.is_none());
     let ids: Vec<Uuid> = undated.filter_map(|p| p.applied_with).collect();
     if !ids.is_empty() {
@@ -6111,7 +6122,64 @@ mod tests {
             method: "cheque".into(),
             ..Default::default()
         });
-        assert_eq!(changes(&bill), reduced);
+        assert_eq!(changes(&bill), [("2026-10-01".into(), "unpaid", d("-150"))]);
+    }
+
+    fn rent_cheque(net: &str, handed: &str, dated: &str) -> StoredExpense {
+        let due = "2026-01-01";
+        let mut bill = unpaid_bill(net, due, &[]);
+        bill.data.date = due.into();
+        bill.data.payments = Some(vec![BillPayment {
+            id: Uuid::now_v7(),
+            date: handed.into(),
+            amount: bill.payable_amount(),
+            method: "cheque".into(),
+            cheque: Some(Uuid::now_v7()),
+            cheque_date: Some(dated.into()),
+            ..Default::default()
+        }]);
+        bill
+    }
+
+    #[test]
+    fn correcting_a_cheque_date_changes_the_instalments_deadline() {
+        let mut bill = rent_cheque("3000", "2026-01-01", "2026-01-01");
+        assert_eq!(changes(&bill), [("2026-07-02".into(), "unpaid", d("-150"))]);
+        let original = bill.clone();
+        bill.data.payments.as_mut().unwrap()[0].cheque_date = Some("2026-10-01".into());
+        assert!(changed_vat_dates(&original, &bill).contains(&day("2026-07-02")));
+        assert_eq!(changes(&bill), [("2027-04-02".into(), "unpaid", d("-150"))]);
+        bill.data.payments.as_mut().unwrap()[0].cleared =
+            Some(crate::invoices::Deposit { date: "2026-10-01".into(), ..Default::default() });
+        assert!(changes(&bill).is_empty());
+    }
+
+    #[test]
+    fn a_cheque_extends_the_terms_only_until_it_comes_back() {
+        for (back, reduced) in
+            [("2026-05-01", "2026-07-02"), ("2026-11-03", "2026-11-03"), ("2027-05-10", "2027-05-02")]
+        {
+            let mut bill = rent_cheque("12000", "2026-01-01", "2026-11-01");
+            let payments = bill.data.payments.as_mut().unwrap();
+            payments.push(BillPayment {
+                cheque: payments[0].cheque,
+                date: back.into(),
+                amount: d("-12600"),
+                method: "cheque".into(),
+                ..Default::default()
+            });
+            assert_eq!(changes(&bill), [(reduced.into(), "unpaid", d("-600"))]);
+        }
+    }
+
+    #[test]
+    fn a_cheque_given_after_six_months_recovers_tax_only_on_clearance() {
+        let mut bill = rent_cheque("3000", "2026-11-01", "2026-11-01");
+        let reduction = ("2026-07-02".into(), "unpaid", d("-150"));
+        assert_eq!(changes(&bill), [reduction.clone()]);
+        bill.data.payments.as_mut().unwrap()[0].cleared =
+            Some(crate::invoices::Deposit { date: "2026-11-05".into(), ..Default::default() });
+        assert_eq!(changes(&bill), [reduction, ("2026-11-05".into(), "paid", d("150"))]);
     }
 
     /// B040 (Executive Regulation Art. 54(2); VATP017; Decree-Law Art. 64(2)-(3)): input tax on what a bill still owes

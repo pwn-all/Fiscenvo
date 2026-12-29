@@ -2219,17 +2219,25 @@ impl OrderStock {
 }
 
 pub(crate) async fn order_stock(st: &AppState, ctx: &CompanyCtx, items: &[items::Item]) -> AppResult<OrderStock> {
+    let tracked = items.iter().filter(|i| i.data.track_stock).map(|i| i.id).collect();
+    stock_for(&st.db, ctx, &tracked).await
+}
+
+pub(crate) async fn stock_for(
+    db: impl sqlx::PgExecutor<'_>,
+    ctx: &CompanyCtx,
+    tracked: &BTreeSet<Uuid>,
+) -> AppResult<OrderStock> {
     let rows = sqlx::query(
         "SELECT id, number, status, expense_id, data, created_at, updated_at FROM purchase_orders
          WHERE company_id=$1 AND expense_id IS NOT NULL AND status IN ('partially_billed','billed')",
     )
     .bind(ctx.id)
-    .fetch_all(&st.db)
+    .fetch_all(db)
     .await?;
-    let tracked = items.iter().filter(|i| i.data.track_stock).map(|i| i.id).collect();
     let mut stock = OrderStock::default();
     for row in &rows {
-        stock.add(&decode(ctx, row)?, &tracked)?;
+        stock.add(&decode(ctx, row)?, tracked)?;
     }
     Ok(stock)
 }
@@ -2339,10 +2347,15 @@ async fn link_stock(
 }
 
 /// What the order's bills in the books do to its receipts (`items::bill_effects`).
-async fn effects(db: &mut sqlx::PgConnection, ctx: &CompanyCtx, po: &Po) -> AppResult<Vec<items::BillEffect>> {
-    let ids: Vec<Uuid> = po.doc.live_bills().map(|b| b.expense_id).collect();
+pub(crate) async fn effects(
+    db: &mut sqlx::PgConnection,
+    ctx: &CompanyCtx,
+    ids: &[Uuid],
+) -> AppResult<Vec<items::BillEffect>> {
+    let mut bills = expenses::load_ids_in(&mut *db, ctx, ids).await?;
+    expenses::date_advances(&mut *db, ctx, &mut bills).await?;
     let mut out = Vec::new();
-    for bill in expenses::load_ids_in(&mut *db, ctx, &ids).await? {
+    for bill in bills {
         out.extend(items::bill_effects(&mut *db, ctx, &bill).await?);
     }
     Ok(out)
@@ -2376,20 +2389,27 @@ pub(crate) async fn take_off(st: &AppState, db: &mut sqlx::PgConnection, ctx: &C
     }
     let Some(bill) = po.doc.bills.iter_mut().find(|b| b.expense_id == id && !b.out) else { return Ok(()) };
     bill.out = true;
+    // The remaining bills still have their original quantities and receipt links in the transaction.
+    let ids: Vec<_> = po.doc.live_bills().map(|b| b.expense_id).collect();
+    let before = effects(&mut *db, ctx, &ids).await?;
     for r in po.doc.receipts.iter_mut().filter(|r| r.expense_id == Some(id)) {
         r.expense_id = None;
     }
     po.recount();
     save_in(&mut *db, ctx, &mut po).await?;
-    let before = effects(&mut *db, ctx, &po).await?;
     // Past the last receipt nothing is linked anew, only the links of the bill that left go.
     link_stock(&mut *db, ctx, &po, po.doc.receipts.len(), None).await?;
     let mut again = sqlx::Connection::begin(&mut *db).await?;
     link_stock(&mut again, ctx, &po, 0, None).await?;
-    let after = effects(&mut again, ctx, &po).await?;
+    let after = effects(&mut again, ctx, &ids).await?;
     match items::ensure_effects_open(st, ctx, &before, &after).await {
         Ok(()) => again.commit().await?,
-        Err(AppError::Api { code: "period_locked", .. }) => again.rollback().await?,
+        Err(AppError::Api { code: "period_locked", .. }) => {
+            again.rollback().await?;
+            // Even leaving the goods owed can change what another bill holds in transit.
+            let unlinked = effects(&mut *db, ctx, &ids).await?;
+            items::ensure_effects_open(st, ctx, &before, &unlinked).await?;
+        }
         Err(e) => return Err(e),
     }
     ctx.audit_tx(db, "purchase_order.bill_removed", json!({ "purchase_order_id": po.id, "expense_id": id })).await
@@ -2530,11 +2550,12 @@ async fn close(
         return Err(not_allowed(&po.status));
     }
     let mut tx = ctx.begin(&st.db).await?;
-    let before = effects(&mut tx, &ctx, &po).await?;
+    let ids: Vec<_> = po.doc.live_bills().map(|b| b.expense_id).collect();
+    let before = effects(&mut tx, &ctx, &ids).await?;
     po.status = "billed".into();
     po.doc.closed_at = Some(now());
     save_in(&mut tx, &ctx, &mut po).await?;
-    let after = effects(&mut tx, &ctx, &po).await?;
+    let after = effects(&mut tx, &ctx, &ids).await?;
     items::ensure_effects_open(&st, &ctx, &before, &after).await?;
     ctx.audit_tx(&mut tx, "purchase_order.closed", json!({ "purchase_order_id": id })).await?;
     tx.commit().await?;

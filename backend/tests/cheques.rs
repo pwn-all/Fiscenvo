@@ -1370,6 +1370,83 @@ async fn quarterly_rent_cheques_keep_the_input_tax() {
     assert_eq!((t.get("1300"), t.get("1310")), (dec("600"), dec("0")));
 }
 
+async fn rent_bill(
+    u: &mut User,
+    base: &str,
+    account: &str,
+    net: &str,
+    vat: &str,
+    handed: &str,
+    dated: &str,
+) -> (String, Value) {
+    u.put(
+        &format!("{base}/tax-settings"),
+        json!({ "vat_period_months": 3, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 }),
+    )
+    .await;
+    let bill = json!({ "date": "2026-01-01", "supplier_name": "Delta Properties", "document_number": "R-1",
+                       "description": "Rent", "category": "rent", "currency": "AED", "net_amount": net,
+                       "vat_amount": vat, "treatment": "standard", "due_date": "2026-01-01" });
+    let bill = id(&u.post(&format!("{base}/expenses"), bill).await);
+    let cheque = json!({ "direction": "out", "number": "000801", "party": "Delta Properties",
+                         "date": handed, "cheque_date": dated, "amount": dec(net) + dec(vat), "account_id": account,
+                         "links": [{ "kind": "expense", "id": bill }] });
+    (format!("{base}/expenses/{bill}"), cheque)
+}
+
+fn input_changes(bill: &Value) -> Vec<(&str, Decimal)> {
+    bill["input_vat_changes"].as_array().unwrap().iter().map(|c| (c["date"].as_str().unwrap(), d(&c["box9"]))).collect()
+}
+
+#[tokio::test]
+async fn correcting_an_issued_cheque_moves_its_payment_terms() {
+    let Some((mut co, account, _, _)) = start("Oasis Rent Terms LLC").await else { return };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (bill, cheque) = rent_bill(u, base, &account, "3000", "150", "2026-01-01", "2026-01-01").await;
+    let cheque = id(&u.post(&format!("{base}/cheques"), cheque).await);
+    let path = format!("{base}/cheques/{cheque}");
+    assert_eq!(input_changes(&u.get(&bill).await), [("2026-07-02", dec("-150"))]);
+    u.put(&path, json!({ "cheque_date": "2026-10-01" })).await;
+    assert_eq!(u.get(&bill).await["payments"][0]["cheque_date"], "2026-10-01");
+    file_vat(u, base, "2026-07-01", "FTA-Q3", "2026-10-20").await;
+    let err = u.fails(StatusCode::CONFLICT, "PUT", &path, Some(json!({ "cheque_date": "2026-01-01" }))).await;
+    assert_eq!(err["error"], "period_locked");
+    u.post(&format!("{path}/clear"), json!({ "date": "2026-10-01" })).await;
+    let paid = u.get(&bill).await;
+    assert_eq!(paid["payments"][0]["cheque_date"], "2026-10-01");
+    assert!(input_changes(&paid).is_empty());
+}
+
+#[tokio::test]
+async fn a_bounce_takes_back_input_tax_on_the_return_day() {
+    let Some((mut co, account, _, _)) = start("Oasis Rent Return LLC").await else { return };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (bill, cheque) = rent_bill(u, base, &account, "12000", "600", "2026-01-01", "2026-11-01").await;
+    let cheque = id(&u.post(&format!("{base}/cheques"), cheque).await);
+    file_vat(u, base, "2026-07-01", "FTA-Q3", "2026-10-20").await;
+    u.post(&format!("{base}/cheques/{cheque}/bounce"), json!({ "date": "2026-11-03" })).await;
+    let open = u.get(&bill).await;
+    assert_eq!(d(&open["open_balance"]), dec("12600"));
+    assert_eq!(input_changes(&open), [("2026-11-03", dec("-600"))]);
+    assert_eq!(tb(u, base, "2026-09-30").await.get("1310"), Decimal::ZERO);
+    assert_eq!(tb(u, base, "2026-11-03").await.get("1310"), dec("600"));
+}
+
+#[tokio::test]
+async fn a_late_cheque_keeps_the_filed_reduction_until_the_bank_pays() {
+    let Some((mut co, account, _, _)) = start("Oasis Late Rent LLC").await else { return };
+    let (u, base) = (&mut co.owner, &co.base);
+    let (bill, cheque) = rent_bill(u, base, &account, "3000", "150", "2026-11-01", "2026-11-01").await;
+    file_vat(u, base, "2026-07-01", "FTA-Q3", "2026-10-20").await;
+    let cheque = id(&u.post(&format!("{base}/cheques"), cheque).await);
+    let reduction = ("2026-07-02", dec("-150"));
+    assert_eq!(input_changes(&u.get(&bill).await), [reduction]);
+    u.post(&format!("{base}/cheques/{cheque}/clear"), json!({ "date": "2026-11-05" })).await;
+    assert_eq!(input_changes(&u.get(&bill).await), [reduction, ("2026-11-05", dec("150"))]);
+    assert_eq!(tb(u, base, "2026-09-30").await.get("1310"), dec("150"));
+    assert_eq!(tb(u, base, "2026-11-05").await.get("1310"), Decimal::ZERO);
+}
+
 /// Issued cheques by schedule pay one bill in instalments, never more than it owes; a cheque the bank paid only in
 /// part gives the rest back to the bill and clears for what was paid.
 #[tokio::test]

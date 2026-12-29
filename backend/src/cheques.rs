@@ -363,6 +363,8 @@ enum Op<'a> {
     /// Records a payment of `amount` (negative: a return of what it holds there) on `date`, into the role account
     /// `code`.
     Pay { amount: Decimal, date: Date, reference: &'a str, code: &'a str },
+    /// Corrects the agreed payment date on the bills the cheque holds.
+    Redate,
     /// Removes only the latest unconfirmed collection when it was recorded in error.
     Withdraw,
     /// Marks what it holds there as cleared into a bank account (`None` undoes the clearing of that line).
@@ -433,6 +435,7 @@ async fn on_document(
                     return Err(AppError::field("date", "before_write_off"));
                 }
             }
+            Op::Redate => return Ok(()),
             Op::Withdraw => {
                 s.doc.payments.retain(|p| !ids.contains(&p.id));
                 for id in &ids {
@@ -497,6 +500,11 @@ async fn on_document(
                     reverse_settlement: amount < Decimal::ZERO,
                     ..Default::default()
                 });
+            }
+            Op::Redate => {
+                for p in list.iter_mut().filter(|p| ids.contains(&p.id)) {
+                    p.cheque_date = Some(c.cheque_date.to_string());
+                }
             }
             Op::Withdraw => list.retain(|p| !ids.contains(&p.id)),
             Op::Clear(to, line) => {
@@ -1292,8 +1300,8 @@ struct EditIn {
     updated_at: Option<String>,
 }
 
-/// Corrects what was typed while the cheque waits (its number, bank, party, note, date); nothing posts on these. A
-/// leaf printed from a cheque book keeps its number; a deposited cheque cannot move after the day it was deposited.
+/// A date correction on an issued cheque can move the input tax on its bills. A printed leaf
+/// keeps its number and a deposited cheque cannot be dated after its deposit.
 async fn edit(
     State(st): State<AppState>,
     ctx: CompanyCtx,
@@ -1328,6 +1336,7 @@ async fn edit(
         c.data.memo = clean(&req.memo);
         e.opt_text("memo", &c.data.memo, 500);
     }
+    let original = c.cheque_date;
     if let Some(d) = req.cheque_date.as_deref() {
         match v::parse_date(d) {
             None => e.add("cheque_date", "invalid_date"),
@@ -1338,6 +1347,13 @@ async fn edit(
         }
     }
     e.finish()?;
+    if !c.incoming() && original != c.cheque_date {
+        lock_documents(&mut tx, &ctx, &c).await?;
+        let mut touched = Touched::default();
+        for l in &c.data.links {
+            on_document(&st, &mut tx, &ctx, &c, l, &Op::Redate, &mut touched).await?;
+        }
+    }
     c.data.history.push(event(&ctx, "edited", invoices::today(), None, None));
     update(&mut tx, &ctx, &mut c).await?;
     ctx.audit_tx(&mut tx, "cheque.edited", json!({ "cheque_id": c.id })).await?;

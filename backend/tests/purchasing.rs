@@ -2231,6 +2231,82 @@ async fn billed_goods_stay_in_transit_until_delivery_or_close() {
     assert_eq!(profit(&mut b, "2026-10-01", &closed.to_string()).await, Decimal::from(-400));
 }
 
+async fn transit_books(b: &mut Browser, base: &str, day: &str) -> [Decimal; 4] {
+    let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of={day}"), None).await;
+    assert_eq!(tb["total_debit"], tb["total_credit"], "{tb}");
+    ["1200", "1250", "5000", "7300"].map(|code| tb_amount(&tb, code))
+}
+
+#[tokio::test]
+async fn tracking_a_billed_item_respects_closed_books_before_delivery() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    let (mut b, base, _) = company(&app, &inbox, "trackbilled").await;
+    let item = |track: bool| json!({ "name": "Toner", "item_type": "G", "unit_code": "H87", "price": "30", "track_stock": track });
+    let mut edits = Vec::new();
+    for (number, tracked) in [("S-1", true), ("S-2", false)] {
+        let (po, id) = ordered(&mut b, &base, "2026-09-01").await;
+        let path = format!("{base}/items/{}", id.as_str().unwrap());
+        if !tracked {
+            b.ok("PUT", &path, Some(item(false))).await;
+        }
+        let bill = json!({ "date": "2026-09-28", "document_number": number });
+        b.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+        b.ok("PUT", &path, Some(item(!tracked))).await;
+        assert_eq!(transit_books(&mut b, &base, "2026-09-30").await[1], Decimal::from(if tracked { 0 } else { 2000 }));
+        b.ok("PUT", &path, Some(item(tracked))).await;
+        edits.push((path, tracked));
+    }
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-09-30" }))).await;
+    for (path, tracked) in edits {
+        let (status, err) = b.call("PUT", &path, Some(item(!tracked))).await;
+        assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+        assert_eq!(b.ok("GET", &path, None).await["track_stock"], tracked);
+        assert_eq!(transit_books(&mut b, &base, "2026-09-30").await[1], Decimal::from(1000));
+    }
+}
+
+#[tokio::test]
+async fn removing_one_bill_keeps_the_other_bills_closed_transit_entry() {
+    let Some((app, inbox, _db)) = start().await else { return };
+    for (tag, receipt, locked) in [("relink", "2026-10-05", false), ("keepboth", "2026-09-20", true)] {
+        let (mut b, base, _) = company(&app, &inbox, tag).await;
+        let (po, _) = ordered(&mut b, &base, "2026-09-01").await;
+        let half = |day: &str| json!({ "date": day, "lines": [{ "line": 0, "quantity": "50" }] });
+        let mut bills = Vec::new();
+        for (number, date) in [("A", "2026-10-01"), ("B", "2026-09-28")] {
+            let mut bill = half(date);
+            bill["document_number"] = json!(number);
+            let result = b.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+            bills.push(format!("{base}/expenses/{}", result["expense"]["id"].as_str().unwrap()));
+        }
+        let close = async |b: &mut Browser| {
+            b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": "2026-09-30" }))).await;
+        };
+        if !locked {
+            close(&mut b).await;
+        }
+        b.ok("POST", &format!("{po}/receive"), Some(half(receipt))).await;
+        if locked {
+            close(&mut b).await;
+        }
+        let september = transit_books(&mut b, &base, "2026-09-30").await;
+        assert_eq!(september[1], Decimal::from(500));
+        if locked {
+            let order = b.ok("GET", &po, None).await;
+            let (status, err) = b.call("DELETE", &bills[0], None).await;
+            assert_eq!((status, err["error"].as_str()), (StatusCode::CONFLICT, Some("period_locked")), "{err}");
+            assert_eq!(b.ok("GET", &po, None).await, order);
+            b.ok("GET", &bills[0], None).await;
+            b.ok("POST", &format!("{po}/receive"), Some(half("2026-10-07"))).await;
+        } else {
+            b.ok("DELETE", &bills[0], None).await;
+        }
+        assert_eq!(transit_books(&mut b, &base, "2026-09-30").await, september);
+        let stock = if locked { "1000" } else { "500" };
+        assert_eq!(transit_books(&mut b, &base, "2026-10-31").await, aed([stock, "0", "0", "0"]));
+    }
+}
+
 /// 1200 Inventory, 5000 Cost of sales, 1300 Input VAT and 2000 Payables at the end of November 2026.
 async fn stock_accounts(b: &mut Browser, base: &str) -> [Decimal; 4] {
     let tb = b.ok("GET", &format!("{base}/ledger/reports/trial-balance?as_of=2026-11-30"), None).await;
@@ -2497,6 +2573,55 @@ async fn goods_received_keep_the_rate_of_their_day() {
     assert!(aged["reconciliation"]["unbilled"].as_array().unwrap().is_empty(), "{aged}");
 }
 
+async fn valves_paid_ahead(ceo: &mut Browser, base: &str) -> (String, Value, Value) {
+    let item = json!({ "name": "Valve", "item_type": "G", "unit_code": "H87", "price": "900", "track_stock": true });
+    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
+    let order = json!({ "supplier": { "name": "Berlin Ventile GmbH", "country": "DE" }, "issue_date": "2026-08-01",
+        "currency": "EUR", "exchange_rate": "4", "lines": [{ "item_id": item["id"], "description": "Valve", "quantity": "100",
+        "unit_code": "H87", "unit_price": "100", "tax_category": "S" }] });
+    let expenses = format!("{base}/expenses");
+    let advance = json!({ "date": "2026-08-01", "supplier_name": "Berlin Ventile GmbH", "supplier_country": "DE",
+        "description": "Deposit 40%", "category": "supplier_advance", "treatment": "out_of_scope", "currency": "EUR",
+        "exchange_rate": "3.9", "net_amount": "4000", "vat_amount": "0", "payment_method": "bank_transfer" });
+    let advance = ceo.ok("POST", &expenses, Some(advance)).await;
+    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
+    let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
+    ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
+    (url, item, advance)
+}
+
+#[tokio::test]
+async fn an_advance_applied_in_transit_changes_the_asset() {
+    let Some((app, inbox, db)) = start().await else { return };
+    let (mut b, base, _) = company(&app, &inbox, "advanceintransit").await;
+    let today = fiscenvo::invoices::today();
+    let arrival = today.next_day().unwrap();
+    for day in [time::macros::date!(2026 - 12 - 01), arrival] {
+        sqlx::query(
+            "INSERT INTO fx_rates (provider, date, base, currency, rate) VALUES ('cbuae', $1, 'EUR', 'AED', 4.10) \
+             ON CONFLICT (provider, date, base, currency) DO UPDATE SET rate = excluded.rate",
+        )
+        .bind(day)
+        .execute(&db)
+        .await
+        .unwrap();
+    }
+    let (po, _, advance) = valves_paid_ahead(&mut b, &base).await;
+    let bill = json!({ "date": "2026-12-01", "document_number": "DE-2" });
+    let bill = b.ok("POST", &format!("{po}/bill"), Some(bill)).await;
+    let apply = format!("{base}/expenses/{}/apply-credit", bill["expense"]["id"].as_str().unwrap());
+    let day = today.to_string();
+    assert_eq!(transit_books(&mut b, &base, &day).await, aed(["0", "41000", "0", "0"]));
+    b.ok("POST", &apply, Some(json!({ "credit_note_id": advance["id"] }))).await;
+    let held = aed(["0", "40200", "0", "0"]);
+    assert_eq!(transit_books(&mut b, &base, &day).await, held);
+    b.ok("PUT", &format!("{base}/ledger/settings"), Some(json!({ "books_closed_until": day }))).await;
+    let receipt = json!({ "date": arrival.to_string(), "receive_all": true });
+    b.ok("POST", &format!("{po}/receive"), Some(receipt)).await;
+    assert_eq!(transit_books(&mut b, &base, &day).await, held);
+    assert_eq!(transit_books(&mut b, &base, &arrival.to_string()).await, aed(["40200", "0", "0", "0"]));
+}
+
 /// EUR 10,000 of valves, 4,000 of it paid ahead at 3.90, received and billed at 4.104286: the part paid ahead costs what was
 /// paid for it (IFRIC 22.8), 15,600.00 + 24,625.72 = 40,225.72, and nothing is on 7300. Half sold, half of it is the cost of
 /// sales. The advance keeps its day while it is applied; taken off the bill, the goods are at the bill's price again.
@@ -2511,19 +2636,8 @@ async fn goods_paid_ahead_cost_what_was_paid() {
     .execute(&db)
     .await
     .unwrap();
-    let item = json!({ "name": "Valve", "item_type": "G", "unit_code": "H87", "price": "900", "track_stock": true });
-    let item = ceo.ok("POST", &format!("{base}/items"), Some(item)).await;
-    let order = json!({ "supplier": { "name": "Berlin Ventile GmbH", "country": "DE" }, "issue_date": "2026-08-01",
-        "currency": "EUR", "exchange_rate": "4", "lines": [{ "item_id": item["id"], "description": "Valve", "quantity": "100",
-        "unit_code": "H87", "unit_price": "100", "tax_category": "S" }] });
+    let (url, item, advance) = valves_paid_ahead(&mut ceo, &base).await;
     let expenses = format!("{base}/expenses");
-    let advance = json!({ "date": "2026-08-01", "supplier_name": "Berlin Ventile GmbH", "supplier_country": "DE",
-        "description": "Deposit 40%", "category": "supplier_advance", "treatment": "out_of_scope", "currency": "EUR",
-        "exchange_rate": "3.9", "net_amount": "4000", "vat_amount": "0", "payment_method": "bank_transfer" });
-    let advance = ceo.ok("POST", &expenses, Some(advance)).await;
-    let po = ceo.ok("POST", &format!("{base}/purchase-orders"), Some(order)).await;
-    let url = format!("{base}/purchase-orders/{}", po["id"].as_str().unwrap());
-    ceo.ok("POST", &format!("{url}/mark-sent"), None).await;
     ceo.ok("POST", &format!("{url}/receive"), Some(json!({ "date": "2026-09-01", "receive_all": true }))).await;
     let bill = json!({ "date": "2026-09-01", "document_number": "DE-1" });
     let bill = ceo.ok("POST", &format!("{url}/bill"), Some(bill)).await["expense"].clone();
