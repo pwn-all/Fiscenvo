@@ -730,6 +730,8 @@ test('a till without the network sells ten at the price of ten, keeps the sale o
 	await till.locator('dialog[open] button').filter({ hasText: 'Send now' }).click(quick).catch(() => {});
 	await dismiss(till);
 	await synced();
+	await settle(till);
+	assert.equal(await till.locator('dialog[open]').count(), 0, 'the log closed while it sends stays closed');
 	const { report, documents } = await session();
 	assert.deepEqual([documents[0].total, report.offline, report.conflicts], ['84.00', 1, 0]);
 	await closeWith({ '#close-counted': '284' });

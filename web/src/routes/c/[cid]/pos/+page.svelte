@@ -142,10 +142,8 @@
 		const timer = setInterval(retry, 30_000);
 		return () => (removeEventListener('online', retry), clearInterval(timer));
 	});
-	async function showLog() {
-		log = till ? await till.history() : [];
-		logOpen = true;
-	}
+	const readLog = async () => void (log = till ? await till.history() : []);
+	const showLog = () => readLog().then(() => (logOpen = true));
 	async function dropFirst() {
 		const target = till;
 		const failed = syncFailed;
@@ -155,7 +153,7 @@
 		if (!first || first.seq !== failed.seq || first.ticket !== failed.ticket) {
 			syncFailed = null;
 			await countQueue();
-			return showLog();
+			return readLog();
 		}
 		// The server gives the number up first, so the sales numbered after it can still be recorded; a number
 		// already used there, or a closed session, has nothing left to give up.
@@ -167,7 +165,7 @@
 		await target.drop(first, first.receipt.document.number ?? '', t('pos.sync_dropped'));
 		await countQueue();
 		syncFailed = null;
-		showLog();
+		readLog();
 	}
 
 	/** The first field error of a 422 in words, else the error itself. */
@@ -1137,7 +1135,7 @@
 	<div class="stack">
 		<p class="small muted">{t('pos.sync_hint')}</p>
 		<div class="row">
-			<button class="btn" onclick={() => sync().then(showLog)} disabled={syncing || !queued}><Icon name="refresh" size={16} />{t('pos.sync_now')}</button>
+			<button class="btn" onclick={() => sync().then(readLog)} disabled={syncing || !queued}><Icon name="refresh" size={16} />{t('pos.sync_now')}</button>
 			{#if syncFailed && app.company?.role !== 'cashier'}<button class="btn danger" onclick={dropFirst}>{t('pos.sync_drop')}</button>{/if}
 		</div>
 		<ul class="list">
