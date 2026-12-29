@@ -26,6 +26,8 @@
 	let files = $state<{ id: string; name: string; version_id: string }[]>([]);
 	let mode = $state<Mode>(null);
 	let f = $state({ date: today(), quantity: '', unit_cost: '', expense_id: '', reason: '', location_id: '', excise: '', permit_no: '', lots: [] as LotLine[], to_bin: '', in_journal: false });
+	/** The user said whether the opening journal has the stock: a suggestion that comes later changes nothing. */
+	let answered = false;
 	let errors = $state<Record<string, string>>({});
 	let error = $state('');
 	let busy = $state(false);
@@ -164,10 +166,11 @@
 			to_bin: '',
 			in_journal: old?.in_journal ?? false
 		};
+		answered = false;
 		// The books hold more stock than the items: the opening journal brought it, so a new opening stock is in it.
 		if (m === 'opening' && !was)
 			get<Valuation>(`/api/companies/${cid}/stock/valuation`).then(
-				(v) => mode === 'opening' && !fixing && (f.in_journal = Number(v.ledger ?? 0) > Number(v.total_value)),
+				(v) => mode === 'opening' && !fixing && !answered && v.ledger != null && (f.in_journal = Number(v.ledger) > Number(v.total_value)),
 				() => {}
 			);
 		if (was) show('mv-why');
@@ -384,7 +387,7 @@
 				/>
 			{/if}
 			{#if mode === 'opening'}
-				<label class="check"><input id="mv-in-journal" type="checkbox" bind:checked={f.in_journal} aria-describedby="mv-in-journal-hint" />{t('stk.in_journal')}</label>
+				<label class="check"><input id="mv-in-journal" type="checkbox" bind:checked={f.in_journal} onchange={() => (answered = true)} aria-describedby="mv-in-journal-hint" />{t('stk.in_journal')}</label>
 				<p id="mv-in-journal-hint" class="small muted">{t('stk.in_journal_hint')}</p>
 			{/if}
 			{#if mode === 'adjustment' || mode === 'value'}

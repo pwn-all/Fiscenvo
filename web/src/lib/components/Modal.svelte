@@ -39,6 +39,9 @@
 	});
 	function submitted(e: SubmitEvent) {
 		[problems, hidden] = [null, []];
+		// One sent before and not saved (refused) is unsaved work again.
+		for (const f of sent) typed.add(f);
+		sent.clear();
 		if (typed.delete(e.target as HTMLFormElement)) sent.add(e.target as HTMLFormElement);
 	}
 	/** Field errors of a refused form here, listed at the top (null: none shown). */

@@ -270,7 +270,7 @@
 		// Posted under "corrections by adjusting entries only": what reaches the books stays (docs/LEDGER.md).
 		frozen: !!expense?.adjusting_only && !correcting,
 		// Suggestions only fill fields the user hasn't typed into; existing values count as typed.
-		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency, expense.import_value) : filledFrom(prefill).includes('vat_amount') && !(total && prefill!.vat_amount === suggestVat(prefill!.net_amount ?? '', prefill!.treatment ?? 'standard')),
+		vatTouched: expense ? expense.vat_amount !== suggestVat(expense.net_amount, expense.treatment, expense.customs, expense.currency, expense.import_value) : filledFrom(prefill).includes('vat_amount') && !(total && prefill!.net_amount === netOfTotal(total, prefill!.treatment ?? 'standard')),
 		recTouched: !!expense || filledFrom(prefill).includes('recoverable_percent')
 	});
 	const { readOnly, frozen } = init();
@@ -292,7 +292,15 @@
 		if (key === lastVatKey) return;
 		const treated = x.treatment !== lastTreatment;
 		[lastVatKey, lastTreatment] = [key, x.treatment];
-		if (total && treated && !vatTouched && !netTouched) x.net_amount = netOfTotal(total, x.treatment);
+		if (total && treated && !vatTouched && !netTouched) {
+			x.net_amount = netOfTotal(total, x.treatment);
+			if (x.treatment === 'standard') {
+				// Of a price with VAT in it the VAT is the rest, to the fils: not worked out from the net again.
+				x.vat_amount = sumAmounts([total, `-${x.net_amount}`]);
+				lastVatKey = `${x.net_amount}|${x.treatment}|${x.customs}|${x.currency}|${x.import_value}`;
+				return;
+			}
+		}
 		const s = suggestVat(x.net_amount, x.treatment, x.customs, x.currency, x.import_value);
 		// Goods under a customs suspension carry no VAT: the suggestion wins even over a typed amount.
 		if ((!vatTouched || (x.treatment === 'import_goods' && x.customs === 'suspended')) && s) x.vat_amount = s;

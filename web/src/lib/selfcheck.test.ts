@@ -455,6 +455,7 @@ test('expense helpers: VAT suggestion, recoverable share, sums', () => {
 	assert.equal(suggestVat('1000', 'standard'), '50.00');
 	// A bank line of 52.50: VAT is in it when the supplier charged it, and only then.
 	for (const [total, treatment, net] of [['52.50', 'standard', '50.00'], ['52.50', 'exempt', '52.50'], ['52.50', 'reverse_charge', '52.50'], ['0.01', 'standard', '0.01']] as const) assert.equal(netOfTotal(total, treatment), net);
+	assert.equal(sumAmounts(['52.60', `-${netOfTotal('52.60', 'standard')}`]), '2.50', 'the rest of the price, not 5% of the rounded net');
 	assert.equal(suggestVat('10.10', 'reverse_charge'), '0.51'); // 0.505 → 0.51
 	assert.equal(suggestVat('1000', 'import_goods'), '50.00');
 	assert.equal(suggestVat('400', 'import_goods', 'reverse_charge', 'AED', '900'), '45.00');
