@@ -91,6 +91,32 @@ services:
       QBO_CLIENT_SECRET: ${QBO_CLIENT_SECRET:-}
       XERO_CLIENT_ID: ${XERO_CLIENT_ID:-}
       XERO_CLIENT_SECRET: ${XERO_CLIENT_SECRET:-}
+      # The other settings (docs/GETTING-STARTED.md "Configuration", .env.example): passed on when .env sets them.
+      PLUGINS:
+      PLUGIN_KEY:
+      PLUGIN_TRUSTED_KEYS:
+      PLUGIN_REVOKED:
+      FX_PROVIDER:
+      FX_API_KEY:
+      FX_API_URL:
+      FTA_VENDOR_NAME:
+      FTA_VENDOR_REGISTRATION:
+      CLAMD_URL:
+      CLAMD_FAIL_OPEN:
+      DBSC:
+      ARGON2_MEMORY_KIB:
+      ARGON2_ITERATIONS:
+      ARGON2_PARALLELISM:
+      ALLOW_INSECURE_SMTP:
+      ALLOW_INSECURE_ASP:
+      STRIPE_API_URL:
+      AI_ANTHROPIC_URL:
+      AI_OPENAI_URL:
+      AI_GOOGLE_URL:
+      AI_XAI_URL:
+      AI_DEEPSEEK_URL:
+      AI_QWEN_URL:
+      LOG_FORMAT:
       RUST_LOG: ${RUST_LOG:-info}
     ports:
       - "127.0.0.1:8080:8080"

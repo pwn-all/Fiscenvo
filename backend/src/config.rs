@@ -360,6 +360,20 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn docker_compose_passes_every_setting_on() {
+        let (compose, example) = (include_str!("../../docker-compose.yml"), include_str!("../../.env.example"));
+        // Set by the compose file and the image themselves, or read by Docker Compose alone.
+        let own = ["POSTGRES_PASSWORD", "FISCENVO_IMAGE", "BIND_ADDR", "WEB_DIR"];
+        for line in example.lines() {
+            let Some((name, _)) = line.trim_start_matches("# ").split_once('=') else { continue };
+            let setting = name.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_');
+            if setting && !own.contains(&name) {
+                assert!(compose.contains(&format!("\n      {name}:")), "{name} in .env does not reach the app");
+            }
+        }
+    }
+
+    #[test]
     fn only_local_mode_on_plain_localhost_drops_the_secure_cookie() {
         assert!(cfg().secure_cookie());
         assert_eq!(cfg().cookie_name(), "__Host-einv_sid");
