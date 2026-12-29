@@ -11,9 +11,9 @@ use time::Date;
 use uuid::Uuid;
 
 use super::{
-    Deduction, Employee, Run, RunLine, imported, keep_employees, left_out_settled, load_employees, load_run, load_runs,
-    loans, month_bounds, new_line, once, pension, pension_owed, provisions, salary_period, save_run_in, set_pension,
-    settled, settled_half_pay, settlement,
+    Arrears, Deduction, Employee, Run, RunLine, arrears, imported, keep_employees, left_out_settled, load_employees,
+    load_run, load_runs, loans, month_bounds, new_line, once, pension, pension_owed, provisions, salary_period,
+    save_run_in, set_pension, settled, settled_half_pay, settlement,
 };
 use crate::AppState;
 use crate::company::{CompanyCtx, Role};
@@ -93,8 +93,8 @@ pub(super) async fn lines(
 }
 
 /// Whom a regular draft no longer fits, and why: `added` (employed in the month and not on it), `left` (not employed on
-/// all its days, or for others too), `coverage` (another pension or savings scheme) or `pay`. Approval refuses all but
-/// `pay`: a draft keeps the pay it was made with. A register pays whom the other payroll system paid.
+/// all its days, or for others too), `coverage` (another pension or savings scheme), `arrears` (an earlier month's wage on
+/// it is not owed as it was) or `pay`. Approval refuses all but `pay`: a draft keeps the pay it was made with. A register pays whom the other payroll system paid.
 pub(super) async fn outdated<'a>(
     st: &AppState,
     ctx: &CompanyCtx,
@@ -145,6 +145,12 @@ fn differs(run: &Run, runs: &[Run], e: &Employee, now: &[RunLine], terms: &provi
     let share = |l: &RunLine| l.pension.clone().map(|c| pension::Contribution { typed: false, ..c });
     if share(now) != share(l) || now.scheme != l.scheme {
         return Some("coverage");
+    }
+    if !l.arrears.is_empty() {
+        let owed = arrears(run.month, runs, std::slice::from_ref(e));
+        if l.arrears.iter().any(|a| owed.iter().all(|x| x.1 != *a)) {
+            return Some("arrears");
+        }
     }
     let made = new_line(e, from, to, terms);
     ((made.basic, made.fixed, &made.pay_parts) != (l.basic, l.fixed, &l.pay_parts)).then_some("pay")
@@ -203,13 +209,17 @@ fn typed_deductions(due: Vec<Deduction>, was: &RunLine) -> (Vec<Deduction>, Vec<
     (out, offered)
 }
 
-/// Takes what was typed on `was` into the line made again: variable pay, deductions (`typed_deductions`), unpaid days,
-/// encashed leave and the ticket. Its timesheets are added again by the caller.
-fn keep_typed(l: &mut RunLine, was: &RunLine) {
+/// Takes what was typed on `was` into the line made again: variable pay, with the wages of earlier months still `owed`,
+/// deductions (`typed_deductions`), unpaid days, encashed leave and the ticket. Its timesheets are added again by the
+/// caller.
+fn keep_typed(l: &mut RunLine, was: &RunLine, owed: &[(&Employee, Arrears)]) {
     let mut was = was.clone();
     was.itemise();
     was.take_attendance();
-    l.variable = was.variable;
+    let still = |a: &Arrears| owed.iter().any(|(e, x)| e.id == was.employee_id && x == a);
+    let (kept, paid): (Vec<Arrears>, Vec<_>) = was.arrears.iter().cloned().partition(still);
+    l.variable = was.variable - paid.iter().map(|a| a.amount).sum::<Decimal>();
+    l.arrears = kept;
     let (left, due): (Vec<_>, Vec<_>) = std::mem::take(&mut l.deduction_items).into_iter().partition(left_half_pay);
     (l.deduction_items, l.offered) = typed_deductions(due, &was);
     l.deduction_items.extend(left);
@@ -269,9 +279,10 @@ pub(super) async fn redraft(
     let (lines, employees, terms) = lines(&st, &ctx, &runs, run.month).await?;
     let old = std::mem::replace(&mut run.data.lines, lines);
     let before = |id: Uuid| old.iter().find(|l| l.employee_id == id);
+    let owed = arrears(run.month, &runs, &employees);
     for l in &mut run.data.lines {
         if let Some(was) = before(l.employee_id) {
-            keep_typed(l, was);
+            keep_typed(l, was, &owed);
         }
     }
     let suggested = super::attendance_suggestions(&st, &ctx, &run, &runs).await?;
@@ -368,7 +379,8 @@ mod tests {
     }
 
     /// Made again at 15,000: the 500 of commission without the 200 of overtime its timesheet brought, the 2 unpaid days
-    /// typed beside the timesheet's one, the deduction and the ticket stay; two days of leave are worth 15,000 × 2 / 30.
+    /// typed beside the timesheet's one, the deduction and the ticket stay; two days of leave are worth 15,000 × 2 / 30. The
+    /// wage of October stays, that of September, paid since, goes.
     #[test]
     fn a_draft_made_again_keeps_what_was_typed() {
         let terms = provisions::Terms::default();
@@ -376,7 +388,9 @@ mod tests {
         let mut was = new_line(&staff(1, "2024-01-01"), from, to, &terms);
         let hundred = Decimal::ONE_HUNDRED;
         was.deduction_items = vec![Deduction { kind: "other".into(), amount: hundred, ..Default::default() }];
-        (was.variable, was.leave_days, was.air_ticket) = (Decimal::from(500), 2, hundred);
+        (was.variable, was.leave_days, was.air_ticket) = (Decimal::from(1_000), 2, hundred);
+        let wage = |month: &str, amount: i64| Arrears { month: month.into(), amount: amount.into() };
+        was.arrears = vec![wage("2026-09", 200), wage("2026-10", 300)];
         was.leave_encashment =
             Some(provisions::Encashment { days: Decimal::TWO, amount: settlement::days_of(was.fixed, Decimal::TWO) });
         was.add_attendance(Applied { overtime: Decimal::from(200), unpaid_days: 1, ..Default::default() });
@@ -384,8 +398,9 @@ mod tests {
         let mut raised = staff(1, "2024-01-01");
         raised.data.basic = Decimal::from(15_000);
         let mut l = new_line(&raised, from, to, &terms);
-        keep_typed(&mut l, &was);
-        assert_eq!((l.fixed, l.variable, l.leave_days), (Decimal::from(15_000), Decimal::from(500), 2));
+        keep_typed(&mut l, &was, &[(&raised, wage("2026-10", 300))]);
+        assert_eq!((l.fixed, l.variable, l.leave_days), (Decimal::from(15_000), Decimal::from(800), 2));
+        assert_eq!(l.arrears, [wage("2026-10", 300)]);
         assert_eq!((&l.deduction_items, l.air_ticket), (&was.deduction_items, hundred));
         assert_eq!(l.leave_encashment.map(|x| (x.days, x.amount)), Some((Decimal::TWO, Decimal::from(1000))));
         assert!(l.attendance.is_none(), "its timesheets are added again");
@@ -460,7 +475,7 @@ mod tests {
         };
         let was = line(3, left.clone());
         for (mut now, days) in [(line(2, left), 3), (line(0, Vec::new()), 1)] {
-            keep_typed(&mut now, &was);
+            keep_typed(&mut now, &was, &[]);
             assert_eq!(now.leave_days, days);
         }
     }

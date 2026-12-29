@@ -215,7 +215,7 @@ export type Run = {
 	left_out?: { employee_id: string; name: string; last_day: string }[];
 	/** Draft regular runs: whom they no longer fit. Approval refuses all but `pay` and the loan instalments due (`amount`) that
 	 * are not on the line (`loan`) or are there with another amount (`loan_amount`); `POST …/redraft` makes the draft again. */
-	outdated?: { employee_id: string; name: string; why: 'added' | 'left' | 'coverage' | 'pay' | 'loan' | 'loan_amount'; amount?: string }[];
+	outdated?: { employee_id: string; name: string; why: 'added' | 'left' | 'coverage' | 'arrears' | 'pay' | 'loan' | 'loan_amount'; amount?: string }[];
 	/** Approved runs: the last run approved after it that counts on it, to be taken back first. */
 	later_run?: RunSummary | null;
 	/** Approved runs: the first day it can be paid (a loan it recovers was lent then). */

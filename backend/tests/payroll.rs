@@ -5546,6 +5546,9 @@ async fn a_joiner_registered_after_the_run_is_owed_the_month() {
     let (_, l) = line_of(&taken, &lina);
     assert_eq!((dec(&l["net"]), &l["arrears"][0]["month"]), (d("6000") + wage, &json!(month(last))), "{l}");
     assert_eq!(taken["arrears"], json!([]));
+    let again = w.ceo.ok("POST", &format!("{next}/redraft"), Some(json!({}))).await;
+    let kept = line_of(&again, &lina).1;
+    assert_eq!((&kept["arrears"], &kept["net"], &again["outdated"]), (&l["arrears"], &l["net"], &json!([])), "{again}");
     w.ceo.approve_payroll(&next).await;
     assert_eq!(w.ceo.ok("GET", &first, None).await["left_unpaid"], json!([]));
     let m = calendar(&mut w.ceo).await;

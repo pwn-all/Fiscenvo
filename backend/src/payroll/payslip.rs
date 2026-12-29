@@ -108,8 +108,12 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
                     aed(overtime),
                 ));
             }
-            if l.variable != overtime {
-                r.push((bi("Other variable pay", "الأجور المتغيرة الأخرى"), aed(l.variable - overtime)));
+            for a in &l.arrears {
+                r.push((bi(&format!("Wages of {}", a.month), &format!("أجور {}", a.month)), aed(a.amount)));
+            }
+            let other = l.variable - overtime - l.arrears.iter().map(|a| a.amount).sum::<Decimal>();
+            if !other.is_zero() {
+                r.push((bi("Other variable pay", "الأجور المتغيرة الأخرى"), aed(other)));
             }
             if let Some(x) = &l.leave_encashment {
                 let days = x.days.normalize();
@@ -308,7 +312,7 @@ async fn send(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::payroll::{Applied, Deduction, RunData, pension, provisions};
+    use crate::payroll::{Applied, Arrears, Deduction, RunData, pension, provisions};
     use std::str::FromStr;
 
     fn d(s: &str) -> Decimal {
@@ -338,7 +342,8 @@ mod tests {
             iban: "AE070331234567890123456".into(),
             basic: e.basic,
             fixed: e.fixed(),
-            variable: d("700"),
+            variable: d("900"),
+            arrears: vec![Arrears { month: "2026-10".into(), amount: d("200") }],
             leave_days: 1,
             start: "2026-11-01".into(),
             end: "2026-11-30".into(),
@@ -392,7 +397,10 @@ mod tests {
         assert_eq!(rows[at("Basic salary")].1, "AED 5,800.00");
         assert_eq!(rows[at("Transport allowance")].1, "AED 483.34");
         assert!(rows[at("Overtime, 12.5 hours")].1.ends_with("450.50"));
-        assert_eq!(rows[at("Other variable pay")].1, "AED 249.50");
+        assert_eq!(
+            (rows[at("Wages of 2026-10")].1.as_str(), rows[at("Other variable pay")].1.as_str()),
+            ("AED 200.00", "AED 249.50")
+        );
         assert!(rows[at("Unemployment insurance (ILOE) fine")].0.ends_with(": MoHRE 2026/123"));
         assert_eq!(rows[at("Paid to")].1, "803320101 · ****3456");
         assert_eq!(rows[at("Annual leave balance")].1, "12.5");

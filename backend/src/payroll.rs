@@ -1925,9 +1925,15 @@ fn settled_half_pay(s: &settlement::Settlement, l: &RunLine) -> Option<Deduction
 }
 
 /// The days of a month a regular run pays an employee, and the unpaid ones among them that their approved settlement
-/// dated; `None` when it leaves nothing to pay. A last month all unpaid is the settlement's, with its contributions.
+/// dated; `None` when it leaves nothing to pay, or an approved run paid the month as arrears. A last month all unpaid is
+/// the settlement's, with its contributions.
 fn salary_period(e: &Employee, runs: &[Run], start: Date, end: Date) -> Option<(Date, Date, u32)> {
     let (from, mut to) = e.data.active_in(start, end)?;
+    let month = month_key(start);
+    let mut lines = runs.iter().filter(|r| r.status != "draft").flat_map(|r| &r.data.lines);
+    if lines.any(|l| l.employee_id == e.id && l.arrears.iter().any(|a| a.month == month)) {
+        return None;
+    }
     let (mut unpaid, mut earlier) = (0, false);
     if let Some(s) = settled(runs, e.id).and_then(|r| r.data.settlement.as_ref()) {
         to = to.min(s.salary_period().map_or(s.last_day(), |(paid, _)| paid.previous_day().expect("valid date")));
@@ -1944,15 +1950,11 @@ fn left_unpaid<'a>(run: &Run, runs: &[Run], employees: &'a [Employee]) -> Vec<(&
     else {
         return Vec::new();
     };
-    let ((start, end), month) = (month_bounds(run.month), month_key(run.month));
+    let (start, end) = month_bounds(run.month);
     // The id tells when the record was made (UUID version 7).
     let late = |e: &Employee| {
         let made = e.id.get_timestamp().and_then(|t| i64::try_from(t.to_unix().0).ok());
         made.is_some_and(|at| at > approved.unix_timestamp())
-    };
-    let settled_later = |id: Uuid| {
-        let lines = runs.iter().filter(|r| r.status != "draft").flat_map(|r| &r.data.lines);
-        lines.filter(|l| l.employee_id == id).any(|l| l.arrears.iter().any(|a| a.month == month))
     };
     let wage = |e: &Employee| {
         let (from, to, unpaid) = salary_period(e, runs, start, end)?;
@@ -1960,7 +1962,7 @@ fn left_unpaid<'a>(run: &Run, runs: &[Run], employees: &'a [Employee]) -> Vec<(&
     };
     (employees.iter())
         .filter(|e| !e.data.off_payroll && late(e) && e.data.validate().is_ok())
-        .filter(|e| run.data.lines.iter().all(|l| l.employee_id != e.id) && !settled_later(e.id))
+        .filter(|e| run.data.lines.iter().all(|l| l.employee_id != e.id))
         .filter_map(|e| Some((e, wage(e).filter(|w| *w > Decimal::ZERO)?)))
         .collect()
 }
@@ -2202,7 +2204,7 @@ async fn approve_run(
         return Err(AppError::conflict(
             "draft_outdated",
             format!(
-                "Who is employed this month, or insured or in a savings scheme, changed since this run was drafted: {}. \
+                "Who is employed this month, insured or in a savings scheme, or owed an earlier month, changed since this run was drafted: {}. \
                  Make the draft again; what was entered for the others stays",
                 outdated.join(", ")
             ),
@@ -4338,6 +4340,7 @@ fn differences(outdated: &Value) -> String {
             "added" => "employed this month and not on this run".into(),
             "left" => "the days employed this month are others than on this run".into(),
             "coverage" => "another pension or savings scheme contribution".into(),
+            "arrears" => "the wage of an earlier month on this run is not owed any more, or another".into(),
             "pay" => "another pay".into(),
             "loan" => format!("an instalment of AED {due} is due and not on this run"),
             _ => format!("the instalment due is AED {due}, this run has another amount"),

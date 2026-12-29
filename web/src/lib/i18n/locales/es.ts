@@ -13138,6 +13138,7 @@ export const es: Record<string, string> = {
   "prl.out_added": "{name}: trabaja este mes y no está en esta nómina",
   "prl.out_left": "{name}: los días trabajados este mes no son los de esta nómina",
   "prl.out_coverage": "{name}: otra cotización a la pensión o al plan de ahorro",
+  "prl.out_arrears": "{name}: el salario de un mes anterior ya no se debe o es otro importe",
   "prl.out_pay": "{name}: otro salario",
   "prl.redraft": "Volver a crear el borrador",
   "prl.redrafted": "Se volvió a crear el borrador",

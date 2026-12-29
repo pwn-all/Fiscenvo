@@ -12566,6 +12566,7 @@ export const zh: Record<string, string> = {
   "prl.out_added": "{name}：本月在职，但不在本批次中",
   "prl.out_left": "{name}：本月的在职日期与本批次不一致",
   "prl.out_coverage": "{name}：养老金或储蓄计划的缴费已变更",
+  "prl.out_arrears": "{name}：以前月份的工资不再应付，或金额已变",
   "prl.out_pay": "{name}：工资已变更",
   "prl.redraft": "重新生成草稿",
   "prl.redrafted": "草稿已重新生成",

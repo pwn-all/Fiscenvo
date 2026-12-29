@@ -12825,6 +12825,7 @@ export const hi: Record<string, string> = {
   "prl.out_added": "{name}: इस महीने कार्यरत हैं, पर इस पे रन में नहीं",
   "prl.out_left": "{name}: इस महीने कार्यरत रहने के दिन इस पे रन से अलग हैं",
   "prl.out_coverage": "{name}: पेंशन या बचत योजना का अंशदान बदल गया है",
+  "prl.out_arrears": "{name}: पिछले महीने का वेतन अब देय नहीं है, या राशि बदल गई है",
   "prl.out_pay": "{name}: वेतन बदल गया है",
   "prl.redraft": "ड्राफ़्ट फिर से बनाएँ",
   "prl.redrafted": "ड्राफ़्ट फिर से बनाया गया",
