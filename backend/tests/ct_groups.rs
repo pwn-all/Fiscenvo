@@ -2198,19 +2198,28 @@ async fn reissuing_a_sale_to_a_buyer_who_joined_later_keeps_its_vat() {
     );
     b.ok("PUT", &format!("{group}/vat-group"), Some(members)).await;
     let north = customer(&mut b, &a, "Falcon North LLC", "100777888900003").await;
-    let sale = sell(&mut b, &a, &north, "2026-06-28", &[("S", "10000")]).await;
     let path = format!("/api/companies/{a}/invoices");
-    let pair = b.ok("POST", &format!("{path}/{sale}/reissue"), Some(json!({}))).await;
-    let draft = pair["draft"]["id"].as_str().unwrap();
-    let copy = b.ok("POST", &format!("{path}/{draft}/issue"), None).await;
-    assert_eq!(copy["supply_dropped"], "2026-06-28");
-    for doc in [&pair["credit_note"], &copy] {
-        assert_eq!(doc["lines"][0]["tax_category"], "S");
-        assert_eq!(doc["totals"]["tax_total_aed"], "500.00");
+    for renamed in [false, true] {
+        let sale = sell(&mut b, &a, &north, "2026-06-28", &[("S", "10000")]).await;
+        if renamed {
+            // Its card names the group since it joined.
+            let card = format!("/api/companies/{a}/customers/{north}");
+            let mut data = b.ok("GET", &card, None).await;
+            data["trn"] = json!("100444444400003");
+            b.ok("PUT", &card, Some(data)).await;
+        }
+        let pair = b.ok("POST", &format!("{path}/{sale}/reissue"), Some(json!({}))).await;
+        let draft = pair["draft"]["id"].as_str().unwrap();
+        let copy = b.ok("POST", &format!("{path}/{draft}/issue"), None).await;
+        assert_eq!(copy["supply_dropped"], "2026-06-28");
+        for doc in [&pair["credit_note"], &copy] {
+            assert_eq!(doc["lines"][0]["tax_category"], "S");
+            assert_eq!(doc["totals"]["tax_total_aed"], "500.00");
+        }
+        let day = copy["issue_date"].as_str().unwrap();
+        let report = b.ok("GET", &format!("/api/companies/{a}/reports/vat?from={day}&to={day}"), None).await;
+        assert_eq!(report["boxes"]["box1_standard"]["vat"], "0.00");
     }
-    let day = copy["issue_date"].as_str().unwrap();
-    let report = b.ok("GET", &format!("/api/companies/{a}/reports/vat?from={day}&to={day}"), None).await;
-    assert_eq!(report["boxes"]["box1_standard"]["vat"], "0.00");
 }
 
 /// North buys from Trading with VAT in June: a job of 100,000 with 10% retention left off the bill, and an advance of
@@ -2270,12 +2279,21 @@ async fn retention_and_advances_from_before_the_buyer_joined_are_used_in_the_gro
     let bill = draft(&mut b, "2026-07-10", json!([work("50000"), less("4000")]), json!({})).await;
     let issued = b.ok("POST", &format!("{bill}/issue"), None).await;
     let totals = &issued["totals"];
-    assert_eq!((&totals["payable"], &totals["tax_total_aed"]), (&json!("46000.00"), &json!("0.00")), "{totals}");
+    assert_eq!((&totals["due"], &totals["tax_total_aed"]), (&json!("46000.00"), &json!("0.00")), "{totals}");
     let day = fiscenvo::invoices::today();
     let trial = b.ok("GET", &format!("/api/companies/{a}/ledger/reports/trial-balance?as_of={day}"), None).await;
     for code in ["1105", "2400"] {
         let row = trial["rows"].as_array().unwrap().iter().find(|r| r["code"] == code);
         assert!(row.is_none_or(|r| r["debit"] == r["credit"]), "nothing stays held or prepaid: {row:?}");
+    }
+    // The advance is used up: neither another bill takes it nor a credit note gives it back.
+    let more = draft(&mut b, "2026-07-11", json!([work("50000"), less("1")]), json!({})).await;
+    let back = b.ok("POST", &format!("{advance}/credit-note"), None).await;
+    let back = format!("{path}/{}", back["id"].as_str().unwrap());
+    for (doc, line) in [(more, 1), (back, 0)] {
+        let (status, err) = b.call("POST", &format!("{doc}/issue"), None).await;
+        let field = err["fields"][format!("lines.{line}.unit_price")].clone();
+        assert_eq!((status, field), (StatusCode::UNPROCESSABLE_ENTITY, json!("out_of_range")), "{err}");
     }
 }
 
@@ -2774,7 +2792,8 @@ async fn a_group_return_is_corrected_by_a_voluntary_disclosure() {
     let early = ceo.ok("POST", &format!("{vd}?preview=true"), Some(body(rows.clone(), "2026-11-19"))).await;
     assert_eq!(early["submitted_on"], Value::Null);
     // A preview records nothing; the submission needs its reference.
-    assert_eq!(ceo.ok("GET", &report, None).await["result"]["pre_grouping_used"], "300000.00");
+    let y2026 = format!("{report}?start=2026-01-01");
+    assert_eq!(ceo.ok("GET", &y2026, None).await["result"]["pre_grouping_used"], "300000.00");
     let mut missing = body(rows.clone(), "2026-12-01");
     missing["reference"] = json!(" ");
     let (status, err) = ceo.call("POST", &vd, Some(missing)).await;
@@ -2786,7 +2805,7 @@ async fn a_group_return_is_corrected_by_a_voluntary_disclosure() {
     );
 
     // 2026 starts from the Subsidiary's 450,000 left: 75% of its 1,000,000 has room for all of it.
-    let r26 = ceo.ok("GET", &report, None).await;
+    let r26 = ceo.ok("GET", &y2026, None).await;
     assert_eq!(
         (r26["result"]["pre_grouping_used"].as_str(), r26["result"]["taxable_income"].as_str()),
         (Some("450000.00"), Some("550000.00")),
@@ -6778,7 +6797,7 @@ async fn moving_effective_from_trims_recorded_stays_and_left_to_the_groups_dates
                       "pre_grouping_losses": { s2.clone(): "200000" } });
     ceo.ok("PUT", &path2, Some(tg2)).await;
     ceo.ok("POST", &format!("{report2}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon 2", "companies": [p2, x2] }))).await;
+    take_out(&mut ceo, gid2, json!({ "name": "Falcon 2", "companies": [p2, x2] })).await;
     let rejoin2 = json!({ "parent": p2, "effective_from": "2024-01-01", "ownership": ownership2,
                           "joined_on": { s2.clone(): "2027-01-01" }, "pre_grouping_losses": { s2.clone(): "0" } });
     ceo.ok("PUT", &path2, Some(rejoin2)).await;
@@ -6890,8 +6909,7 @@ async fn historical_group_returns_include_members_from_earlier_stays() {
                       "pre_grouping_losses": { s2.clone(): "100000" } });
     ceo.ok("PUT", &path2, Some(tg2)).await;
     ceo.ok("POST", &format!("{report2}/filed"), Some(json!({ "start": "2025-01-01", "filed_on": "2026-06-30" }))).await;
-    ceo.ok("PUT", &format!("/api/groups/{gid2}"), Some(json!({ "name": "Falcon Legacy", "companies": [p2, x2] })))
-        .await;
+    take_out(&mut ceo, gid2, json!({ "name": "Falcon Legacy", "companies": [p2, x2] })).await;
     ceo.ok("PUT", &path2, Some(again2)).await;
     let uid = ceo.ok("GET", "/api/me", None).await["user"]["id"].as_str().unwrap().to_string();
     let cur2 =

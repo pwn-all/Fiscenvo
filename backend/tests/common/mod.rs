@@ -106,6 +106,13 @@ pub fn random_ip() -> String {
     format!("10.{a}.{b}.{}", c.max(1))
 }
 
+/// `url` with a server setting other than the usual one.
+pub fn with_option(url: &str, option: &str) -> String {
+    let mut url = url::Url::parse(url).unwrap();
+    url.query_pairs_mut().append_pair("options", &format!("-c {option}"));
+    url.into()
+}
+
 /// A `time::Date` left to serde, `[2027,46]` for 15 February 2027: a page cannot read it.
 fn raw_date(v: &Value, at: &str) -> Option<String> {
     match v {

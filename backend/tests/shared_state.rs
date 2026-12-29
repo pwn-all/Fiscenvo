@@ -6,7 +6,7 @@ mod common;
 use std::time::{Duration, Instant};
 
 use axum::http::StatusCode;
-use common::{Browser, fake_smtp, test_config, verify_email};
+use common::{Browser, fake_smtp, test_config, verify_email, with_option};
 use fiscenvo::{AppState, alerts, app, try_lock};
 use serde_json::{Value, json};
 use tower::ServiceExt;
@@ -315,13 +315,6 @@ async fn a_burst_of_one_company_leaves_connections_for_the_others() {
         let invoice = busy.ok("GET", &format!("{base}/invoices/{id}"), None).await;
         assert_eq!(invoice["payments"].as_array().unwrap().len(), 1, "{invoice}");
     }
-}
-
-/// `url` with a server setting other than the usual one.
-fn with_option(url: &str, option: &str) -> String {
-    let mut url = url::Url::parse(url).unwrap();
-    url.query_pairs_mut().append_pair("options", &format!("-c {option}"));
-    url.into()
 }
 
 /// Another server holds a company's row and says nothing (frozen, or gone without a word): the company is told to try

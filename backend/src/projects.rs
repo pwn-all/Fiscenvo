@@ -1177,13 +1177,12 @@ fn percent(part: Decimal, whole: Option<Decimal>) -> Option<Decimal> {
     whole.filter(|w| !w.is_zero()).map(|w| (part * Decimal::ONE_HUNDRED / w).round_dp(1))
 }
 
-/// The minutes of `entries` that have a rate by task, member (where members have their own rates) and rate, in the order
-/// first met: an invoice bills each group on one line, rounded once.
-fn as_billed<'a>(
-    p: &ProjectData,
-    entries: impl Iterator<Item = &'a Entry>,
-) -> Vec<((Option<String>, Option<Uuid>, Decimal), u32)> {
-    let mut groups: Vec<((Option<String>, Option<Uuid>, Decimal), u32)> = Vec::new();
+/// Task, member (where members have their own rates) and rate, with the minutes: what an invoice bills on one line.
+type BilledTime = ((Option<String>, Option<Uuid>, Decimal), u32);
+
+/// The minutes of `entries` that have a rate as an invoice bills them, each group rounded once, in the order first met.
+fn as_billed<'a>(p: &ProjectData, entries: impl Iterator<Item = &'a Entry>) -> Vec<BilledTime> {
+    let mut groups: Vec<BilledTime> = Vec::new();
     for e in entries {
         let Some(rate) = e.data.rate else { continue };
         let key = (e.data.task.clone(), e.user_id.filter(|_| p.billing == "member_rate"), rate);
@@ -1211,7 +1210,7 @@ pub fn figures(
     let time_cost: Decimal = entries.iter().map(|e| e.data.cost()).sum();
     let margin = stock_cost.map(|stock| revenue - expenses - time_cost - stock);
     // Billable time is valued in the project currency; its cost and the expenses are AED.
-    let worth = |groups: &[((Option<String>, Option<Uuid>, Decimal), u32)]| -> Decimal {
+    let worth = |groups: &[BilledTime]| -> Decimal {
         groups.iter().map(|((_, _, rate), minutes)| amount(*minutes, *rate)).sum()
     };
     let billable = as_billed(p, entries.iter().copied());

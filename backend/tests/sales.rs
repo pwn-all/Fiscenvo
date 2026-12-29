@@ -158,7 +158,6 @@ async fn quotes_sharing_email_recurring_and_reminders() {
         .unwrap()
         .to_string();
     let base = format!("/api/companies/{cid}");
-    outside_einvoicing(&mut ceo, &base).await;
     let customer_email = format!("ap-{run}@oasis.ae");
     let customer = ceo
         .ok(
@@ -559,12 +558,6 @@ async fn company(
     Some((app, db, inbox, ceo, format!("/api/companies/{cid}"), run))
 }
 
-/// Only consumers as customers, so not subject to e-invoicing: these scenarios issue invoices dated in the past, which an
-/// e-invoice cannot be once the company's go-live (1 July 2027) has passed (`invoices::issue`, `must_be_today`).
-async fn outside_einvoicing(ceo: &mut Browser, base: &str) {
-    ceo.ok("PUT", &format!("{base}/einvoicing/profile"), Some(json!({ "phase": "b2c_only" }))).await;
-}
-
 async fn customer(ceo: &mut Browser, base: &str, name: &str, email: Option<&str>, trn: &str) -> String {
     let c = ceo
         .ok(
@@ -661,7 +654,6 @@ async fn cut_off(ceo: &mut Browser, db: &sqlx::PgPool, base: &str, body: Value) 
 #[tokio::test]
 async fn an_interrupted_run_sends_to_the_customer_it_billed() {
     let Some((_, db, inbox, mut ceo, base, _)) = company("cutsend").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let first = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     let second = customer(&mut ceo, &base, "Harbour", None, "100765432200003").await;
     let schedule = |buyer: &str, to: &str, message: &str, send: bool| {
@@ -716,7 +708,6 @@ async fn an_interrupted_run_sends_to_the_customer_it_billed() {
 #[tokio::test]
 async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
     let Some((_, db, _, mut ceo, base, _)) = company("cutoff").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let buyer = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     let template = |price: &str| {
         json!({ "kind": "invoice", "customer_id": buyer, "issue_date": day(0), "currency": "AED", "payment_means": "30",
@@ -773,7 +764,6 @@ async fn a_run_cut_off_before_issuing_is_finished_by_the_next_visit() {
 #[tokio::test]
 async fn pre_issue_receipts_are_customer_credits() {
     let Some((_, _, _, mut ceo, base, _)) = company("early").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let buyer = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     // Supplied on 30 March, paid on 31 March, invoiced on 2 April. A receipt before the supply itself is an advance with
     // a tax point of its own (Decree-Law Arts. 25-26), recorded as one.
@@ -820,7 +810,6 @@ async fn pre_issue_receipts_are_customer_credits() {
 #[tokio::test]
 async fn statements_ageing_and_whatsapp() {
     let Some((app, db, inbox, mut ceo, base, run)) = company("stmt").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let oasis = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
     let dune = customer(&mut ceo, &base, "Dune", Some(&format!("ap-{run}@dune.ae")), "100765432200003").await;
     let coral = customer(&mut ceo, &base, "Coral", Some(&format!("ap-{run}@coral.ae")), "100765432300003").await;
@@ -1125,7 +1114,6 @@ async fn draft(ceo: &mut Browser, base: &str, cust: &str, price: &str) -> String
 #[tokio::test]
 async fn future_collections_do_not_free_credit_today() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("dated").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
@@ -1146,7 +1134,6 @@ async fn future_collections_do_not_free_credit_today() {
 #[tokio::test]
 async fn future_dated_invoices_use_credit_today() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("ahead").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     set_customer(&mut ceo, &base, &c, json!({"credit_limit":"1050"})).await;
@@ -1169,7 +1156,6 @@ async fn future_dated_invoices_use_credit_today() {
 #[tokio::test]
 async fn reopening_checks_only_the_unbilled_order_commitment() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("reopen").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
         .await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -1207,7 +1193,6 @@ async fn reopening_checks_only_the_unbilled_order_commitment() {
 #[tokio::test]
 async fn a_raised_order_is_within_the_credit_limit() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("raised").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let mode = |m: &str| Some(json!({"credit":{"mode":m, "include_orders":true}}));
     ceo.ok("PUT", &format!("{base}/sales/settings"), mode("block")).await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -1263,7 +1248,6 @@ async fn a_raised_order_is_within_the_credit_limit() {
 #[tokio::test]
 async fn a_credited_order_is_not_on_order_again() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("returned").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
         .await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -1294,7 +1278,6 @@ async fn a_credited_order_is_not_on_order_again() {
 #[tokio::test]
 async fn what_a_credit_note_gives_back_is_on_order_with_its_own_vat() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("mixedvat").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block", "include_orders":true}})))
         .await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -1337,7 +1320,6 @@ async fn what_a_credit_note_gives_back_is_on_order_with_its_own_vat() {
 #[tokio::test]
 async fn customer_links_and_messages_say_only_what_the_customer_may_read() {
     let Some((app, db, inbox, mut ceo, base, run)) = company("links").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({"credit":{"mode":"block"}}))).await;
     let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
     set_customer(
@@ -1440,7 +1422,6 @@ async fn customer_links_and_messages_say_only_what_the_customer_may_read() {
 #[tokio::test]
 async fn released_retention_is_not_late_on_its_release() {
     let Some((_app, _db, inbox, mut ceo, base, run)) = company("release").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
     let body = json!({ "kind": "invoice", "customer_id": c, "issue_date": day(-365), "due_date": day(-335), "currency": "AED",
         "payment_means": "30", "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "upfront" },
@@ -1487,7 +1468,6 @@ async fn released_retention_is_not_late_on_its_release() {
 #[tokio::test]
 async fn a_release_dated_later_is_not_asked_for_yet() {
     let Some((_app, _db, inbox, mut ceo, base, run)) = company("later").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
     let body = json!({ "kind": "invoice", "customer_id": c, "issue_date": day(-365), "due_date": day(-335), "currency": "AED",
         "payment_means": "30", "transaction_flags": "00000000", "retention": { "percent": "10", "vat": "upfront" },
@@ -1556,7 +1536,6 @@ async fn approvals_look_at_the_amount_issuing_comes_to() {
     profile["legal_name"] = json!("Falcon Limits LLC");
     let made = ceo.ok("POST", "/api/companies", Some(json!({ "profile": profile }))).await;
     let base = format!("/api/companies/{}", made["company"]["id"].as_str().unwrap());
-    outside_einvoicing(&mut ceo, &base).await;
     let mut admin = member(&app, &inbox, &mut ceo, &base, "admin", &run).await;
     let mut acct = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -1636,7 +1615,6 @@ async fn approvals_look_at_the_amount_issuing_comes_to() {
 #[tokio::test]
 async fn a_recurring_summary_invoice_covers_the_month_of_each_run() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("summary").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let c = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
     let start = today() - Duration::days(40); // this run and the next month's are due, a third is not
     let template = json!({ "kind": "invoice", "customer_id": c, "issue_date": day(0), "currency": "AED", "payment_means": "30",
@@ -1680,7 +1658,6 @@ async fn a_recurring_summary_invoice_covers_the_month_of_each_run() {
 #[tokio::test]
 async fn credit_control_and_dunning() {
     let Some((app, _db, inbox, mut ceo, base, run)) = company("credit").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let mut acc = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
     ceo.ok("PUT", &format!("{base}/sales/settings"), Some(json!({ "credit": { "mode": "block" } }))).await;
     let falcon =
@@ -1905,7 +1882,6 @@ async fn credit_control_and_dunning() {
 #[tokio::test]
 async fn opening_items_at_cutover() {
     let Some((app, _db, inbox, mut ceo, base, run)) = company("open").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let cut = day(-40);
     let rows = json!([
         { "number": "INV-00042", "date": day(-70), "due_date": day(-50), "contact": "Sahara Trading", "trn": "100765432100003", "open": "1000" },
@@ -2477,7 +2453,6 @@ async fn a_change_before_the_periods_invoice_bills_each_day_once() {
 #[tokio::test]
 async fn a_prorated_change_keeps_each_lines_vat_category() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subvat").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let start = month_start(1);
     let days = rust_decimal::Decimal::from(time::util::days_in_month(start.month(), start.year()));
     let id =
@@ -2543,7 +2518,6 @@ async fn two_changes_before_the_first_invoice_keep_each_days_price_and_vat() {
 #[tokio::test]
 async fn a_downgrade_credits_the_invoice_of_its_period() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subcn").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let (first, second) = (month_start(2), month_start(1));
     let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), first, Some(2)).await;
     ceo.ok("POST", &format!("{base}/automation/run"), None).await;
@@ -2581,7 +2555,6 @@ async fn a_downgrade_credits_the_invoice_of_its_period() {
 #[tokio::test]
 async fn a_credit_comes_off_all_invoices_of_its_period() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subspread").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let start = month_start(1);
     let n = i64::from(time::util::days_in_month(start.month(), start.year()));
     let id = subscription(&mut ceo, &base, json!([plan_line("100", "S")]), start, Some(1)).await;
@@ -2702,7 +2675,6 @@ async fn a_waiting_difference_keeps_the_schedules_currency() {
 #[tokio::test]
 async fn a_schedule_taken_up_again_keeps_the_waiting_difference() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subterm").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let (this, next) = (month_start(0), month_start(-1));
     let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), this, None).await;
     ceo.ok("POST", &format!("{base}/automation/run"), None).await;
@@ -2737,7 +2709,6 @@ async fn a_schedule_taken_up_again_keeps_the_waiting_difference() {
 #[tokio::test]
 async fn an_accountants_run_waits_for_approval() {
     let Some((app, _db, inbox, mut ceo, base, run)) = company("rcap").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let mut acct = member(&app, &inbox, &mut ceo, &base, "accountant", &run).await;
     let start = month_start(0);
     let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -2852,7 +2823,6 @@ async fn an_accountants_run_waits_for_approval() {
 #[tokio::test]
 async fn sales_settings_and_reminder_pauses_are_checked() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("rset").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let settings = format!("{base}/sales/settings");
     let level = |days: i32| json!({ "days": days });
     for (body, f, code) in [
@@ -2907,7 +2877,6 @@ async fn sales_settings_and_reminder_pauses_are_checked() {
 async fn a_pending_plan_change_moves_the_forecast_of_its_first_run() {
     use rust_decimal::{Decimal, RoundingStrategy};
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subfc").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let start = month_start(-1);
     let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), start, None).await;
     let change =
@@ -3064,7 +3033,6 @@ async fn an_announced_price_does_not_come_forward_with_the_schedule() {
 #[tokio::test]
 async fn opposite_changes_of_a_plan_go_to_their_own_projects() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subtwo").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let site = json!({ "key": "site", "record": "sales", "label": "Site", "type": "text", "print": true });
     ceo.ok("PUT", &format!("{base}/custom-fields"), Some(json!({ "fields": [site] }))).await;
     let cust = customer(&mut ceo, &base, "Oasis", None, "100765432100003").await;
@@ -3117,7 +3085,6 @@ async fn opposite_changes_of_a_plan_go_to_their_own_projects() {
 #[tokio::test]
 async fn a_plan_change_is_billed_as_its_schedule_bills() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subhead").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let monthly = json!({ "vat_period_months": 1, "vat_first_period_start": "2026-01-01", "ct_year_end_month": 12 });
     ceo.ok("PUT", &format!("{base}/tax-settings"), Some(monthly)).await;
     let account = json!({ "code": "4055", "name": "Subscriptions", "type": "income" });
@@ -3174,7 +3141,6 @@ async fn a_plan_change_is_billed_as_its_schedule_bills() {
 #[tokio::test]
 async fn a_downgrade_credits_the_re_issued_invoice() {
     let Some((_app, _db, _inbox, mut ceo, base, _run)) = company("subagain").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let start = time::macros::date!(2026 - 10 - 01);
     let id = subscription(&mut ceo, &base, json!([plan_line("1000", "S")]), start, Some(1)).await;
     ceo.ok("POST", &format!("{base}/automation/run"), None).await;
@@ -3199,7 +3165,6 @@ async fn a_downgrade_credits_the_re_issued_invoice() {
 #[tokio::test]
 async fn a_customers_link_follows_its_document() {
     let Some((app, db, _, mut ceo, base, run)) = company("live-links").await else { return };
-    outside_einvoicing(&mut ceo, &base).await;
     let c = customer(&mut ceo, &base, "Oasis", Some(&format!("ap-{run}@oasis.ae")), "100765432100003").await;
     let (inv, _) = invoice(&mut ceo, &base, &c, &day(-5), &day(10), "1000", false).await;
     let (other, _) = invoice(&mut ceo, &base, &c, &day(-5), &day(10), "300", false).await;

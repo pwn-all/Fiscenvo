@@ -5666,9 +5666,10 @@ async fn purchases_survive_a_round_trip_through_a_file() {
     let there = |n: &str| list.as_array().unwrap().iter().find(|e| e["document_number"] == n).unwrap().clone();
     let (bill, advance) = (there("R-4"), there("ADV"));
     assert_eq!((bill["open_balance"].as_str(), advance["open_balance"].as_str()), (Some("1050.00"), Some("500.00")));
+    let was = balances(&mut other, &copy, &today).await;
     apply(&mut other, &copy, &id(&bill), &id(&advance)).await;
     let now = balances(&mut b, &base, &today).await;
-    assert_eq!(["2000", "1450"].map(|c| on(&now, c)), [-2950.0, 0.0], "550 of R-4 is left");
+    assert_eq!((on(&now, "2000") - on(&was, "2000"), on(&now, "1450")), (500.0, 0.0), "550 of R-4 is left");
     assert_eq!(now, balances(&mut other, &copy, &today).await);
 
     // Lines of different VAT cannot be said in one row: refused, not read as if they were alike.

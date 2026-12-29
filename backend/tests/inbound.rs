@@ -1065,6 +1065,7 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
         r#"<cbc:PrepaidAmount currencyID="AED">200.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="AED">850.00"#,
     );
     let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":partial}))).await;
+    received(doc["id"].as_str().unwrap(), "2026-11-30T10:00:00+04:00").await;
     let path = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
     assert_eq!(doc["advances"][0]["id"], advance["id"]);
     let booked = ceo.ok("POST", &path, Some(json!({"advance_id":advance["id"]}))).await;
@@ -1087,6 +1088,7 @@ async fn received_invoices_convert_line_by_line_on_their_received_date() {
         r#"<cbc:PrepaidAmount currencyID="AED">1050.00</cbc:PrepaidAmount><cbc:PayableAmount currencyID="AED">0.00"#,
     );
     let doc = ceo.ok("POST", &format!("{buyer}/inbound"), Some(json!({"xml":full}))).await;
+    received(doc["id"].as_str().unwrap(), "2026-12-01T10:00:00+04:00").await;
     let path = format!("{buyer}/inbound/{}/convert", doc["id"].as_str().unwrap());
     assert_eq!(doc["advances"][0]["id"], advance["id"]);
     let (status, err) = ceo.call("POST", &path, Some(json!({}))).await;

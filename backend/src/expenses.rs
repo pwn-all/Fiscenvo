@@ -6212,7 +6212,7 @@ mod tests {
     fn a_cheque_given_after_six_months_recovers_tax_only_on_clearance() {
         let mut bill = rent_cheque("3000", "2026-11-01", "2026-11-01");
         let reduction = ("2026-07-02".into(), "unpaid", d("-150"));
-        assert_eq!(changes(&bill), [reduction.clone()]);
+        assert_eq!(changes(&bill), std::slice::from_ref(&reduction));
         bill.data.payments.as_mut().unwrap()[0].cleared =
             Some(crate::invoices::Deposit { date: "2026-11-05".into(), ..Default::default() });
         assert_eq!(changes(&bill), [reduction, ("2026-11-05".into(), "paid", d("150"))]);
