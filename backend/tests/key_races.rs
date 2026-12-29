@@ -467,9 +467,17 @@ async fn a_screening_under_way_does_not_bring_an_old_name_back() {
     let pass = tokio::spawn(async move { visit.call("POST", &run, None).await.0 });
     common::wait_blocked(&db, 1, "FROM screening_hits").await;
     ivan["name"] = json!("Maryam Saleh");
-    let (mut tab, own) = (ceo.clone(), format!("{path}/{}", ivan["id"].as_str().unwrap()));
+    let id: Uuid = ivan["id"].as_str().unwrap().parse().unwrap();
+    let (mut tab, own) = (ceo.clone(), format!("{path}/{id}"));
     let edit = tokio::spawn(async move { tab.call("PUT", &own, Some(ivan)).await.0 });
-    common::wait_blocked(&db, 2, "FROM screening_hits").await;
+    // Other tests wait for the same table: the edit has written once nobody else can share its row.
+    let written = async {
+        let free = "SELECT 1 FROM customers WHERE id = $1 FOR SHARE SKIP LOCKED";
+        while sqlx::query(free).bind(id).fetch_optional(&db).await.unwrap().is_some() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    };
+    tokio::time::timeout(Duration::from_secs(20), written).await.expect("the new name is written");
     hold.commit().await.unwrap();
     assert_eq!((pass.await.unwrap(), edit.await.unwrap()), (StatusCode::OK, StatusCode::OK));
     assert_eq!(ceo.ok("GET", &format!("{base}/screening/hits"), None).await, json!([]));

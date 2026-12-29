@@ -5598,8 +5598,7 @@ async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
     let s = w.ceo.ok("POST", &p("payroll/settlements"), Some(leaving)).await;
     let owed = s["settlement"]["unrecovered"].as_str().map_or(d("0"), d);
     assert_eq!((dec(&s["lines"][0]["net"]), owed), (d("2387.10"), d("0")), "{s}");
-    w.ceo.ok("DELETE", &p(&format!("payroll/runs/{}", s["id"].as_str().unwrap())), None).await;
-    w.ceo.ok("DELETE", &p(&format!("employees/{}", noor["id"].as_str().unwrap())), None).await;
+    w.ceo.approve_payroll(&p(&format!("payroll/runs/{}", s["id"].as_str().unwrap()))).await;
 
     let leaving = json!({ "employee_id": sara["id"], "last_day": "2026-12-10", "reason": "resignation", "leave_days": "0",
                           "salary_days": 10 });
@@ -5621,8 +5620,8 @@ async fn arrears_carry_their_months_contributions_and_a_leaver_is_paid_them() {
     w.ceo.approve_payroll(&run).await;
     let books = tb_of(&mut w.ceo, &base, "2026-12-31", "accrual").await;
     assert_eq!((books["2310"], books["6305"]), (d("-4700"), d("2500")));
-    // Omar's two months, Khalid's two, Sara's 3,000 and 1,935.48, Dana's 200 less, Rana's December.
-    assert_eq!(books["6300"], d("55670.96"));
+    // Omar's two months, Khalid's two, Sara's 3,000 and 1,935.48, Dana's 200 less, Noor's 2,387.10, Rana's December.
+    assert_eq!(books["6300"], d("58058.06"));
     let csv = w.ceo.ok("GET", &format!("{run}/pension"), None).await;
     let csv = csv.as_str().unwrap();
     assert_eq!(csv.lines().count(), 3, "{csv}");
