@@ -829,6 +829,7 @@ test('a cashier reaches the till and nothing else', async () => {
 	await q.waitForURL(/\/pos/);
 	await go(q, co.at('/invoices'));
 	await q.waitForURL(/\/pos/);
+	assert.ok(await q.locator('#pos-float').isVisible(), 'the till is theirs to open');
 	await fits(q);
 });
 

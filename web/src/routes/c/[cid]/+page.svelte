@@ -367,9 +367,10 @@
 					<div class="card-top"><h2>{t('dash.top_customers')}</h2></div>
 					<div class="people">
 						{#each data.top_customers as c (c.id)}
-							<a class="person" href="/c/{cid}/invoices/new?customer={c.id}" title="{c.name} · {money(c.revenue)}" aria-label={t('dash.invoice_for', { name: c.name })}>{initials(c.name)}</a>
+							{@const bill = canWrite('sales')}
+							<a class="person" href="/c/{cid}/{bill ? `invoices/new?customer=${c.id}` : `customers/${c.id}`}" title="{c.name} · {money(c.revenue)}" aria-label={bill ? t('dash.invoice_for', { name: c.name }) : c.name}>{initials(c.name)}</a>
 						{/each}
-						<a class="person add" href="/c/{cid}/customers?new=1" aria-label={t('cust.new')} title={t('cust.new')}><Icon name="plus" /></a>
+						{#if canWrite('sales')}<a class="person add" href="/c/{cid}/customers?new=1" aria-label={t('cust.new')} title={t('cust.new')}><Icon name="plus" /></a>{/if}
 					</div>
 				</section>
 			</div>

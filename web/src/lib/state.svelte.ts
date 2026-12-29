@@ -102,8 +102,8 @@ export function fieldErrors(e: unknown): Record<string, string> {
 // A member restricted to view only in an area (docs/SECURITY-MODEL.md "Access per area") keeps no books there either.
 export const canWrite = (area: Area | null = areaOf(page.url.pathname)) =>
 	!!app.company && !['viewer', 'cashier', 'employee'].includes(app.company.role) && level(area) === 'full';
-/** Opens the till and sells: cashiers too, readers not. */
-export const canSell = () => !!app.company && app.company.role !== 'viewer' && level('sales') === 'full';
+/** Opens the till and sells: cashiers, who reach nothing else, and whoever has it in full. */
+export const canSell = () => !!app.company && !['viewer', 'employee'].includes(app.company.role) && level('pos') === 'full';
 /** What this member reaches in an area; pages outside the areas (null) are the role's alone. */
 export const level = (area: Area | null): Level => (area && app.company?.access?.[area]) || 'full';
 /** Staff who only submit their own expense claims (the server refuses them everything else). */
