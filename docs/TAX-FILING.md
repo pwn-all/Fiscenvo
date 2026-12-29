@@ -418,7 +418,9 @@ unpaid, when its supplier writes it off and when it is paid in cash: [Unpaid bil
   row takes a sale off (if the disclosure holds it, it would be declared twice). Example:
   220,000 + 11,000 of March billed in April, disclosed with another 10,000 + 500 of that quarter: the second quarter takes
   −220,000 and −11,000, a slip of 2,000 + 100 fits in it, and the next disclosure starts from 11,600 (test
-  `late_sales_a_disclosure_restated_are_taken_off_by_a_row`).
+  `late_sales_a_disclosure_restated_are_taken_off_by_a_row`). A business with exempt supplies counts the sale in the
+  recovery percentage of the return that holds its invoice; the yearly correction evens it out within the tax year. A sale
+  billed after its return was approved, filed as approved, is in no return: a disclosure starts without it.
 - Credit notes issued before 13 December 2026 with a date of supply keep counting in that date's period, as they were
   reported; new ones never do.
 

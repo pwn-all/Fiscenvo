@@ -1408,6 +1408,19 @@ async fn ecommerce_corrections_reconcile_the_split_in_returns_and_disclosures() 
     assert_eq!(split(&vd["before"], "1c_online"), (json!("100000.00"), json!("5000.00")));
     assert_eq!(split(&vd["after"], "1c_online"), (json!("500000.00"), json!("25000.00")));
     assert_eq!(split(&vd["after"], "1c_other"), (json!("100.00"), json!("5.00")));
+    // Once submitted, a later return does not take the sale in store again; one online at the same price is another.
+    let vd = format!("{base}/disclosures/{}", id(&vd));
+    b.ok("POST", &format!("{vd}/approve"), None).await;
+    let submit = json!({"reference":"VD-1","submitted_on":"2026-05-10"});
+    b.ok("POST", &format!("{vd}/submit"), Some(submit)).await;
+    let q2 = format!("{base}/filings/vat/2026-04-01");
+    let sale = |online: bool| {
+        let row = json!({"period":"2026-01-01","box":"1c","amount":"100","vat":"5","note":"Sale","online":online});
+        json!({"adjustments":{},"corrections":[row]})
+    };
+    let res = b.call("PUT", &q2, Some(sale(false))).await;
+    assert_eq!(field(&res, "corrections.0.box").as_deref(), Some("already_disclosed"), "{}", res.1);
+    b.ok("PUT", &q2, Some(sale(true))).await;
 }
 
 #[tokio::test]
@@ -2525,6 +2538,29 @@ async fn late_sales_a_disclosure_restated_are_taken_off_by_a_row() {
         let next = b.ok("GET", &format!("{base}/disclosures/{}", id(&next)), None).await;
         assert_eq!(next["before"]["payable"], "17600.00", "{next}");
     }
+}
+
+/// The second quarter is approved empty and filed as approved; a sale of the first, billed in between, is in neither: its
+/// disclosure starts from nothing.
+#[tokio::test]
+async fn a_late_sale_billed_after_the_approval_is_not_in_the_filed_return() {
+    let Some((_, mut b, base)) = setup(json!({})).await else { return };
+    let buyer = customer(&mut b, &base, json!({})).await;
+    file_vat(&mut b, &base, "2026-01-01", "2026-04-20").await;
+    let q2 = format!("{base}/filings/vat/2026-04-01");
+    for item in fiscenvo::filings::VAT_CHECKLIST {
+        b.ok("POST", &format!("{q2}/confirm"), Some(json!({ "item": item }))).await;
+    }
+    b.ok("POST", &format!("{q2}/approve"), None).await;
+    let sale = invoice(&buyer, "2026-04-30", json!([line("Work", "S", "220000", "S")]));
+    let path = mark_late(&mut b, &base, sale, "2026-03-10").await;
+    b.ok("POST", &format!("{path}/issue"), None).await;
+    let filed = json!({"reference":"FTA-2","filed_at":"2026-07-20","paid_at":"2026-07-20","accept_changes":true});
+    b.ok("POST", &format!("{q2}/mark-filed"), Some(filed)).await;
+    let row = json!({"box":"1b","amount":"220000","vat":"11000","note":"Omitted sale"});
+    let body = json!({"rows":[row],"reason":"Omitted sale","aware_on":"2026-07-21"});
+    let vd = b.ok("POST", &format!("{base}/filings/vat/2026-01-01/disclosures"), Some(body)).await;
+    assert_eq!((&vd["before"]["payable"], &vd["after"]["payable"]), (&json!("0.00"), &json!("11000.00")), "{vd}");
 }
 
 #[tokio::test]

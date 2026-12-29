@@ -2162,7 +2162,8 @@ pub(crate) async fn filed_corrections(
     for (to, data) in stored.into_iter().filter(|(_, data)| data.is_filed()) {
         let rows = data.corrections.into_iter().filter(|c| v::parse_date(&c.period).is_some_and(ours));
         out.extend(rows.map(|c| (to, c)));
-        filed.insert(to, data.approved.is_some_and(|a| a.figures["emirate_split"].is_array()));
+        let split = data.approved.as_ref().is_some_and(|a| a.figures["emirate_split"].is_array());
+        filed.insert(to, (split, data.approved.and_then(|a| v::version(&Some(a.at)).ok().flatten())));
     }
     let Some(&(_, end, from, until)) = original.filter(|_| kind == "vat" && !filed.is_empty()) else {
         return Ok(out);
@@ -2173,7 +2174,12 @@ pub(crate) async fn filed_corrections(
         }
         let Some(day) = tax_date(s) else { return };
         let Some(&(_, to, _, _)) = periods.iter().find(|p| p.2 <= day && day <= p.3) else { return };
-        let Some(&split) = filed.get(&to) else { return };
+        let Some(&(split, approved)) = filed.get(&to) else { return };
+        // Issued after the figures that were filed: they do not hold it.
+        let issued = v::version(&s.doc.issued_at).ok().flatten();
+        if issued.zip(approved).is_some_and(|(issued, approved)| issued > approved) {
+            return;
+        }
         let home = s.doc.seller.as_ref().and_then(|p| p.address.emirate.as_deref());
         sale_boxes(s, home, split, |id, amount, vat, online| {
             out.push((
@@ -8322,7 +8328,7 @@ async fn update(
             // The error a disclosure corrected, not another one of the same box.
             if disclosed.iter().any(|(p, r)| {
                 Some(*p) == v::parse_date(&c.period)
-                    && (&r.box_id, r.amount, r.vat) == (&c.box_id, round2(c.amount), round2(c.vat))
+                    && (&r.box_id, r.online, r.amount, r.vat) == (&c.box_id, c.online, round2(c.amount), round2(c.vat))
             }) {
                 errors.add(format!("corrections.{i}.box"), "already_disclosed");
             }
