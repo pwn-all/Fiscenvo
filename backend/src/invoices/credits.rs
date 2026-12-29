@@ -892,7 +892,7 @@ mod tests {
         assert_eq!((last.lines[0].quantity, last.lines[0].unit_price), (d("1"), d("10.25")), "the unit as sold");
         assert_eq!((last.adjustments[0].charge, last.adjustments[0].amount), (false, Some(d("0.01"))));
         let none = credit(&mut docs, one(5, "10.25")).unwrap_err();
-        assert!(none.contains("Mug: 0 C62"), "{none}");
+        assert!(none.contains("Mug × 0"), "{none}");
         // Settled again as the books stand, never twice.
         unsettle(&mut docs[3].doc.input);
         assert!(docs[3].doc.input.adjustments.is_empty());

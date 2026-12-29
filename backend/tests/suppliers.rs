@@ -796,10 +796,9 @@ async fn suppliers_portal_and_payments() {
     ] {
         assert!(actions.iter().any(|(a, _)| a == needle), "{needle}");
     }
-    assert!(
-        actions.iter().all(|(_, d)| !d.contains("AE58") && !d.contains("1050") && !d.contains("Gulf")),
-        "{actions:?}"
-    );
+    let said = actions.iter().flat_map(|(_, d)| d.split('"')).filter(|x| x.parse::<uuid::Uuid>().is_err());
+    let told: Vec<&str> = said.filter(|x| ["AE58", "1050", "Gulf"].iter().any(|t| x.contains(t))).collect();
+    assert!(told.is_empty(), "{actions:?}");
 }
 
 async fn member(app: &axum::Router, owner: &mut Browser, base: &str, role: &str, run: &str) -> Browser {

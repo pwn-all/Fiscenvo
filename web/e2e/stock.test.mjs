@@ -698,10 +698,11 @@ test('a till without the network sells ten at the price of ten, keeps the sale o
 	await till.reload();
 	await sees(till, '1 waiting');
 	await sees(till, 'Olive soap');
-	// After a reload this browser does not say when the network is back: the till tries every 30 seconds, or when told to.
+	// After a reload this browser may not say when the network is back: then the till tries every 30 seconds, or when told to.
 	await till.context().setOffline(false);
-	await till.locator('button.sync').click();
-	await press(till, 'Send now');
+	const quick = { timeout: 2000 }; // it may go by itself at any moment
+	await till.locator('button.sync').click(quick).catch(() => {});
+	await till.locator('dialog[open] button').filter({ hasText: 'Send now' }).click(quick).catch(() => {});
 	await dismiss(till);
 	await synced();
 	const { report, documents } = await session();
