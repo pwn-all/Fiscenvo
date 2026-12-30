@@ -279,7 +279,7 @@
 				{/if}
 				<dt>{@render L('p.subtotal')}</dt><dd>{amt(invoice.totals.tax_exclusive)}</dd>
 				{#each invoice.totals.breakdown as b (b.category + b.rate)}
-					<dt class="muted small">{tc('tax', b.category)}{b.category === 'AE' && b.rate ? ` ${b.rate}%` : ''} ({b.category}) · {amt(b.taxable)}</dt><dd class="muted small">{amt(categoryVat(b, invoice.totals.vat_rounding))}</dd>
+					<dt class="muted small"><bdi>{tc('tax', b.category)}</bdi>{b.category === 'AE' && b.rate ? ` ${b.rate}%` : ''} ({b.category}) · {amt(b.taxable)}</dt><dd class="muted small">{amt(categoryVat(b, invoice.totals.vat_rounding))}</dd>
 				{/each}
 				{#if invoice.totals.vat_rounding}<dt class="muted small">{@render L('p.vat_rounding')}</dt><dd class="muted small">{amt(invoice.totals.vat_rounding)}</dd>{/if}
 				<dt>{@render L('p.vat')}</dt><dd>{amt(invoice.totals.tax_total)}</dd>

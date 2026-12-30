@@ -3,6 +3,7 @@
 	// its signature and publisher, then the consent dialog asks for each permission).
 	import { onMount } from 'svelte';
 	import { get, post, put } from '#lib/api.ts';
+	import { isolated } from '#lib/format.ts';
 	import { t, tc } from '#lib/i18n/index.svelte.ts';
 	import type { Inspection, Install, Policy } from '#lib/plugins.ts';
 	import { fieldErrors, toast, toastError } from '#lib/state.svelte.ts';
@@ -99,7 +100,7 @@
 					<span class="ico" class:bad={!p.verified} aria-hidden="true"><Icon name={p.verified ? 'box' : 'alert'} size={20} /></span>
 					<div class="stack tight text">
 						<h3><a href="/c/{cid}/settings/plugins/{p.id}">{p.name}</a></h3>
-						<p class="small muted">{t(p.verified ? 'plg.by' : 'plg.claims', { publisher: p.publisher.name })} · {t('plg.version', { version: p.version })}</p>
+						<p class="small muted">{t(p.verified ? 'plg.by' : 'plg.claims', { publisher: p.publisher.name })} · {t('plg.version', { version: isolated(p.version) })}</p>
 						<div class="row tags">
 							{#if p.verified}
 								<span class="badge ok"><Icon name="check" size={12} />{t('plg.verified')}</span>

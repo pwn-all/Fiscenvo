@@ -148,6 +148,7 @@
 		}
 		.boxes dd {
 			text-align: start;
+			white-space: normal; /* the VAT below the amount where both do not fit */
 			margin-block-end: 10px;
 		}
 	}

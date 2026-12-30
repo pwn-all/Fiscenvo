@@ -6,7 +6,7 @@
 	import { page } from '$app/state';
 	import { del, get, post, put } from '#lib/api.ts';
 	import { ask } from '#lib/dialog.svelte.ts';
-	import { dateTime } from '#lib/format.ts';
+	import { dateTime, isolated } from '#lib/format.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { concreteGrant, describe, loc, type Install, type Policy } from '#lib/plugins.ts';
 	import { errorText, fieldErrors, isAdmin, isOwner, toast, toastError } from '#lib/state.svelte.ts';
@@ -140,14 +140,14 @@
 							<span class="badge danger"><strong aria-hidden="true">(!)</strong>{t('plg.unverified')}</span>
 						{/if}
 					</div>
-					<p class="small muted">{t(p.verified ? 'plg.by' : 'plg.claims', { publisher: p.publisher.name })} · {t('plg.version', { version: p.version })} · <code dir="ltr">{p.plugin_id}</code></p>
+					<p class="small muted">{t(p.verified ? 'plg.by' : 'plg.claims', { publisher: p.publisher.name })} · {t('plg.version', { version: isolated(p.version) })} · <code dir="ltr">{p.plugin_id}</code></p>
 					{#if loc(p.description, i18n.locale)}<p class="muted">{loc(p.description, i18n.locale)}</p>{/if}
 				</div>
 			</div>
 
 			{#if p.pending.length}
 				<div class="alert warn row" role="status">
-					<span class="grow"><strong>{t('plg.pending_title')}</strong> · {t('plg.pending_body', { version: p.version, n: p.pending.length })}</span>
+					<span class="grow"><strong>{t('plg.pending_title')}</strong> · {t('plg.pending_body', { version: isolated(p.version), n: p.pending.length })}</span>
 					<button type="button" class="btn sm" onclick={() => ((accepting = []), (reOpen = true))}>{t('plg.review')}</button>
 				</div>
 			{/if}
@@ -295,7 +295,7 @@
 {#if p}
 	<Modal bind:open={reOpen} title={t('plg.reconsent_title', { name: p.name })} wide>
 		<div class="stack">
-			<p class="small muted">{t('plg.pending_body', { version: p.version, n: p.pending.length })}</p>
+			<p class="small muted">{t('plg.pending_body', { version: isolated(p.version), n: p.pending.length })}</p>
 			<PluginPermissions id="pending" items={pendingItems} bind:granted={accepting} bind:hosts added={p.pending} owner={isOwner()} />
 			{#if !isOwner() && pendingItems.some((x) => x.critical)}<p class="small muted">{t('plg.critical_owner')}</p>{/if}
 			<div class="row end">

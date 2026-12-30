@@ -1,3 +1,6 @@
+/* Before every rule: CSS ignores an @import that comes later. */
+@import '@fontsource-variable/google-sans-flex';
+
 /* The UAE Dirham sign (U+20C3, Unicode 18.0) only, which system fonts lack yet (scripts/dirham-font.py). */
 @font-face {
 	font-family: 'Fiscenvo Dirham';
@@ -10,8 +13,6 @@
    Brand: ink #050302, card #1E1C1B, ice #BCE1FF, white; Google Sans Flex (OFL, self-hosted).
    Dark is the default theme; [data-theme='light'] is the alternative. Soft, large radii, pill
    controls, one accent. Logical properties only (inline/block) so RTL works without overrides. */
-
-@import '@fontsource-variable/google-sans-flex';
 
 :root {
 	--ink: #050302;

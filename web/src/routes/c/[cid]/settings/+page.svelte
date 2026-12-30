@@ -6,7 +6,7 @@
 	import { emptyProfile, normalizeProfile, profileErrors, validateStep } from '#lib/profile.ts';
 	import { app, errorText, fieldErrors, isAdmin, isEmployee, level, loadMe, residency, toast, toastError } from '#lib/state.svelte.ts';
 	import { applyLocale, i18n, intlLocale, LOCALES, t, tc, type Locale } from '#lib/i18n/index.svelte.ts';
-	import { dateTime, today } from '#lib/format.ts';
+	import { dateTime, isolated, today } from '#lib/format.ts';
 	import { clean, isDate, length } from '#lib/validators.ts';
 	import { type Company, type CompanyProfile, type FilingProvider, type Session, type TaxSettings } from '#lib/types.ts';
 	import { filingInstalled, type FilingPlugin } from '#lib/plugins.ts';
@@ -653,7 +653,7 @@
 					<h2 id="about-title">{t('about.title')}</h2>
 					<span class="badge {build.official ? 'ok' : 'warn'}">{t(build.official ? 'about.official' : 'about.community')}</span>
 				</div>
-				<p>{t('about.version', { v: build.version })}</p>
+				<p>{t('about.version', { v: isolated(build.version) })}</p>
 				<p class="muted">{t(build.official ? 'about.official_hint' : 'about.community_hint')}</p>
 				<dl class="kv small">
 					<dt>{t('about.commit')}</dt><dd class:mono={!!build.commit}>{build.commit || t('about.unknown')}</dd>

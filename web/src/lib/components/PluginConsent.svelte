@@ -3,6 +3,7 @@
 	// permission and per site. Required ones must be ticked; an unverified publisher needs an owner and the
 	// "I understand the risks" box. A host template asks for the one site it may call. Nothing is stored until Install.
 	import { post } from '#lib/api.ts';
+	import { isolated } from '#lib/format.ts';
 	import { i18n, t, tc } from '#lib/i18n/index.svelte.ts';
 	import { comboLive, concreteGrant, consentList, hostSuffix, initialGrant, loc, missingRequired, namedLabel, type Inspection, type Install } from '#lib/plugins.ts';
 	import { fieldErrors, isOwner, toast, toastError } from '#lib/state.svelte.ts';
@@ -62,7 +63,7 @@
 		<div class="stack">
 			<div class="stack tight">
 				<p class="small muted">
-					{ins.installed ? t('plg.update_from', { from: ins.installed.version, to: ins.manifest.version }) : t('plg.version', { version: ins.manifest.version })}
+					{ins.installed ? t('plg.update_from', { from: isolated(ins.installed.version), to: isolated(ins.manifest.version) }) : t('plg.version', { version: isolated(ins.manifest.version) })}
 				</p>
 				{#if ins.manifest.description}<p>{loc(ins.manifest.description, i18n.locale)}</p>{/if}
 			</div>

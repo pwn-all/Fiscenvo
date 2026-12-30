@@ -7,6 +7,8 @@ const KEY = /[A-Z0-9]{4,}(-[A-Z0-9]{4,})+/i;
 test('sign-up refuses a weak password and two different ones', async () => {
 	const p = await open();
 	await go(p, '/register');
+	// The design's typeface is there: CSS drops an @import below another rule without a word (src/app.css).
+	assert.ok(await p.evaluate(() => document.fonts.ready.then((all) => [...all].some((f) => f.family.includes('Google Sans Flex') && f.status === 'loaded'))));
 	await fill(p, { '#name': 'Mariam', '#email': 'not-an-address', '#password': 'short', '#repeat': 'other' });
 	await p.locator('form button[type=submit]').click();
 	assert.ok((await p.locator('.err').count()) >= 3);
