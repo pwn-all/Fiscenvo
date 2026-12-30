@@ -35,7 +35,7 @@ services:
 
   app:
     # The signed release image (docs/RELEASES.md), pulled by `docker compose up -d`. FISCENVO_IMAGE in .env picks
-    # another one: a version (ghcr.io/pwn-all/fiscenvo:1.1.0-beta) or a loaded image (fiscenvo:v1.1.0-beta).
+    # another one: a version (ghcr.io/pwn-all/fiscenvo:1.1.1-beta) or a loaded image (fiscenvo:v1.1.1-beta).
     # In a checkout, `docker compose up -d --build` builds a community build from source instead.
     image: ${FISCENVO_IMAGE:-ghcr.io/pwn-all/fiscenvo:latest}
     build: .

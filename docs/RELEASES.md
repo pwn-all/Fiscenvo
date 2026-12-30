@@ -29,16 +29,15 @@ chooses otherwise ([OPERATIONS.md](OPERATIONS.md#local-mode)).
 | `fiscenvo-v<version>-linux-x86_64.tar.gz` | Linux, 64-bit Intel or AMD, glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39 or newer) |
 | `fiscenvo-v<version>-linux-aarch64.tar.gz` | Linux on 64-bit ARM, glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer) |
 
-Each archive holds the program and a short `README.txt`, after `1.1.0-beta` also the licence and the list of the
-components it uses. The same program runs as a server when `DATABASE_URL` is set, with the web app inside it (`WEB_DIR`
-still overrides it).
+Each archive holds the program, a short `README.txt`, the licence and the list of the components it uses. The same
+program runs as a server when `DATABASE_URL` is set, with the web app inside it (`WEB_DIR` still overrides it).
 
 **Windows: the Visual C++ runtime.** `fiscenvo.exe` and the PostgreSQL inside it need Microsoft's runtime library, which
 a new computer may not have. If Windows says that `VCRUNTIME140.dll` was not found, or the window closes at once, install the
 [Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe)
 ([Microsoft's page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)) and start Fiscenvo again.
 
-**The beta.** `1.1.0-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
+**The beta.** `1.1.1-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
 trying Fiscenvo and reporting problems before a stable release. Keep your own backups (the data folder and
 the in-app backup of each company, [OPERATIONS.md](OPERATIONS.md#backups-in-local-mode)); later versions
 upgrade the data in place, and the notes of each release say what to do before and after.
@@ -129,18 +128,18 @@ the tag matches `backend/Cargo.toml`, builds the web app once, then on GitHub's 
 (Linux x86_64 and ARM64, macOS Apple silicon and Intel, Windows x86_64) builds the program with the web app
 and PostgreSQL inside (cargo feature `desktop`) and the official build arguments, starts it once there, and builds the container
 image from the `Dockerfile`. It attaches to the GitHub release (a pre-release for versions like
-`1.1.0-beta`):
+`1.1.1-beta`):
 
 | File | Content |
 | ---- | ------- |
 | `fiscenvo-v<version>-<system>.zip` / `.tar.gz` | The [downloads](#downloads) above |
 | `fiscenvo-v<version>-server-linux-x86_64` | The server program, taken out of the image (to compare with a server's Program SHA-256) |
 | `fiscenvo-v<version>-image.tar.gz` | The container image (`docker load`) |
-| `SHA256SUMS` | SHA-256 of every file above and, after `1.1.0-beta`, of the program inside each download |
+| `SHA256SUMS` | SHA-256 of every file above and of the program inside each download |
 | `SHA256SUMS.sigstore.json` | The signature of `SHA256SUMS` (Sigstore bundle) |
 
 It also publishes the container image on the GitHub Container Registry as `ghcr.io/pwn-all/fiscenvo:<version>`
-(for example `1.1.0-beta`, without the `v`) and `ghcr.io/pwn-all/fiscenvo:latest`, for linux/amd64 and
+(for example `1.1.1-beta`, without the `v`) and `ghcr.io/pwn-all/fiscenvo:latest`, for linux/amd64 and
 linux/arm64, signed the same way (`cosign sign`). The amd64 image is `fiscenvo-v<version>-image.tar.gz` above with
 OCI labels added and the same layers, so its program is the `server-linux-x86_64` line of `SHA256SUMS`; the arm64
 image is built from the same commit on GitHub's arm64 machines. `docker-compose.yml` runs `latest` by default
@@ -183,7 +182,7 @@ You need [cosign](https://docs.sigstore.dev/cosign/system_config/installation/) 
 `sha256sum`. Download the release files into an empty folder, then:
 
 ```bash
-V=v1.1.0-beta     # the release you check
+V=v1.1.1-beta     # the release you check
 
 # 1. The checksums were signed by the release workflow of pwn-all/Fiscenvo for this tag.
 cosign verify-blob SHA256SUMS --bundle SHA256SUMS.sigstore.json \
@@ -198,7 +197,7 @@ Both must succeed (`Verified OK`, and `OK` for each file). On macOS without `sha
 `shasum -a 256 -c SHA256SUMS --ignore-missing`; on Windows, `certutil -hashfile <file> SHA256` and compare
 with the file's line. A download that passed is the signed program; **Settings → Preferences → About** then
 shows **Official build** and the SHA-256 of the program you unpacked, which `SHA256SUMS` lists as `<folder>/fiscenvo`
-(`fiscenvo.exe` on Windows; not yet in `1.1.0-beta`: there the check of the download is the proof).
+(`fiscenvo.exe` on Windows; releases up to `1.1.0-beta` have no such line: there the check of the download is the proof).
 
 Then check the server you use runs that program:
 
@@ -225,7 +224,7 @@ evidence ([HOSTING.md](HOSTING.md#evidence-for-the-fta-and-auditors)).
 The image on GHCR carries a keyless signature from the same release workflow. Check it before you run it:
 
 ```bash
-V=v1.1.0-beta     # the release you check
+V=v1.1.1-beta     # the release you check
 
 cosign verify "ghcr.io/pwn-all/fiscenvo:${V#v}" \
   --certificate-identity "https://github.com/pwn-all/Fiscenvo/.github/workflows/release.yml@refs/tags/$V" \
@@ -238,5 +237,5 @@ image's digest. To run exactly the image you checked, pin that digest in `.env`:
 release, so check the version you pin rather than `latest`.
 
 To run a release without the registry: `gunzip -c fiscenvo-$V-image.tar.gz | docker load`, then set
-`FISCENVO_IMAGE=fiscenvo:v1.1.0-beta` (the version you loaded) in `.env` and `docker compose up -d` (Compose uses the
+`FISCENVO_IMAGE=fiscenvo:v1.1.1-beta` (the version you loaded) in `.env` and `docker compose up -d` (Compose uses the
 loaded image instead of pulling one).
