@@ -144,7 +144,8 @@ async fn work_under_way_during_a_rotation_is_asked_to_try_again() {
     };
     fiscenvo::db::migrate(&url).await.unwrap();
     let db = fiscenvo::db::connect(&url).await.unwrap();
-    let app = app(AppState::new(db.clone(), test_config(url)));
+    let name = format!("rotation-{}", Uuid::new_v4());
+    let app = app(AppState::new(common::named_pool(&url, &name).await, test_config(url)));
     let mut ceo = Browser::new(&app);
     ceo.register("Aisha", &format!("race-open-{}@falcon.ae", Uuid::new_v4()), PW).await;
     let address = json!({ "street": "SZR", "city": "Dubai", "emirate": "DXB", "country": "AE" });
@@ -177,14 +178,13 @@ async fn work_under_way_during_a_rotation_is_asked_to_try_again() {
     };
     let before = version().await;
     let mut hold = db.begin().await.unwrap();
-    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *hold).await.unwrap();
     common::lock_table(&mut hold, "LOCK TABLE audit_log IN SHARE MODE").await;
     auditor(true).await;
     let reads = ["/invoices", "/dashboard"].map(|path| {
         let (mut tab, path) = (ceo.clone(), format!("{base}{path}"));
         tokio::spawn(async move { tab.call("GET", &path, None).await })
     });
-    common::wait_behind(&db, holder, 2).await;
+    common::wait_named(&db, &name, 2).await;
     auditor(false).await;
     let (late, body) = tokio::sync::oneshot::channel::<String>();
     let paid = axum::http::Request::builder()

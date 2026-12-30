@@ -581,7 +581,8 @@ pub async fn wait_blocked(db: &sqlx::PgPool, n: i64, needle: &str) {
 }
 
 /// Waits until `n` sessions wait for a lock the session `holder` (its backend pid) holds, directly or queued behind
-/// another such waiter: unlike `wait_blocked`, blind to other tests blocked on the same statements.
+/// another such waiter: unlike `wait_blocked`, blind to other tests blocked on the same statements. Behind a table lock
+/// (`lock_table`) they wait too: `wait_named` counts a test's own.
 pub async fn wait_behind(db: &sqlx::PgPool, holder: i32, n: i64) {
     for _ in 0..500 {
         let waiting: i64 = sqlx::query_scalar(
@@ -607,6 +608,25 @@ pub async fn named_pool(url: &str, name: &str) -> sqlx::PgPool {
     let db = sqlx::PgPool::connect_with(options.application_name(name)).await.unwrap();
     sqlx::migrate!().run(&db).await.unwrap();
     db
+}
+
+/// Waits until `n` sessions of `name` (`named_pool`) wait for a lock.
+pub async fn wait_named(db: &sqlx::PgPool, name: &str, n: i64) {
+    for _ in 0..500 {
+        let waiting: i64 = sqlx::query_scalar(
+            "SELECT count(*) FROM pg_stat_activity WHERE datname = current_database() AND application_name = $1 \
+             AND wait_event_type = 'Lock'",
+        )
+        .bind(name)
+        .fetch_one(db)
+        .await
+        .unwrap();
+        if waiting >= n {
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    panic!("{n} sessions of {name} never waited");
 }
 
 /// Ends the sessions of `name` that wait for a lock now; whether there were any.
