@@ -136,6 +136,7 @@ jobs:
           exe=fiscenvo; [ "$RUNNER_OS" = Windows ] && exe=fiscenvo.exe
           cp "backend/target/release/$exe" "dist/$NAME/"
           cp scripts/download-README.txt "dist/$NAME/README.txt"
+          cp LICENSE docs/THIRD-PARTY.md "dist/$NAME/"
           cd dist
           case "$RUNNER_OS" in
             Linux) tar -czf "$NAME.tar.gz" "$NAME" ;;
@@ -320,8 +321,16 @@ jobs:
           path: dist
           pattern: dist-*
           merge-multiple: true
+      # The files, then the program inside each download: Settings → Preferences → About shows the checksum of that one.
       - name: Checksums
-        run: cd dist && sha256sum -- * > SHA256SUMS && cat SHA256SUMS
+        run: |
+          mkdir programs
+          for f in dist/*-linux-*.tar.gz; do tar -xzf "$f" -C programs; done
+          for f in dist/*.zip; do unzip -q "$f" -d programs; done
+          (cd dist && sha256sum -- *) > SHA256SUMS
+          (cd programs && sha256sum -- */fiscenvo*) >> SHA256SUMS
+          test "$(wc -l < SHA256SUMS)" = 12 # seven files, five programs
+          mv SHA256SUMS dist/ && cat dist/SHA256SUMS
       # A build run by hand: the files as one workflow artifact, unsigned, no release.
       - if: github.event_name != 'push'
         uses: actions/upload-artifact@v7
