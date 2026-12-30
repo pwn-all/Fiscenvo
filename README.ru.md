@@ -15,7 +15,8 @@
 доступен на русском, китайском, хинди и испанском) · возможность установки на телефон, планшет и настольный
 компьютер
 
-<sub>Подробная документация в каталоге `docs/` доступна только на английском языке.</sub>
+<sub>Подробная документация в каталоге `docs/` доступна на английском языке, руководство пользователя также на
+[арабском](docs/manual/ar.md).</sub>
 
 [![CI](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml/badge.svg)](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)

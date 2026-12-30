@@ -155,7 +155,9 @@ PostgreSQL must pass the `options` start-up parameter on.
 
 ## Backups and point-in-time recovery
 
-Use pgBackRest (or WAL-G) with continuous WAL archiving:
+The database of `docker-compose.yml` is backed up with a dump ([how, and how to go back to
+it](GETTING-STARTED.md#update-and-go-back)). For recovery to any point in time, run a PostgreSQL of your own with pgBackRest
+(or WAL-G) and continuous WAL archiving:
 
 ```ini
 # /etc/pgbackrest/pgbackrest.conf (example)

@@ -13,7 +13,7 @@
 الأعضاء · متوفر باللغتين الإنجليزية والعربية (الواجهة متوفرة أيضًا باللغات الروسية والصينية والهندية والإسبانية)
 · قابل للتثبيت على الهاتف والجهاز اللوحي والكمبيوتر المكتبي
 
-الوثائق التفصيلية في المجلد `docs/` متوفرة باللغة الإنجليزية.
+[دليل المستخدم](docs/manual/ar.md) متوفر بالعربية، أما بقية الوثائق التفصيلية في المجلد `docs/` فباللغة الإنجليزية.
 
 [![CI](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml/badge.svg)](https://github.com/pwn-all/Fiscenvo/actions/workflows/ci.yml)
 [![License: AGPL v3](https://img.shields.io/badge/license-AGPL--3.0-blue.svg)](LICENSE)

@@ -23,14 +23,20 @@ chooses otherwise ([OPERATIONS.md](OPERATIONS.md#local-mode)).
 
 | File | For |
 | ---- | --- |
-| `fiscenvo-v<version>-windows-x86_64.zip` | Windows 10 or 11, 64-bit Intel or AMD (`fiscenvo.exe`) |
-| `fiscenvo-v<version>-macos-arm64.zip` | Mac with Apple silicon (M1 or later) |
-| `fiscenvo-v<version>-macos-x86_64.zip` | Mac with an Intel processor |
+| `fiscenvo-v<version>-windows-x86_64.zip` | Windows 10 or 11, 64-bit Intel or AMD (`fiscenvo.exe`), with Microsoft's Visual C++ runtime (below) |
+| `fiscenvo-v<version>-macos-arm64.zip` | Mac with Apple silicon (M1 or later), macOS 15 or later |
+| `fiscenvo-v<version>-macos-x86_64.zip` | Mac with an Intel processor, macOS 15 or later |
 | `fiscenvo-v<version>-linux-x86_64.tar.gz` | Linux, 64-bit Intel or AMD, glibc 2.38 or later (Ubuntu 24.04, Debian 13, Fedora 39 or newer) |
-| `fiscenvo-v<version>-linux-aarch64.tar.gz` | Linux on 64-bit ARM, glibc 2.38 or later |
+| `fiscenvo-v<version>-linux-aarch64.tar.gz` | Linux on 64-bit ARM, glibc 2.39 or later (Ubuntu 24.04, Debian 13, Fedora 40 or newer) |
 
-Each archive holds the program and a short `README.txt`. The same program runs as a server when
-`DATABASE_URL` is set, with the web app inside it (`WEB_DIR` still overrides it).
+Each archive holds the program and a short `README.txt`, after `1.1.0-beta` also the licence and the list of the
+components it uses. The same program runs as a server when `DATABASE_URL` is set, with the web app inside it (`WEB_DIR`
+still overrides it).
+
+**Windows: the Visual C++ runtime.** `fiscenvo.exe` and the PostgreSQL inside it need Microsoft's runtime library, which
+a new computer may not have. If Windows says that `VCRUNTIME140.dll` was not found, or the window closes at once, install the
+[Visual C++ Redistributable (x64)](https://aka.ms/vc14/vc_redist.x64.exe)
+([Microsoft's page](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist)) and start Fiscenvo again.
 
 **The beta.** `1.1.0-beta` is a pre-release on GitHub (the first public build was `0.1.0-beta.1`), for
 trying Fiscenvo and reporting problems before a stable release. Keep your own backups (the data folder and
@@ -51,9 +57,8 @@ The downloads are signed by the release workflow (the checksums below) but not y
 so the operating system warns the first time:
 
 - **macOS** (Gatekeeper): "fiscenvo cannot be opened because Apple cannot check it for malicious software".
-  Open **System Settings → Privacy & Security**, find the message about `fiscenvo` and choose **Open Anyway**
-  (on macOS 14 and older you can also Control-click the file, choose Open, then Open). In a terminal,
-  `xattr -d com.apple.quarantine fiscenvo` does the same.
+  Open **System Settings → Privacy & Security**, find the message about `fiscenvo` and choose **Open Anyway**. In a
+  terminal, `xattr -d com.apple.quarantine fiscenvo` does the same.
 - **Windows** (SmartScreen): "Windows protected your PC". Choose **More info**, then **Run anyway**. The
   firewall may also ask whether Fiscenvo may accept connections: in local mode it needs none (it listens on
   this computer only), so allow private networks only if you open it to your network.
@@ -128,10 +133,10 @@ image from the `Dockerfile`. It attaches to the GitHub release (a pre-release fo
 
 | File | Content |
 | ---- | ------- |
-| `fiscenvo-v<version>-<system>.zip` / `.tar.gz` | The downloads above: the program and `README.txt` |
+| `fiscenvo-v<version>-<system>.zip` / `.tar.gz` | The [downloads](#downloads) above |
 | `fiscenvo-v<version>-server-linux-x86_64` | The server program, taken out of the image (to compare with a server's Program SHA-256) |
 | `fiscenvo-v<version>-image.tar.gz` | The container image (`docker load`) |
-| `SHA256SUMS` | SHA-256 of every file above |
+| `SHA256SUMS` | SHA-256 of every file above and, after `1.1.0-beta`, of the program inside each download |
 | `SHA256SUMS.sigstore.json` | The signature of `SHA256SUMS` (Sigstore bundle) |
 
 It also publishes the container image on the GitHub Container Registry as `ghcr.io/pwn-all/fiscenvo:<version>`
@@ -192,7 +197,8 @@ sha256sum -c SHA256SUMS --ignore-missing
 Both must succeed (`Verified OK`, and `OK` for each file). On macOS without `sha256sum`, use
 `shasum -a 256 -c SHA256SUMS --ignore-missing`; on Windows, `certutil -hashfile <file> SHA256` and compare
 with the file's line. A download that passed is the signed program; **Settings → Preferences → About** then
-shows **Official build** and the SHA-256 of the program you unpacked.
+shows **Official build** and the SHA-256 of the program you unpacked, which `SHA256SUMS` lists as `<folder>/fiscenvo`
+(`fiscenvo.exe` on Windows; not yet in `1.1.0-beta`: there the check of the download is the proof).
 
 Then check the server you use runs that program:
 
@@ -232,5 +238,5 @@ image's digest. To run exactly the image you checked, pin that digest in `.env`:
 release, so check the version you pin rather than `latest`.
 
 To run a release without the registry: `gunzip -c fiscenvo-$V-image.tar.gz | docker load`, then set
-`FISCENVO_IMAGE=fiscenvo:$V` in `.env` and `docker compose up -d` (Compose uses the loaded image instead of
-pulling one).
+`FISCENVO_IMAGE=fiscenvo:v1.1.0-beta` (the version you loaded) in `.env` and `docker compose up -d` (Compose uses the
+loaded image instead of pulling one).
