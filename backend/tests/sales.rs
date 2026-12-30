@@ -142,7 +142,8 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     let (smtp, inbox) = fake_smtp().await;
     let mut cfg = test_config(url);
     cfg.smtp_url = Some(smtp);
-    let app = app(AppState::new(db.clone(), cfg));
+    let state = AppState::new(db.clone(), cfg);
+    let app = app(state.clone());
     let run = crypto::hex(&crypto::random_bytes::<4>());
     let pw = "correct horse battery staple";
     let mut ceo = Browser::new(&app);
@@ -236,6 +237,7 @@ async fn quotes_sharing_email_recurring_and_reminders() {
     let raced = ceo.ok("POST", &format!("{base}/quotes"), Some(doc(today().to_string(), None))).await;
     let raced = raced["id"].as_str().unwrap().to_string();
     let mut converting = db.begin().await.unwrap();
+    let holder: i32 = sqlx::query_scalar("SELECT pg_backend_pid()").fetch_one(&mut *converting).await.unwrap();
     sqlx::query("SELECT 1 FROM quotes WHERE id = $1::uuid FOR UPDATE")
         .bind(&raced)
         .execute(&mut *converting)
@@ -243,18 +245,7 @@ async fn quotes_sharing_email_recurring_and_reminders() {
         .unwrap();
     let (mut tab, path, body) = (ceo.clone(), format!("{base}/quotes/{raced}"), doc(today().to_string(), None));
     let editing = tokio::spawn(async move { tab.call("PUT", &path, Some(body)).await });
-    for _ in 0..100 {
-        let waiting: i64 = sqlx::query_scalar(
-            "SELECT count(*) FROM pg_stat_activity WHERE wait_event_type = 'Lock' AND query LIKE 'UPDATE quotes SET%'",
-        )
-        .fetch_one(&db)
-        .await
-        .unwrap();
-        if waiting > 0 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
+    common::wait_behind(&db, holder, 1).await;
     sqlx::query("UPDATE quotes SET status = 'converted', updated_at = clock_timestamp() WHERE id = $1::uuid")
         .bind(&raced)
         .execute(&mut *converting)
@@ -421,16 +412,10 @@ async fn quotes_sharing_email_recurring_and_reminders() {
         let _ = tokio::time::timeout(std::time::Duration::from_millis(ms), ceo.call("POST", &path, None)).await;
         assert_eq!(runs_of(false).await.unwrap(), 0, "no claimed date without its invoice after {ms} ms");
     }
-    // A cut-off request rolls back when its connection is dropped, which can take a while on a busy machine; until
-    // then the run skips the template it still holds (SKIP LOCKED). Run again until every date has its invoice.
-    for _ in 0..50 {
-        ceo.ok("POST", &path, None).await;
-        assert_eq!(runs_of(false).await.unwrap(), 0, "no claimed date without its invoice");
-        if runs_of(true).await.unwrap() == 7 {
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-    }
+    // A run whose caller is gone goes on to its end (`auth::to_its_end`): it would make the next schedule's invoice too.
+    state.idle().await;
+    ceo.ok("POST", &path, None).await;
+    assert_eq!(runs_of(false).await.unwrap(), 0, "no claimed date without its invoice");
     assert_eq!(runs_of(true).await.unwrap(), 7, "every weekly date of the last 6 weeks has its invoice");
 
     // Auto-issue and auto-send.
