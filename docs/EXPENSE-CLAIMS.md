@@ -315,7 +315,7 @@ type Claim = {
 | `409 claim_expense` | An expense booked from an approved claim: its total, payment and existence follow the claim |
 | `409 claim_not_approved` | Only an approved claim can be taken back |
 | `409 claim_paid_by_bank`, `claim_paid_by_run`, `claim_in_run` | The approval stays: the bank payment, the paid pay run or the approved pay run named in the message counts on it |
-| `409 period_locked` | The day the receipts would count on is in a filed VAT period or closed books |
+| `409 period_locked` | A day the purchases post on is in a filed VAT period or closed books: the day of approval, or, taking an approval back, the days they were booked on |
 | `409 reverse_charge_filed` | A reverse-charge receipt is dated in a filed VAT period |
 | `409 reverse_charge_books_closed` | A reverse-charge receipt is dated in closed books whose VAT return is not filed |
 | `422 employee_id: not_in_run` | The employee is not on the run |

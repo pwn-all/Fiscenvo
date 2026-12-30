@@ -105,7 +105,7 @@ supplier management) are the operator's.
 | 5.23 Information security for cloud services | Self-hosted; data residency mode; per-company encryption. |
 | 5.24–5.28 Incident management, evidence | Security alerts, audit trail with IP and time, incident procedure in OPERATIONS.md. |
 | 5.30 ICT readiness for business continuity | Multi-instance, PITR backups, restore drills. |
-| 5.33 Protection of records | Issued documents are immutable; filed periods are locked; 30-day trash. |
+| 5.33 Protection of records | Issued documents are immutable; what a filed VAT return reads and closed books are locked; 30-day trash. |
 | 5.34 Privacy and protection of PII | Encryption of personal data in customer, employee and payroll records; data export. |
 | 8.2 Privileged access rights | Admin-only settings (SMTP, AI, ASP, payments); critical actions need confirmation or full scope. |
 | 8.3 Information access restriction | Company isolation by key; AI tokens limited to granted companies cryptographically. |
@@ -201,7 +201,8 @@ test cases of Appendix 6 and the gaps, is in [fta/](fta/README.md).
   documents were already immutable; expenses, their trash and restore dated in it answer `409 period_locked`. Closing the
   books locks everything up to a day, journals, payments and bank lines included. [LEDGER.md → Amendments](LEDGER.md#amendments).
 - **Amendments only through adjusting entries.** Posted records (issued invoices and credit notes,
-  journals, anything in a filed period) are never edited: credit notes, supplier credit notes and journal
+  journals, purchases of a filed VAT period, anything in closed books) are never edited: credit notes,
+  supplier credit notes and journal
   reversals dated in an open period correct them. With **corrections by adjusting entries only** switched on
   (recommended for accredited use), posted purchases and fixed assets of an unfiled period are no longer
   edited or deleted either: **reverse and re-enter** posts their reversal on their own dates and enters the

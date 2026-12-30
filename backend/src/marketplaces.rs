@@ -1756,7 +1756,10 @@ async fn import_locked(st: &AppState, ctx: &CompanyCtx, req: ImportIn) -> AppRes
         }
         if let Some(w) = b.warnings.iter().find(|w| w.starts_with("period_locked:")) {
             let day = w.trim_start_matches("period_locked:");
-            return Err(AppError::conflict("period_locked", format!("{day} is in a VAT period that is already filed")));
+            return Err(AppError::conflict(
+                "period_locked",
+                format!("{day} is in a closed period (a filed VAT return or closed books)"),
+            ));
         }
     }
     let mut profile = b.settings.profiles.get(&req.marketplace).cloned().unwrap_or_default();

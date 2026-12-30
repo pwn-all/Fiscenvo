@@ -255,7 +255,8 @@ bank's final settlement.
    bank line matched as `release` (Dr bank, Cr 1190).
 
 The last event can be taken back (`DELETE …/events/last`) with the bill payment and the trust receipt's loan it made,
-while no bank line is matched to that loan and no closed period would change. The documents of a bill the credit's margin
+while no bank line is matched to that loan and neither closed books nor input tax of a filed VAT return would change. The
+documents of a bill the credit's margin
 paid stay until that bank line is undone (`409 facility_used`).
 
 ## Guarantees
@@ -296,7 +297,7 @@ All under `/api/companies/:cid/bank/facilities` (bank area; viewers read, accoun
 | GET | `` | – | `Facility[]` with figures: loans `schedule` (`paid`), `drawn`, `repaid`, `outstanding`, `current`, `non_current`, `accrued_interest`; lines `utilised`, `available` (AED); credits and guarantees `open_amount`, `drawn`; all `margin_held`, `lines`, `status` |
 | POST / PUT | `[/:id]` | `{ kind, name, bank, reference?, account_id?, line_id?, currency?, rate?, amount, start, expiry?, notes?, loan?: { rate, method, every, day_count, variable?, schedule? }, supplier?, purchase_order_id?, direction?, guarantee_kind?, counterparty?, claim_expiry?, link?: { kind, id }, margin_percent?, commission_percent?, commission_months? }` (`kind` fixed once made) | `Facility`; `422` field errors (loans in AED: `currency: invalid`; `loan.schedule: invalid`, `loan.schedule.N.principal` or `.interest: out_of_range`; `amount: terms_locked` once lines are matched); `409 period_locked`. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | DELETE | `/:id` | – | `204`; `409 facility_used` while lines, events or other facilities refer to it |
-| POST | `/:id/events` | `{ kind, date, amount?, amount_currency?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in a closed period (`409 period_locked`) |
+| POST | `/:id/events` | `{ kind, date, amount?, amount_currency?, expiry?, expense_id?, note?, loan? }` | `Facility`; `422 kind: invalid \| closed`, `amount: required \| exceeds_open \| exceeds_facility`, `expense_id: required \| invalid \| not_presented \| other_currency`, `date: before_cutover`; a loan is `cancelled` only while nothing is drawn (`409 facility_used`) and none of its interest is in closed books (`409 period_locked`) |
 | DELETE | `/:id/events/last` | – | `Facility` |
 | GET | `/report?date&format` | – | `{ date, header, rows }`, or the file |
 

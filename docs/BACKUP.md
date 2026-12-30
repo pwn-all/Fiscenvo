@@ -148,9 +148,9 @@ row's `company_id` is set to the restoring company whatever the file says, and t
 out (`excluded`) are cleared.
 
 Each refusal is written to the audit log as `data.import_refused` with its reason. Payments inside filed
-VAT periods are not refused here: the backup brings its own filed returns, and its payments were checked
-against them when they were recorded (the JSON import below, which merges into a company with its own
-returns, refuses them).
+VAT periods are not refused here: the backup brings its own filed returns, and a payment can be recorded
+in a filed period while its books are open (the JSON import below, which merges into a company with its
+own returns, refuses them).
 
 ## Restoring
 
@@ -236,8 +236,8 @@ Those files do not hold deleted customers, so an issued document
 whose customer was deleted comes back with its frozen buyer and no customer link. A credit can still be
 applied between two such documents if their frozen customer IDs and TRNs agree. The check uses the
 recipient recorded at issue (VAT Executive Regulation Art. 60(1)(c)). Rows whose kind differs
-from their document, payments on drafts, and payments dated in a filed VAT period of the company are
-refused row by row.
+from their document, payments on drafts, and payments dated in a filed VAT period or the closed books of
+the company are refused row by row.
 
 A draft must carry its source `id` (UUID). Two identical drafts with distinct IDs are separate records. The
 first import keeps that ID alongside the new invoice so even issuing it or moving it to the trash cannot make

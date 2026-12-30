@@ -227,7 +227,8 @@ again: an approved invoice is issued only as it was approved. Rejecting needs a 
   is for is no edit of what was approved.
 - **Manual journals** (and their reversals, recurring journals): a journal that waits (`202 { id, approval: "pending"
   }`) is not in the books, the reports or the trial balance until approved (`posted: false` in the list); approving it
-  posts it (refused when its date is in a closed period, `409 period_locked`); a rejected one never posts and cannot be
+  posts it (refused when its date is in closed books or, for a journal on a VAT account, in a filed VAT period, `409
+  period_locked`); a rejected one never posts and cannot be
   reversed (`409 not_posted`).
 - **Bills held by matching:** see [Several bills and matching](#several-bills-and-matching).
 - **Direct-debit collections** (rule `direct_debits`, kind `dd_collection`): a collection an accountant (or an admin
@@ -440,8 +441,9 @@ recorded on it settle it, past its due date too (`overdue` on output); a date pa
   there. While linked, both documents keep their supplier, document numbers and exchange rates. To correct
   a rate, remove and reapply the credit so both records and the realised exchange difference agree
   (IAS 21.28). An advance applied keeps its date too (`422 date: has_payments`): whether it was paid before the goods and the bill decides
-  what they cost. Matching its bank line may date it earlier: its bills follow, unless that changes a closed period
-  (`409 period_locked`, also for applying or removing an advance that changes the cost of goods sold or of an asset there).
+  what they cost. Matching its bank line may date it earlier: its bills follow, unless that changes closed books, or input
+  tax, the cost of goods sold or the cost of an asset in a filed VAT period (`409 period_locked`, also for applying or
+  removing an advance that does so).
 - **Self-billed credit notes** (Executive Regulation Art. 59(9)): one raised for a bill still owed is applied to it
   in the same transaction, so only the rest is paid, whenever and however the bill is paid.
 - A bill with payments or credit applied (an advance once applied) is neither reversed nor deleted
@@ -531,8 +533,9 @@ Approvals are off by default. An admin turns them on under **Purchases → Appro
   approval. A rejected expense is resubmitted this way. An edit requiring fresh approval leaves a settled
   purchase in the books and returns `409 bill_has_payments` or `409 reconciled`. Undo the settlement or
   reset the match before resubmitting. A bank line cannot pay a purchase awaiting approval.
-- **Locked periods:** approval is refused for an expense dated in a filed (locked) period. Change its date
-  first.
+- **Locked periods:** an expense that counts in a filed VAT period or in closed books can be neither approved nor changed,
+  so decide on it before the return is filed. An invoice that arrives after that counts on the day it is received
+  ([TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)).
 - **Emails:** approvers get an email when an expense is submitted. The submitter gets one when it is
   approved or rejected, with the reason.
 - **Employee expense claims** use the same approvers (admins and the owner, never on their own claim

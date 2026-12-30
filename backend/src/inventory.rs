@@ -313,7 +313,8 @@ async fn update_location(
     {
         return Err(AppError::conflict(
             "excise_filed",
-            "Excise returns are filed: add a new location for the designated zone instead of converting this one",
+            "Excise returns are filed or the books are closed: add a new location for the designated zone instead of \
+             converting this one",
         ));
     }
     let mut tx = ctx.begin(&st.db).await?;

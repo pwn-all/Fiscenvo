@@ -377,7 +377,7 @@ the FAF check warns (`zone_transfer_reference_missing`, `transfers_without_refer
   of materials in a batch worth AED 1,000 leaves AED 800 in 5100 and AED 1,000 credit in 5180: the AED 200 between them is the
   labour and overhead taken out of the period's expenses (IAS 2.10 and 2.12). No supplier is owed the batch, so it
   takes no `expense_id`. Production recorded by earlier versions stays in 2000 Payables: move it with a journal, Dr 2000 /
-  Cr 5180, in an open period.
+  Cr 5180, dated after the closed books.
 - Stockpiling (box 5) and the extra deductions entered on the return are not posted. Record a journal for
   them. What box 7 gives back of an approved EX203D is posted (Dr 2150 / Cr 5150) and never lowers the cost of stock,
   so debit box 5 to 5150.

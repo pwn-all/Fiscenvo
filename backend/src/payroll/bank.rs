@@ -612,7 +612,7 @@ async fn submit_locked(st: &AppState, ctx: &CompanyCtx, id: Uuid, req: SubmitIn)
             "pays_too_early",
             format!(
                 "The books take this payment from {from}: before it, a loan or advance it recovers was not paid out yet or \
-                 the period is closed. Choose that day or a later one"
+                 the books are closed. Choose that day or a later one"
             ),
         ));
     }

@@ -614,7 +614,7 @@ export const es: Record<string, string> = {
   "err.ai_not_configured":
     "El asistente de IA no está configurado para esta empresa.",
   "err.period_locked":
-    "Esta fecha se encuentra en un período cerrado: ya se ha presentado su declaración del IVA o se han cerrado los libros hasta dicha fecha.",
+    "Esta fecha se encuentra en un período cerrado: ya se ha presentado su declaración del IVA o del impuesto especial, o se han cerrado los libros hasta dicha fecha.",
   "err.invoice_changed":
     "Esta factura se modificó entretanto. Recárguela e inténtelo de nuevo.",
   "err.exchange_rate_mismatch":
@@ -676,7 +676,7 @@ export const es: Record<string, string> = {
   "exp.ai_setup": "Configurar el asistente de IA",
   "exp.ai_privacy": "El archivo se envía a su proveedor de IA para su lectura.",
   "exp.locked":
-    "Este gasto pertenece a un periodo de IVA ya declarado y no se puede modificar.",
+    "Este gasto pertenece a un periodo cerrado (una declaración del IVA presentada o libros cerrados) y no se puede modificar.",
   "exp.locked_badge": "Bloqueado",
   "exp.saved": "Gasto guardado",
   "exp.deleted": "Gasto movido a la papelera",
@@ -900,7 +900,7 @@ export const es: Record<string, string> = {
   "trash.restore": "Restaurar",
   "trash.restored": "Restaurado",
   "trash.locked":
-    "Este gasto tiene fecha en un periodo de IVA ya declarado, por lo que no se puede restaurar.",
+    "Este gasto tiene asientos en un periodo cerrado (una declaración del IVA presentada o libros cerrados), por lo que no se puede restaurar.",
   "trash.deleted": "Eliminado {when}",
   "trash.purge": "Se eliminará definitivamente el {date} (quedan {days} días)",
   "trash.type.customer": "Cliente",
@@ -5612,7 +5612,7 @@ export const es: Record<string, string> = {
   "mkt.w.orders_unbooked": "Parte del dinero de los pedidos no tiene ninguna factura pendiente aquí; permanece en la cuenta transitoria hasta que se contabilicen dichas ventas.",
   "mkt.w.no_payout": "No se ha indicado ningún pago: añádalo para que se sugiera en la conciliación bancaria.",
   "mkt.w.period_locked":
-    "{date} se encuentra en un periodo de IVA que ya se ha presentado: este informe no se puede contabilizar.",
+    "{date} se encuentra en un periodo cerrado (una declaración del IVA presentada o libros cerrados): este informe no se puede contabilizar.",
   "mkt.duplicate":
     "Este informe ya se ha contabilizado. Importarlo de nuevo no cambia nada.",
   "mkt.duplicate_open":
@@ -6103,7 +6103,7 @@ export const es: Record<string, string> = {
   "ntf.tomorrow_at": "Mañana {time}",
   "lg.close.title": "Cerrar los libros",
   "lg.close.intro":
-    "No se puede añadir, modificar ni eliminar nada con fecha igual o anterior a esta fecha en ningún módulo, al igual que en un período cuya declaración del IVA ya se haya presentado. Cierre un mes o un año de esta manera, incluso dentro de un trimestre del IVA abierto o sin registro a efectos del IVA.",
+    "No se puede añadir, modificar ni eliminar nada con fecha igual o anterior a esta fecha en ningún módulo: documentos, pagos, conciliación bancaria, asientos, nóminas y activos. Cierre un mes o un año de esta manera, incluso dentro de un trimestre del IVA abierto o sin registro a efectos del IVA.",
   "lg.close.until": "Cuentas cerradas hasta",
   "lg.close.none": "No cerrado",
   "lg.close.closed": "Cerrado hasta {date}",
@@ -6117,7 +6117,7 @@ export const es: Record<string, string> = {
   "lg.close.owner_only":
     "Solo el propietario puede reabrir los libros cerrados.",
   "lg.close.filed_note":
-    "Las declaraciones de IVA presentadas también bloquean sus períodos, sea cual sea esta fecha.",
+    "Sea cual sea esta fecha, una declaración del IVA presentada también cierra su período, pero solo para lo que lee: facturas, notas de crédito, compras, sus existencias, ingresos bancarios a tipo cero o exentos y asientos en cuentas de IVA. Los pagos, la conciliación bancaria, las nóminas y los demás asientos siguen abiertos hasta que se cierren los libros, salvo que cambien sus cifras.",
   "err.item_changed":
     "Otra persona ha modificado este elemento después de que usted lo abriera. Ciérrelo y vuelva a abrirlo para ver los cambios realizados, y a continuación realice los suyos.",
   "err.customer_changed":
@@ -8910,7 +8910,7 @@ export const es: Record<string, string> = {
   "fa.maturity": "Vencimientos y saldos mensuales",
   "fa.empty": "No se han registrado contratos de arrendamiento.",
   "fa.delete": "Eliminar contrato de alquiler",
-  "fa.deleteHint": "Se eliminan el contrato de arrendamiento y sus asientos. Un contrato de arrendamiento con compras de alquiler vinculadas o asientos en un período cerrado se mantiene: en su lugar, vuelva a valorarlo.",
+  "fa.deleteHint": "Se eliminan el contrato de arrendamiento y sus asientos. Un contrato de arrendamiento con compras de alquiler vinculadas o asientos en libros cerrados se mantiene: en su lugar, vuelva a valorarlo.",
   "fa.exemption": "Exención (se registra como gasto)",
   "fa.start": "Inicio (primer día del mes)",
   "fa.term": "Duración, incluidas las opciones (meses)",
@@ -9532,7 +9532,7 @@ export const es: Record<string, string> = {
   "ivat.notice_save": "Registre el aviso",
   "ivat.notice_saved": "Aviso registrado",
   "ivat.notice_remove": "Elimine el aviso",
-  "ivat.notice_remove_body": "El IVA soportado que se devolvió en su fecha se recupera de nuevo. Esto solo es posible mientras no se haya presentado esa declaración del IVA.",
+  "ivat.notice_remove_body": "El IVA soportado que se devolvió en su fecha se recupera de nuevo. Esto solo es posible mientras no se haya presentado esa declaración del IVA y los libros de ese día estén abiertos.",
   "cash.title": "Pagos en efectivo",
   "cash.sub": "Compras y formas de pago. A partir del 1 de enero de 2027, en las entregas de más de 100 000 AED pagadas en efectivo no se recuperará el IVA soportado, y las entregas en efectivo estarán limitadas a 1 000 000 AED en un plazo de 12 meses.",
   "cash.intended": "¿Cómo se pagará?",
@@ -9894,7 +9894,7 @@ export const es: Record<string, string> = {
   "mny.fee_vat_hint": "Un proveedor en el extranjero que disponga de su número TRN no aplica IVA a sus tarifas: usted debe contabilizarlo (inversión del sujeto pasivo, casillas 3 y 10). Un proveedor de los EAU aplica un 5 %, que solo se recupera mediante su factura fiscal.",
   "mny.fee_tax_invoice": "Tenemos las facturas fiscales del proveedor (se recupera el IVA)",
   "mny.since": "Cobros contabilizados aquí desde",
-  "mny.since_hint": "Los ingresos anteriores a esta fecha permanecen en la cuenta bancaria (1010), por lo que los períodos declarados no varían.",
+  "mny.since_hint": "Los ingresos anteriores a esta fecha permanecen en la cuenta bancaria (1010), por lo que los libros anteriores a ella no varían.",
   "mny.badge_clearing": "Saldo del proveedor",
   "mny.balance_sync": "Consulte ahora el saldo de Stripe",
   "mny.balance_synced": "{imported} líneas leídas, {fees} comisiones contabilizadas",
@@ -12811,7 +12811,7 @@ export const es: Record<string, string> = {
   "bill.not_registered": "Su empresa no está registrada a efectos del IVA en esta fecha: el IVA de esta compra forma parte de su coste.",
   "bf.issue.date_kept": "La fecha de contabilización difiere. Se mantuvo la fecha conciliada. Deshaga la conciliación del movimiento para pasarlo a la fecha del banco.",
   "bf.issue.feed_line_changed": "El importe ha cambiado. Revise el movimiento, deshaga la conciliación y vuelva a sincronizar.",
-  "bf.issue.period_locked": "Revise el cambio de contabilización en un periodo cerrado.",
+  "bf.issue.period_locked": "Revise el cambio de contabilización en libros cerrados.",
   "bf.issue.reconciliation_locked": "Revise el cambio de contabilización en una conciliación firmada.",
   "chk.excise_foreign_receipts": "Se recibieron productos sujetos a impuestos especiales de un proveedor extranjero sin indicar quién pagó el impuesto especial. Si los importó su empresa, falta ese impuesto en la casilla 1: dé de baja las unidades con un ajuste de existencias y regístrelas de nuevo como entrada con el evento «Importación»",
   "bk.paused": "Esta empresa se restauró a partir de una copia de seguridad. El trabajo automático (facturas recurrentes, recordatorios, extractos, reglas, informes y actualizaciones bancarias) está en pausa para que los clientes no reciban mensajes de dos copias de la empresa. Reanúdelo solo si esta es la empresa en la que trabaja.",
@@ -13018,7 +13018,7 @@ export const es: Record<string, string> = {
   "rec.past_how.posted": "Se contabilizarán, salvo que los retenga una regla de aprobación.",
   "rec.past_how.reversed": "Se contabilizarán, cada uno con su asiento inverso, salvo que los retenga una regla de aprobación.",
   "rec.past_limit": "Crea {n} de una vez y el resto cada vez que se vuelva a abrir la empresa.",
-  "rec.past_stop": "Si no se puede crear alguno, por ejemplo porque su período está cerrado, la programación se pausa ahí.",
+  "rec.past_stop": "Si no se puede crear alguno, por ejemplo porque los libros de su día están cerrados, la programación se pausa ahí.",
   "rec.past_skip": "Para omitirlos, cancele, edite la programación y cambie su primera fecha.",
   "rec.past_make": "Crear los {n}",
   "rec.past_next": "Empezar el {date}",
@@ -13192,7 +13192,7 @@ export const es: Record<string, string> = {
   "err.ct_return_approved": "La declaración del Impuesto de Sociedades de este periodo está aprobada o presentada con ella. Reabra primero esa declaración.",
   "err.not_paid": "Esta nómina no está marcada como pagada.",
   "err.hired_again": "Esta persona volvió a ser contratada como empleado nuevo después de la liquidación: la liquidación se mantiene.",
-  "err.pays_too_early": "Los libros no admiten este pago ese día: un préstamo o anticipo que recupera aún no se ha entregado, o el periodo está cerrado. Elija un día posterior.",
+  "err.pays_too_early": "Los libros no admiten este pago ese día: un préstamo o anticipo que recupera aún no se ha entregado, o los libros de ese día están cerrados. Elija un día posterior.",
   "v.taken_by_later_run": "Una nómina posterior ya descontó estos días no pagados: póngalos a 0. Introduzca otros días como descuento por «ausencia».",
   "pbk.payable_from": "El banco puede pagar esta nómina desde el {date}: ese día se entrega un préstamo o anticipo que recupera.",
   "err.purchase_order_changed": "Este pedido de compra se modificó entretanto. Vuelva a cargarlo e inténtelo de nuevo.",
@@ -13446,7 +13446,7 @@ export const es: Record<string, string> = {
   "err.ct_revenue_missing": "Esta declaración no guarda el cálculo de ingresos. Calcule la corrección con sus registros e introdúzcala en EmaraTax.",
   "err.ct_turnover_required": "Confirme primero el volumen de negocio y luego apruebe la declaración.",
   "err.customer_missing": "Ningún cliente único corresponde al comprador de este documento. Añada primero su TIN o TRN al cliente y luego regístrelo.",
-  "err.cutover_fixed": "La fecha de traspaso ya no puede cambiar: hay un periodo posterior cerrado o registros que dependen de ella.",
+  "err.cutover_fixed": "Los registros traídos antes tienen otra fecha de traspaso. Use esa fecha o cámbiela para todos.",
   "err.deductible_negative": "La casilla 7 (impuesto deducible) es negativa. Reduzca primero la corrección negativa y luego apruebe.",
   "err.deposit_unsupported": "Los pedidos en régimen de margen, como agente o con inversión del sujeto pasivo no admiten factura de anticipo.",
   "err.disclosure_order": "Otra declaración voluntaria de este periodo se presentó después. Ponga a esta esa fecha o una posterior, o corrija primero aquella.",

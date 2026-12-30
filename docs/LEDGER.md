@@ -147,7 +147,8 @@ supplied on 28 December 2026 and issued on 5 January 2027 books its 2100 credit 
 the Q4 movement of 2100 agree, and the return's reconciliation with the books shows no timing difference
 ([TAX-FILING.md](TAX-FILING.md#reconciliation-with-the-books)). A deemed supply books its VAT on that day too. The date
 of supply is never after the issue date (`422 supply_date: out_of_range`), and a credit or debit note has none: it is
-booked on its own date. Issuing is refused (`409 period_locked`) when the date of supply is in a closed period.
+booked on its own date. Issuing is refused when the date of supply is in a closed period (`409 period_locked`; a sale
+billed after the return of that day was filed: [TAX-FILING.md](TAX-FILING.md#when-input-tax-is-recovered)).
 
 For a fixed asset billed in the next quarter the register also uses the supply day. The gain or loss and output
 VAT appear in the earlier quarter only. Both quarters reconcile to the FAF.
@@ -189,8 +190,9 @@ credits 2000 on its tax point and each payment recorded on it debits 2000 and cr
 account's code, 1000 cash, 1450 for an advance applied) on its own day; credit applied moves no money (the credit
 note's own entry reduced 2000). Unpaid, a bill stays in 2000 whatever the date. On the cash basis each payment of
 a bill recognises the same share of every line's cost and of its input and self-assessed VAT, each rounded on the
-running total paid so the shares add up to the whole, the last payment taking the rest. Every posting date (tax
-point, payment days, spread months) must lie in an open period.
+running total paid so the shares add up to the whole, the last payment taking the rest. Every posting date of a
+purchase entered, edited or deleted (tax point, payment days, spread months) must lie in an open period. A payment
+recorded on a bill or removed from it is refused in closed books, and in a filed VAT period only where it moves input tax.
 
 **Which bank account.** Payments the bank reconciliation records post to the ledger account of the
 statement's bank account (1010, 1011…): an invoice payment from a matched line (`Payment.account`), the
@@ -307,8 +309,8 @@ life come from the expense. The default class uses 1500/1590/7200 and straight-l
 at month ends; the last month takes the rounding. A disposal stops depreciation (months ending after
 the disposal date are not depreciated) and books the gain (4100) or loss (7900). Depreciation is
 derived, not run: a change to an asset is refused when it would alter any of its entries, on either
-basis, dated in closed books (`409 period_locked`); recording the disposal of an asset bought in a
-closed period is fine as long as the disposal and the depreciation it stops fall after it.
+basis, dated in closed books (`409 period_locked`); recording the disposal of an asset bought on a
+closed day is fine as long as the disposal and the depreciation it stops fall after the closed books.
 
 ### Asset classes and changes in value
 
@@ -587,20 +589,20 @@ line on 2100 clears it (test `an_opening_journal_brings_over_the_vat_owed`).
 When the company's rules ask for it ([PURCHASING.md](PURCHASING.md#approvals): accountants always, admins above an
 amount, the owner never), a new journal or reversal waits for an admin or the owner other than its maker (`202 {
 id, approval: "pending" }`): it is listed (`posted: false`, `approval`) but is in no report, trial balance or return
-until approved; approving posts it (`POST /journals/:id/approve`, refused into a closed period), a rejected one never
+until approved; approving posts it (`POST /journals/:id/approve`, refused into closed books), a rejected one never
 posts and is not reversed (`409 not_posted`).
 
 ### Recurring journals
 
 Accruals, allocations and other entries that repeat (Accounting → Journal → **Recurring journals**,
-`/ledger/recurring-journals`): a schedule holds the entry (memo, lines; no VAT accounts) and its cadence as
+`/ledger/recurring-journals`): a schedule holds the entry (memo, lines; not the VAT accounts 1300 and 2100) and its cadence as
 recurring invoices do; each run of the automation posts it dated on the run (a monthly accrual: start on a month's last
 day). With `reverse` the entry is reversed on the first day of the next month in the same run (`auto_reversal` on the
 reversal, which posts with its journal and waits for approval with it). Each date is made once, also by two runs at the
-same moment, and no copy of a month is made again once it is done; a run dated in a closed period (a filed VAT period or
-closed books) is not made: the schedule pauses with the reason and that date is skipped, so resuming it goes on with
-the next one (the closed month is not made later). Edits of a schedule are in the amendment history as
-`recurring_journals` (recurring bills: `recurring_bills`), each in its own area.
+same moment, and no copy of a month is made again once it is done; a run dated in closed books is not made: the schedule
+pauses with the reason and that date is skipped, so resuming it goes on with the next one (the closed month is not made
+later). A filed VAT return stops only an entry on Input VAT suspended (normally 1310). Edits of a schedule are in the amendment
+history as `recurring_journals` (recurring bills: `recurring_bills`), each in its own area.
 
 ## Amendments
 
@@ -612,14 +614,14 @@ line at **posting**:
 | Record | Before it is posted | Posted | Correction of a posted record |
 |---|---|---|---|
 | Invoice, credit note | Draft: editable | Issued: immutable | Credit note (or a new invoice) |
-| Journal | – | On save: immutable | Reverse, then a new journal, both dated in an open period |
-| Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers); with [corrections by adjusting entries only](#corrections-by-adjusting-entries) on, only its non-posting fields | Locked (`409 period_locked`, also for trash and restore) | Supplier credit or debit note, **reverse and re-enter**, or a journal dated in an open period |
+| Journal | – | On save: immutable | Reverse, then a new journal, both dated after the closed books |
+| Expense, supplier credit note | Editable until its VAT period is filed or the books are closed over it (an edit that needs approval goes back to the approvers); with [corrections by adjusting entries only](#corrections-by-adjusting-entries) on, only its non-posting fields | Locked (`409 period_locked`, also for trash and restore) | Supplier credit or debit note, **reverse and re-enter**, or a journal dated after the closed books |
 | Stock movements, landed costs, assembly orders, the per-location costing date, transfers, stamp range costs, POS session close (today) | – | Locked in a filed VAT period and in closed books | As above |
 | What no VAT return reads ([two locks](#closing-the-books)): payments and applied credit of invoices and bills (a card payment or refund a provider reports for a closed day is booked on the first open day after it), bank reconciliation (match, categorise, reset), cheques, journals, loans and guarantees, leases, revaluations, fixed asset entries (acquisition, depreciation, disposal), payroll runs (create, import, approve: the month end; paid: the payment date) | – | Locked in closed books; in a filed VAT period only where it moves VAT | As above |
 
-A period is **closed** when its VAT return is filed, or when it lies on or before the "close the books"
-date ([below](#closing-the-books)); every module checks both through one function
-(`filings::ensure_unlocked`, `backend/src/filings.rs`).
+A period is **closed** for what its VAT return reads when that return is filed, and for everything when it lies on or
+before the "close the books" date ([below](#closing-the-books)); every module checks it through the same functions
+(`filings::ensure_unlocked` for both, `filings::ensure_books_open` for closed books alone, `backend/src/filings.rs`).
 
 Deleting an expense that was ever booked (even if an edit sent it back for approval) in an unfiled period
 voids it: it leaves the books and returns but is kept, with its history, and never purged; expenses that
@@ -706,8 +708,9 @@ reversal, up to the day of the reversal (it is not depreciated after it). Manual
 entered again ([Journals](#journals)). A stock entry or an order's receipt taken back keeps its entry with its reversal the same
 way ([ITEMS.md](ITEMS.md#taking-an-entry-back)). Every entry of the reversal must be in an open period
 (`409 period_locked`): the entries up to the day of the reversal, which it reverses, and the later month-ends,
-whose depreciation it removes (a return can be filed before its period ends), and so must the capital assets scheme adjustments the reversal takes away; a closed period
-is corrected by an entry dated in an open one.
+whose depreciation it removes, and so must the capital assets scheme adjustments the reversal takes away; a closed period
+is corrected by an entry dated in an open one. The acquisition, depreciation and disposal of a manual fixed asset, and a
+journal without VAT accounts, only have to lie after the closed books, as no VAT return reads them.
 
 A purchase matched to a bank line is reversed and entered again in one step with `rematch: true` (web: the form
 asks): the line's match moves to the corrected copy in the same transaction, so the line stays reconciled. The copy must
@@ -1030,7 +1033,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | POST | `/accounts` | admin | `{ code, name, type }` → chart; `422 code: taken` for any code the chart shows (role accounts and bank accounts included) |
 | GET | `/journals` | viewer | `Journal[]` (newest first, with `reversed`, `posted`, `approval`, `auto_reversal`) |
 | POST | `/journals` | accountant | `{ date, memo, reference?, lines: [{ account, debit, credit, dims? }] }` (`dims`: tracking dimension values, [DIMENSIONS.md](DIMENSIONS.md)) → `201 { id }`, or `202 { id, approval: "pending" }` when it waits for approval; `422 lines.N.account: vat_account` on 1300 or 2100, but in the opening journal ([Journals](#journals)) |
-| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` (`202` when it waits); `409 period_locked` for a date in a closed period (also on create); `409 not_posted` for a journal not approved |
+| POST | `/journals/:id/reverse` | accountant | `{ date? }` → `{ id }` (`202` when it waits); `409 period_locked` for a date in closed books, or in a filed VAT period when the journal touches a VAT account (also on create); `409 not_posted` for a journal not approved |
 | POST | `/journals/:id/approve`, `/journals/:id/reject` | admin | `{ comment?, updated_at? }` (a reason to reject) |
 | GET / POST | `/recurring-journals` | viewer / accountant | `{ name?, frequency, interval, start_date, end_date?, max_runs?, reverse, journal: { memo, reference?, lines } }` |
 | GET / PUT / DELETE | `/recurring-journals/:id` | viewer / accountant | With `upcoming` and `history` (`status`: posted, pending, rejected). `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
@@ -1043,7 +1046,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET, POST | `/leases` | viewer, accountant | List with plans or create with the terms above, full IFRS only |
 | POST | `/leases/:id/modify` | accountant | Replacement terms with effective `start`, returns revised plan. Takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | DELETE | `/leases/:id` | accountant | `204`; `409 lease_in_use` (rent purchases linked), `period_locked`, `adjusting_entries_only` |
-| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) the purchase controls class, cost, acquisition date and life. A new or changed disposal with proceeds: `422 proceeds: invoice_required` ([Selling a fixed asset](#selling-a-fixed-asset)); an asset sold on an invoice keeps the invoice's disposal (`sale`: `{ invoice_id, date, proceeds, credited, returned }`, read-only). `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in a closed period; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, the tag, location and custodian, a first disposal (with its capital assets scheme treatment), the scheme's changes of use and new `production`, `impairments` and `partial_disposals` entries after those recorded. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
+| PUT | `/fixed-assets/:id` | accountant | same; for a capitalised expense (id = expense id) the purchase controls class, cost, acquisition date and life. A new or changed disposal with proceeds: `422 proceeds: invoice_required` ([Selling a fixed asset](#selling-a-fixed-asset)); an asset sold on an invoice keeps the invoice's disposal (`sale`: `{ invoice_id, date, proceeds, credited, returned }`, read-only). `409 period_locked` when a change (or a new asset) would alter an acquisition, depreciation or disposal entry dated in closed books, or a capital assets scheme entry dated in a filed VAT period or closed books; names and notes alone never do. With corrections by adjusting entries only on, `409 adjusting_entries_only` for any change but the notes, the tag, location and custodian, a first disposal (with its capital assets scheme treatment), the scheme's changes of use and new `production`, `impairments` and `partial_disposals` entries after those recorded. `PUT` takes `updated_at` ([concurrent edits](API.md#concurrent-edits)) |
 | POST | `/fixed-assets/:id/reverse` | accountant | `{ replacement?: { name, acquired, cost, … } }` → `201 { id, replaced_by }`: a manual asset leaves the register, its entries stay with their reversal; the replacement is entered in the same transaction, checked as an edit of the asset it replaces (a new disposal with proceeds: `422 proceeds: invoice_required`). `409 from_purchase` (reverse the purchase), `already_reversed`, `period_locked`, `sold_on_invoice` |
 | GET | `/reports/statement?kind&from&to\|as_of&basis&columns\|compare&count&format` | viewer | `Statement` ([Financial statements](#financial-statements)): `kind` `profit_and_loss` (default), `balance_sheet`, `cash_flow`, `changes_in_equity`, `trial_balance`; `columns` `month`, `quarter`, `year`, or `compare` `previous_period`, `previous_year` with `count` 1-12 (default 1; not for the trial balance and changes in equity); `format` `json` (default), `csv`, `xlsx`, `pdf`. `422` `kind`, `columns` (`invalid`, `too_many` above 24), `compare`, `count` (`out_of_range`), `format`, `from` (`out_of_range` after `to`) |
 | PUT | `/accounts/:code` | admin | `{ subtype }` (one of the [sub-types](#account-sub-types) of the account's type; absent or null: the default) → chart; `404` for a code the chart does not show, `422 subtype: invalid`. A ledger setting: API tokens need the `full` scope |
@@ -1055,7 +1058,7 @@ of the financial year of `to`/`as_of` (which default to today).
 | GET | `/reports/fx?from&to&basis` | viewer | exchange differences per currency: `{ from, to, total, currencies: [{ currency, realised, unrealised, total, items: [{ date, kind, source_id, reference, amount, gain }] }] }`; gains positive ([Exchange differences](#exchange-differences)) |
 | GET | `/fx-revaluations` | viewer | runs, newest first: `{ id, date, rates, sources, effect }` (`effect`: the gain per currency on its day) |
 | POST | `/fx-revaluations` | accountant | `{ date, rates?: { USD: "3.68" } }` → `201` run; each currency the books hold that day at the rate given, else the Central Bank's (`422 rates.<CUR>: required` when none); `422 date: out_of_range` (future); `409 conflict` (the day has one); `409 period_locked`; `409 no_free_code` (7310) |
-| DELETE | `/fx-revaluations/:id` | accountant | `204`; `409 period_locked` when its day or the next is closed |
+| DELETE | `/fx-revaluations/:id` | accountant | `204`; `409 period_locked` when its day or the next is in closed books |
 
 `capital_scheme` (the VAT capital assets scheme, [TAX-FILING.md](TAX-FILING.md#capital-assets-scheme)): `{ building,
 first_use?, first_use_year?, input_tax?, initial_percent?, uses: [{ year, attribution }], disposal?, transferred?, continues? }`.

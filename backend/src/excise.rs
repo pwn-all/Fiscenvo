@@ -1327,7 +1327,7 @@ pub async fn ensure_open(st: &AppState, ctx: &CompanyCtx, date: Date, item_ids: 
         return Ok(());
     }
     if FiledGoods::load(st, ctx, Some(date)).await?.contains(date, item_ids.iter().copied()) {
-        return Err(AppError::conflict("period_locked", "This date is in an excise period that is already filed"));
+        return Err(AppError::conflict("period_locked", "This date is in a filed excise period or in closed books"));
     }
     if load_profile(st, ctx).await?.active_on(date) {
         for (k, id) in item_ids.iter().enumerate() {

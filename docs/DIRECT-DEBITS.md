@@ -109,11 +109,11 @@ an instalment):
 | Status | Meaning | What Fiscenvo does |
 | --- | --- | --- |
 | At the bank | Taken by the bank, waiting for the payer's bank | Payment reminders of the invoice are paused ("Direct debit in progress"; the collection records that before it pauses them, so an answer that could not be kept, after a key rotation say, still lifts the pause later); a send the bank refused before taking anything (its limit, a wrong request) lifts that pause again when nothing else is at the bank |
-| Paid | The payer's bank paid it | A payment is recorded on the invoice: payment means 49 (direct debit), into the collection account, on the day the bank paid it (the first open day after a filed VAT period), reference `DD <bank's reference>`. The bank line then matches it like any recorded receipt ([BANK.md](BANK.md)) |
+| Paid | The payer's bank paid it | A payment is recorded on the invoice: payment means 49 (direct debit), into the collection account, on the day the bank paid it (the first open day after closed books; when a bad debt was written off on the invoice, after a filed VAT period too), reference `DD <bank's reference>`. The bank line then matches it like any recorded receipt ([BANK.md](BANK.md)) |
 | Returned unpaid | The payer's bank returned it (insufficient funds, closed account…), with the bank's code | The invoice stays open and its payment reminders go on once nothing of the collection is at the bank (read again when the invoice was written meanwhile, so a collection that ends never leaves them paused). Decided from the instalments as they are, so a debit returned while another was still at the bank lets them go on when that one is answered, though later instalments are still to go; no later send pauses them again |
 | Refused by the bank | The bank refused the instruction; nothing was debited | As returned unpaid |
 
-A paid instalment whose payment cannot be recorded (a closed period, or the invoice paid another way meanwhile) shows
+A paid instalment whose payment cannot be recorded (the invoice was paid another way meanwhile, for example) shows
 the reason; record it by hand. When a payment of the same amount was recorded on the invoice after the instalment was
 sent (most likely its bank line, matched by hand before the bank answered), it is not recorded a second time and the
 card asks to check it; that check holds for the version of the invoice the payment is written on, so a bank line

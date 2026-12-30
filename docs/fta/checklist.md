@@ -344,8 +344,9 @@ made through adjusting the journal entries?"**
   configuration). Posted records are then corrected only by adjusting entries: issued invoices by credit
   notes or debit notes, purchases and fixed assets by supplier credit or debit notes or **Reverse and
   re-enter** (a reversal dated as the original entries, so the purchase stays in its VAT period, plus a
-  linked corrected copy), journals by a reversal and a new journal, anything in a filed period by an entry
-  dated in an open one. Edits and deletions of posted purchases are refused (`409 adjusting_entries_only`);
+  linked corrected copy), journals by a reversal and a new journal, anything a filed VAT return reads and
+  anything in closed books by an entry dated in an open period. Edits and deletions of posted purchases are
+  refused (`409 adjusting_entries_only`);
   notes, tags, files and payments stay editable. The opening journal holds the principal of imported
   purchases, so both modes require an adjusting entry for those (`409 opening_balance`). With the
   setting off, other expenses of a period not yet filed

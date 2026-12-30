@@ -75,7 +75,8 @@ running). The same details appear in other places; `GET /api/health` needs no si
 | Tax return export files and the full backup | The `generator` field |
 
 "Official build" is a label set when the program is built; a label alone is not proof. The proof is the
-Program SHA-256: it must match the checksum list published and signed with the official release.
+Program SHA-256: it must match the checksum list published and signed with the official release. On an ARM server the
+proof is the signature of the container image.
 
 ### Verifying a release
 
@@ -564,7 +565,8 @@ Details and legal sources: [PEOPLE.md](../PEOPLE.md).
    draft again and its entries leave the books. Correct it (a changed pay on the employee, with its first day in this month),
    choose **Make the draft again** and approve. That also takes loans recorded or corrected since; an instalment you changed or
    removed yourself stays as you left it until you put it back. Take back a payment marked by hand first, and a later run or settlement of the
-   same people before this one. It is not possible once the bank has the file or the period is closed. When people joined, left or
+   same people before this one. It is not possible once the bank has the file, the books are closed for the month or the
+   Corporate Tax return that covers it is approved. When people joined, left or
    were insured since the draft was made, the approval asks you to make it again; what you typed for the others stays. If your opening balances hold provisions for gratuity, leave or air tickets, the first
    approval takes them over and says so. Download also the **Pension contributions**
    schedule, then mark the run paid, or match the WPS
@@ -987,7 +989,8 @@ returned asset on a later date. A new capital purchase includes the unrecoverabl
 the term including expected renewals, payment excluding VAT, first payment incentive and annual discount
 rate. Check monthly balances and maturities. Select the lease on each rent purchase and check invoice VAT.
 Use **Remeasure** for revised terms starting at a later payment period. Keep expensing exempt leases.
-A lease entered by mistake can be deleted while no rent purchase is linked to it and its months are open.
+A lease entered by mistake can be deleted while no rent purchase is linked to it and neither its start nor any of its
+entries is in closed books.
 
 #### Discounts and charges, attachments, several invoices on one credit note
 
@@ -1226,8 +1229,9 @@ invoice excluded from e-invoicing stays a draft until you enter its own clearanc
 
 The **Bills** and **Journals** tabs of the same page repeat supplier bills (5.5) and journal entries: a journal
 schedule posts its entry on each date (a monthly accrual: start on a month's last day) and, with **Reverse it on the
-1st of the next month**, reverses it then. A date in a filed VAT period or in closed books is not posted: the schedule
-pauses and says why.
+1st of the next month**, reverses it then. No journal is posted in closed books, and no bill is booked there or in a
+filed VAT period: the schedule pauses and says why. An expected bill, which waits for the supplier's invoice (5.5), is
+made in both.
 
 A draft can be edited or moved to the trash. An issued invoice or credit note can never be edited or
 deleted, by anyone: every correction is a new document (section 9.3).
@@ -1810,7 +1814,7 @@ reason. Until an expense is approved, it stays out of the VAT return, the books,
 FAF. An edit that needs fresh approval returns the expense to pending. If you have already recorded a
 payment, applied credit or matched a bank line, undo that settlement before resubmitting. To change how much was paid on a matched immediate purchase,
 reset the bank match first. An expense
-dated in a filed VAT period cannot be approved.
+that counts in a filed VAT period or in closed books cannot be approved.
 
 **Other documents.** On the **Documents** tab of **Purchases → Approvals**, an admin also switches approvals on for
 sales invoices, credit notes, purchase orders and manual journals, each with its own amount (the same rule: accountants
@@ -2079,7 +2083,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - A signed statement blocks imports and removal of manual entries through its date. Ask the owner to reopen it first.
   Archive accounts with statement or ledger history, even if the balance is zero. This keeps the account code tied to its records.
 - A payment you typed on an invoice or a bill is offered for the line that shows it: accept it, and nothing is booked
-  twice. When its month is closed or its statement signed off, it stays on its own day.
+  twice. When its day is in closed books or in a signed-off statement, it stays on its own day.
 - Lines dated before the account's opening balance date come in as ignored: the opening balance holds them already.
 - An invoice or a bill in another currency than the account is chosen alone in **Find and match**, with its amount in its own
   currency. The amount of the line sets the rate.
@@ -2099,7 +2103,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - For transfers, categorise the first line to the other account. Match the reciprocal line within five days.
   When the bank deducts a fee in transit, check the shortfall shown against 7100 in Suggestions before accepting the same-currency transfer.
   For different currencies review the AED exchange difference in Suggestions before accepting a wide spread.
-  The second side pairs also when the first is already in a closed month or a signed statement.
+  The second side pairs also when the first is already in closed books or a signed statement.
 - **Cash floats.** Add an account of type **Cash float** for petty cash with its keeper. Enter what it spends and
   receives (**New entry**), top it up from the bank (a transfer, posted once), pay purchases from it (**Paid from** in
   the purchase form) and **Count cash**: a shortage or surplus goes to 7350 Cash over and short.
@@ -2117,7 +2121,7 @@ account. Details: [BANK.md](../BANK.md#credit-cards).
 - **Bank notifications.** When your bank connection offers them (Bank → Bank feeds), a credit or debit appears as soon
   as the bank announces it, marked **Notified**, and you can reconcile it at once (bank rules and automatic matching
   wait for the statement). When the statement brings the same posting (the bank's reference and the amount), the line
-  takes the final amount and date while unmatched. Bank feeds links to changed lines. A reconciled date stays in the books when only the booking date differs. For a changed amount in an open period, reset and sync again. Other lines continue to arrive. On confirmation, nothing is added twice. A line the statement
+  takes the final amount and date while unmatched. Bank feeds links to changed lines. A reconciled date stays in the books when only the booking date differs. For a changed amount, reset and sync again while the books of that day are open. Other lines continue to arrive. On confirmation, nothing is added twice. A line the statement
   never brings stays marked **Notified**: undo its bank notification under **Imports** to remove it (lines the
   statement brought stay). The connection shows the time of the last notification; an owner or admin turns them off
   there.
@@ -2235,8 +2239,8 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
 - **An entry typed wrongly.** In the item's Stock tab choose **Take back** at the opening stock, receipt, adjustment or
   value change and say why, or **Correct it** there to enter the right figures in the same step. Stock, average cost, cost of sales
   and what you owe follow as if you had been right at once. The item keeps it under **Taken back** with your name and the
-  reason. If units were sold in the meantime, stock may show less than zero until you enter the right figures. An entry in a
-  closed period stays, and so do units that a stock count approved since has counted: correct the stock with an adjustment dated
+  reason. If units were sold in the meantime, stock may show less than zero until you enter the right figures. An entry stays
+  once a VAT return is filed or the books are closed for its day or a later one, and so do units that a stock count approved since has counted: correct the stock with an adjustment dated
   today. The price of counted units can still be corrected.
 - **The bill of a receipt.** Correct a bill, and a receipt that took a whole line of it takes the new cost, if that line is on the same account. If you delete or
   reverse the bill, the goods are owed again: choose **Link a purchase** at the receipt and pick the right one.
@@ -2279,14 +2283,16 @@ Excel or PDF and can go into a management pack. Details: [REPORTS.md](../REPORTS
   and adds the finished goods at their cost plus any labour you enter; a disassembly does the reverse. If the
   supplier's bill or the freight of the components comes later, the finished goods take the difference.
 - **Average cost per location.** An admin can choose, from a date, an average cost per location instead of one
-  for the company (Inventory → Locations → Settings). The date cannot be in a closed period. Record each
+  for the company (Inventory → Locations → Settings). The date must be after every filed VAT period and after the
+  closed books. Record each
   transfer’s dispatch and arrival in the order they happen so the right cost follows the stock on the same day.
 
 If you use the cash basis, each part payment of a supplier bill clears the same fraction of the stock
 or landed cost. The unpaid share stays in payables. When several receipts share a payment, the first
 receipt takes its rounded share and the next takes its share of what remains.
 
-Stock movements, transfers, landed costs, assembly orders and their cancellation are refused for dates in a closed period.
+Stock movements, transfers, landed costs, assembly orders and their cancellation are refused up to the last day of a
+filed VAT return or of closed books, also in an earlier period not filed yet: they change the cost of later sales.
 To end a transfer sent before the period closed, receive it in the open period and send the goods back.
 
 ### 5.11 Branches, cost centres and income accounts
@@ -2563,13 +2569,14 @@ filing before the period locks. When it reports the return rejected, reopen the 
 | In review | The team was asked to confirm the checklist |
 | Approved | A snapshot is frozen |
 | Submitted | Sent to the integrator |
-| Filed | Filed with the FTA; the period is locked |
+| Filed | Filed with the FTA; the period is closed for what the return reports |
 
 ### 6.7 After filing
 
 - The dashboard's VAT estimate follows the current period. The deadline card shows the earliest
   unpaid return and the amount still outstanding after payments and credits.
-- The VAT period is locked (section 10).
+- The VAT period is closed for what the return reports (section 10). Its bank lines, payments and salaries are still
+  recorded until the books are closed.
 - A return the FTA has is not reopened.
 - Did you mistype the reference or the date? An owner or admin chooses **Correct reference or date** on the return and gives
   a reason. The figures stay as filed.
@@ -2852,7 +2859,7 @@ the return in which the purchase is released claims it.
 4. From then on, invoices carry the group TRN. Sales to another member have no VAT and are not sent as e-invoices
    until the end of 2028; record purchases from another member as out of scope.
 5. Prepare, approve and file the return, and export the FAF, from the representative member. Filing it closes the
-   period in every member.
+   period in every member for what the return reports (10.1).
 
 When the members have different owners, an owner of each other member can open **Settings → Tax & filing → VAT group return**
 in that company and tick **Let the representative prepare the group return**: the representative's accountants (and
@@ -3423,11 +3430,11 @@ Fiscenvo is built so that the record of what happened is not overwritten:
 | Record | How to correct it |
 | ------ | ----------------- |
 | Issued invoice or credit note | Never edited or deleted. Issue a credit note, or a new invoice. |
-| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save, or **Reverse** alone, for example for an accrual. Each asks for the date of the reversal (today unless you change it, never before the entry). Select the supporting files for the new entry separately. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Both entries must be dated in an open period. |
+| Manual journal entry | Choose **Reverse and re-enter** to cancel the entry and open a copy to correct and save, or **Reverse** alone, for example for an accrual. Each asks for the date of the reversal (today unless you change it, never before the entry). Select the supporting files for the new entry separately. If approval is required, wait for the reversal to post, then choose **Copy** on the original. If the reversal is rejected, the original stays in the books. Neither the reversal nor the new entry may be dated in closed books. |
 | Filed VAT return | Never reopened. Correct in a later return or by voluntary disclosure. |
 | Approved return | A snapshot is kept. Later changes are flagged as "changed since approval". |
-| Expense | Can be edited until its VAT period is filed. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |
-| Fixed asset | Can be edited while its entries are in open periods. With **Corrections by adjusting entries only** on, only its notes and a first disposal; correct the rest with **Reverse and re-enter**. |
+| Expense | Can be edited until the VAT return it counts in is filed or the books are closed over it. Each change is kept in its History: who, when, and the previous and new values. With **Corrections by adjusting entries only** on (below), a posted expense is corrected by **Reverse and re-enter** or a supplier credit or debit note instead. |
+| Fixed asset | Can be edited while the change moves no entry in closed books and no capital assets scheme adjustment of a filed VAT return. With **Corrections by adjusting entries only** on, only its notes, tag, location and custodian, and what happens next (a disposal, an impairment, a partial retirement, the units of a month); correct the rest with **Reverse and re-enter**. |
 | Draft invoice | Can be edited until it is issued. |
 
 The books (**Accounting**) are not typed separately. Fiscenvo builds the postings from the documents
@@ -3475,7 +3482,7 @@ returns, keeps its history, stays in the trash marked as kept, and is never purg
 What cannot go to the trash:
 
 - issued invoices and credit notes: they can never be deleted;
-- expenses dated in a filed VAT period: they cannot be deleted or restored.
+- expenses that count in a filed VAT period or in closed books: they cannot be deleted or restored.
 
 ---
 
@@ -3526,15 +3533,20 @@ refuses:
 
 - issuing an invoice or credit note whose date of supply (or issue date, when there is no date of
   supply) is in the period;
-- delivering goods on a delivery note dated in the period, or cancelling a delivered note dated in it;
-- creating, editing or deleting an expense dated in the period, or moving an expense into or out of
-  it;
+- delivering goods on a delivery note dated in the period or before it, or cancelling such a delivered note;
+- creating, editing or deleting an expense that counts in the period (by its date, or by the day you received
+  its invoice), or moving an expense into or out of it;
 - changing an expense's attachment;
 - approving an expense;
 - restoring an expense from the trash;
 - importing expenses, or invoices from a backup, into the period;
-- stock movements, stock counts, landed costs, assembly orders and transfers dated in the period;
-- posting a bank line dated in the period as zero-rated or exempt income.
+- stock movements, stock counts, landed costs, assembly orders and transfers dated in the period or before it;
+- posting a bank line dated in the period as zero-rated or exempt income, or making a purchase or an invoice from it;
+- posting or reversing a journal on a VAT account (1310, or 1300 and 2100 in the opening journal) with a date in the
+  period;
+- writing an invoice off as a bad debt on a day in the period, or cancelling that write-off;
+- changing tax settings, input VAT recovery or an asset under the VAT capital assets scheme where that would move the
+  figures of the period.
 
 On or before the date the books are closed up to, it also refuses:
 
@@ -3545,7 +3557,8 @@ On or before the date the books are closed up to, it also refuses:
   value, acquisition or disposal date) that would change its acquisition, depreciation or disposal
   entries in the period;
 - creating, importing or approving a payroll run for a month that ends in the period, and marking a
-  run paid on a date in the period.
+  run paid on a date in the period;
+- cheques, loans, leases and exchange revaluations, where their entries are dated in the period.
 
 So a bank statement that arrives after the VAT return is still reconciled, and the year-end adjustments of December are
 posted after the return of January. Close the books when that work is done. In a filed VAT period a payment is
@@ -3557,8 +3570,9 @@ counting the other errors of the same return, submit a voluntary disclosure firs
 invoice all the same: take the sale off there under **Corrections of earlier returns**, for the return you disclosed and
 the same box, with a minus before the amount and the VAT.
 
-The message is "This date is in a closed period: its VAT return is filed or the books are closed up to
-it". Expenses in the period are shown as read-only.
+The message is "This date is in a closed period: its VAT or Excise return is filed, or the books are closed up
+to it". Expenses that count in the period are shown as read-only. The payments of a bill among them are still recorded
+until the books are closed.
 
 ### 10.3 What is not blocked
 
@@ -3566,8 +3580,8 @@ The lock does not block:
 
 - importing bank statement lines;
 - drafts (they are blocked only when you try to issue them);
-- changes to an asset or a payroll run that only affect dates after the closed period (for example
-  recording the disposal of an asset bought in a closed period).
+- changes to an asset or a payroll run that only affect dates after the closed books (for example
+  recording the disposal of an asset bought before the books were closed).
 
 Marking a Corporate Tax return as filed does not lock anything.
 
@@ -3678,7 +3692,8 @@ matching tax registration details to apply a credit.
 An online refund in progress against a credit note blocks the whole JSON merge. Resolve it at the
 source and export again, or use a full company backup so the refund still reserves the credit.
 Look in the trash for missing drafts. Check drafts from earlier imports by hand if they were restored before
-Fiscenvo kept the source ID. Nothing can be imported into a filed VAT period, payments included.
+Fiscenvo kept the source ID. Except drafts, nothing can be imported into a filed VAT
+period or closed books, payments included.
 
 ### 11.3 Database backups (for the operator)
 
@@ -3992,7 +4007,7 @@ A community build is not the accredited product (section 1).
 | **Official build** | The vendor's signed release, built by the release workflow. Its checksum matches the signed checksum list. |
 | **Passkey** | A sign-in method that uses your device's biometrics, PIN or a security key instead of a password and code. |
 | **Peppol** | The international network over which e-invoices are exchanged. |
-| **Period lock** | After a VAT return is marked as filed, documents dated in that period can no longer be issued, changed or deleted. |
+| **Period lock** | After a VAT return is marked as filed, the invoices, credit notes and purchases of that period cannot be issued, changed or deleted. Closed books lock everything up to their date (section 10). |
 | **PINT AE** | The UAE e-invoice format, based on Peppol PINT and UBL 2.1. |
 | **QFZP** | Qualifying Free Zone Person: a free zone company that can pay 0% Corporate Tax on qualifying income. |
 | **Recovery key** | The key shown once when a company is created. It restores owner access to the company's encrypted data after a lost password. |

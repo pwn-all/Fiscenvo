@@ -165,7 +165,8 @@ each in id order), so a key rotation, a return filed or the books closed wait fo
 before it sends or books anything (`repaired.bank`): a line with only some of its payments goes back to unmatched
 without them (`undone`), a line that its pay run names but that does not know it is matched to the run (`completed`;
 the run is freed when the line is gone or booked otherwise), and a batch whose bills are all paid is paid (`batches`).
-Each once, and never in a closed or filed period or under a signed-off reconciliation. By hand the same happens: a
+Each once, and never in closed books or under a signed-off reconciliation, nor where it moves input tax or bad debt
+relief of a filed VAT return. By hand the same happens: a
 payment left by such a match is recognised by the line id in its reference, also after a full restore, so undoing the
 line removes it and matching again reuses it; matching a salary line again completes its run, and undoing the line
 frees the run.
@@ -273,7 +274,8 @@ its own (`part` numbers the lines). Transfers and marketplace payouts stay whole
 transfer`). One entry posts the total to the bank and each share to its account in AED. The last share normally
 takes the rounding. If that would reverse its sign, larger shares absorb the difference without crossing zero.
 The VAT return and audit file use these same shares. Earlier entries retain their original rounding. Correct a
-split in an open period by undoing it and posting the allocation again.
+split by undoing it and posting the allocation again, while its day is not in closed books (with income zero-rated or
+exempt, nor in a filed VAT period).
 
 ## Cash floats and entries by hand
 
@@ -288,8 +290,9 @@ journal, or comes as a top-up.
   (`expense`, money out), a **transfer** from or to another own account (`transfer_account_id`: a float topped up from
   the bank posts Dr 1001, Cr 1010 once; when the bank's statement shows the withdrawal, categorise its line to the float
   and the transfer still posts once), a facility's movement (`facility`), or nothing yet (a line to reconcile). The entry
-  is a line like an imported one (`manual: true`), reconciled at once: a failure removes it. Entries in a closed period
-  are refused (`409 period_locked`). In the app the amount is typed without a sign: spent, received, transfer in or out
+  is a line like an imported one (`manual: true`), reconciled at once: a failure removes it. Entries in closed books are
+  refused (`409 period_locked`), and in a filed VAT period those its return reads (a purchase, income zero-rated or
+  exempt). In the app the amount is typed without a sign: spent, received, transfer in or out
   decides it (the API takes money out as a negative amount). An entry nobody reconciled can be removed (`DELETE /transactions/:id`: voided, out of
   lists and balances, kept for record retention); a statement line cannot (`409 not_manual`).
 - **Purchases paid from a float**: in the purchase form, payment method cash → **Paid from** the float (`paid_account`,
@@ -480,7 +483,7 @@ guarantee pays.
   returns the rest to the documents and keeps the paid part waiting for its bank line. After clearing, record
   another collection up to the residual face amount. Each collection keeps its own date, payments and clearing.
   Undo newest first. Reset its bank line, then use **Undo latest collection** to withdraw the additional receipt
-  in an open period and restore the preceding clearing.
+  while its day is not in closed books and restore the preceding clearing.
 - **Bank charges** for a returned cheque come through their own statement line, categorised to 7100 Bank charges like
   any bank fee (with their VAT, when the bank's tax invoice shows it); the register does not book them twice.
 - **Reminders.** The bell counts cheques received whose date is within a week (to deposit), cheques issued due within

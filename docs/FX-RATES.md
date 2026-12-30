@@ -203,7 +203,7 @@ or loss on 7300 ([LEDGER.md](LEDGER.md#exchange-differences)).
   [AML records](COMPLIANCE.md). A day
   the provider refuses does not hold up the others: after three days without an answer a run goes on with the rates at
   hand, and the next run starts from another day.
-  Not in a closed period, whose books stay as they were closed, and never over a rate given meanwhile.
+  Not in closed books, which stay as they were closed, and never over a rate given meanwhile.
 - **Bank matches**: a line of a foreign-currency account pays a document in that currency at the account's rate; a
   line in another currency than the document's (a USD invoice paid in dirhams) gives the document's amount and the
   line's AED makes the rate ([BANK.md](BANK.md#reconciliation)).
@@ -283,7 +283,7 @@ through the app's own code, and prints the latest USD rate of each. The other te
 - Under IAS 21.23(a), a new revaluation restates the foreign bank balance at the closing rate. It compares
   that value with the AED actually posted, including each matched payment or purchase and any separate
   difference. A manual receipt retains its own settlement rate. Earlier runs retain the previous account-rate
-  calculation. To correct one in an open period, undo it and run it again.
+  calculation. To correct one outside closed books, undo it and run it again.
 - Payments in a third currency are matched by hand.
 - Goods received count in runs made since runs include them. Services accrued before their bill in another currency are not
   restated: they are booked at the bill's rate.

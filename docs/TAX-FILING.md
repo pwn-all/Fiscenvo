@@ -24,8 +24,9 @@ What the app does today:
    taxpayer and TRN, the period and the software name and version ([Return files](#return-files)), then *Mark as filed* with the FTA
    reference number. Submit or mark a return filed only after its reporting period has ended. Use the actual
    filing date, up to today in the UAE. For an individual VAT return covering part of a group membership
-   period, use the end of the days reported. Marking it filed **locks the period**: nothing dated inside it can be added,
-   edited or deleted.
+   period, use the end of the days reported. Marking it filed **locks the period** for what the return reads:
+   no invoice, credit note, purchase or other entry that counts in it can be added, edited or deleted any more. The bank,
+   payments, salaries and journals without VAT stay open until you [close the books](LEDGER.md#closing-the-books).
 2. **Integrator bridge (prepared).** If you work with an FTA-approved tax integrator, set
    *Settings → Tax & filing → Integrator* to `http`. *Submit* then sends the approved figures to
    `POST {endpoint}/returns` with `Authorization: Bearer <key>` and
@@ -1459,7 +1460,7 @@ stateDiagram-v2
     approved --> open: Reopen
     submitted --> open: Reopen
     filed --> approved: Take back a mark set by mistake
-    filed --> [*]: period locked
+    filed --> [*]: VAT and Excise: period locked
 ```
 
 - **Checklist.** Any accountant, admin or owner can confirm each item (with a note).
@@ -1882,9 +1883,9 @@ leaves the return's files and the audit trail archived all the same (the notice 
 filed return or of closed books was not written (the server stopped, a disk was full), the next `POST /automation/run`
 of an owner or admin writes it (`tax_archive`), one per run, the oldest first, and tries again after a day if that
 failed. Until then the notice `archive_missing` names the period. The return's own files hold the approved figures
-whenever they are made. The audit file is of the books as they are then: books of a closed or filed period do not
-change, and when they give other figures than the approved return all the same (one filed over changed books), the notice
-`archive_differs` says so. Archiving again adds
+whenever they are made. The audit file is of the books as they are then: closed books do not change, while a filed period
+still takes payments, bank lines, salaries and journals without VAT until its books are closed. When the books give other
+figures than the approved return (one filed over changed books), the notice `archive_differs` says so. Archiving again adds
 versions; nothing is deleted. The folder of a return whose filed mark was taken back is renamed *… (taken back <date>)*
 and keeps its files; the return filed again gets a folder of its own. Tax → Archive lists them; *Archive again* on a filed
 return makes them for one filed before the archive existed ([FILES.md](FILES.md#tax-archive)). A company with real

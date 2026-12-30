@@ -186,7 +186,7 @@ The books, provisions, slips, loans, claims and time are then those of a run tha
   showing the old figures until they expire. The record goes with the draft when the draft is deleted; the audit log
   (`payroll.run_reopened`: the run, its month and kind, whether a file was downloaded) and the amendment history stay.
 - **A payment marked by hand** is taken back with **Take back the payment** (`DELETE …/runs/:id/paid`): the run is approved and
-  owed again, with the claims it paid. Refused in a closed period or one an approved Corporate Tax return counted, while a bank
+  owed again, with the claims it paid. Refused in closed books or a period an approved Corporate Tax return counted, while a bank
   line is matched (`paid_by_bank`) and while the bank returned one of its salaries (`salary_returned`).
 
 ## Deductions
@@ -259,7 +259,7 @@ without interest.
   manual salary payment nor a bank match can recover an advance before disbursement.
 - A loan an approved run recovered from keeps its terms (`409 loan_recovered`); its consent and note stay
   editable. A loan any run takes instalments of cannot be deleted (`409 loan_in_run`), nor an employee with
-  loans (`409 employee_has_loans`). Dates in closed periods are refused (`409 period_locked`).
+  loans (`409 employee_has_loans`). Dates in closed books are refused (`409 period_locked`).
 - The 85% WPS rule leaves about 15% of the wage for deductions, instalments included: the run warns below it
   (`under_85`, see [below](#wps-payday-and-the-85-rule)).
 
@@ -735,8 +735,8 @@ connection changed meanwhile, nothing is sent (`409 bank_mode_changed`).
   purpose (`salary`, or `end_of_service` for a final settlement). Each line's IBAN (or a 14 to 16 digit salary card)
   and amounts are checked first; the bridge checks the file again (count and total of the `SCR` record, AED).
 - **Not before the books take it.** The payment is booked on the payment date, so a day before a loan or advance the run
-  recovers was paid out, or in a closed period, is refused before anything is sent (`409 pays_too_early`, naming the first day
-  that works; the run's `payable_from`).
+  recovers was paid out, or in closed books, is refused before anything is sent (`409 pays_too_early`, naming the first day
+  that works; the run's `payable_from` is the loans' part of it).
 - **Once only.** The file is stored (sealed, `payroll_bank_files`) before it leaves; its id is the idempotency key
   from which the bridge derives the bank's reference. One file per run is with the bank at a time: pressing again
   returns it. When the bank did not answer (`unknown`), **Send again** asks the bank first and takes its answer when

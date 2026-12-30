@@ -5754,7 +5754,7 @@ struct SettingsIn {
 }
 
 /// Closes the books up to `until` (`None` reopens them all): nothing dated on or before it can be added,
-/// changed or deleted, as in a filed VAT period (FTA checklist 2.22). Moving the date back reopens closed
+/// changed or deleted (FTA checklist 2.22). Moving the date back reopens closed
 /// periods: the owner only, with a reason kept, sealed, in the accounting settings' history. Returns the audit entry
 /// to write once committed, `None` when the date stays.
 async fn set_closed_until(

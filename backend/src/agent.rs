@@ -371,7 +371,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "update_expense",
-        description: "Change an expense. `changes` holds only the fields to change. VAT and recovery follow a changed amount, treatment or category unless you give them. An expense of several lines (list_expenses shows them) is changed by `lines`. Files, payments, capital assets and anything else are changed on its page. Not possible in a filed VAT period.",
+        description: "Change an expense. `changes` holds only the fields to change. VAT and recovery follow a changed amount, treatment or category unless you give them. An expense of several lines (list_expenses shows them) is changed by `lines`. Files, payments, capital assets and anything else are changed on its page. Not possible in a filed VAT period or closed books.",
         access: Access::Write,
         min_role: Role::Accountant,
         schema: || {
@@ -383,7 +383,7 @@ pub const TOOLS: &[Tool] = &[
     },
     Tool {
         name: "delete_expense",
-        description: "Move an expense to the trash (restorable for 30 days). Not possible in a filed VAT period.",
+        description: "Move an expense to the trash (restorable for 30 days). Not possible in a filed VAT period or closed books.",
         access: Access::Critical,
         min_role: Role::Accountant,
         schema: || obj(json!({ "expense_id": { "type": "string" } }), &["expense_id"]),

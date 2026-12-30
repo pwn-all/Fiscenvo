@@ -528,7 +528,7 @@ pub fn reminder(kind: &str, stage: &str, start: &str, end: &str, due: &str, link
     let (en, ar) = kind_label(kind);
     let (subject, lead_en, lead_ar) = match stage {
         "closed" => (
-            format!("{en} period closed — prepare the return (due {due})"),
+            format!("{en} period ended: prepare the return (due {due})"),
             format!(
                 "The period {start} – {end} has ended. The return is prefilled from your invoices and expenses; please check that every document is recorded and confirm the checklist."
             ),

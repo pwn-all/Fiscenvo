@@ -323,8 +323,8 @@ the system. A date later than that silences a supplier the Minister excludes.
    each credit note as a negative line of that supplier's transfer, and its total is what leaves the bank. A
    transfer its credit notes cover exactly pays nothing: it is left out of the bank files, and when the batch is
    marked sent its credit notes are applied to its bills (credit applied on both documents, recorded by the
-   batch: no money moves); a cancel takes that back, in the same transaction, and needs that day open (`409
-   period_locked`). A covered bill is never paid by a bank line of its own, nor suggested for one (`422 links:
+   batch: no money moves); a cancel takes that back, in the same transaction, and is refused when the books are closed
+   on that day (`409 period_locked`). A covered bill is never paid by a bank line of its own, nor suggested for one (`422 links:
    batch_not_payable`). A batch they cover entirely has no file (`409 nothing_to_pay`) and is paid when marked
    sent; no bank line can be matched to it (`422 links: batch_not_payable`). Its page offers neither the bank files
    nor sending through the bank, only **Mark sent**, which sets the credit off. Sending, cancelling and the bank's
@@ -396,7 +396,8 @@ are owed again) and the batch is sent again, in the same transaction that takes 
 other batch can take the bill meanwhile (another batch that already holds one: `409 in_batch`, cancel it first). A bill in a batch waiting for its approval cannot be matched (`422 links:
 in_payment_batch`), nor from another account (`wrong_account`), nor for another amount
 (`bill_amount_mismatch`), nor once it is no longer what the batch paid (edited to another amount or supplier,
-or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date needs both dates in open periods (`409 period_locked`).
+or sent back for approval: `bill_changed`; restore or approve it first). Moving a bill's payment date is refused when the books are closed on
+either date, or when it would change input tax in a filed VAT return (`409 period_locked`).
 
 **Audit** (ids and counts only): `payment_batch.created`, `.approved`, `.exported` (with the format), `.sent`,
 `.remittance_emailed`, `.cancelled`, `.paid`, `.unpaid`, `.settings_changed`, `.bank_sent`, `.bank_status`. Automation rules hear

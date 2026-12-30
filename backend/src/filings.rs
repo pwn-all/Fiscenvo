@@ -665,7 +665,7 @@ pub(crate) async fn ensure_books_open(
 ) -> AppResult<()> {
     let closed = books_closed_until(db, company).await?;
     if closed.is_some_and(|until| dates.into_iter().any(|d| d <= until)) {
-        return Err(AppError::conflict("period_locked", "The books are closed up to a later day"));
+        return Err(AppError::conflict("period_locked", "The books are closed up to this day or a later one"));
     }
     Ok(())
 }

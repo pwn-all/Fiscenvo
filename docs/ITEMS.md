@@ -333,8 +333,8 @@ that entry intact, including in a closed month. Only receipts add to 1200 and st
 entries apply from the company's `ledger_rules2_from` date by booking day. Earlier bills clear directly
 against the line's account on delivery. Landed costs and bills brought over at cut-over bypass 1250.
 Linking a receipt to a purchase is refused
-(`409 period_locked`) when that settlement would still fall in a filed period (a receipt dated before
-a purchase in a filed period).
+(`409 period_locked`) when that settlement would still fall in a closed period (a receipt dated before
+a purchase in a closed period).
 
 On the cash basis, a payment covering 10% of a supplier bill clears 10% of the linked stock and freight.
 Each payment takes the change in the cumulative share, rounded to fils. The final payment clears the remainder.

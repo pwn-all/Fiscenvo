@@ -696,7 +696,7 @@ The note must be dated on or after every invoice it credits (`422 issue_date: be
 returning a fixed asset or an advance (they correct their one invoice). The XML has a `BillingReference` each;
 the PDF lists them under *Original invoices*. In the transaction that issues it the credit settles the original first, then the others in
 order, while credit is left. A note that an earlier version issued without coming to settle it is settled by the next
-`POST /automation/run`, once: not when its credit was ever applied or refunded, and not in a closed or filed period.
+`POST /automation/run`, once: not when its credit was ever applied or refunded, and not in closed books.
 
 **An invoice credited in parts.** VAT is rounded per document (Executive Regulation Art. 61), so the parts can round to a
 fils more or less than the invoice's VAT. On issue each credit note keeps 5% of its net unless the VAT then left on the

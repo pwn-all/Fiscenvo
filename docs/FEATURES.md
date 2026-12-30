@@ -368,7 +368,7 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
 
 - A **VAT 201 return prefilled** in EmaraTax box order (1a–14), with adjustments, automatic data checks and an
   **accountant checklist**. "Request review" emails the team asking them to confirm everything is in place;
-  approval freezes a snapshot; *Mark as filed* locks the period, serialised with every write into it. Excel (XLSX),
+  approval freezes a snapshot; *Mark as filed* locks what the return reads of its period, serialised with every write into it. Excel (XLSX),
   XML, JSON and CSV exports, sealed against changes.
   - Boxes 2, 6 and 7 as EmaraTax shows them: tourist refunds for scheme retailers, customs' import figure beside
     the imports recorded, and box 7 as a net amount and VAT proposed from the difference.
@@ -515,8 +515,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   - pensions of UAE and GCC nationals (the General Pension and Social Security Authority, with rates by the date the
     person was first insured; the Abu Dhabi Pension Fund; the GCC extension) with the monthly contributions
     schedule, and the AED 6,000 minimum wage for UAE nationals;
-  - an approved run, a final settlement or a payment marked by mistake taken back with a reason, while no bank file, later run
-    or closed period counts on it, and a draft made again when the staff changed;
+  - an approved run, a final settlement or a payment marked by mistake taken back with a reason, while no bank file, later run,
+    closed books or approved Corporate Tax return counts on it, and a draft made again when the staff changed;
   - deductions by type within the Labour Law's limits, and employee loans and salary advances recovered with the
     employee's consent;
   - final settlement (gratuity, unused leave, notice pay, the ticket home, loans) with its own WPS file and a
@@ -669,8 +669,8 @@ The official XSD and Schematron check every supported scenario: `./scripts/valid
   sealed file, with the **amendments of a period** across records; posting actions write their entry in the same
   transaction. A purchase keeps **every version of its file** with its SHA-256, and multi-page paper documents are
   photographed page by page into one ordered PDF. A **History** on every accounting record and tax setting:
-  who changed what and when, with the values before and after, encrypted like the record. The same history covers supplier profiles (bank details included, with an email to the owners and admins when they change), employees' pay, bank rules, approval thresholds, recurring invoices and purchase orders. A filed VAT
-  period is locked, and the books can be **closed up to a date** (reopened only by the owner, with a reason);
+  who changed what and when, with the values before and after, encrypted like the record. The same history covers supplier profiles (bank details included, with an email to the owners and admins when they change), employees' pay, bank rules, approval thresholds, recurring invoices and purchase orders. What a filed VAT
+  return reads is locked, and the books can be **closed up to a date** (reopened only by the owner, with a reason);
   corrections go through credit notes and journal reversals ([details](LEDGER.md#amendments)).
 - **Tamper-evident records**: the audit trail and every posted document (issued invoices and credit notes, journals, purchases, filed returns) are linked by SHA-256 hash chains. **Integrity of the records** names the first entry deleted, edited or put back from an older copy outside the app, and the chains' last entries go into every sealed return file, the FAF summary and the backup, where a later check finds them again ([details](SECURITY-MODEL.md#other-controls)).
 - **Auditors for a time**: invite your external auditor or an FTA auditor who reads every area, the audit trail and the integrity check and changes nothing, each read in the audit trail; any membership can end on a date, after which the company key is replaced ([details](SECURITY-MODEL.md#roles)).

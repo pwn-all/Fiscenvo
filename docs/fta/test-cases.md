@@ -143,7 +143,7 @@ number are written once set; the number is assigned at certification.
 **Result: not met.** ITAS has been replaced by EmaraTax, which publishes no filing API for software
 vendors. The user types the approved figures into EmaraTax, or uploads EmaraTax's offline template that
 Fiscenvo filled from the approved return (tried on EmaraTax on 15 December 2026, case 3), and records the FTA
-reference with **Mark as filed**, which locks the period. A bridge to an FTA-approved tax integrator is prepared
+reference with **Mark as filed**, which locks the period for what the return reads. A bridge to an FTA-approved tax integrator is prepared
 (**Settings → Tax & filing → How returns are filed → Through a tax integrator**). The RD itself calls this integration "not an immediate need"
 (p. 13) ([Gap 2](checklist.md#gaps)).
 
