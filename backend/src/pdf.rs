@@ -849,7 +849,7 @@ fn invoice_layout(d: &Doc) -> (Layout, String) {
     // Nothing is paid for a deemed supply (Decree-Law Art. 11): its tax is ours to pay.
     if i.deemed() && tax_document {
         add("Deemed supply: no payment is due".to_string(), 8.5, true, INK);
-        add("التوريد المفترض: لا يوجد مبلغ مستحق الدفع".to_string(), 8.5, true, INK);
+        add("توريد اعتباري: لا يوجد مبلغ مستحق الدفع".to_string(), 8.5, true, INK);
     }
     // An order is paid by us: our bank details would only confuse the supplier; nothing is paid on a delivery.
     if let Some(bank) = s.bank.as_ref().filter(|b| b.iban.is_some() && !po && !delivery && !i.deemed()) {
@@ -994,7 +994,7 @@ fn title(d: &Doc) -> (&'static str, &'static str) {
         }
         ("invoice", _) if d.input.deposit => ("Tax Invoice · Advance Payment", "فاتورة ضريبية · دفعة مقدمة"),
         // A deemed supply (Decree-Law Art. 11, MoF guidelines §10.4 scenario 2): a tax invoice nobody pays.
-        ("invoice", _) if d.input.deemed() => ("Tax Invoice · Deemed Supply", "فاتورة ضريبية · التوريد المفترض"),
+        ("invoice", _) if d.input.deemed() => ("Tax Invoice · Deemed Supply", "فاتورة ضريبية · توريد اعتباري"),
         ("purchase_order", _) => ("Purchase Order", "أمر شراء"),
         // Only a VAT document is a tax credit note (Executive Regulation Art. 60): 81, like 480, has no VAT.
         ("credit_note", Some("81")) => ("Credit Note", "إشعار دائن"),
@@ -2257,7 +2257,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     l.rect(M, y, content, 1.5, accent);
     y += 22.0;
     // The party on the left, number and date on the right.
-    let who = if receipt { bi("Received from", "ورد من") } else { bi("Paid to", "مدفوع إلى") };
+    let who = if receipt { bi("Received from", "استلمنا من") } else { bi("Paid to", "صرفنا إلى") };
     l.text(M, y, 7.5, true, MUTED, &who);
     l.pair(W - M - 170.0, y, 9.0, &bi("Number", "الرقم"), &v.number);
     let mut py = l.para(y + 14.0, content / 2.0, 11.0, true, INK, &v.party);
@@ -2273,7 +2273,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     l.right(W - M - 10.0, y + 21.0, 16.0, true, accent, &format!("{} {}", v.currency, grouped(v.amount)));
     y += 48.0;
     let (en, ar) = crate::words::amount_words(v.amount, &v.currency);
-    l.text(M, y, 7.5, true, MUTED, &bi("The sum of", "مجموع"));
+    l.text(M, y, 7.5, true, MUTED, &bi("The sum of", "مبلغ وقدره"));
     y += 14.0;
     y = l.para(y, content, 10.0, true, INK, &en);
     for line in l.sh.wrap(&ar, 10.0, true, content) {
@@ -2281,7 +2281,7 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
         y += 14.0;
     }
     y += 8.0;
-    l.text(M, y, 7.5, true, MUTED, &bi("By", "بواسطة"));
+    l.text(M, y, 7.5, true, MUTED, &bi("By", "طريقة الدفع"));
     l.text(M + 120.0, y, 9.0, true, INK, &bi(&v.method.0, &v.method.1));
     y += 14.0;
     for (label, value) in &v.details {
@@ -2293,10 +2293,10 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     if !v.documents.is_empty() {
         let cols = [content - 4.0 * 85.0, 85.0, 85.0, 85.0, 85.0];
         let heads = [
-            ("Document", "الوثيقة"),
+            ("Document", "المستند"),
             ("Date", "التاريخ"),
             ("Total", "الإجمالي"),
-            ("Paid now", "المدفوع"),
+            ("Paid now", "المدفوع الآن"),
             ("Balance due", "الرصيد المستحق"),
         ];
         l.rect(M, y, content, 26.0, SHADE);
@@ -2339,9 +2339,9 @@ fn voucher_layout(v: &Voucher) -> (Layout, String) {
     }
     y = y.max(BOTTOM - 70.0) + 40.0;
     let signs = if receipt {
-        [bi("Received by", "تم استلامها بواسطة"), bi("Authorised signature", "التوقيع المصرح به")]
+        [bi("Received by", "المستلم"), bi("Authorised signature", "توقيع المفوض")]
     } else {
-        [bi("Paid by", "مدفوع من قبل"), bi("Receiver's signature", "توقيع المستلم")]
+        [bi("Paid by", "الصارف"), bi("Receiver's signature", "توقيع المستلم")]
     };
     let half = content / 2.0 - 20.0;
     for (k, label) in signs.iter().enumerate() {
@@ -2758,7 +2758,7 @@ mod tests {
             currency: "AED".into(),
             amount: Decimal::from(26250),
             method: ("Cheque".into(), "الشيك".into()),
-            details: vec![(bi("Cheque no.", "رقم الشيك:"), "000101".into())],
+            details: vec![(bi("Cheque no.", "رقم الشيك"), "000101".into())],
             documents: vec![VoucherLine {
                 number: "INV-00001".into(),
                 date: "2026-06-01".into(),

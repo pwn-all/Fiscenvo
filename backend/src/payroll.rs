@@ -2499,7 +2499,7 @@ pub(crate) async fn salary_fields(
     let mut rows = vec![
         (bi("Name", "الاسم"), d.name.clone()),
         (bi("Job title", "المسمى الوظيفي"), d.designation.clone().unwrap_or_default()),
-        (bi("Joining date", "تاريخ الانضمام"), d.joining_date.clone()),
+        (bi("Joining date", "تاريخ الالتحاق بالعمل"), d.joining_date.clone()),
         (bi("Basic salary", "الراتب الأساسي"), aed(d.basic)),
     ];
     for (label, amount) in [

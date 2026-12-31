@@ -55,12 +55,12 @@ async fn next_number(tx: &mut PgConnection, ctx: &CompanyCtx, receipt: bool) -> 
 pub(crate) fn method(m: &str, online: bool) -> (String, String) {
     let (en, ar) = match m {
         _ if online => ("Online payment", "الدفع عبر الإنترنت"),
-        "10" | "cash" => ("Cash", "النقد"),
-        "20" | "cheque" => ("Cheque", "الشيك"),
-        "30" | "31" | "42" | "58" | "bank_transfer" => ("Bank transfer", "التحويل المصرفي"),
+        "10" | "cash" => ("Cash", "نقدًا"),
+        "20" | "cheque" => ("Cheque", "شيك"),
+        "30" | "31" | "42" | "58" | "bank_transfer" => ("Bank transfer", "تحويل مصرفي"),
         "48" | "54" | "55" | "card" | "credit_card" => ("Card", "بطاقة"),
         "loyalty" => ("Loyalty points", "نقاط الولاء"),
-        "49" => ("Direct debit", "الخصم المباشر"),
+        "49" => ("Direct debit", "خصم مباشر"),
         "68" => ("Online payment", "الدفع عبر الإنترنت"),
         other => (other, other),
     };
@@ -79,7 +79,7 @@ async fn details(
         && let Ok(c) = crate::cheques::load(st, ctx, id).await
     {
         return vec![
-            (bi("Cheque no.", "رقم الشيك:"), c.data.number.clone()),
+            (bi("Cheque no.", "رقم الشيك"), c.data.number.clone()),
             (bi("Bank", "البنك"), c.data.bank.clone()),
             (
                 bi("Cheque date", "تاريخ الشيك"),
@@ -89,7 +89,7 @@ async fn details(
     }
     reference
         .filter(|r| !r.trim().is_empty())
-        .map(|r| vec![(bi("Reference", "مرجع"), r.to_string())])
+        .map(|r| vec![(bi("Reference", "المرجع"), r.to_string())])
         .unwrap_or_default()
 }
 

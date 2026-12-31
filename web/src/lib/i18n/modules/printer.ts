@@ -40,7 +40,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'printer.usb': 'طابعة USB',
 	'printer.usb_hint': 'مباشرة، للطابعات الحرارية التي تعمل عبر USB',
 	'printer.serial': 'منفذ تسلسلي',
-	'printer.serial_hint': 'مباشرة، للطابعات COM، والطابعات التسلسلية USB، والطابعات التسلسلية التي تعمل عبر البلوتوث',
+	'printer.serial_hint': 'مباشرة، لطابعات COM والطابعات التسلسلية عبر USB أو البلوتوث',
 	'printer.browsers': 'تتطلب الطباعة المباشرة استخدام متصفح Chrome أو Edge على جهاز كمبيوتر أو على نظام أندرويد.',
 	'printer.unsupported': 'لا يدعم هذا المتصفح الطباعة المباشرة، لذا تفتح الإيصالات في نافذة حوار الطباعة. تتطلب الطباعة المباشرة استخدام متصفح Chrome أو Edge على جهاز كمبيوتر أو على نظام أندرويد.',
 	'printer.width': 'عرض الورق',
@@ -58,7 +58,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'printer.connected': 'متصلة',
 	'printer.not_connected': 'غير متصلة',
 	'printer.connect_hint': 'اضغط على «اتصال» واختر الطابعة.',
-	'printer.test_sent': 'صفحة اختبار تم إرسالها إلى الطابعة.',
+	'printer.test_sent': 'تم إرسال صفحة الاختبار إلى الطابعة.',
 	'printer.failed': 'لم تستجب الطابعة. تحقق من الكابل والطاقة والورق، ثم أعد التوصيل.',
 	'printer.test_page': 'طباعة تجريبية'
 };

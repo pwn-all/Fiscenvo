@@ -262,7 +262,7 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         let (id, on): (Uuid, Date) = (r.get("id"), r.get("due_on"));
         let text = format!(
             "A final settlement is due by {on} (Federal Decree-Law No. 33 of 2021, Arts. 15 and 53) and is not marked as paid yet.\n\
-             التسوية النهائية مستحقة بحلول {on} (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادتان 15 و53) ولم يتم وضع علامة «مدفوع» عليها بعد."
+             التسوية النهائية مستحقة بحلول {on} (المرسوم بقانون اتحادي رقم 33 لسنة 2021، المادتان 15 و53) ولم يتم وضع علامة «مدفوع» عليها بعد."
         );
         due.entry(r.get("company_id")).or_default().push((format!("settlement:{id}"), text));
     }
@@ -291,12 +291,12 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         .fetch_all(&st.db)
         .await?;
         let body = format!(
-            "{}\n\nOpen Fiscenvo, then Payroll. / افتح برنامج Fiscenvo، ثم اختر «Payroll» (كشوف الرواتب).{}",
+            "{}\n\nOpen Fiscenvo, then Payroll. / افتح Fiscenvo، ثم «الرواتب».{}",
             fresh.iter().map(|(_, t)| t.as_str()).collect::<Vec<_>>().join("\n\n"),
             crate::mail::FOOTER
         );
         // Without a mail server (or anyone to tell) the stage is not spent: it goes out once mail is set up.
-        if to.is_empty() || !crate::mail::send_later(st, to, "Payroll due / مستحقات الرواتب".into(), body)
+        if to.is_empty() || !crate::mail::send_later(st, to, "Payroll due / رواتب مستحقة الدفع".into(), body)
         {
             continue;
         }

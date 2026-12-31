@@ -1229,7 +1229,7 @@ fn letter(
             ],
             vec![
                 "Issued free of charge at the employee's request (Federal Decree-Law No. 33 of 2021, Art. 13(11)).".into(),
-                "تصدر مجانًا بناءً على طلب الموظف (المرسوم القانوني الاتحادي رقم 33 لعام 2021، المادة 13(11)).".into(),
+                "تصدر مجانًا بناءً على طلب الموظف (المرسوم بقانون اتحادي رقم 33 لسنة 2021، المادة 13(11)).".into(),
                 sign,
                 signatory,
             ],

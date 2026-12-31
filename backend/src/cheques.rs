@@ -1741,7 +1741,7 @@ fn reminder_text(received: i64, issued: i64) -> (String, String) {
         format!(
             "Within {REMIND_DAYS} days {received} cheque(s) received reach their date (to deposit) and {issued} cheque(s) \
              issued fall due (keep the account funded). Open Fiscenvo → Bank → Cheques to see which.\n\n\
-             في غضون {REMIND_DAYS} يومًا، تصل الشيكات المستلمة {received} إلى تاريخها (لإيداعها) وتصبح الشيكات الصادرة {issued} مستحقة الدفع (للحفاظ على رصيد الحساب). افتح Fiscenvo → «البنك» → «الشيكات» لمعرفة التفاصيل.{}",
+             خلال {REMIND_DAYS} أيام: شيكات مستلمة يحل تاريخها (لإيداعها): {received}، وشيكات صادرة تُستحق (وفّر رصيدًا كافيًا في الحساب): {issued}. افتح Fiscenvo ← البنك ← الشيكات لمعرفتها.{}",
             crate::mail::FOOTER
         ),
     )
@@ -2365,8 +2365,7 @@ mod tests {
     fn reminder_counts_are_bilingual() {
         let (subject, body) = super::reminder_text(3, 5);
         assert!(subject.contains("Cheques due") && subject.contains("الشيكات المستحقة"));
-        for text in
-            ["7 days 3 cheque(s) received", "5 cheque(s) issued", "7 يومًا", "الشيكات المستلمة 3", "الشيكات الصادرة 5"]
+        for text in ["7 days 3 cheque(s) received", "5 cheque(s) issued", "7 أيام", "(لإيداعها): 3", "في الحساب): 5"]
         {
             assert!(body.contains(text), "{text}");
         }

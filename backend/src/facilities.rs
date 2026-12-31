@@ -2185,10 +2185,10 @@ pub async fn send_reminders(st: &AppState) -> AppResult<usize> {
         .await?;
         let body = format!(
             "{n} bank facility(ies) (loans, letters of credit, guarantees) expire or mature within 30 days. Open Fiscenvo → Bank → Facilities to review them.\n\n\
-             {n} تنتهي صلاحية التسهيلات المصرفية (القروض، وخطابات الاعتماد، والضمانات) أو يحين موعد استحقاقها في غضون 30 يومًا. افتح Fiscenvo → «البنك» → «التسهيلات» لمراجعتها.{}",
+             {n} من التسهيلات المصرفية (القروض وخطابات الاعتماد والضمانات) تنتهي أو تُستحق خلال 30 يومًا. افتح Fiscenvo ← البنك ← التسهيلات لمراجعتها.{}",
             crate::mail::FOOTER
         );
-        let subject = "Bank facilities to review / التسهيلات المصرفية التي يجب مراجعتها";
+        let subject = "Bank facilities to review / تسهيلات مصرفية للمراجعة";
         // Without a mail server (or anyone to tell) nothing is spent: it goes out once mail is set up.
         if to.is_empty() || !crate::mail::send_later(st, to, subject.into(), body) {
             continue;

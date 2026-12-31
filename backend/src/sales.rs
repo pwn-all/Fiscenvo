@@ -1642,7 +1642,7 @@ fn compose(f: &Facts, lang: &str, message: Option<&str>) -> (String, String) {
     match f.kind {
         _ if f.proforma => {
             en.push(format!("{c} has sent you proforma invoice {n} for {total}."));
-            ar.push(format!("{c} أرسلت إليك فاتورة أولية {n} بقيمة {total}."));
+            ar.push(format!("أرسلت إليكم {c} الفاتورة الأولية {n} بمبلغ {total}."));
             en.push("It is not a tax invoice.".into());
             ar.push("هذه ليست فاتورة ضريبية.".into());
         }
@@ -3509,11 +3509,11 @@ async fn credit_blocked(st: &AppState, ctx: &CompanyCtx, name: &str, rid: Uuid, 
         _ => return,
     };
     let link = format!("{}/c/{}/recurring/{rid}", st.cfg.public_url.trim_end_matches('/'), ctx.id);
-    let subject = format!("Recurring invoice held: credit limit / الفواتير المتكررة المعلقة: الحد الائتماني ({name})");
+    let subject = format!("Recurring invoice held: credit limit / فاتورة متكررة لم تصدر: الحد الائتماني ({name})");
     let body = format!(
         "The recurring invoice \"{name}\" of {date} was not issued: it would take the customer past its credit limit, \
          or the customer is on credit hold. The draft is kept and the schedule is paused. Review it here:\n{link}\n\n\
-         لم يتم إصدار الفاتورة المتكررة \"{name}\" الخاصة بـ {date}: لأن ذلك سيؤدي إلى تجاوز العميل لحد الائتمان المسموح به، أو لأن حساب العميل موقوف مؤقتًا. يتم الاحتفاظ بالمسودة ويتم إيقاف الجدول مؤقتًا. راجعها هنا:\n{link}{}",
+         لم تصدر الفاتورة المتكررة \"{name}\" بتاريخ {date}: كانت ستتجاوز الحد الائتماني للعميل، أو أن البيع الآجل للعميل موقوف. حُفظت المسودة وأُوقف الجدول مؤقتًا. راجعها هنا:\n{link}{}",
         crate::mail::FOOTER
     );
     crate::mail::send_later_with(crate::smtp::mailer(st, ctx).await.ok().flatten(), to, subject, body);
@@ -3770,7 +3770,7 @@ struct Reminded {
 }
 
 /// `n` of something in Arabic: the noun's form for one, for two, from 3 to 10 and from 11.
-fn counted_ar(n: i64, [one, two, few, many]: [&str; 4]) -> String {
+pub(crate) fn counted_ar(n: i64, [one, two, few, many]: [&str; 4]) -> String {
     match (n, n % 100) {
         (1, _) => one.into(),
         (2, _) => two.into(),

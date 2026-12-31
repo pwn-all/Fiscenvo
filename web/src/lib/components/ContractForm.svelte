@@ -231,7 +231,7 @@
 					{#if suggestion.renewal}<dt>{t('ctr.renewal')}</dt><dd>{tc('ctr.renewal', suggestion.renewal)}</dd>{/if}
 					{#if suggestion.notice_days != null}<dt>{t('ctr.notice_days')}</dt><dd>{suggestion.notice_days}</dd>{/if}
 				</dl>
-				{#if suggestion.confidence}<p class="small muted">{t('ctr.confidence', { c: suggestion.confidence })}</p>{/if}
+				{#if suggestion.confidence}<p class="small muted">{t('ctr.confidence', { c: tc('conf', suggestion.confidence) })}</p>{/if}
 				{#if suggestion.notes}<p class="small">{suggestion.notes}</p>{/if}
 				{#if canWrite()}<div><button type="button" class="btn sm" onclick={useSuggestion}><Icon name="check" size={16} />{t('ctr.use_suggestion')}</button></div>{/if}
 			</section>

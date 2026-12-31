@@ -468,9 +468,9 @@ fn kind_text(kind: &str) -> (&'static str, &'static str) {
         "invoice" => ("invoice", "فاتورة"),
         "credit_note" => ("credit note", "إشعار دائن"),
         "purchase_order" => ("purchase order", "أمر شراء"),
-        "journal" => ("journal entry", "قيود دفتر اليومية"),
-        "dd_collection" => ("direct debit collection", "تحصيل الدفعات عن طريق الخصم المباشر"),
-        _ => ("bill that differs from its purchase order", "فاتورة تختلف عن أمر الشراء الخاص بها"),
+        "journal" => ("journal entry", "قيد يومية"),
+        "dd_collection" => ("direct debit collection", "تحصيل بالخصم المباشر"),
+        _ => ("bill that differs from its purchase order", "فاتورة مورد تختلف عن أمر الشراء الخاص بها"),
     }
 }
 

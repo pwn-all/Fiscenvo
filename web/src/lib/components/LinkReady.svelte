@@ -16,7 +16,7 @@
 <div class="stack tight ready" role="status">
 	<span class="row strong"><Icon name="check" size={18} />{t('fl.link_ready')}</span>
 	<div class="row nowrap">
-		<input class="grow mono" readonly value={url} aria-label={t('fl.link')} onfocus={(e) => e.currentTarget.select()} dir="ltr" />
+		<input class="grow mono" readonly value={url} aria-label={t('fl.link_ready')} onfocus={(e) => e.currentTarget.select()} dir="ltr" />
 		<button type="button" class="btn sm" onclick={copy}><Icon name="copy" size={16} />{t('fl.copy')}</button>
 	</div>
 	{#if emailed && email}<p class="small muted">{t('fl.emailed', { email })}</p>{:else if emailed === false}<p class="small muted">{t('fl.not_emailed')}</p>{/if}

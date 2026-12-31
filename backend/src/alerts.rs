@@ -216,7 +216,7 @@ pub const ALERTS: &[Alert] = &[
         "user.totp_failed",
         To::User,
         "Your password was entered correctly, followed by a wrong authenticator code. If this was not you, change your password now.",
-        "تم إدخال كلمة مرورك بشكل صحيح، ولكن تم إدخال رمز المصادقة الخاطئ بعد ذلك. إذا لم تكن أنت من قام بذلك، فقم بتغيير كلمة مرورك الآن.",
+        "أُدخلت كلمة مرورك الصحيحة، ثم أُدخل رمز مصادقة خاطئ. إذا لم تكن أنت من قام بذلك، فقم بتغيير كلمة مرورك الآن.",
     ),
     alert(
         "user.totp_replayed",

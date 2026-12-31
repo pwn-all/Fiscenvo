@@ -68,5 +68,5 @@ export const ar: Record<keyof typeof en, string> = {
 	'sev.user.totp_failed': 'كلمة المرور صحيحة، رمز المصادقة خاطئ',
 	'sev.user.totp_reused': 'تم إدخال رمز المصادقة مرة أخرى من نفس المتصفح',
 	'sev.user.totp_replayed': 'تم إدخال رمز المصادقة المستخدم مرة أخرى من جهاز أو شبكة أخرى',
-	'sev.user.local_code_shown': 'الرمز المعروض في نافذة Fiscenvo على هذا الكمبيوتر'
+	'sev.user.local_code_shown': 'عُرض الرمز في نافذة Fiscenvo على هذا الكمبيوتر'
 };

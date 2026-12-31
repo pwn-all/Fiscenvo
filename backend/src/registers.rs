@@ -895,7 +895,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         .map(|b| {
             let basis = match b.basis.as_str() {
                 "control" => l("Control by other means", "التحكم بوسائل أخرى"),
-                "senior" => l("Senior manager", "مدير أول"),
+                "senior" => l("Senior manager", "شاغل منصب في الإدارة العليا"),
                 _ => l("Ownership of 25% or more", "ملكية بنسبة 25% أو أكثر"),
             };
             vec![b.name.clone(), b.percent.to_string(), basis]
@@ -936,13 +936,13 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         }
     }
     let mut particulars = sheet(
-        l("Beneficial owner details", "بيانات المالكين الفعليين"),
+        l("Beneficial owner details", "بيانات المستفيدين الحقيقيين"),
         vec![l("Owner", "المالك"), l("Field", "الحقل"), l("Value", "القيمة")],
         details,
     );
     particulars.numeric.fill(false);
     if incomplete {
-        particulars.note += &l(" · Incomplete owner details", " · بيانات المالكين غير مكتملة");
+        particulars.note += &l(" · Incomplete owner details", " · بيانات المستفيدين الحقيقيين غير مكتملة");
     }
     if q.format == "pdf" {
         particulars.note += &l(" · Summary, see XLSX for full text", " · ملخص، راجع ملف إكسل للنص الكامل");
@@ -959,7 +959,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
             holders,
         ),
         sheet(
-            l("Beneficial owners", "المالكين الفعليين"),
+            l("Beneficial owners", "المستفيدون الحقيقيون"),
             vec![l("Name", "الاسم"), l("Percent", "النسبة المئوية"), l("Basis", "الأساس")],
             owners,
         ),
@@ -971,7 +971,7 @@ async fn export(State(st): State<AppState>, ctx: CompanyCtx, Query(q): Query<Exp
         let company = ctx.profile(&st.db).await?.display_name().to_string();
         let title = l(
             "Register of beneficial owners and partners or shareholders",
-            "سجل المالكين الفعليين والشركاء أو المساهمين",
+            "سجل المستفيدين الحقيقيين والشركاء أو المساهمين",
         );
         let pdf = crate::reports::render_pdf(company, title, sheets).await?;
         return Ok(crate::io::download("application/pdf", format!("register-{stamp}.pdf"), pdf));

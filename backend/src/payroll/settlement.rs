@@ -863,11 +863,15 @@ fn service_label((y, m, d): (u32, u32, u32)) -> String {
         .filter(|(n, _)| *n > 0)
         .map(|(n, w)| format!("{n} {w}{}", if *n == 1 { "" } else { "s" }))
         .collect();
-    let ar: Vec<String> = [(y, "السنة"), (m, "شهر"), (d, "يوم")]
-        .iter()
-        .filter(|(n, _)| *n > 0)
-        .map(|(n, w)| format!("{n} {w}"))
-        .collect();
+    let ar: Vec<String> = [
+        (y, ["سنة واحدة", "سنتان", "سنوات", "سنة"]),
+        (m, ["شهر واحد", "شهران", "أشهر", "شهرًا"]),
+        (d, ["يوم واحد", "يومان", "أيام", "يومًا"]),
+    ]
+    .into_iter()
+    .filter(|(n, _)| *n > 0)
+    .map(|(n, w)| crate::sales::counted_ar(n.into(), w))
+    .collect();
     bi(&en.join(", "), &ar.join(" و"))
 }
 
@@ -897,7 +901,7 @@ pub(super) fn entitlements(s: &Settlement) -> Vec<(String, String)> {
         rows.push((
             bi(
                 &format!("Pay in lieu of notice, {} days (Art. 43)", s.notice_days),
-                &format!("مكافأة بدلاً من الإشعار، {} يومًا (المادة 43)", s.notice_days),
+                &format!("بدل الإنذار، {} يومًا (المادة 43)", s.notice_days),
             ),
             aed(s.notice_pay),
         ));
@@ -939,7 +943,7 @@ async fn statement(
         (bi("Employer", "صاحب العمل"), who.employer),
         (bi("Employee", "الموظف"), who.name),
         (bi("Labour card number", "رقم بطاقة العمل"), who.person_id),
-        (bi("Joining date", "تاريخ الانضمام"), who.joining_date),
+        (bi("Joining date", "تاريخ الالتحاق بالعمل"), who.joining_date),
         (bi("Last working day", "آخر يوم عمل"), s.last_day.clone()),
         (bi("Reason", "السبب"), reason_label(&s.reason)),
         match s.reason.as_str() {
@@ -964,7 +968,7 @@ async fn statement(
     }
     for d in &l.deduction_items {
         let what = match d.kind.as_str() {
-            "loan" => bi("Loan recovered", "القرض المسترد"),
+            "loan" => bi("Loan recovered", "استرداد القرض"),
             "advance" => bi("Salary advance recovered", "استرداد سلفة الراتب"),
             _ => d.note.clone().unwrap_or_else(|| bi("Deduction", "الخصم")),
         };
@@ -1000,7 +1004,7 @@ async fn statement(
             bi("Date", "التاريخ")
         ),
     ];
-    let title = bi("Final settlement statement", "كشف حساب التسوية النهائية");
+    let title = bi("Final settlement statement", "بيان التسوية النهائية");
     let pdf = crate::pdf::letter(&title, &[], &rows, &outro).map_err(AppError::internal)?;
     ctx.audit(&st.db, "payroll.settlement_statement", json!({ "run_id": id })).await;
     Ok(crate::io::download("application/pdf", format!("final-settlement-{}.pdf", s.last_day), pdf))
@@ -1023,7 +1027,7 @@ pub(crate) async fn certificate_fields(
     let joining = v::parse_date(&e.data.joining_date).expect("validated employee");
     Ok(vec![
         (bi("Name", "الاسم"), e.data.name.clone()),
-        (bi("Joining date", "تاريخ الانضمام"), e.data.joining_date.clone()),
+        (bi("Joining date", "تاريخ الالتحاق بالعمل"), e.data.joining_date.clone()),
         (bi("End date", "تاريخ الانتهاء"), s.last_day.clone()),
         (bi("Total length of service", "إجمالي مدة الخدمة"), service_label(service(joining, s.last_day()))),
         (bi("Job title", "المسمى الوظيفي"), e.data.designation.clone().unwrap_or_default()),
@@ -1136,6 +1140,6 @@ mod tests {
         assert_eq!(service(date!(2021 - 01 - 01), date!(2026 - 12 - 31)), (6, 0, 0));
         assert_eq!(service(date!(2020 - 02 - 01), date!(2026 - 11 - 20)), (6, 9, 20));
         assert_eq!(service(date!(2026 - 01 - 15), date!(2026 - 03 - 20)), (0, 2, 6));
-        assert_eq!(service_label((6, 0, 0)), bi("6 years", "6 السنة"));
+        assert_eq!(service_label((6, 0, 0)), bi("6 years", "6 سنوات"));
     }
 }

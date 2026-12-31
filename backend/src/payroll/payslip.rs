@@ -27,7 +27,7 @@ pub(super) fn routes() -> Router<AppState> {
 
 fn deduction_label(kind: &str) -> String {
     match kind {
-        "loan" => bi("Loan instalment", "أقساط القرض"),
+        "loan" => bi("Loan instalment", "قسط القرض"),
         "advance" => bi("Salary advance recovered", "استرداد سلفة الراتب"),
         "absence" => bi("Absence", "الغياب"),
         "penalty" => bi("Penalty", "الغرامة"),
@@ -120,7 +120,7 @@ fn rows(company: &str, run: &Run, l: &RunLine, e: Option<&EmployeeData>) -> Vec<
             if let Some(x) = &l.leave_encashment {
                 let days = x.days.normalize();
                 r.push((
-                    bi(&format!("Leave encashment, {days} days"), &format!("تحويل الإجازات إلى أموال، {days} يومًا")),
+                    bi(&format!("Leave encashment, {days} days"), &format!("بدل نقدي عن الإجازات، {days} يومًا")),
                     aed(x.amount),
                 ));
             }
@@ -206,7 +206,7 @@ fn title(run: &Run) -> (String, Vec<String>) {
         Some(_) => bi("Final settlement", "التسوية النهائية"),
         None => bi("Salary month", "شهر الراتب"),
     };
-    (bi("Salary slip", "كشوف الرواتب"), vec![format!("{what}: {}", month_key(run.month))])
+    (bi("Salary slip", "قسيمة الراتب"), vec![format!("{what}: {}", month_key(run.month))])
 }
 
 /// The line of `employee` on an approved or paid run; a draft has no payslip (404, like a run they are not on).
@@ -297,10 +297,10 @@ async fn send(
         let body = format!(
             "Your salary slip from {company} for {month} is ready. Open it with this link, valid for 90 days. It is \
              encrypted, and only this link opens it:\n{url}\n\n\
-             كشوف راتبك من {company} عن {month} جاهزة. افتحها عبر هذا الرابط، الذي يظل صالحًا لمدة 90 يومًا. وهي مشفرة، ولا يمكن فتحها إلا عبر هذا الرابط:\n{url}{}",
+             قسيمة راتبك من {company} عن {month} جاهزة. افتحها عبر هذا الرابط، الذي يظل صالحًا لمدة 90 يومًا. وهي مشفرة، ولا يمكن فتحها إلا عبر هذا الرابط:\n{url}{}",
             crate::mail::FOOTER
         );
-        let subject = format!("Your salary slip for {month} / كشوف راتبك لـ {month}");
+        let subject = format!("Your salary slip for {month} / قسيمة راتبك عن {month}");
         letters.push((address.clone(), subject, body));
     }
     let sent = letters.len();

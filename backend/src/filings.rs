@@ -7588,19 +7588,19 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
         let (en, ar) = match code {
             "vat_registration_required" => (
                 format!("Your taxable supplies passed AED 375,000 over 12 months: apply for VAT registration by {date}. Late registration is fined AED 10,000."),
-                format!("تجاوزت قيمة توريداتك الخاضعة للضريبة 375,000 درهم إماراتي على مدار 12 شهراً: تقدم بطلب التسجيل في ضريبة القيمة المضافة بحلول {date}. ويُفرض غرامة قدرها 10,000 درهم إماراتي في حالة التأخر في التسجيل."),
+                format!("تجاوزت قيمة توريداتك الخاضعة للضريبة 375,000 درهم إماراتي على مدار 12 شهراً: تقدم بطلب التسجيل في ضريبة القيمة المضافة بحلول {date}. وتُفرض غرامة قدرها 10,000 درهم إماراتي عند التأخر في التسجيل."),
             ),
             "vat_registration_expected" => (
                 format!("Your forecast showed supplies for the next 30 days passing AED 375,000 on {}. Apply for VAT registration by {date}.", n["since"].as_str().unwrap_or_default()),
-                format!("تجاوزت توريداتك المتوقعة خلال 30 يوماً مبلغ 375,000 درهم إماراتي. تقدم بطلب للتسجيل في ضريبة القيمة المضافة بحلول {date}."),
+                format!("أظهرت توقعاتك في {} أن توريداتك خلال الأيام الثلاثين التالية تتجاوز 375,000 درهم إماراتي. تقدم بطلب التسجيل في ضريبة القيمة المضافة بحلول {date}.", n["since"].as_str().unwrap_or_default()),
             ),
             "vat_registration_voluntary" => (
                 "You may register for VAT voluntarily based on supplies or taxable expenses above AED 187,500 in the past 12 months or the next 30 days.".to_string(),
-                "يمكنك التسجيل اختياريًا لضريبة القيمة المضافة لتجاوز التوريدات أو المصروفات الخاضعة للضريبة 187,500 درهم خلال الأشهر الاثني عشر الماضية أو الثلاثين يومًا المقبلة.".to_string(),
+                "يمكنك التسجيل اختياريًا في ضريبة القيمة المضافة لأن توريداتك أو مصروفاتك الخاضعة للضريبة تتجاوز 187,500 درهم خلال الأشهر الاثني عشر الماضية أو الثلاثين يومًا المقبلة.".to_string(),
             ),
             "vat_deregistration_due" => (
                 format!("Your taxable supplies stayed below AED 187,500 over 12 months: apply to deregister by {date} (AED 1,000 a month late, up to 10,000)."),
-                format!("إذا كانت قيمة توريداتك الخاضعة للضريبة أقل من 187,500 درهم إماراتي على مدار 12 شهراً: تقدم بطلب لإلغاء التسجيل بحلول {date} (غرامة تأخير قدرها 1,000 درهم إماراتي شهرياً، بحد أقصى 10,000 درهم إماراتي)."),
+                format!("بقيت توريداتك الخاضعة للضريبة دون 187,500 درهم إماراتي على مدار 12 شهراً: تقدم بطلب إلغاء التسجيل بحلول {date} (غرامة تأخير قدرها 1,000 درهم إماراتي شهرياً، بحد أقصى 10,000 درهم إماراتي)."),
             ),
             "ct_registration_required" => (
                 format!("Check business turnover above AED 1 million. Apply for Corporate Tax registration by {date}."),
@@ -7608,11 +7608,11 @@ pub async fn automate(st: &AppState, ctx: &CompanyCtx) -> AppResult<Value> {
             ),
             "ct_qfzp_aup_due" => (
                 format!("Agreed-upon procedures report due {date}: as a Qualifying Free Zone Person distributing goods in or from a Designated Zone, you file it 30 days after the Corporate Tax return (FTA Decision 6/2026)."),
-                format!("تاريخ استحقاق تقرير الإجراءات المتفق عليها {date}: بصفتك شخصًا مؤهلاً في المنطقة الحرة يقوم بتوزيع البضائع داخل أو من منطقة محددة، يتعين عليك تقديمه في غضون 30 يومًا بعد تقديم الإقرار الضريبي للشركات (قرار هيئة الضرائب 6/2026)."),
+                format!("موعد تقرير الإجراءات المتفق عليها {date}: بصفتك شخصًا مؤهلًا قائمًا في المنطقة الحرة يوزّع السلع في منطقة محددة أو منها، يتعين عليك تقديمه خلال 30 يومًا بعد إقرار ضريبة الشركات (قرار الهيئة الاتحادية للضرائب 6/2026)."),
             ),
             _ => (
                 format!("As an Exempt Person you apply to the FTA for the exemption by {date} (90 Business Days after the Tax Period)."),
-                format!("بصفتك «شخصًا معفيًا»، يتعين عليك التقدم بطلب إلى هيئة الضرائب الإماراتية (FTA) للحصول على الإعفاء في غضون {date} (90 يوم عمل بعد انتهاء الفترة الضريبية)."),
+                format!("بصفتك «شخصًا معفى»، يتعين عليك تقديم طلب الإعفاء إلى الهيئة الاتحادية للضرائب بحلول {date} (90 يوم عمل بعد انتهاء الفترة الضريبية)."),
             ),
         };
         let link = format!("{}{}", st.cfg.public_url, n["href"].as_str().unwrap_or_default());

@@ -561,7 +561,7 @@ pub fn reminder(kind: &str, stage: &str, start: &str, end: &str, due: &str, link
 pub fn tax_unpaid(kind: &str, period_end: time::Date, due: time::Date) -> (String, String) {
     let (en, ar) = kind_label(kind);
     (
-        format!("UNPAID: {en} for the period ending {period_end} / غير مدفوعة"),
+        format!("UNPAID: {en} for the period ending {period_end} / إقرار لم تُسدَّد ضريبته"),
         format!(
             "The {en} for the period ending {period_end} was due on {due} and is not paid in full. The FTA account shows \
              what is outstanding. Late payment is charged at 14% a year, monthly. Record the payment in the FTA account \
@@ -575,7 +575,7 @@ pub fn tax_unpaid(kind: &str, period_end: time::Date, due: time::Date) -> (Strin
 pub fn credit_lapses(kind: &str, origin_end: time::Date, expires: time::Date) -> (String, String) {
     let (en, ar) = kind_label(kind);
     (
-        format!("Tax credit lapses on {expires} / انقضاء مدة سريان الائتمان الضريبي"),
+        format!("Tax credit lapses on {expires} / يسقط الحق في استرداد الرصيد الضريبي"),
         format!(
             "What is left of the credit from the {en} for the period ending {origin_end} can be claimed for refund until \
              {expires}; the FTA account shows the amount. After that day the right to it lapses. Apply for a refund on \
@@ -600,7 +600,7 @@ pub fn einvoicing_deadline(code: &str, due: &str, link: &str) -> (String, String
                 "E-invoicing becomes mandatory for your business on {due}: from then on every invoice and credit note to a business goes through your service provider."
             ),
             format!(
-                "تصبح الفواتير الإلكترونية إلزامية لشركتك اعتبارًا من {due}: ومنذ ذلك الحين فصاعدًا، تمر كل فاتورة وإشعار دائن موجهة إلى شركة عبر مزود الخدمة الخاص بك."
+                "تصبح الفواتير الإلكترونية إلزامية لشركتك اعتبارًا من {due}: ومن ذلك التاريخ يمر كل إشعار دائن وكل فاتورة تصدرها لمنشأة عبر مزود الخدمة الخاص بك."
             ),
         )
     } else {
@@ -609,11 +609,11 @@ pub fn einvoicing_deadline(code: &str, due: &str, link: &str) -> (String, String
                 "Appoint an accredited e-invoicing service provider (ASP) by {due} ({who_en}). Record the date in Settings → E-invoicing once done."
             ),
             format!(
-                "قم بتعيين مزود خدمة الفواتير الإلكترونية (ASP) معتمد من قبل {due} ({who_ar}). قم بتسجيل التاريخ في «الإعدادات» → «الفواتير الإلكترونية» بمجرد الانتهاء من ذلك."
+                "عيّن مزود خدمة معتمدًا للفوترة الإلكترونية (ASP) في موعد أقصاه {due} ({who_ar}). ثم سجّل تاريخ التعيين في الإعدادات ← الفوترة الإلكترونية."
             ),
         )
     };
-    notice(&format!("E-invoicing deadline {due} / الموعد النهائي للفواتير الإلكترونية"), &en, &ar, link)
+    notice(&format!("E-invoicing deadline {due} / الموعد النهائي للفوترة الإلكترونية"), &en, &ar, link)
 }
 
 pub fn notice(subject: &str, en: &str, ar: &str, link: &str) -> (String, String) {

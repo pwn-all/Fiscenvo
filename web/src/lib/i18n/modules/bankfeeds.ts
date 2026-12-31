@@ -74,7 +74,7 @@ export const ar: Record<keyof typeof en, string> = {
 	'bf.last_sync': 'آخر مزامنة {date}',
 	'bf.never': 'لم تتم المزامنة بعد',
 	'bf.sync': 'مزامنة الآن',
-	'bf.synced': 'تمت المزامنة: {n} حركات جديدة',
+	'bf.synced': 'تمت المزامنة: {n} حركة جديدة',
 	'bf.accounts': 'الحسابات',
 	'bf.map_hint': 'اختر الحساب البنكي في Fiscenvo الذي يغذيه كل حساب لدى البنك. يمكن اختيار الحسابات بالعملة نفسها فقط.',
 	'bf.not_synced': 'بدون مزامنة',

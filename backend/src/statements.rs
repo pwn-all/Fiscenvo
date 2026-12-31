@@ -454,13 +454,13 @@ fn kind_label(kind: &str) -> &'static str {
     match kind {
         "invoice" => "Invoice / الفاتورة",
         "credit_note" => "Credit note / إشعار دائن",
-        "payment" => "Payment / الدفع",
+        "payment" => "Payment / دفعة",
         "cheque" => "Cheque received / شيك مستلم",
         "cheque_returned" => "Cheque returned unpaid / شيك مرتجع",
-        "refund" => "Refund / استرداد الأموال",
-        "write_off" => "Written off / تم شطبها",
+        "refund" => "Refund / رد مبلغ",
+        "write_off" => "Written off / دين مشطوب",
         "retention" => "Retention / المبالغ المحتجزة",
-        "bill" => "Bill / فاتورة",
+        "bill" => "Bill / فاتورة مورد",
         "advance" => "Advance / دفعة مقدمة",
         _ => "",
     }
@@ -503,10 +503,10 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
                 let header = [
                     "Date / التاريخ",
                     "Number / الرقم",
-                    "Due / مستحق",
+                    "Due / الاستحقاق",
                     "Days late / أيام التأخير",
                     "Total / الإجمالي",
-                    "Open / المبلغ المفتوح",
+                    "Open / المبلغ المتبقي",
                 ];
                 let mut sh = Sheet {
                     title: format!("Open items / البنود المفتوحة · {}", a.currency),
@@ -530,7 +530,7 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
                 sh.strong.push(sh.rows.len());
                 sh.rows.push(vec![
                     String::new(),
-                    "Total open / الإجمالي المفتوح".into(),
+                    "Total open / إجمالي المتبقي".into(),
                     String::new(),
                     String::new(),
                     String::new(),
@@ -575,7 +575,7 @@ pub fn sheets(s: &Statement, kind: &str) -> Vec<Sheet> {
             let at = width - if kind == "open" { 1 } else { 2 };
             sheet.strong.push(sheet.rows.len());
             let mut title = vec![String::new(); width];
-            title[1] = format!("Ageing at {} / التقسيم حسب الأقدمية", s.to);
+            title[1] = format!("Ageing at {} / أعمار الديون", s.to);
             sheet.rows.push(title);
             for (label, amount) in labels.iter().zip(&a.aging) {
                 let mut row = vec![String::new(); width];
@@ -874,15 +874,15 @@ pub fn aging_sheets(r: &Value, payables: bool) -> Vec<Sheet> {
     let mut numeric = vec![false, false];
     numeric.extend(std::iter::repeat_n(true, labels.len() + 2));
     let title = if payables {
-        "Aged payables / الذمم الدائنة المتأخرة"
+        "Aged payables / أعمار الذمم الدائنة"
     } else {
-        "Aged receivables / المبالغ المستحقة القبض المتأخرة"
+        "Aged receivables / أعمار الذمم المدينة"
     };
     let at = r["as_of"].as_str().unwrap_or_default();
     let by = if r["by"] == "date" {
         "by document date / حسب تاريخ المستند"
     } else {
-        "by due date / بحلول تاريخ الاستحقاق"
+        "by due date / حسب تاريخ الاستحقاق"
     };
     let mut summary = Sheet {
         title: title.into(),
@@ -918,12 +918,12 @@ pub fn aging_sheets(r: &Value, payables: bool) -> Vec<Sheet> {
     summary.rows.push(line("Difference / الفرق".into(), &rec["difference"]));
     let header = [
         "Party / الطرف",
-        "Document / الوثيقة",
+        "Document / المستند",
         "Date / التاريخ",
-        "Due / مستحق",
+        "Due / الاستحقاق",
         "Days / الأيام",
         "Currency / العملة",
-        "Open / المبلغ المفتوح",
+        "Open / المبلغ المتبقي",
         "AED / درهم إماراتي",
     ];
     let mut detail = Sheet {
@@ -1111,12 +1111,18 @@ fn compose(company: &str, s: &Statement, kind: &str, lang: &str, message: Option
         .map(|a| format!("{} {}", a.currency, grouped(a.closing)))
         .collect();
     let (what_en, what_ar) = if kind == "open" {
-        (format!("the documents open on your account at {}", s.to), format!("المستندات المفتوحة في حسابك على {}", s.to))
+        (
+            format!("the documents open on your account at {}", s.to),
+            format!("المستندات غير المسددة في حسابكم حتى {}", s.to),
+        )
     } else {
-        (format!("your statement of account for {} – {}", s.from, s.to), format!("كشف حسابك لـ {} – {}", s.from, s.to))
+        (
+            format!("your statement of account for {} – {}", s.from, s.to),
+            format!("كشف حسابكم للفترة {} – {}", s.from, s.to),
+        )
     };
     let (balance_en, balance_ar) = if balances.is_empty() {
-        ("Your account is settled.".to_string(), "تمت تسوية حسابك.".to_string())
+        ("Your account is settled.".to_string(), "لا توجد مبالغ مستحقة على حسابكم.".to_string())
     } else {
         (
             format!("Balance at {}: {}.", s.to, balances.join("; ")),
@@ -1129,7 +1135,7 @@ fn compose(company: &str, s: &Statement, kind: &str, lang: &str, message: Option
          please reply to this email.\n\n{company}"
     );
     let ar = format!(
-        "{lead}{company} يرسل إليك {what_ar}، مرفقًا بصيغة PDF.\n{balance_ar}\nإذا كان هناك أي تباين مع سجلاتكم، يرجى الرد على هذه الرسالة الإلكترونية.\n\n{company}"
+        "{lead}ترسل إليكم {company} {what_ar} مرفقًا بصيغة PDF.\n{balance_ar}\nإذا وجدتم اختلافًا مع سجلاتكم، يرجى الرد على هذه الرسالة.\n\n{company}"
     );
     let (subject_en, subject_ar) = (format!("Statement of account from {company}"), format!("كشف حساب من {company}"));
     match lang {

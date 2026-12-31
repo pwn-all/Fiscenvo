@@ -745,9 +745,9 @@ async fn statement(
     let file = if req.save {
         let company = ctx.profile(&st.db).await?.display_name().to_string();
         let sheet = Sheet {
-            title: format!("Virtual account statement / كشف حساب افتراضي · {number}"),
+            title: format!("Virtual account statement / كشف الحساب الافتراضي · {number}"),
             note: format!("{} · {} · {from} – {to}", c.data.legal_name(), va.data.iban.as_deref().unwrap_or(&number)),
-            header: ["Date / التاريخ", "Details / التفاصيل", "Reference / مرجع", "Amount / المبلغ"]
+            header: ["Date / التاريخ", "Details / التفاصيل", "Reference / المرجع", "Amount / المبلغ"]
                 .map(String::from)
                 .to_vec(),
             numeric: vec![false, false, false, true],
