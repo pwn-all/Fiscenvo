@@ -36,7 +36,7 @@ test('customers and suppliers’ bills come in from spreadsheets, and wrong rows
 	await fill(p, { '#io-preset': presets[0] });
 	await bring('customers', 'Name,Legal name,TRN,Email,Street,City,Emirate,Country\nBlue Sky LLC,Blue Sky LLC,100888777600003,a@bluesky.example.com,Al Wasl Road,Dubai,Dubai,AE\nBad Row,Bad Row,12,x,,,,\n');
 	assert.ok((await co('GET', 'customers')).some((c) => c.name === 'Blue Sky LLC'));
-	await bring('expenses', `Date,Vendor,Description,Net,VAT,Invoice number,TRN,Category,Currency\n${day(-5)},Stool Shop,Two stools,180.00,9.00,SS-1,100222333444003,office,AED\n`);
+	await bring('expenses', `Date,Vendor,Description,Net,VAT,Invoice number,TRN,Category,Currency\n${day()},Stool Shop,Two stools,180.00,9.00,SS-1,100222333444003,office,AED\n`);
 	const bills = await co('GET', 'expenses');
 	assert.ok((bills.items ?? bills).some((x) => x.supplier_name === 'Stool Shop'), await box.innerText());
 	for (const x of ['customers', 'invoices', 'expenses']) await download(p, () => main.locator('button').filter({ hasText: new RegExp(x, 'i') }).first().click());
@@ -72,7 +72,7 @@ test('an old JSON backup is checked before it comes in', async () => {
 	await file.setInputFiles(json({ format: 'other' }));
 	await settle(p);
 	assert.ok(await main.locator('[role=alert]').count());
-	const expense = { date: day(-20), supplier_name: 'From the backup', description: 'Paper', category: 'office', currency: 'AED', net_amount: '40', vat_amount: '2', treatment: 'standard', recoverable_percent: '100', payment_method: 'cash', document_number: 'BK-1', supplier_country: 'AE' };
+	const expense = { date: day(), supplier_name: 'From the backup', description: 'Paper', category: 'office', currency: 'AED', net_amount: '40', vat_amount: '2', treatment: 'standard', recoverable_percent: '100', payment_method: 'cash', document_number: 'BK-1', supplier_country: 'AE' };
 	await file.setInputFiles(json({ format: 'fiscenvo/backup', version: 1, expenses: [expense] }));
 	await settle(p, 300);
 	await press(p, 'Confirm import', 'main');

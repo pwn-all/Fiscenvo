@@ -25,7 +25,7 @@ test('dimensions are set up first: where and for what the money goes', async () 
 test('a journal is posted when it balances, and reversed', async () => {
 	await go(p, co.at('/accounting?tab=journal'));
 	await press(p, 'New journal entry', 'main');
-	await fill(p, { '#je-date': day(-1), '#je-ref': 'JV-1', '#je-memo': 'Accrued audit fee', '#je-acc-0': '6200', '#je-dr-0': '7000', '#je-acc-1': '2500', '#je-cr-1': '6000' });
+	await fill(p, { '#je-date': day(), '#je-ref': 'JV-1', '#je-memo': 'Accrued audit fee', '#je-acc-0': '6200', '#je-dr-0': '7000', '#je-acc-1': '2500', '#je-cr-1': '6000' });
 	assert.ok(await p.locator('dialog[open] form .btn.primary').last().isDisabled());
 	await fill(p, { '#je-cr-1': '7000' });
 	await press(p, 'Add line');
@@ -41,7 +41,7 @@ test('a journal is posted when it balances, and reversed', async () => {
 	await agree(p, 'Booked twice');
 	await sees(p, 'Reversal', 'main');
 	await press(p, /^Copy$/, 'main');
-	await fill(p, { '#je-date': day(-1) });
+	await fill(p, { '#je-date': day() });
 	await submit(p);
 	await press(p, 'Reverse and re-enter', 'main');
 	await agree(p, 'Wrong account');
@@ -55,7 +55,7 @@ test('a journal is posted when it balances, and reversed', async () => {
 test('a journal whose answer is lost and that is changed after it is not posted twice', async () => {
 	await go(p, co.at('/accounting?tab=journal'));
 	await press(p, 'New journal entry', 'main');
-	await fill(p, { '#je-date': day(-1), '#je-ref': 'JV-9', '#je-memo': 'Accrued legal fee', '#je-acc-0': '6200', '#je-dr-0': '900', '#je-acc-1': '2500', '#je-cr-1': '900' });
+	await fill(p, { '#je-date': day(), '#je-ref': 'JV-9', '#je-memo': 'Accrued legal fee', '#je-acc-0': '6200', '#je-dr-0': '900', '#je-acc-1': '2500', '#je-cr-1': '900' });
 	await loseAnswer(p, /\/ledger\/journals$/);
 	await submit(p);
 	await sees(p, LOST);
@@ -105,7 +105,7 @@ test('every report adds up, for any dates, columns and basis, and leaves as PDF,
 test('the profit and loss by branch splits the figures', async () => {
 	const dims = await co('GET', 'dimensions');
 	const [deira] = dims[0].values;
-	await co('POST', 'ledger/journals', { date: day(-1), memo: 'Shop rent', lines: [{ account: '6200', debit: '1234', dims: { [deira.id]: '100' } }, { account: '1010', credit: '1234' }] });
+	await co('POST', 'ledger/journals', { date: day(), memo: 'Shop rent', lines: [{ account: '6200', debit: '1234', dims: { [deira.id]: '100' } }, { account: '1010', credit: '1234' }] });
 	await go(p, co.at('/accounting?tab=reports'));
 	for (const name of [/profit/i, /balance sheet/i, /trial/i]) {
 		await p.locator('main [role=tab]').filter({ hasText: name }).last().click();

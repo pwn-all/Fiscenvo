@@ -409,7 +409,8 @@ test('an excise registrant records its goods, stamps and return', async () => {
 		excise: { category: 'energy', retail_price: '10', stamps: true } });
 	await go(p, co.at('/tax?tab=excise'));
 	if (drink) {
-		await co('POST', `items/${drink.id}/movements`, { kind: 'opening', date: day(-60), quantity: '100', unit_cost: '4' });
+		// Not in last year, whose books an earlier test has closed.
+		await co('POST', `items/${drink.id}/movements`, { kind: 'opening', date: [day(-60), `${year()}-01-01`].sort()[1], quantity: '100', unit_cost: '4' });
 		const start = main.locator('button').filter({ hasText: 'Record stamps' });
 		if (await start.count()) {
 			await go(p, co.at('/tax?tab=excise'));

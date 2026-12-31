@@ -257,10 +257,10 @@ test('an approved research project earns its credit in the Corporate Tax return'
 	await dialog.locator('label').filter({ hasText: 'Pre-approved by the Emirates' }).locator('input[type=checkbox]').check();
 	await submit(p);
 	await sees(p, 'Required');
-	await fill(p, { '#pj-billing': 'non_billable', '#pj-rd-ref': 'RDTIC-2026-01', '#pj-rd-date': `${year()}-01-02` });
+	await fill(p, { '#pj-billing': 'non_billable', '#pj-rd-ref': 'RDTIC-2026-01', '#pj-rd-date': `${year()}-01-01` });
 	await submit(p);
 	const project = (await co('GET', 'projects')).find?.((x) => x.name === 'Heat-proof paint') ?? (await co('GET', 'projects')).projects.find((x) => x.name === 'Heat-proof paint');
-	await bill(co, 'Test laboratory', 30000, { date: day(-2), project_id: project.id, category: 'professional_fees' });
+	await bill(co, 'Test laboratory', 30000, { date: day(), project_id: project.id, category: 'professional_fees' });
 	await go(p, co.at(`/tax/ct/${year()}-01-01`));
 	await sees(p, 'RDTIC-2026-01', 'main');
 	if (await main.locator('button').filter({ hasText: 'Use the figures from the accounts' }).count()) await press(p, 'Use the figures from the accounts', 'main');
