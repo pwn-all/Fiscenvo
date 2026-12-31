@@ -164,10 +164,10 @@ differ, this section is newer.
 
 ### Fiscenvo, for the same rows
 
-Updated on 30 December 2026 for version 1.1.1-beta.
+Updated on 31 December 2026 for version 1.1.2-beta.
 
 - Source published on 10 Dec 2026; the first build, `v0.1.0-beta.1`, tagged on 12 Dec 2026; the current version,
-  `1.1.1-beta`, is still a beta (a pre-release, [RELEASES.md](RELEASES.md)). Not on the FTA register and not an
+  `1.1.2-beta`, is still a beta (a pre-release, [RELEASES.md](RELEASES.md)). Not on the FTA register and not an
   ASP (both checked on 15 Dec 2026, below). The FTA's test data, which certification asks for, was requested on
   15 Dec 2026 and has not been received ([FTA answer pack](fta/checklist.md#gaps), gap 14).
 - PINT AE is validated against the official Schematron in CI and handed to any ASP through a vendor-neutral

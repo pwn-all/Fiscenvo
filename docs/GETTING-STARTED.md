@@ -15,7 +15,7 @@ Fiscenvo runs on your own computer without Docker or a server: download the file
 from the [releases](https://github.com/pwn-all/Fiscenvo/releases) (Windows 10 or 11, macOS 15 or later on Apple silicon or
 Intel, Linux x86_64 or ARM64; [what each needs](RELEASES.md#downloads)), unpack it and double-click `fiscenvo`. It brings
 its own PostgreSQL and opens in your browser at `http://localhost:<port>`; close the window or press Ctrl+C to stop it. The
-current release, `1.1.1-beta`, is a beta.
+current release, `1.1.2-beta`, is a beta.
 
 - The programs are not code-signed by Apple or Microsoft yet: on macOS choose **Open Anyway** in System
   Settings → Privacy & Security, on Windows **More info → Run anyway**. Check the download against the signed
@@ -53,7 +53,7 @@ your account and follow the company wizard.
   set; [`.env.example`](../.env.example) lists them with comments.
 - Stop with `docker compose down`; the data stays in the `pgdata` volume.
 - `latest` moves to each new release ([how to update](#update-and-go-back)). To stay on one, set
-  `FISCENVO_IMAGE=ghcr.io/pwn-all/fiscenvo:1.1.1-beta` (or its `@sha256:` digest) in `.env`; a release image loaded with
+  `FISCENVO_IMAGE=ghcr.io/pwn-all/fiscenvo:1.1.2-beta` (or its `@sha256:` digest) in `.env`; a release image loaded with
   `docker load` works the same way ([RELEASES.md](RELEASES.md)).
 
 ### Update and go back
