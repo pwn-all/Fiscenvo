@@ -3588,7 +3588,8 @@ async fn expected_registration_and_deregistration_are_noticed() {
     let soon = (today + time::Duration::days(10)).to_string();
     b.ok("POST", &format!("{unreg}/invoices"), Some(sale(&walk_in, &soon, "375000.01", "O"))).await;
     let o = b.ok("GET", &format!("{unreg}/filings"), None).await;
-    let by = (today + time::Duration::days(30)).to_string();
+    // 30 days, and the next working day after a weekend.
+    let by = fiscenvo::filings::business_day(&Default::default(), today + time::Duration::days(30)).to_string();
     assert_eq!(
         (o["registration"]["status"].as_str(), o["registration"]["upcoming"].as_str()),
         (Some("expected"), Some("375000.01")),
@@ -5399,7 +5400,8 @@ async fn registration_forecast_includes_concerned_imports_within_thirty_days() {
         } else {
             assert_eq!(f["registration"]["upcoming"], "375000.01");
             assert_eq!(f["registration"]["since"], today.to_string());
-            assert_eq!(f["registration"]["apply_by"], when.to_string());
+            let by = fiscenvo::filings::business_day(&Default::default(), when);
+            assert_eq!(f["registration"]["apply_by"], by.to_string());
         }
     }
 }

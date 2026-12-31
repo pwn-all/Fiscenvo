@@ -1095,10 +1095,10 @@ async fn selling_a_fixed_asset_on_an_invoice() {
     assert_eq!((a["disposed"].as_str(), a["sale"]["returned"].as_str()), (None, Some(back.as_str())));
     // The months it was away are not depreciated; the rest of its life follows.
     let schedule: Vec<&str> = a["schedule"].as_array().unwrap().iter().map(|x| x["date"].as_str().unwrap()).collect();
-    // Back today: depreciated again from this month's end; scrapped three month ends later.
+    // Back today: depreciated again from the first month end after today; scrapped three month ends later.
     let month_end = |d: time::Date| d.replace_day(time::util::days_in_month(d.month(), d.year())).unwrap();
-    let resumed =
-        month_end(time::Date::parse(&back, time::macros::format_description!("[year]-[month]-[day]")).unwrap());
+    let back_on = time::Date::parse(&back, time::macros::format_description!("[year]-[month]-[day]")).unwrap();
+    let resumed = month_end(back_on.next_day().unwrap());
     let scrapped = month_end(resumed + time::Duration::days(70)).to_string();
     let after = month_end(month_end(resumed + time::Duration::days(70)).next_day().unwrap()).to_string();
     assert_eq!((schedule.len(), schedule[4], schedule[5]), (60, "2026-05-31", resumed.to_string().as_str()));
